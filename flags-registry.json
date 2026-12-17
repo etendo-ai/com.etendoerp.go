@@ -849,13 +849,11 @@
     },
     {
       "id": "mcp-routines",
-      "flagKey": "mcp-routines",
+      "contribution": true,
       "symbols": [
-        "FLAG_MCP_ROUTINES",
-        "ETGO_FLAG_MCP_ROUTINES",
-        "etendo.go.flags.mcp-routines",
-        "McpRoutinesFlag",
-        "routinesDisabled"
+        "etendo_routine",
+        "McpRoutineTool",
+        "TOOL_NEO_ROUTINE"
       ],
       "paths": [
         "src/com/etendoerp/go/mcp/McpRoutineTool.java",
@@ -864,7 +862,6 @@
         "src/com/etendoerp/go/mcp/McpRoutineHelp.java",
         "src/com/etendoerp/go/mcp/McpRoutineStore.java",
         "src/com/etendoerp/go/mcp/McpRoutineJdbcStore.java",
-        "src/com/etendoerp/go/mcp/McpRoutinesFlag.java",
         "src-db/database/model/tables/ETGO_MCP_ROUTINE.xml",
         "src-db/database/model/tables/ETGO_MCP_ROUTINE_VERSION.xml",
         "src-db/database/model/tables/ETGO_MCP_ROUTINE_EXEC.xml",

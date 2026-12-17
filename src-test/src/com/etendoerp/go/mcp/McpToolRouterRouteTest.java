@@ -3487,36 +3487,18 @@ class McpToolRouterRouteTest {
   // ── etendo_routine (ETP-6236) ─────────────────────────────────────────
 
   @Nested
-  @DisplayName("route — etendo_routine behind its flag")
-  class RoutineFlagTests {
+  @DisplayName("route — etendo_routine")
+  class RoutineRouteTests {
 
     @Test
-    @DisplayName("with the flag off a call is refused as tool_disabled and nothing runs")
-    void routineRefusedWhileFlagOff() throws Exception {
-      try (MockedStatic<McpRoutinesFlag> flag = mockStatic(McpRoutinesFlag.class)) {
-        flag.when(McpRoutinesFlag::isEnabled).thenReturn(false);
-        JSONObject result = router.route(McpConstants.TOOL_NEO_ROUTINE,
-            new JSONObject().put("mode", "help"), READ_SCOPES);
+    @DisplayName("a call is answered by the tool")
+    void routineRouted() throws Exception {
+      JSONObject result = router.route(McpConstants.TOOL_NEO_ROUTINE,
+          new JSONObject().put("mode", "help"), READ_SCOPES);
 
-        assertTrue(result.getBoolean("isError"));
-        JSONObject body = new JSONObject(
-            result.getJSONArray("content").getJSONObject(0).getString("text"));
-        assertEquals(McpConstants.ERROR_TOOL_DISABLED, body.getString("error"));
-      }
-    }
-
-    @Test
-    @DisplayName("with the flag on the same call is answered by the tool")
-    void routineRoutedWhileFlagOn() throws Exception {
-      try (MockedStatic<McpRoutinesFlag> flag = mockStatic(McpRoutinesFlag.class)) {
-        flag.when(McpRoutinesFlag::isEnabled).thenReturn(true);
-        JSONObject result = router.route(McpConstants.TOOL_NEO_ROUTINE,
-            new JSONObject().put("mode", "help"), READ_SCOPES);
-
-        assertFalse(result.optBoolean("isError", false), result.toString());
-        assertTrue(result.getJSONArray("content").getJSONObject(0).getString("text")
-            .contains("examples"));
-      }
+      assertFalse(result.optBoolean("isError", false), result.toString());
+      assertTrue(result.getJSONArray("content").getJSONObject(0).getString("text")
+          .contains("examples"));
     }
   }
 
@@ -3525,12 +3507,6 @@ class McpToolRouterRouteTest {
   @Nested
   @DisplayName("route — etendo_routine step authorization")
   class RoutineStepCheckTests {
-
-    private MockedStatic<McpRoutinesFlag> routinesOn() {
-      MockedStatic<McpRoutinesFlag> flag = mockStatic(McpRoutinesFlag.class);
-      flag.when(McpRoutinesFlag::isEnabled).thenReturn(true);
-      return flag;
-    }
 
     private JSONObject planOf(String id, String tool, JSONObject args) throws Exception {
       JSONObject step = new JSONObject().put("id", id).put("tool", tool).put("args", args);
@@ -3543,14 +3519,12 @@ class McpToolRouterRouteTest {
     void stepWithoutScopeRefused() throws Exception {
       authMock.when(() -> McpAuthorizationService.authorizeToolCall(eq("etendo_create"), any()))
           .thenThrow(new org.openbravo.base.exception.OBSecurityException("scope"));
-      try (MockedStatic<McpRoutinesFlag> flag = routinesOn()) {
-        JSONObject result = router.route(McpConstants.TOOL_NEO_ROUTINE, planOf("c",
-            "etendo_create", new JSONObject().put("spec", SPEC_NAME).put("entity", ENTITY_NAME)
-                .put("body", new JSONObject())), WRITE_SCOPES);
+      JSONObject result = router.route(McpConstants.TOOL_NEO_ROUTINE, planOf("c",
+          "etendo_create", new JSONObject().put("spec", SPEC_NAME).put("entity", ENTITY_NAME)
+              .put("body", new JSONObject())), WRITE_SCOPES);
 
-        assertTrue(result.getBoolean("isError"), result.toString());
-        assertTrue(result.toString().contains("not allowed"), result.toString());
-      }
+      assertTrue(result.getBoolean("isError"), result.toString());
+      assertTrue(result.toString().contains("not allowed"), result.toString());
     }
 
     @Test
@@ -3561,15 +3535,13 @@ class McpToolRouterRouteTest {
           .thenReturn(spec);
       supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "POST"))
           .thenReturn(false);
-      try (MockedStatic<McpRoutinesFlag> flag = routinesOn()) {
-        JSONObject result = router.route(McpConstants.TOOL_NEO_ROUTINE, planOf("c",
-            "etendo_create", new JSONObject().put("spec", SPEC_NAME).put("entity", ENTITY_NAME)
-                .put("body", new JSONObject())), WRITE_SCOPES);
+      JSONObject result = router.route(McpConstants.TOOL_NEO_ROUTINE, planOf("c",
+          "etendo_create", new JSONObject().put("spec", SPEC_NAME).put("entity", ENTITY_NAME)
+              .put("body", new JSONObject())), WRITE_SCOPES);
 
-        assertTrue(result.getBoolean("isError"), result.toString());
-        assertTrue(result.toString().contains("Access denied"), result.toString());
-        supportMock.verify(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "POST"));
-      }
+      assertTrue(result.getBoolean("isError"), result.toString());
+      assertTrue(result.toString().contains("Access denied"), result.toString());
+      supportMock.verify(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "POST"));
     }
 
     @Test
@@ -3579,12 +3551,10 @@ class McpToolRouterRouteTest {
           .put("entity", ENTITY_NAME).put("body", new JSONObject()));
       args.getJSONArray("steps").getJSONObject(0)
           .put("forEach", new JSONArray().put(SPEC_NAME));
-      try (MockedStatic<McpRoutinesFlag> flag = routinesOn()) {
-        router.route(McpConstants.TOOL_NEO_ROUTINE, args, WRITE_SCOPES);
+      router.route(McpConstants.TOOL_NEO_ROUTINE, args, WRITE_SCOPES);
 
-        supportMock.verify(() -> McpToolRouterSupport.findActiveSpecByName(anyString()),
-            org.mockito.Mockito.never());
-      }
+      supportMock.verify(() -> McpToolRouterSupport.findActiveSpecByName(anyString()),
+          org.mockito.Mockito.never());
     }
 
     @Test
@@ -3612,18 +3582,16 @@ class McpToolRouterRouteTest {
               .put("forEach", new JSONArray().put("secret-spec"))
               .put("args", new JSONObject().put("spec", "$item").put("entity", ENTITY_NAME)));
       JSONObject args = new JSONObject().put("mode", "exec").put("steps", steps);
-      try (MockedStatic<McpRoutinesFlag> flag = routinesOn()) {
-        JSONObject result = router.route(McpConstants.TOOL_NEO_ROUTINE, args, WRITE_SCOPES);
+      JSONObject result = router.route(McpConstants.TOOL_NEO_ROUTINE, args, WRITE_SCOPES);
 
-        assertTrue(result.getBoolean("isError"), result.toString());
-        JSONObject body = new JSONObject(contentText(result));
-        assertEquals("second", body.getJSONObject("failedAt").getString("id"));
-        assertEquals("first", body.getJSONArray("completed").getJSONObject(0).getString("id"));
-        assertTrue(body.toString().contains("Access denied"), body.toString());
-        defaultsMock.verify(() -> NeoDefaultsService.resolveDefaults(any(), isNull()),
-            org.mockito.Mockito.times(1));
-        org.mockito.Mockito.verify(mockOBDal).commitAndClose();
-      }
+      assertTrue(result.getBoolean("isError"), result.toString());
+      JSONObject body = new JSONObject(contentText(result));
+      assertEquals("second", body.getJSONObject("failedAt").getString("id"));
+      assertEquals("first", body.getJSONArray("completed").getJSONObject(0).getString("id"));
+      assertTrue(body.toString().contains("Access denied"), body.toString());
+      defaultsMock.verify(() -> NeoDefaultsService.resolveDefaults(any(), isNull()),
+          org.mockito.Mockito.times(1));
+      org.mockito.Mockito.verify(mockOBDal).commitAndClose();
     }
   }
 

@@ -95,11 +95,9 @@ public class ToolRegistry {
 
     // Always add etendo_discover if user can read
     if (permissions.canRead) {
-      // ETP-6236: evaluated once per listing; it decides etendo_routine and how_to's description.
-      boolean routines = McpRoutinesFlag.isEnabled();
       // ETP-6421: the overview of this MCP. First, and named to be found by clients that show the
       // model only tool names; see McpHowToTool.
-      tools.add(McpHowToTool.definition(routines));
+      tools.add(McpHowToTool.definition());
       // etendo-ai#53: the call an agent should make first about the session.
       tools.add(McpWhoamiToolDefinition.definition());
       tools.add(buildDiscoverTool());
@@ -109,11 +107,8 @@ public class ToolRegistry {
       tools.add(buildWidgetTool());
       tools.add(buildVectorSearchTool());
       tools.add(buildFeedbackTool());
-      // ETP-6236: offered to every session that can read, behind its flag; each step asks its own
-      // scope.
-      if (routines) {
-        tools.add(McpRoutineTool.definition());
-      }
+      // ETP-6236: offered to every session that can read; each step asks its own scope.
+      tools.add(McpRoutineTool.definition());
     }
 
     // Query all active specs
@@ -807,7 +802,7 @@ public class ToolRegistry {
       // etendo-ai#53: only includePermissions; anything else is refused.
       case McpConstants.TOOL_NEO_WHOAMI: definition = McpWhoamiToolDefinition.definition(); break;
       // ETP-6421: no arguments; anything passed is refused.
-      case McpConstants.TOOL_NEO_HOW_TO: definition = McpHowToTool.definition(false); break;
+      case McpConstants.TOOL_NEO_HOW_TO: definition = McpHowToTool.definition(); break;
       case McpConstants.TOOL_NEO_ROUTINE: definition = McpRoutineTool.definition(); break;
       default: return Optional.empty();
     }

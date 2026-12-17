@@ -22,7 +22,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.Mockito.mockStatic;
 
 import java.nio.charset.StandardCharsets;
@@ -95,35 +94,26 @@ class McpHowToToolTest {
   }
 
   @Test
-  @DisplayName("Flag off: which Etendo, how the tools are used and the app link; nothing about routines")
-  void withoutTheFlagThereIsNoRoutinesPart() throws Exception {
-    JSONObject body = body(McpHowToTool.handle(false,
-        () -> fail("the routines must not be read with the flag off")));
+  @DisplayName("The product, the usage, the app link, the routines guide and the user's routines")
+  void theAnswerCarriesTheRoutinesGuideAndTheUsersRoutines() throws Exception {
+    JSONObject body = body(McpHowToTool.handle(() -> routines(2)));
     assertEquals(McpHowToTool.PRODUCT, body.getString(McpHowToTool.KEY_PRODUCT));
     assertEquals(McpHowToTool.USAGE, body.getString(McpHowToTool.KEY_USAGE));
     assertEquals("https://go.example.com", body.getString(McpHowToTool.KEY_APP_URL));
-    assertFalse(body.has(McpHowToTool.KEY_ROUTINES));
-    assertFalse(McpHowToTool.definition(false).getDescription().contains("routine"));
-  }
-
-  @Test
-  @DisplayName("Flag on: the routines guide and the user's routines by name and description")
-  void withTheFlagTheRoutinesGuideAndTheUsersRoutines() throws Exception {
-    JSONObject routines = body(McpHowToTool.handle(true, () -> routines(2)))
-        .getJSONObject(McpHowToTool.KEY_ROUTINES);
+    JSONObject routines = body.getJSONObject(McpHowToTool.KEY_ROUTINES);
     assertEquals(McpHowToTool.ROUTINES, routines.getString(McpHowToTool.KEY_GUIDE));
     JSONArray yours = routines.getJSONArray(McpHowToTool.KEY_YOURS);
     assertEquals(2, yours.length());
     assertEquals("routine-1", yours.getJSONObject(0).getString("name"));
     assertEquals("Routine 1", yours.getJSONObject(0).getString("description"));
     assertFalse(routines.has(McpHowToTool.KEY_MORE));
-    assertTrue(McpHowToTool.definition(true).getDescription().contains("routines"));
+    assertTrue(McpHowToTool.definition().getDescription().contains("routines"));
   }
 
   @Test
   @DisplayName("Many routines: the first 20 are listed and the rest counted")
   void manyRoutinesAreCappedAndCounted() throws Exception {
-    JSONObject routines = body(McpHowToTool.handle(true, () -> routines(25)))
+    JSONObject routines = body(McpHowToTool.handle(() -> routines(25)))
         .getJSONObject(McpHowToTool.KEY_ROUTINES);
     assertEquals(McpHowToTool.MAX_LISTED_ROUTINES,
         routines.getJSONArray(McpHowToTool.KEY_YOURS).length());
@@ -133,7 +123,7 @@ class McpHowToToolTest {
   @Test
   @DisplayName("A failing routine lookup keeps the guide and the rest of the answer")
   void aFailingLookupKeepsTheGuide() throws Exception {
-    JSONObject body = body(McpHowToTool.handle(true, () -> {
+    JSONObject body = body(McpHowToTool.handle(() -> {
       throw new IllegalStateException("db down");
     }));
     JSONObject routines = body.getJSONObject(McpHowToTool.KEY_ROUTINES);
@@ -146,7 +136,7 @@ class McpHowToToolTest {
   @DisplayName("Without a configured app URL the link is left out")
   void omitsTheLinkWhenNotConfigured() throws Exception {
     urls.when(PublicUrlResolver::resolveConfiguredAppBaseUrl).thenReturn(null);
-    JSONObject body = body(McpHowToTool.handle(false, List::of));
+    JSONObject body = body(McpHowToTool.handle(List::of));
     assertEquals(McpHowToTool.PRODUCT, body.getString(McpHowToTool.KEY_PRODUCT));
     assertFalse(body.has(McpHowToTool.KEY_APP_URL));
   }
