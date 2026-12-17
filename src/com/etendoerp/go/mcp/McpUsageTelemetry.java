@@ -577,6 +577,9 @@ final class McpUsageTelemetry {
    * field names), and {@code parameters} as an object (a process or report call — its keys). Values
    * are never read from any of them.</p>
    *
+   * <p>ETP-6104: an {@code orderBy} adds its field names as {@code sort:<name>}, so how agents sort
+   * can be measured (it was recorded nowhere) without mixing sorted fields with projected ones.</p>
+   *
    * @return the sorted names, or null when the call carried none
    */
   static String fieldsTouched(JSONObject arguments) {
@@ -587,6 +590,7 @@ final class McpUsageTelemetry {
     collectKeys(arguments.optJSONObject(McpConstants.PARAM_FIELDS), names);
     collectKeys(arguments.optJSONObject(McpConstants.PARAM_PARAMETERS), names);
     collectEntries(arguments.optJSONArray(McpConstants.PARAM_FIELDS), names);
+    collectSortNames(arguments.optString(PARAM_ORDER_BY, null), names);
     if (names.isEmpty()) {
       return null;
     }
@@ -603,6 +607,27 @@ final class McpUsageTelemetry {
       String key = StringUtils.trimToNull(String.valueOf(it.next()));
       if (key != null && !into.contains(key)) {
         into.add(key);
+      }
+    }
+  }
+
+  private static final String PARAM_ORDER_BY = "orderBy";
+  /** A sort field name as an agent can write it; anything else is not recorded. */
+  private static final java.util.regex.Pattern SORT_NAME =
+      java.util.regex.Pattern.compile("[A-Za-z0-9_$.]{1,80}");
+
+  /** An {@code orderBy}'s field names, without direction, as {@code sort:<name>}. */
+  private static void collectSortNames(String orderBy, List<String> into) {
+    if (StringUtils.isBlank(orderBy)) {
+      return;
+    }
+    for (String part : orderBy.split(",")) {
+      String name = StringUtils.removeStart(part.trim(), "-").trim();
+      int space = name.indexOf(' ');
+      name = space < 0 ? name : name.substring(0, space);
+      String entry = "sort:" + name;
+      if (SORT_NAME.matcher(name).matches() && !into.contains(entry)) {
+        into.add(entry);
       }
     }
   }

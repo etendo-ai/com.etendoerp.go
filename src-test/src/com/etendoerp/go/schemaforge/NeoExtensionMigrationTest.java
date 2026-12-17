@@ -69,6 +69,7 @@ import org.openbravo.model.ad.access.Role;
 
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.handlers.ChartOfAccountsHandler;
 import com.etendoerp.go.schemaforge.handlers.ContactHandler;
 import com.etendoerp.go.schemaforge.handlers.PaymentInReactivateHandler;
 import com.etendoerp.go.schemaforge.handlers.PaymentOutReactivateHandler;
@@ -157,7 +158,9 @@ class NeoExtensionMigrationTest {
       new Binding(ProductCostingHandler.class, "product", "costing"),
       // ETP-6561: the General Ledger configuration aggregate, its row's qualifier removed.
       new Binding(GeneralLedgerConfigurationHandler.class, "general-ledger-configuration",
-          "General") };
+          "General"),
+      // ETP-6104: the chart of accounts, its row's qualifier removed.
+      new Binding(ChartOfAccountsHandler.class, "chart-of-accounts", "elementValue") };
 
   /** The bean classes to deploy in the mocked CDI container, one per migrated binding. */
   private static final List<Class<? extends NeoHandler>> MIGRATED_TYPES = Stream.of(MIGRATED)

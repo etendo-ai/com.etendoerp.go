@@ -8629,13 +8629,14 @@ Other MCP-only refusals declared in §4.12.6:
 | AD list selector whose validation rule names its table, e.g. `AD_Ref_List.Value IN (…)` (ETP-5852, M-173) | 500 `could not extract ResultSet`: the criteria query aliases `ad_ref_list` as `this_` | the table name is rewritten to the query alias (`ListReferenceSelectorExecutor#qualifyListTable`), so `etsgSifTerritory` lists Araba, Bizkaia and Gipuzkoa |
 | `etendo_list(parentId)` on a child whose parent link the spec excludes, e.g. `open-close-period-control/documents` (ETP-5852, M-118) | n/a | the parent link stays filterable (`McpQuerySupport#buildWhereFromFilters` drops it from the excluded set), so `parentId` scopes the list instead of a 422 `unknown_filter_field` on `period` |
 | `etendo_list` filter on a list field (a column with a list reference: `documentStatus`, the invoice inbox `status`...) with a value outside its codes, e.g. `status:"pending"` (ETP-5850) | answers an empty list | 422 `validation_error` on the field, `available` = its codes, for equality and every `in` value (`McpHqlConditions#requireAllowedValue`, `Property#getAllowedValues`); it matched no row, so the empty answer read as "there is none". Case matters. Ranges (`gt`/`lt`) and `contains` are not checked |
+| `etendo_list` `orderBy` on a field the entity does not expose (ETP-6104) | n/a (the SPA sorts by its own columns; REST `_sortBy` keeps core's behaviour) | `422 validation_error` on `orderBy` with the sortable names (`McpSortResolver`); a column name is accepted and rewritten to its property |
 | `orderBy` on a value many rows share (ETP-5852, M-188) | the grid's own sort | `id` is appended as the last key (`McpQuerySupport#withIdTieBreak`), so tied rows keep one order across pages; an order that already names `id` is sent as is |
 | labels in a create refusal's `missingFields` (ETP-5852, M-245) | n/a | the form's label in the session language, the one `etendo_schema` shows (`McpSchemaResponseHints#localizeLabels`), instead of the `AD_Column` name |
 | contact address created without `name` (ETP-5852, M-168) | the SPA always sends one: city and address line, else region and country, else "Location" | the same rule on the server (`ContactsLocationAddressHandler#addressName`, MCP only; the "." MCP's defaults pass puts in the body does not count as sent), instead of the AD default "." Whatever the source (sent, MCP display name, default), the stored name is capped at the 60 characters of `C_BPartner_Location.Name`, trailing ", " or spaces trimmed (ETP-6206, `ContactAddressName`; on every channel, on create and on update) |
 | create / update a customization's pre-hook serves by itself, e.g. `contacts/locationAddress` (ETP-5852) | the handler's own body | shaped like a generic write: `{data:{…}}` plus `url` when the entity has a page (`McpHookExecutor#servedRecordResult`); a refusal is unchanged |
 | aging detail (`showDetails`) per document (ETP-5852, M-153) | invoice number and date, buckets | MCP only: `docs[].dueDates` = the open installments `{dueDate, outstanding}` oldest first (only the overdue ones, due on or before `currentDate`, when `overdueOnly` is sent), from `FIN_Payment_Schedule` (`AgingDueDates`), described in `meta.columns` |
 | aging `overdueOnly` and contact selection (ETP-6741) | `overdueOnly: true` (aging-receivable and aging-payable): `current` is `0`; `total` is the sum of the overdue buckets (`days30`..`days150plus`) and `net` = overdue total − `credits` (can be negative); contacts with no overdue amount are dropped and, with `showDetails`, only documents with an overdue amount are listed. `meta.overdueOnly` echoes the flag when it was sent. REST-only selection params for exports: `visibleContactIds` (array: keeps only those contacts, in that order, duplicates and unauthorized ids ignored; `[]` returns no rows; `meta.hasContactSelection: true`) and `expandedContactIds` (array: only those contacts carry `docs`, which replaces `showDetails`); a non-array value answers **400** `Contact selections must be arrays`. `response.totals` is not returned. Contact rule: a contact is kept when its overdue amount is `> 0`, while documents are kept when overdue `!= 0`; a contact whose overdue nets to `<= 0` (e.g. only overdue credit notes) is dropped together with its documents (same rule as the earlier client-side filter). Deploy order: the GO backend must be deployed before (or with) the SPA; an older backend returns no `meta.overdueOnly`, so the SPA drops every overdue-only answer and the table stays empty (safe direction, no wrong figures) | the same `overdueOnly` rows and `meta.overdueOnly`; `meta.columns` omits `current`; `response.totals` sums the returned (overdue) rows; `docs[].dueDates` lists only installments due on or before `currentDate`. The selection params are not declared in the MCP tool schema (`reportParameters()`), so they are an SPA/export feature, not an agent one |
-| `chart-of-accounts/elementValue` without `parentId` (ETP-5852, M-135) | the SPA reads the client's only chart without naming it | `MCP_CONFIG.parent.optionalFor:[list,get]` (the chart is a per-client singleton). MCP reads go through the generic list/get (`ChartOfAccountsHandler` declines its native SQL for MCP), so filters, sort and `accountingElement` (the create's `parentId`) apply; the hierarchy enrichment still runs |
+| `chart-of-accounts/elementValue` without `parentId` (ETP-5852, M-135) | the SPA reads the client's only chart without naming it | `MCP_CONFIG.parent.optionalFor:[list,get]` (the chart is a per-client singleton). MCP reads go through the generic list/get (`ChartOfAccountsHandler` declines its native SQL for MCP), so filters, sort and `accountingElement` (the create's `parentId`) apply; the hierarchy enrichment still runs. The list holds **posting accounts only**, like the SPA's: the handler's `readPredicates` adds `e.summaryLevel = false` to the page and its count, so `totalRows` counts posting accounts; a `summaryLevel` (or `IsSummary`) filter lifts it to list the headings. Until ETP-6104 the post-hook dropped summary rows from a page core had already paged and counted, so a list sorted by `name` answered 0 rows and `totalRows` 0. `etendo_get` and writes by id are not scoped by it |
 | context of a read's pre-phase (ETP-5852) | n/a | `McpHookExecutor#runReadProvider` marks it `mcpOrigin`, like every other MCP hook context |
 | journal entries of a sales invoice (ETP-5852, M-81) | neither invoice window shows an accounting tab | `sales-invoice/accounting` is published read-only like `purchase-invoice/accounting` (`FactAcctHandler`, `parentId` = the invoice); `renderTab:false`, so the app is unchanged |
 | a user's roles (ETP-5852, M-201) | the Users window's role chips (`SFUserRoleAssignments`) | read-only declared action `user/user` → `roles`: `{userId, administrator, roles:[{id,name}]}` (applied template roles + client admin), administrators only (403 otherwise); assigning stays in the app (`UserRolesReadAction`) |
@@ -10693,7 +10694,7 @@ A client that needs its own wording keys on `messageKeys`, never on the prose.
 | Group | Keys |
 |---|---|
 | Names Classic-only UI | `ETVFAC_invoice_type_rectifying`, `ETVFAC_reversed_invoice`, `AEAT349_CINVREV_CHECK`, `AEATSII_EmptyCertificatePath`, `TBAI_CertificateNotValid`, `AEATSII_InvoiceManualSending`, `AEAT390_MARSHALLERROR`, `AEAT303_Periodicity_NotValid`, `AEAT349_Periodicity_NotValid`, `AEAT303_Period_NotDetected`, `AEAT349_Period_NotDetected`, `ETVFAC_Missing_DocType_Config`, `AEATSII_SII_ACCRUAL_DATE_EMPTY`, `TBAI_ConfigNotFound` |
-| Field named differently in GO | `ETVFAC_error_code_idtype`, `TBAI_EmptyNifCode`, `TBAI_EmptyPostalCode`, `TBAI_EmptyDir`, `AEATSII_NULL_FIELD_PUR` (names no field; ETP-6284) |
+| Field named differently in GO | `ETVFAC_error_code_idtype`, `TBAI_EmptyNifCode`, `TBAI_EmptyPostalCode`, `TBAI_EmptyDir`, `TBAI_EmptyExemptionCause` (ETP-6759: the cause is edited in the tax SIF data, not an organization SIF configuration; the tax name is kept), `TBAI_WithholdingWithoutBase` (ETP-6759: same, for a line whose tax is only a withholding), `TBAI_IncompatibleRegimeKeys` (ETP-6759: the keys are kept), `AEATSII_NULL_FIELD_PUR` (names no field; ETP-6284) |
 | Misleading in both products, corrected in GO only | `TBAI_SetKey`, `TBAI_NullCertificate` |
 | PSD2 bank sync lines of the refresh-first sync (ETP-6500) | `PSD2_ConnectionWentInactive`, `PSD2_ConnectionStaleReconnect`, `PSD2_ImportDateBeyondMaxInterval`, `PSD2_ErrorRetrievingRransactionsForTheAccount`, `PSD2_NoActiveConnectionForAccount` |
 | Literal (no `AD_MESSAGE`) | `siiMissingInvoiceType`, `siiMissingDocumentNo`, `siiDuaRequiredImport`, `siiDuaRequiredCustomsSettlement`, `siiMultiDuaTaxLineDuaRequired`, `siiDuaDateAfterAccountingDate` (ETP-6284) |
@@ -11314,7 +11315,7 @@ Core Etendo's accounting engine (`AcctServer`) doesn't always say *which* entity
 
 **The invoice `unpost` status gate is NOT in `DocumentPostingService` (ETP-5692):** for every table this service serves, unposting a document that is not posted is a handled `200` "0 entries removed" (ETP-5445, Internal Consumption — the `InternalConsumptionHeaderHandler` paragraph above), and that stays. An invoice is narrower, and the rule is invoice semantics, not structure: only a **Completed** (`CO`) **and posted** invoice may be unposted — the only case the SPA offers. Without a gate, `ResetAccounting.delete` ran on drafts (a no-op answered as success) and on **voided** invoices, where it flipped `Posted` from `'D'` to `'N'` and so made a voided document eligible for background posting again. The gate is `InvoicePostingGate.checkUnpost`, called from `InvoicePostingGate.checkHeaderRequest` by both invoice header customizations before they delegate to the service: **422** with the flat `{success:false, message, messageKeys}` body `handleAction` answers: "Only a completed invoice can be unposted. This invoice's status is <code>." (`messageKeys:["ETGO_InvoiceUnpostNotCompleted"]`, `messageParams.docStatus`) or "This invoice is not posted, so it has no accounting entries to remove." (`["ETGO_InvoiceUnpostNotPosted"]`). Plain English built in Java; the keys are identity strings, not `AD_MESSAGE` records (core's `NotCompletedInvoice`, "The invoice must be completed", cannot carry the status an agent needs). The same `D → N` hazard exists for any other window whose voided documents carry `Posted='D'`; it is not changed there (out of scope, flagged in the ETP-5692 report).
 
-**Real-world example — `ChartOfAccountsHandler` GL Item auto-management (ETP-5020):** `schemaforge/handlers/ChartOfAccountsHandler.java` (`@Named("chart-of-accounts")`, wired on the chart-of-accounts spec) keeps Etendo Classic's `C_Glitem` plumbing invisible behind the `C_ElementValue` subaccount UI.
+**Real-world example — `ChartOfAccountsHandler` GL Item auto-management (ETP-5020):** `schemaforge/handlers/ChartOfAccountsHandler.java` (`@NeoExtension(spec = "chart-of-accounts", entity = "elementValue")` since ETP-6104, `@Named("chart-of-accounts")` before) keeps Etendo Classic's `C_Glitem` plumbing invisible behind the `C_ElementValue` subaccount UI.
 
 On a successful live `POST` to the chart-of-accounts entity, its `afterHandle` hook reads the created subaccount id from the previous NEO create response, loads the saved `ElementValue`, resolves every active `AcctSchema` for the client, and delegates to `GlItemProvisioningSupport#ensureGlItemForSubaccount`. The support class creates one invisible `C_Glitem` and one `C_Glitem_Acct` row per active accounting schema, with debit and credit both pointing at the subaccount's natural `C_ValidCombination`. The GL Item's name is `"<subaccount code>-<subaccount name>"` (`composeGlItemName`, ETP-5101) — the code leads so two subaccounts that happen to share a name still produce distinguishable, sortable GL Items.
 
@@ -12941,7 +12942,13 @@ predicates) are added after the check and are not subject to it. The ETP-5568 si
 **MCP.** `etendo_list` sends no `criteria` or `_summary`, but its `orderBy` becomes `_sortBy`:
 `McpToolRouter#handleList` applies the same sort rule (`NeoQueryParamGuard#isPlainSortExpression`)
 before the read provider and the query, answering the MCP `422 validation_error` on `orderBy`
-(§4.12.9). Two MCP paths hand a customization a query-param map without passing the servlet:
+(§4.12.9). After that shape check, a list core serves (no read provider) resolves each sort field
+against the entity (`McpSortResolver`, ETP-6104): a property path (dotted or `$_identifier`) or a
+property-path alias is kept, a DB column name becomes its property, an address published name its
+column; a field the entity does not have, or one the agent surface excludes, is refused with the
+same `422` a read provider gives (`McpRequestRefusals#sortFieldNotAvailable`, with the sortable
+names). Core used to answer such a field with a `500` (`could not resolve property`) on some
+entities and an unsorted page on others. Two MCP paths hand a customization a query-param map without passing the servlet:
 `etendo_widget` copies its `params` (`McpWidgetHandler`) and a read provider gets the list's
 `filters` flattened (`McpHookExecutor#buildReadProviderParams`). Both run
 `NeoQueryParamGuard#findRefusedParameter` on that map and answer `422 validation_error` naming
@@ -18321,7 +18328,7 @@ Reactivating (`documentAction=RE`) a sales or purchase invoice whose payment-sch
 remittance is refused **before anything is touched** (before `ReactivationUnpost`): until now the SPA
 un-posted, then `RE` died on the `rem_remline_finpayschdet` foreign key (or Classic answered "La factura tiene
 pagos relacionados. <payment no>", the number of the payment, not of the remittance). The fiscal reason
-(ETP-5745) is evaluated first; the remittance one only when the fiscal one does not apply. Condition: an
+(ETP-5745) is evaluated first, then `tbaiSent` (ETP-6759, below); the remittance one only when neither applies. Condition: an
 **active** `REM_RemittanceLine` of a remittance whose `remittanceStatus` is not `AN` that points to the invoice
 by either path: `FIN_Payment_ScheduleDetail_ID` (draft remittance, `PE`) or `FIN_Payment_ID` (processed: the
 payment's details link back to the invoice's schedule details). It is a data fact, so it applies with or
@@ -18342,7 +18349,7 @@ without the `sepa-remittances` flag. It fails OPEN on a read error (`log.warn`).
   (`rl.paymentScheduleDetail.id in (...)`, `rl.payment.id in (...)`), so only the invoice side uses indexes. The line table is
   still scanned (an OR over two keys, and no index on `fin_payment_scheduledetail_id`; no DB change was made), which is cheap
   because it only holds remittance lines.
-- **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `remittance` | `voidedPayments`
+- **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `tbaiSent` | `remittance` | `voidedPayments`
   whenever `reactivationBlocked` is `true` (it stays `true` for any reason); for `remittance`,
   `reactivationBlockedRemittances` = `[{id, documentNo, status}]` ordered by documentNo, and the fiscal fields
   are absent. The fiscal reason keeps its fields unchanged. For `voidedPayments`,
@@ -18371,6 +18378,21 @@ invoices alike, REST and MCP (same guard). It fails OPEN on a read error (`log.w
 - **GET**: `reactivationBlocked=true`, `reactivationBlockedReason="voidedPayments"`, `reactivationBlockedPayments=[...]`.
 - **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with "This invoice cannot be
   reactivated: it has voided or returned payments (1000150)."
+
+**ETP-6759 — `tbaiSent`: the invoice was already sent to TicketBAI.** Evaluated right after the fiscal reason
+(ETP-5745), before the remittance one. Condition: `C_Invoice.EM_TBAI_ISSENT = 'Y'` (`Invoice#isTbaiIssent`) — exactly
+the condition of the TicketBAI module's `TBAI_REACTIVATE_INV` extension point, which raises `@TBAI_ReactivateInvoice@`
+inside `C_Invoice_Post`. Until now "Reactivar" was offered for a TicketBAI-accepted invoice, the reactivation un-posted
+it first (`ReactivationUnpost`) and the database then refused it. A rejected or failed TicketBAI send keeps the flag
+off, so that invoice stays reactivatable. Refused before `ReactivationUnpost`, on sales and purchase invoices alike,
+REST and MCP (same guard); fails OPEN on a read error. An invoice that is TicketBAI-accepted AND rectified keeps the
+`fiscal` reason (it names the rectificativas).
+- **422** (`checkReactivation`, same flat shape): `messageKeys=["ETGO_InvoiceReactivateTbaiSent"]` (a plain string
+  key, not an `AD_MESSAGE`; the SPA renders `backendError.invoiceReactivateTbaiSent`); no `messageParams`; English
+  `message` "This invoice cannot be reactivated because it has already been sent to TicketBAI."
+- **GET**: `reactivationBlocked=true`, `reactivationBlockedReason="tbaiSent"`, no other `reactivationBlocked*` field.
+- **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with "This invoice cannot be
+  reactivated: it has already been sent to TicketBAI."
 
 **MCP path only:** the hook is in `McpToolRouter.route` (`etendo_action` case), not in `handleAction` or `NeoButtonActionHelper`, so the REST action endpoint and the SPA (which
 un-posts on its own and then posts `documentAction RE` to `/sws/neo`) never reach it: a double un-post is impossible. A single call leaves the final commit of the

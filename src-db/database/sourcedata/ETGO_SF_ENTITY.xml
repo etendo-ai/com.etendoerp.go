@@ -2296,9 +2296,9 @@
 <!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISINCLUDED><![CDATA[Y]]></ISINCLUDED>
 <!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISGET><![CDATA[Y]]></ISGET>
 <!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISGETBYID><![CDATA[Y]]></ISGETBYID>
-<!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISPOST><![CDATA[Y]]></ISPOST>
-<!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISPUT><![CDATA[Y]]></ISPUT>
-<!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
+<!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISPOST><![CDATA[N]]></ISPOST>
+<!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISPUT><![CDATA[N]]></ISPUT>
+<!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISPATCH><![CDATA[N]]></ISPATCH>
 <!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISDELETE><![CDATA[N]]></ISDELETE>
 <!--612D7AA586DC4B5BA58C1D960B3DB333-->  <SEQNO><![CDATA[10]]></SEQNO>
 <!--612D7AA586DC4B5BA58C1D960B3DB333--></ETGO_SF_ENTITY>
@@ -3478,10 +3478,10 @@
 <!--942D7D935E554356BDE3DF4094B426F8-->  <ISINCLUDED><![CDATA[N]]></ISINCLUDED>
 <!--942D7D935E554356BDE3DF4094B426F8-->  <ISGET><![CDATA[Y]]></ISGET>
 <!--942D7D935E554356BDE3DF4094B426F8-->  <ISGETBYID><![CDATA[Y]]></ISGETBYID>
-<!--942D7D935E554356BDE3DF4094B426F8-->  <ISPOST><![CDATA[Y]]></ISPOST>
-<!--942D7D935E554356BDE3DF4094B426F8-->  <ISPUT><![CDATA[Y]]></ISPUT>
-<!--942D7D935E554356BDE3DF4094B426F8-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
-<!--942D7D935E554356BDE3DF4094B426F8-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
+<!--942D7D935E554356BDE3DF4094B426F8-->  <ISPOST><![CDATA[N]]></ISPOST>
+<!--942D7D935E554356BDE3DF4094B426F8-->  <ISPUT><![CDATA[N]]></ISPUT>
+<!--942D7D935E554356BDE3DF4094B426F8-->  <ISPATCH><![CDATA[N]]></ISPATCH>
+<!--942D7D935E554356BDE3DF4094B426F8-->  <ISDELETE><![CDATA[N]]></ISDELETE>
 <!--942D7D935E554356BDE3DF4094B426F8-->  <SEQNO><![CDATA[20]]></SEQNO>
 <!--942D7D935E554356BDE3DF4094B426F8--></ETGO_SF_ENTITY>
 
@@ -4478,9 +4478,8 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--C5BDD6D41A824D1084B413900DF8919B-->  <ISPUT><![CDATA[Y]]></ISPUT>
 <!--C5BDD6D41A824D1084B413900DF8919B-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--C5BDD6D41A824D1084B413900DF8919B-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
-<!--C5BDD6D41A824D1084B413900DF8919B-->  <JAVA_QUALIFIER><![CDATA[chart-of-accounts]]></JAVA_QUALIFIER>
 <!--C5BDD6D41A824D1084B413900DF8919B-->  <SEQNO><![CDATA[20]]></SEQNO>
-<!--C5BDD6D41A824D1084B413900DF8919B-->  <AGENT_PROMPT><![CDATA[The client's chart of accounts. List and read it without parentId: the client has one chart, as in the app. To create an account pass parentId = the accountingElement every listed account carries (not the row's parentId, which is its place in the tree). A new account is a subaccount: send searchKey = 8 digits starting with the 4-digit code of the account it goes under (43000099 goes under 4300; the app's New subaccount does the same, there is no parent field), name and accountType; it is created active. An account with postings or combinations cannot be deleted: set active to false instead.]]></AGENT_PROMPT>
+<!--C5BDD6D41A824D1084B413900DF8919B-->  <AGENT_PROMPT><![CDATA[The client's chart of accounts. List and read it without parentId: the client has one chart, as in the app. The list holds the posting accounts (summaryLevel false), as the app shows them; filter summaryLevel true to list the headings. To create an account pass parentId = the accountingElement every listed account carries (not the row's parentId, which is its place in the tree). A new account is a subaccount: send searchKey = 8 digits starting with the 4-digit code of the account it goes under (43000099 goes under 4300; the app's New subaccount does the same, there is no parent field), name and accountType; it is created active. An account with postings or combinations cannot be deleted: set active to false instead.]]></AGENT_PROMPT>
 <!--C5BDD6D41A824D1084B413900DF8919B-->  <MCP_CONFIG><![CDATA[{"parent":{"optionalFor":["list","get"],"reason":"accountingElement is the client's chart of accounts, a per-client singleton that no spec publishes: every account and the accounts of the only chart are the same set, and the app reads them without naming it."}}]]></MCP_CONFIG>
 <!--C5BDD6D41A824D1084B413900DF8919B--></ETGO_SF_ENTITY>
 
