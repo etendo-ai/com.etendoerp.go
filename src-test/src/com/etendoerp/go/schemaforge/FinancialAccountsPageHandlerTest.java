@@ -357,6 +357,133 @@ public class FinancialAccountsPageHandlerTest {
     assertTrue(summary.getJSONArray("byCurrency").length() == 1);
   }
 
+  // ── buildSummaryFromGroups() ─────────────────────────────────────────────
+
+  private static FinancialAccountListSummary.Group grp(String id, String iso, String balance,
+      long pending) {
+    return new FinancialAccountListSummary.Group(id, iso, new BigDecimal(balance), pending);
+  }
+
+  /**
+   * Groups from the whole-set query are converted into the org currency at today's rate while
+   * {@code byCurrency} keeps the raw subtotals and the pending counter sums the groups.
+   *
+   * @throws Exception if the JSON traversal fails
+   */
+  @Test
+  public void testBuildSummaryFromGroupsConvertsAndSumsPending() throws Exception {
+    doReturn(new BigDecimal("0.9")).when(handler).lookupRate(USD_ID, EUR_ID);
+
+    JSONObject summary = handler.buildSummaryFromGroups(
+        Arrays.asList(grp(EUR_ID, "EUR", "1000.00", 2), grp(USD_ID, "USD", "250.00", 3)), ORG_EUR);
+
+    assertEquals(0, new BigDecimal("1225.00")
+        .compareTo(new BigDecimal(summary.getString("totalBalance"))));
+    assertEquals("EUR", summary.getString(TOTAL_ISO));
+    assertTrue(summary.getBoolean(TOTAL_APPROXIMATE));
+    Map<String, BigDecimal> totals = byCurrencyTotals(summary);
+    assertEquals(0, new BigDecimal("1000.00").compareTo(totals.get("EUR")));
+    assertEquals(0, new BigDecimal("250.00").compareTo(totals.get("USD")));
+    assertEquals(5, summary.getJSONObject("pending").getInt("accountsWithPending"));
+  }
+
+  /**
+   * A group of archived balances is included: this path has no active-only filtering.
+   *
+   * @throws Exception if the JSON traversal fails
+   */
+  @Test
+  public void testBuildSummaryFromGroupsDoesNotFilterByActive() throws Exception {
+    JSONObject summary = handler.buildSummaryFromGroups(
+        Arrays.asList(grp(EUR_ID, "EUR", "500.00", 0)), ORG_EUR);
+
+    assertEquals(0, new BigDecimal("500.00")
+        .compareTo(new BigDecimal(summary.getString("totalBalance"))));
+  }
+
+  /**
+   * A currency without a rate is excluded from the total and listed as missing; the total is not
+   * approximate when nothing was converted.
+   *
+   * @throws Exception if the JSON traversal fails
+   */
+  @Test
+  public void testBuildSummaryFromGroupsExcludesCurrencyWithoutRate() throws Exception {
+    doReturn(null).when(handler).lookupRate(GBP_ID, EUR_ID);
+
+    JSONObject summary = handler.buildSummaryFromGroups(
+        Arrays.asList(grp(EUR_ID, "EUR", "100.00", 0), grp(GBP_ID, "GBP", "40.00", 0)), ORG_EUR);
+
+    assertEquals(0, new BigDecimal("100.00")
+        .compareTo(new BigDecimal(summary.getString("totalBalance"))));
+    assertFalse(summary.getBoolean(TOTAL_APPROXIMATE));
+    assertEquals(1, summary.getJSONArray(MISSING_RATE).length());
+    assertEquals("GBP", summary.getJSONArray(MISSING_RATE).getString(0));
+    assertEquals(2, summary.getJSONArray("byCurrency").length());
+  }
+
+  /**
+   * A zero foreign subtotal neither consults the rate nor marks the total approximate.
+   *
+   * @throws Exception if the JSON traversal fails
+   */
+  @Test
+  public void testBuildSummaryFromGroupsZeroSubtotalIsNotApproximate() throws Exception {
+    JSONObject summary = handler.buildSummaryFromGroups(
+        Arrays.asList(grp(EUR_ID, "EUR", "100.00", 0), grp(USD_ID, "USD", "0.00", 0)), ORG_EUR);
+
+    assertFalse(summary.getBoolean(TOTAL_APPROXIMATE));
+    assertEquals(0, summary.getJSONArray(MISSING_RATE).length());
+    verify(handler, never()).lookupRate(anyString(), anyString());
+  }
+
+  /**
+   * Without an organization currency the total is the raw cross-currency sum.
+   *
+   * @throws Exception if the JSON traversal fails
+   */
+  @Test
+  public void testBuildSummaryFromGroupsWithoutOrgCurrencyFallsBackToRawSum() throws Exception {
+    JSONObject summary = handler.buildSummaryFromGroups(
+        Arrays.asList(grp(EUR_ID, "EUR", "100.00", 0), grp(USD_ID, "USD", "50.00", 0)), null);
+
+    assertEquals(0, new BigDecimal("150.00")
+        .compareTo(new BigDecimal(summary.getString("totalBalance"))));
+  }
+
+  /**
+   * Both builders emit the same keys and nested shape for equivalent input.
+   *
+   * @throws Exception if the JSON traversal fails
+   */
+  @Test
+  public void testBuildSummaryFromGroupsMatchesPageBasedShape() throws Exception {
+    AccountRow a = account("acc-1", "BBVA", "B", new BigDecimal("100.00"), "EUR");
+    a.pendingCount = 1;
+
+    JSONObject fromPage = handler.buildSummary(Arrays.asList(a), ORG_EUR);
+    JSONObject fromGroups = handler.buildSummaryFromGroups(
+        Arrays.asList(grp(EUR_ID, "EUR", "100.00", 1)), ORG_EUR);
+
+    assertEquals(new java.util.TreeSet<>(keysOf(fromPage)), new java.util.TreeSet<>(keysOf(fromGroups)));
+    assertEquals(new java.util.TreeSet<>(keysOf(fromPage.getJSONObject("pending"))),
+        new java.util.TreeSet<>(keysOf(fromGroups.getJSONObject("pending"))));
+    assertEquals(new java.util.TreeSet<>(keysOf(fromPage.getJSONArray("byCurrency").getJSONObject(0))),
+        new java.util.TreeSet<>(keysOf(fromGroups.getJSONArray("byCurrency").getJSONObject(0))));
+    assertEquals(fromPage.getString("totalBalance"), fromGroups.getString("totalBalance"));
+    assertEquals(fromPage.getJSONObject("pending").getInt("accountsWithPending"),
+        fromGroups.getJSONObject("pending").getInt("accountsWithPending"));
+  }
+
+  private static List<String> keysOf(JSONObject o) {
+    List<String> keys = new java.util.ArrayList<>();
+    java.util.Iterator<?> it = o.keys();
+    while (it.hasNext()) {
+      keys.add((String) it.next());
+    }
+    return keys;
+  }
+
   // ── buildSummary() currency conversion (ETP-5580) ────────────────────────
 
   /**

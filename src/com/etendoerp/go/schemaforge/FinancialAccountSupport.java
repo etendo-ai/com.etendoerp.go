@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiPredicate;
 
 import javax.servlet.http.HttpServletResponse;
 
@@ -373,6 +374,34 @@ final class FinancialAccountSupport {
       return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST,
           "Amount tolerance must be a percentage between 0 and " + AMOUNT_TOLERANCE_MAX_PCT
               + " (received " + pct.toPlainString() + ").");
+    }
+    return null;
+  }
+
+  /**
+   * Validates the name an update is trying to set. A {@code null} name means the caller never sent
+   * the field, so a partial update that does not rename the account skips these checks entirely —
+   * which is why this cannot reuse {@link #validateLengths}, whose blank check is unconditional.
+   *
+   * @param name the requested name, or {@code null} when the request does not rename
+   * @param id the id of the account being updated (excluded from the uniqueness check)
+   * @param nameExists the uniqueness lookup: whether another account already uses {@code name}
+   * @return the 400/409 refusal, or {@code null} when the name is acceptable
+   */
+  static NeoResponse validateRenamedName(String name, String id,
+      BiPredicate<String, String> nameExists) {
+    if (name == null) {
+      return null;
+    }
+    if (StringUtils.isBlank(name)) {
+      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, "Name is required");
+    }
+    if (name.length() > FinancialAccountHandler.NAME_MAX_LENGTH) {
+      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, "Name is too long");
+    }
+    if (nameExists.test(name, id)) {
+      return NeoResponse.error(HttpServletResponse.SC_CONFLICT,
+          "An account with this name already exists");
     }
     return null;
   }
