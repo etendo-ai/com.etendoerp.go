@@ -2317,6 +2317,18 @@ tab resolution (useful when a table has multiple tabs).
 | File extension against `allowedExtensions` | `File type not allowed: .txt. Allowed types: pdf, doc, ...` |
 | Leading bytes against the signature the extension implies | `File content does not match its .pdf extension` |
 
+**Refused by the container before validation (ETP-6757).** `NeoServlet`'s `@MultipartConfig` reads the body
+first, so these never reach the policy above. They are client errors, logged at `WARN` (never `ERROR`):
+
+| Cause | Response |
+|---|---|
+| Part above `maxFileSize` or request above `maxRequestSize` (`IllegalStateException` from `getPart`) | `413 File exceeds the maximum allowed size of 10 MB` (also for the request limit) |
+| Body truncated, malformed or the client disconnected (`IOException` / `ServletException`) | `400 The uploaded file could not be read` |
+
+Because `maxFileSize` equals `maxSizeMB`, an oversized file sent through `NeoServlet` gets this `413`, not the
+policy's `400`. Only an unexpected failure after the part is read answers `500 Internal error uploading attachment`
+(logged at `ERROR`).
+
 The part's own `Content-Type` is deliberately **not** the check: the caller chooses it, so it
 proves nothing. Renaming `notes.txt` to `notes.pdf` and declaring `Content-Type: application/pdf`
 is still rejected by the magic-byte check. The published MIME list exists for the browser's file
