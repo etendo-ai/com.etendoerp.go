@@ -405,30 +405,31 @@ public class TaxReportHandler implements NeoHandler {
   // currency have to be converted to the currency the user picked before they can be
   // summed together. Without this, a USD invoice and a EUR invoice were added up raw.
   //
-  // ETP-6618 / ETP-6744 (CP-7): DELIBERATE DIVERGENCE from Etendo Classic's OBMTR30 Invoice Tax
-  // Report (org.openbravo.module.invoiceTaxReportEnhanced30, Utility.java), which rounds EVERY
-  // converted line through C_CURRENCY_CONVERT_RATE, which rounds amount times rate to the
-  // currency precision, and then sums the rounded rows. Here the conversion is NOT rounded per line: the SQL returns the exact
-  // converted amount and the rounding happens ONCE per aggregate in Java, like the Modelo 303
-  // does per box (see TaxRow.rounded and sum). Two 21 % taxes of an invoice in USD (21.03 and
-  // 36.14, 1 EUR = 1.0754 USD) are 19.5555 + 33.6061 = 53.1616 -> 53.16, where per-line rounding
-  // gave 19.56 + 33.61 = 53.17. The rate lookup itself is the same as Classic's:
-  //   - the invoice-specific rate (c_conversion_rate_document, crd.rate) wins over the general
-  //     one, which is the Spot rate of the client level (no rate type, organization zero), as
-  //     OBMTR30 asks for it from the C_CURRENCY_RATE function;
-  //   - the conversion date is the report's own date column — accounting date by default —
-  //     NOT dateinvoiced, as Classic.
-  // The conversion keeps C_CURRENCY_CONVERT_RATE's shortcuts: a zero or NULL amount, or an
-  // invoice already in the target currency, is returned untouched (so no rate is looked up and
-  // none can be missing). C_CURRENCY_RATE raises the same 'no conversion rate' error the old
-  // call did, so a missing rate still fails the side with a 422 business_rule (ETP-6659).
+  // ETP-6618 / ETP-6744 (CP-7): this is a deliberate divergence from the Etendo Classic
+  // Invoice Tax Report (module OBMTR30, class Utility). Classic rounds every converted line
+  // to the currency precision and then sums the rounded rows. Here the conversion is not
+  // rounded per line. The SQL returns the exact converted amount and the rounding happens
+  // once per aggregate in Java, as the Modelo 303 does per box (see TaxRow.rounded and sum).
+  // Example: two 21 percent taxes of an invoice in USD, worth 21.03 and 36.14 at a rate of
+  // 1.0754 USD per EUR, convert to 19.5555 and 33.6061, which add up to 53.1616 and round to
+  // 53.16. Rounding each line first gives 19.56 plus 33.61, which is 53.17.
+  // The rate lookup is the same as in Classic. The rate stored for the invoice itself wins
+  // over the general one, which is the Spot rate of the client level, with no rate type and
+  // organization zero, as OBMTR30 asks for it from the rate function. The conversion date
+  // is the report's own date column, the accounting date by default, and never the invoice
+  // date, as in Classic.
+  // The conversion keeps the shortcuts of the Classic convert function. A zero or NULL
+  // amount, or an invoice already in the target currency, is returned untouched, so no rate
+  // is looked up and none can be missing. The rate function raises the same no conversion
+  // rate error the old call did, so a missing rate still fails the side with a 422
+  // business_rule (ETP-6659).
   //
-  // follow-up: Decide the tax report behaviour when an exchange rate is missing
-  // (today a missing rate fails the side with a 422 business_rule, ETP-6659).
+  // Follow-up: decide the tax report behaviour when an exchange rate is missing. Today a
+  // missing rate fails the side with a 422 business_rule (ETP-6659).
   // A NULL target currency would blank out every amount, so the raw columns are only
-  // emitted when there is truly no currency to convert to — parseParams already fell back
-  // to the org's general-ledger currency, then the client's, so in practice that is only the
-  // System client (which has neither).
+  // emitted when there is truly no currency to convert to. The parameter parsing already
+  // fell back to the org general ledger currency, then the client one, so in practice that
+  // is only the System client, which has neither.
   private static ConversionClauses buildConversionClauses(String dateColumn, ReportParams p) {
     ConversionClauses cc = new ConversionClauses();
     cc.convertCurrency = !p.currencyId.isEmpty();
@@ -1118,7 +1119,7 @@ public class TaxReportHandler implements NeoHandler {
      * {@code v} rounded to the report currency's precision, HALF_UP. An amount with no more
      * decimals than that precision is left exactly as it is; anything beyond is rounded once,
      * whether or not it was converted. Every total is
-     * {@code roundOnce(sum of the exact amounts)}; a detail row is shown with this too.
+     * the rounded sum of the exact amounts. A detail row is shown with this too.
      *
      * @param v the exact amount, or {@code null}
      * @param scale decimals to round to, or {@link #NO_ROUNDING}
