@@ -15982,7 +15982,7 @@ invoice is generated from a quote, order or shipment: `InvoiceFromOrderSupport#c
 (which backs `ensureLineGrossAmounts` and the line-gross fill of the generation actions) uses
 `TaxAmountCalculator.lineRate` instead of the tax's own `Rate`, so 100,00 under «21% -15%R» gives
 106,00 (before: 121,00) and 3 × 50 − 10 % under «21%-24%R» gives 130,95 (before: 135,00). The
-helper is shared by the purchase-invoice, origin-invoice-line import and return-invoice paths; plain
+helper is shared by `CreateDraftInvoiceHandler`, `CreatePurchaseInvoiceHandler`, `ImportOriginInvoiceLinesHandler`, `AbstractInvoiceLineImportHandler` and `ReturnInvoiceSupport`; plain
 taxes are unchanged. Lines generated or saved before the fix keep their stored gross until edited.
 
 ##### Changing the product of a line (ETP-6107)
