@@ -50,6 +50,8 @@ public final class InvoiceMailSettingsEndpoint {
   private static final int MAX_SENDERS = 100;
   private static final int MAX_BODY = 32 * 1024;
   private static final String ENABLED = "enabled";
+  private static final String ADDRESS = "address";
+  private static final String LOCAL_PART = "localPart";
   private static final String SENDERS = "senders";
 
   /**
@@ -157,15 +159,15 @@ public final class InvoiceMailSettingsEndpoint {
     }
     String senders = normalizeSenders(body.getJSONArray(SENDERS));
     boolean enabled = body.getBoolean(ENABLED);
-    if (enabled || body.has("localPart")) {
-      if (body.has("localPart") && !(body.opt("localPart") instanceof String)) {
+    if (enabled || body.has(LOCAL_PART)) {
+      if (body.has(LOCAL_PART) && !(body.opt(LOCAL_PART) instanceof String)) {
         throw new IllegalArgumentException("Invalid local part");
       }
       String domain = domain();
       if (domain.isEmpty()) {
         return NeoResponse.error(409, "Organization email is unavailable in this environment");
       }
-      new InboundMailStore().enableAlias(connection, scope, domain, body.optString("localPart", null));
+      new InboundMailStore().enableAlias(connection, scope, domain, body.optString(LOCAL_PART, null));
     }
     try (PreparedStatement statement = connection.prepareStatement("""
         UPDATE etgo_mail_alias SET isactive = ?, invoice_senders = ?, updatedby = ?, updated = now()
@@ -200,7 +202,7 @@ public final class InvoiceMailSettingsEndpoint {
       throws SQLException, JSONException {
     String domain = domain();
     JSONObject settings = new JSONObject().put("orgId", scope.orgId()).put(ENABLED, false)
-        .put("domain", domain).put("address", JSONObject.NULL).put("deliveryReady", false)
+        .put("domain", domain).put(ADDRESS, JSONObject.NULL).put("deliveryReady", false)
         .put(SENDERS, new JSONArray());
     try (PreparedStatement statement = connection.prepareStatement("""
         SELECT alias.address, alias.isactive, alias.invoice_senders,
@@ -215,14 +217,14 @@ public final class InvoiceMailSettingsEndpoint {
       try (ResultSet rows = statement.executeQuery()) {
         if (rows.next()) {
           String senders = rows.getString(3);
-          settings.put("address", rows.getString(1)).put(ENABLED, "Y".equals(rows.getString(2)))
+          settings.put(ADDRESS, rows.getString(1)).put(ENABLED, "Y".equals(rows.getString(2)))
               .put("deliveryReady", rows.getBoolean(4))
               .put(SENDERS, senders == null ? new JSONArray() : new JSONArray(senders));
         }
       }
     }
     settings.put("orgName", orgName);
-    if (!domain.isEmpty() && settings.isNull("address")) {
+    if (!domain.isEmpty() && settings.isNull(ADDRESS)) {
       settings.put("suggestedLocalPart",
           InboundMailStore.suggestion(connection, scope, domain, orgName));
     }

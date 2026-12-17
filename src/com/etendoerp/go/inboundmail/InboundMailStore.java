@@ -18,6 +18,7 @@
 
 package com.etendoerp.go.inboundmail;
 
+import java.security.SecureRandom;
 import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -31,6 +32,7 @@ import org.codehaus.jettison.json.JSONArray;
 
 /** Platform-owned mail metadata. The caller owns the database transaction. */
 final class InboundMailStore {
+  private static final SecureRandom ALIAS_RANDOM = new SecureRandom();
   private static final String SYSTEM_ID = "0";
 
   enum State {
@@ -170,7 +172,7 @@ final class InboundMailStore {
   static String candidate(String name, String domain, int attempt) {
     String slug = Normalizer.normalize(name, Normalizer.Form.NFKD)
         .toLowerCase(Locale.ROOT).replaceAll("\\p{M}+", "")
-        .replaceAll("[^a-z0-9]+", ".").replaceAll("^\\.|\\.$", "");
+        .replaceAll("[^a-z0-9]+", ".").replaceFirst("^\\.", "").replaceFirst("\\.$", "");
     if (slug.isEmpty()) {
       slug = "invoices";
     }
@@ -225,8 +227,7 @@ final class InboundMailStore {
         return part;
       }
     }
-    return candidate(name, domain, 100 + java.util.concurrent.ThreadLocalRandom.current()
-        .nextInt(1_000_000));
+    return candidate(name, domain, 100 + ALIAS_RANDOM.nextInt(1_000_000));
   }
 
   String enableAlias(Connection connection, Organization organization, String domain)
