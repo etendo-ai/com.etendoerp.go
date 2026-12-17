@@ -47,7 +47,8 @@ import org.openbravo.model.ad.access.User;
  * ticket made by an attempt whose answer was lost is found, not duplicated. When the ticket exists:
  * <ul>
  * <li>an escalation to a person links the case to it and hands the chat over, as ever;</li>
- * <li>an idea or a failure report only opens it (the case keeps no key and no takeover);</li>
+ * <li>an idea or a failure report opens it and links the case to it (so Jira's comments and its closure reach the
+ * chat) but keeps no takeover: the agent keeps answering, unless the case already follows another ticket;</li>
  * <li>a message with the case key is added to the chat ({@link #SENDER_SYSTEM}), which the front shows in the
  * same chat like a person's reply (it polls the case).</li>
  * </ul>
@@ -244,16 +245,15 @@ final class SupportEscalationJob {
     OBContext previous = store.enterTenantAdminMode(ctx.userId, ctx.roleId, ctx.clientId, ctx.orgId);
     try {
       linkedEarly = false;
-      if (handOver()) {
-        // Right after the ticket exists the case holds its key, committed: Jira's webhooks about our own
-        // comments look the case up by key.
-        req.onTicketCreated = key -> {
-          linkedCase = new SupportEscalationEndpoint(store, null, null, ctx).linkCaseToTicket(
-              store.findConversation(chatId), chatId, reason, key, null, new Date());
-          linkedEarly = true;
-          store.commitAndClose();
-        };
-      }
+      // Right after the ticket exists the case holds its key, committed: Jira's webhooks (about our own comments,
+      // and later a person's comments and the closure) look the case up by key. A report is linked too, only
+      // without the takeover.
+      req.onTicketCreated = key -> {
+        linkedCase = new SupportEscalationEndpoint(store, null, null, ctx).linkTicket(
+            store.findConversation(chatId), chatId, reason, key, null, new Date(), handOver());
+        linkedEarly = true;
+        store.commitAndClose();
+      };
       result = SupportJiraEscalation.escalate(req);
       if (result == null) {
         log.warn("Support escalation {} ({}): attempt {} did not get a ticket", requestId, kind, attempt);
@@ -278,7 +278,7 @@ final class SupportEscalationJob {
     }
   }
 
-  /** The ticket exists: link (hand-off kinds), tell the chat its key, keep the files. */
+  /** The ticket exists: link the case, tell the chat its key, keep the files. */
   private void conclude(SupportJiraEscalation.Result result) {
     Date now = new Date();
     SupportEscalationEndpoint endpoint = new SupportEscalationEndpoint(store, null, null, ctx);
@@ -286,9 +286,7 @@ final class SupportEscalationJob {
     if (conv == null && linkedEarly) {
       conv = linkedCase;
     }
-    if (handOver()) {
-      conv = endpoint.completeLink(conv, linkedEarly, result, chatId, reason);
-    }
+    conv = endpoint.completeLink(conv, linkedEarly, result, chatId, reason, handOver());
     if (conv == null) {
       conv = endpoint.newReportConversation(chatId, reason, now);
     }
