@@ -407,15 +407,15 @@ public class TaxReportHandler implements NeoHandler {
   //
   // ETP-6618 / ETP-6744 (CP-7): DELIBERATE DIVERGENCE from Etendo Classic's OBMTR30 Invoice Tax
   // Report (org.openbravo.module.invoiceTaxReportEnhanced30, Utility.java), which rounds EVERY
-  // converted line through C_CURRENCY_CONVERT_RATE (ROUND(amount*rate, precision)) and then sums
-  // the rounded rows. Here the conversion is NOT rounded per line: the SQL returns the exact
+  // converted line through C_CURRENCY_CONVERT_RATE, which rounds amount times rate to the
+  // currency precision, and then sums the rounded rows. Here the conversion is NOT rounded per line: the SQL returns the exact
   // converted amount and the rounding happens ONCE per aggregate in Java, like the Modelo 303
   // does per box (see TaxRow.rounded and sum). Two 21 % taxes of an invoice in USD (21.03 and
   // 36.14, 1 EUR = 1.0754 USD) are 19.5555 + 33.6061 = 53.1616 -> 53.16, where per-line rounding
   // gave 19.56 + 33.61 = 53.17. The rate lookup itself is the same as Classic's:
   //   - the invoice-specific rate (c_conversion_rate_document, crd.rate) wins over the general
-  //     one, which is C_CURRENCY_RATE(from, to, date, NULL, client, '0') (rateType NULL = Spot,
-  //     org '0' = client level, both as OBMTR30 passes them);
+  //     one, which is the Spot rate of the client level (no rate type, organization zero), as
+  //     OBMTR30 asks for it from the C_CURRENCY_RATE function;
   //   - the conversion date is the report's own date column — accounting date by default —
   //     NOT dateinvoiced, as Classic.
   // The conversion keeps C_CURRENCY_CONVERT_RATE's shortcuts: a zero or NULL amount, or an
@@ -1014,6 +1014,7 @@ public class TaxReportHandler implements NeoHandler {
       total = total.add(val);
     }
     // ETP-6618: the rows hold the exact converted amounts; the aggregate is rounded ONCE here.
+    // Every row of one report shares the same scale, so it is read from the first row.
     return rows.isEmpty() ? total : TaxRow.roundOnce(total, rows.get(0).scale);
   }
 
@@ -1114,8 +1115,9 @@ public class TaxReportHandler implements NeoHandler {
     static final int NO_ROUNDING = Integer.MAX_VALUE;
 
     /**
-     * {@code v} rounded to the report currency's precision, HALF_UP, only when it has more
-     * decimals (so an amount already in that currency is left exactly as stored). Every total is
+     * {@code v} rounded to the report currency's precision, HALF_UP. An amount with no more
+     * decimals than that precision is left exactly as it is; anything beyond is rounded once,
+     * whether or not it was converted. Every total is
      * {@code roundOnce(sum of the exact amounts)}; a detail row is shown with this too.
      *
      * @param v the exact amount, or {@code null}

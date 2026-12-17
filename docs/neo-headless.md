@@ -8308,7 +8308,7 @@ this fix.
 > category, rate, contact, side, KPI) is the rounded sum of the exact amounts. A detail row (`docs` /
 > `invoices`) shows its own amounts rounded, so a displayed row total can differ by 1 cent from the shown
 > group total (accepted: FV1000059, USD at 1.0754, 21.03 + 36.14 USD = 19.5555 + 33.6061 = 53.16 EUR, was 53.17).
-> An amount already in the target currency is not touched. It is the same on every channel (REST single, SPA
+> An amount with no more decimals than the currency precision is left exactly as it is; anything beyond is rounded once, converted or not (a stored 5.445 in the target currency shows 5.45, as in the 303). It is the same on every channel (REST single, SPA
 > and MCP `generate_tax_report`, and the PDF / Excel / CSV export, which render the handler's answer); there is
 > no channel on which the report still rounds per line. Under the flag-off classic answer the same rule applies.
 

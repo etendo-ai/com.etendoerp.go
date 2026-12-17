@@ -666,6 +666,7 @@ final class TaxReportView {
       }
     }
     // ETP-6618: rows hold exact converted amounts; every total is rounded ONCE, here.
+    // Every row of one report shares the same scale, so it is read from the first row.
     return rows.isEmpty() ? total : TaxRow.roundOnce(total, rows.get(0).scale);
   }
 
