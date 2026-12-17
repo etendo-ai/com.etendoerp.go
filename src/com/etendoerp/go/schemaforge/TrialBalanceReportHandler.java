@@ -96,14 +96,14 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
   /**
    * Activity: in [dateFrom, dateTo], excluding the O entry already counted in the opening, and
    * excluding O/R/C entries unless the O is on dateFrom or {@code includeClosingEntries} is on
-   * (then R/C count, except those dated on or after dateTo). Mirrors report-contract.json.
+   * (then every O/R/C entry in the range counts, those dated dateTo included: year-end R/C are always
+   * dated on the year's last day, ETP-6065 QA). Mirrors report-contract.json.
    */
   static final String ACTIVITY_PREDICATE = "(fa.dateacct >= :dateFrom AND fa.dateacct <= :dateTo "
       + "AND NOT (fa.dateacct = :dateFrom AND fa.factaccttype = 'O' AND :openingEntryAmount = true) "
       + "AND (NOT (fa.factaccttype = 'O' OR fa.factaccttype IN ('R', 'C')) "
       + "OR (fa.dateacct = :dateFrom AND fa.factaccttype = 'O') "
-      + "OR (:includeClosingEntries = true AND (fa.factaccttype NOT IN ('R', 'C') "
-      + "OR fa.dateacct < :dateTo))))";
+      + "OR :includeClosingEntries = true))";
 
   private static final String LEVEL_SUBACCOUNT = "S";
 

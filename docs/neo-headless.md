@@ -13413,8 +13413,8 @@ table already uses — adding a spec/entity row did not change that report's acc
 added a second, MCP-reachable way to run it. **Drift risk:** each is now a dual implementation
 (Node/SQL-placeholder for the SPA, Java/bind-parameter for MCP) of the same query.
 ETP-6065 (Classic year-close semantics): `generate_report_trial_balance` takes `includeClosingEntries`
-(default false: movements exclude O/R/C entries; true counts O/R/C inside the range, except R/C dated
-on or after `dateTo`), and `generate_balance_sheet` counts R/C entries only when dated before each end
+(default false: movements exclude O/R/C entries; true counts O/R/C inside the range, those dated
+`dateTo` included), and `generate_balance_sheet` counts R/C entries only when dated before each end
 date in force; both mirror `report-contract.json`. `generate_report_general_ledger` lists every entry type.
 `report-trial-balance` additionally ports `report-grouping.js`'s row-folding post-processing (as
 `TrialBalanceFolding`); `report-journal-entries` nests its own flat SQL result into one object per
