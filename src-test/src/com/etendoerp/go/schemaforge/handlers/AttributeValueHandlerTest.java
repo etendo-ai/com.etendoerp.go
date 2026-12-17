@@ -22,7 +22,9 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
 
 import java.util.List;
 
@@ -31,6 +33,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
+import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.attributes.AttributeRecordValues;
 import com.etendoerp.go.attributes.ConfigurableAttributeRules;
@@ -39,6 +42,7 @@ import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 
 /**
  * The {@code attributeValue} customization of the {@code attribute-definition} spec: the flag gate and the
@@ -169,6 +173,63 @@ public class AttributeValueHandlerTest {
           number.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
     }
     targets.verifyNoInteractions();
+  }
+
+  /**
+   * ETP-6747: a textValue longer than the column reached the DAL, whose length check answered a raw 500. It is
+   * refused first, as invalid_value naming the definition and pointing at textValue, before the window check.
+   */
+  @Test
+  public void aTextLongerThanTheValueColumnIsRefusedBeforeTheWindowCheckNamingTheField() throws Exception {
+    flagOn();
+    ETGOAttrDef definition = mock(ETGOAttrDef.class);
+    when(definition.getName()).thenReturn("Customer note");
+    OBDal dal = mock(OBDal.class);
+    when(dal.get(ETGOAttrDef.class, DEFINITION)).thenReturn(definition);
+    try (MockedStatic<ConfigurableAttributeRules> rules = mockStatic(ConfigurableAttributeRules.class,
+            CALLS_REAL_METHODS);
+        MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class);
+        MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
+      rules.when(ConfigurableAttributeRules::textValueMaxLength).thenReturn(2000);
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
+      messages.when(() -> NeoMessageText.text(org.mockito.ArgumentMatchers.anyString(),
+          org.mockito.ArgumentMatchers.any(Object[].class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+      NeoResponse response = handler.handle(
+          request("POST", body(DEFINITION, RECORD).put("textValue", "x".repeat(2001))));
+
+      assertEquals(422, response.getHttpStatus());
+      JSONObject error = response.getBody().getJSONObject("error");
+      assertEquals("invalid_value", error.getString("code"));
+      assertEquals("textValue", error.getString("field"));
+      assertEquals(ConfigurableAttributeRules.MSG_VALUE_TOO_LONG, error.getJSONArray("messageKeys").getString(0));
+      messages.verify(() -> NeoMessageText.text(ConfigurableAttributeRules.MSG_VALUE_TOO_LONG,
+          new Object[] { "Customer note", 2000 }));
+    }
+    targets.verifyNoInteractions();
+  }
+
+  @Test
+  public void aTextOfExactlyTheColumnLengthReachesTheWindowCheck() throws Exception {
+    flagOn();
+    targets.when(() -> CustomFieldTargets.refusalIfRecordOutsideWindow(DEFINITION, RECORD)).thenReturn(null);
+    try (MockedStatic<ConfigurableAttributeRules> rules = mockStatic(ConfigurableAttributeRules.class,
+        CALLS_REAL_METHODS)) {
+      rules.when(ConfigurableAttributeRules::textValueMaxLength).thenReturn(2000);
+
+      assertNull(handler.handle(request("PUT", body(DEFINITION, RECORD).put("textValue", "x".repeat(2000)))));
+    }
+  }
+
+  @Test
+  public void aBodyWithoutATextNeverReadsTheColumnLength() throws Exception {
+    flagOn();
+    targets.when(() -> CustomFieldTargets.refusalIfRecordOutsideWindow(DEFINITION, RECORD)).thenReturn(null);
+    try (MockedStatic<ConfigurableAttributeRules> rules = mockStatic(ConfigurableAttributeRules.class,
+        CALLS_REAL_METHODS)) {
+      assertNull(handler.handle(request("POST", body(DEFINITION, RECORD).put("numberValue", 5))));
+      rules.verify(ConfigurableAttributeRules::textValueMaxLength, org.mockito.Mockito.never());
+    }
   }
 
   @Test

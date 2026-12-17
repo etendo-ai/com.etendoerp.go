@@ -971,6 +971,35 @@ way would be a write permission grant, not a response projection, so the two are
 separate. `queryParams` is `null` for every existing 2-arg call site (write paths, tests), which is
 a no-op for `includeRequestedExtraProperties`.
 
+#### 4.3.5b A field whose `AD_COLUMN` row is missing is skipped, not the whole entity's filter (ETP-6703)
+
+**Symptom:** `Error building field filter for entity header: No row with the given identifier exists`
+logged repeatedly, and the entity served with no field filtering at all (no hiding, no API-key
+renaming, no read-only protection, no IMP-28 clause-2 rejection).
+
+**Cause:** an `ETGO_SF_FIELD` row whose `AD_COLUMN_ID` points to an `AD_COLUMN` row that does not
+exist in that database (a partial `update.database`, a push against an outdated module, the FK
+not applied). Reading the lazy column proxy threw Hibernate's `ObjectNotFoundException`, and the
+catch-all in `NeoFieldFilter.forEntity` answered with an inactive filter for the entity.
+
+**Behaviour now:** `NeoFieldFilter.resolveProperty` catches only `ObjectNotFoundException`, logs
+`WARN Skipping ETGO_SF_FIELD <id> of entity <dal entity>: its AD_COLUMN row does not exist (...)`
+and skips that one field; every other field keeps the filter active. Any other failure still logs
+the ERROR and disables the filter. Side effect: in an affected environment the entity goes from
+"unfiltered" to "filtered" (fewer keys, renamed keys, read-only protection), and the skipped field
+stays absent until the environment is repaired (`update.database` / import of the module).
+
+Find orphans with:
+
+```sql
+SELECT f.etgo_sf_field_id, f.ad_column_id
+FROM etgo_sf_field f LEFT JOIN ad_column c ON c.ad_column_id = f.ad_column_id
+WHERE f.ad_column_id IS NOT NULL AND c.ad_column_id IS NULL;
+```
+
+Other readers of `SFField.getADColumn()` (MCP schema building, defaults, selectors) are not
+guarded yet: follow-up: Harden other ETGO_SF_FIELD AD_COLUMN readers against orphan rows.
+
 #### 4.3.6 An `@SQL=` foreign-key default never resolves to another tenant's row (ETP-5682)
 
 Some core `AD_Column` defaults query a client-scoped table with no `AD_Client_ID` filter. The one
@@ -8345,6 +8374,11 @@ this fix.
 > MCP and no tool describes the members), so only an agent that already knows the definition ids can use the
 > `etendo_batch` path. The same rules apply wherever the members are accepted, because every path calls
 > `AttributeRecordValues.write`.
+> The REST read (`attrValues=true`, `CustomFieldValuesPayload`) also marks each row with
+> `_customFieldsEditable` (the window's lock rule only, not the role's window access: a read-only role still gets
+> `true` on a draft, ETP-6747), which the app's record tab uses instead of the
+> `attribute-definition` spec so that its access follows the record's window; MCP does not serve it, as it serves
+> no custom-field payload. Reference: [`product-attributes.md`](product-attributes.md).
 
 > **Accounting status: REST returns it, MCP does not (ETP-5684).** For a role without
 > `showAccountingFields`, every MCP tool result drops `posted`, `etblkpAccountingstatus` and
@@ -9574,7 +9608,7 @@ a later batch failure.
 **Declared divergence: Stock report, SQL contract vs `InventoryStockReportHandler` / MCP (ETP-6417).**
 The interactive Stock report (`inventory-stock-report` on the dynamic report engine, `dynamic-reports`
 flag) is answered by the Node engine from the `sql` block of its contract, not by this module. The MCP
-report tool and the classic report viewer keep using `InventoryStockReportHandler`, unchanged. The two
+report tool and the classic report viewer keep using `InventoryStockReportHandler` (bound by `@NeoExtension` since ETP-6711). The two
 answer the same question differently, on purpose, and nothing in an MCP response says so:
 
 | Aspect | SQL contract (SPA, dynamic exports) | `InventoryStockReportHandler` (MCP, classic viewer) |
@@ -9583,7 +9617,8 @@ answer the same question differently, on purpose, and nothing in an MCP response
 | Cost | `ETGO_PRODUCT_COST_AT(product, date)`, computed once per product and date (§4.18, *Cost at a date*); the compared date uses the cost at that date | `ETGO_PRODUCT_COST` (latest cost) |
 | Valuation | quantity at the date x cost at the date | `m_storage_detail` quantity x `ETGO_PRODUCT_COST` |
 | Org scope | Natural tree of `orgId` (its descendants and its parents, org `0` included), warehouses limited to the role's orgs | Natural tree of the org (`getNaturalTree`) |
-| Zero stock | Counts a product with no stock in the KPIs ("without stock", "of N") even when the table leaves it out (`includeZeroStock` off); negative stock counts as stock | Lists zero-stock products only with `includeZeroStock` |
+| Zero stock | Counts a product with no stock in the KPIs ("without stock", "of N") even when the table leaves it out (`includeZeroStock` off); negative stock counts as stock | Lists zero-stock products only with `includeZeroStock` 
+| Never-moved products (ETP-6711) | Every active stockable product (`isstocked = 'Y'` and `producttype = 'I'`) of the scope counts, even with no `m_transaction` at all; with `includeZeroStock` they list in a "no stock history" group | With `includeZeroStock`, the same stockable products that never had a movement in any warehouse are listed too, in a second query: `warehouse` null, `qtyOnHand` 0, `unitCost` / `totalValuation` null, `noStockHistory: true` (every other row carries `noStockHistory: false`). The warehouse filter does not hide them (they belong to no warehouse). A requested one is still reported under `requested.products.noStock`. Without `includeZeroStock` the response is unchanged |
 
 For **today** the two agree to the cent (units and value): `ETGO_PRODUCT_COST_AT` with today's date reads
 the same cutoff as `ETGO_PRODUCT_COST`. For any other date only the SQL contract can answer, and an agent
@@ -10740,7 +10775,7 @@ condition here: the catalog is keyed by message only.
 searchable pickers of report parameters (`currency`, `bpartner`, `bpartner-customer` / `bpartner-vendor` (partners flagged customer / vendor PLUS any partner with an open receivable / payable invoice installment, i.e. a non-voided processed invoice of that side with `fin_payment_schedule.outstandingamt <> 0`, so a partner un-flagged after invoicing stays pickable; unapplied credits are not considered; `ids` resolves regardless of the flag), `product`, `warehouse`, `org`, `account`,
 `acctschema`, `year`, `tax`, `tax-category` (ETP-6618), `project`). It is a standalone servlet, not a NEO spec. The normal call is
 `?q=&limit=20&offset=0` and answers `{ items: [{ id, name, label }], totalCount, hasMore }`; the optional
-`selectedOrgId`, `selectedAcctSchemaId` and `warehouseIds` narrow some types (see the class Javadoc); `categoryIds` narrows the `product` / `product-all` pickers to those categories (ETP-6417).
+`selectedOrgId`, `selectedAcctSchemaId` and `warehouseIds` narrow some types (see the class Javadoc); `categoryIds` narrows the `product` / `product-all` / `product-stockable` pickers to those categories (ETP-6417).
 
 **`ids` - resolve exactly these records.** A report restored from a link (the SPA keeps its selections in
 the URL, `docs/dynamic-reports.md` in the functional repo) carries ids only. To label the chips it asks for
@@ -10753,7 +10788,7 @@ GET /sws/report-selectors/bpartner?ids=4028E6C72959682B01295A070DC80D06,B81EE5C5
 
 | Case | Answer |
 |------|--------|
-| Type other than `bpartner` / `bpartner-customer` / `bpartner-vendor` / `product` / `product-all` / `warehouse` / `product-category` / `tax` / `tax-category` (the last two since ETP-6618, for the dynamic Tax Report) | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
+| Type other than `bpartner` / `bpartner-customer` / `bpartner-vendor` / `product` / `product-all` / `product-stockable` / `warehouse` / `product-category` / `tax` / `tax-category` (the last two since ETP-6618, for the dynamic Tax Report) | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
 | `ids` present but blank, or with no valid id (`ids=`, `ids=,,`, `ids=not-an-id`) | `200` with no items. It never falls back to the whole selector |
 | A mix of valid and invalid ids | Each invalid one is dropped on its own (valid ids are hex and hyphens, at most 36 characters); the valid ones resolve |
 | More than 100 ids | The first 100 are kept, the rest silently dropped (`MAX_IDS`; the SPA caps a filter at the same number) |
@@ -10789,7 +10824,7 @@ other shows up only on one environment, so keep both in sync (the source-reading
   restored with warehouse and category ids can label its chips. An inactive warehouse or category still
   resolves (`ids` ignores `isactive`, as for the other types), instead of vanishing from a saved link. The
   product-category picker still excludes system categories (`em_etgo_issystemcategory`).
-- **`categoryIds` on `product` / `product-all`**: comma-separated category ids, bound as a list
+- **`categoryIds` on `product` / `product-all` / `product-stockable`**: comma-separated category ids, bound as a list
   (`m_product.m_product_category_id IN (:categoryIds)`), invalid ids dropped one by one. The Stock panel
   narrows its product picker to the categories chosen in Alcance.
 - **Natural-tree org scope for locators.** When `selectedOrgId` is sent, stock is scoped by the org's natural
@@ -10797,6 +10832,14 @@ other shows up only on one environment, so keep both in sync (the source-reading
   (`ad_isorgincluded(l.ad_org_id, :selectedOrgId, ...) <> -1 OR ad_isorgincluded(:selectedOrgId, l.ad_org_id, ...) <> -1`).
   Onboarding warehouses and their locators live in org `0`, so descendants alone matched nothing. This is the
   scope the report itself uses.
+- **`product-stockable` (ETP-6711).** The Stock report's product picker. It lists the active products of the
+  client outside system categories that are EITHER stockable (`isstocked = 'Y'` and `producttype = 'I'`,
+  scoped by the product's own org: `m_product.ad_org_id IN (role orgs)` and, with `selectedOrgId`, the natural
+  tree of that org) OR already offered by `product` (stock rows in scope: the same `EXISTS` over
+  `m_storage_detail`; with no scope filter at all, any stock row). The second branch keeps a product with
+  movements pickable whatever its type, so nothing `product` offers stops being offered. Answers `ids` and
+  `categoryIds` like its siblings. `product` and `product-all` are unchanged. The dev twin
+  (`vite-plugins/report-api.js`) must mirror it.
 - **Role orgs come from the session.** The organizations the role may see are read from the session
   (`AD_Role_OrgAccess`, expanded to their natural tree), never from a request parameter; a client-supplied
   `roleOrgIds` is ignored in the dev twin as well.
@@ -12960,8 +13003,39 @@ the parameter.
 separator is refused by this gate, and the gateway relays the `400` with
 `code: "query_parameter_refused"` (schema_forge `docs/public-api.md` §4.10).
 
-The root fix in core (an allow-list in `AdvancedQueryBuilder`) is ETP-6748; this gate stays as
-defence in depth.
+**The core allow-list (ETP-6748).** The root fix is in etendo_core: `AdvancedQueryBuilder` (plus
+`HQLDataSourceService` and `CustomQuerySelectorDatasource`) now refuses client query text that does
+not have an accepted shape, on every channel that reaches the JSON datasources. This gate stays as
+defence in depth and is still the stricter of the two for NEO traffic:
+
+| Input | Core accepts | NEO gate (above) |
+|---|---|---|
+| criterion `fieldName`, `*Field` operator values (`equalsField`, ...) | a property path only (identifiers joined by `.`) | same shape requirement on `fieldName` |
+| `exists` / `existsQuery` | only the product-characteristics template the Classic UI builds (`exists (from ProductCharacteristicValue v where <path> = v.product and v.characteristicValue.id in ($value))`); the `value` items are bound as typed parameters, never quoted into the query | refused outright |
+| `_summary` | `sum` / `avg` / `min` / `max` / `count` on a property path | same |
+| sort terms (`_sortBy`, `_orderBy`, each comma-separated term) | a path, `-path`, `upper(path)` / `lower(path)` (optionally with `-` inside or outside), each optionally followed by ` asc` / ` desc` | a path with optional `-` and `asc` / `desc`; **no** `upper()` / `lower()`, so the gate stays stricter |
+
+*Tab-clause exemption.* A tab's `AD_Tab.HqlOrderByClause` is Application Dictionary configuration
+and may hold functions; the Classic grid relays it as `_orderBy`. Core lets its terms skip the sort
+allow-list only when the request's `_orderBy` equals **exactly** the `HqlOrderByClause` of the tab
+named in the request. It is never exempt when sent as `_sortBy`, nor on a `_distinct` query
+(`HQLDataSourceService`), and any other term in the same request is still validated. NEO is not
+affected: it builds the tab's default sort itself after the gate (`NeoTabDefaultSort`).
+
+*Refusal.* Core throws `org.openbravo.service.json.RefusedQueryException` (an `OBException`) before
+any HQL is built. The datasource answers with its usual JSON error envelope: `response.status` `-1`
+(`RPCREQUEST_STATUS_FAILURE`) or `-4` (`RPCREQUEST_STATUS_VALIDATION_ERROR`) depending on the
+path, `totalRows: 0`, and a fixed `error.message` that never echoes the refused value
+(`Refused criterion: unsupported field name`, `Refused exists criterion: unsupported existsQuery`,
+`Refused summary: unsupported function or field`, `Refused sort: unsupported sort expression`).
+Through NEO, a request that would trip it is already answered by the gate's `400`.
+
+*What core leaves to this gate.* Core has no length cap, so the 1024-character limit above is only
+enforced here. `QueryListDataSource` is not covered by the core allow-list (ETP-6808).
+
+*Channel change: `com.smf.securewebservices`.* The secure web services channel has no tab-clause
+exemption, so a tab `HqlOrderByClause` that contains a function outside the sort allow-list (for
+example `coalesce(...)`), sent there as `_orderBy`, is now refused where it used to run.
 
 ### Client-supplied JSON (ETP-5475)
 
