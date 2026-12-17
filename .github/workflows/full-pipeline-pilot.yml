@@ -447,8 +447,15 @@ jobs:
           fetch-depth: 0
 
       # As the public-api job: a PR runs the custom-fields-on pass only when its diff touches custom
-      # fields (the attributes package, the ETGO_ATTR_* tables, any path naming them, outside docs
-      # and tests); a push or a dispatch always does. The flag-off run is the first pass, always run.
+      # fields; a push or a dispatch always does. The flag-off run is the first pass, always run.
+      # Outside docs and tests, any path naming custom fields plus CF_PATHS, the attrValues
+      # read/write chain:
+      #   - attributes/ (CustomFieldTargets, AttributeTargetResolver, the payloads, contributors,
+      #     lock, mandatory, flag) and the ETGO_ATTR_* tables
+      #   - schemaforge NeoCrudHandler and NeoWritePreflight (run every CRUD the contributors join),
+      #     NeoServletSupport (the attr* list parameters gate), NeoListContributor(s),
+      #     NeoWriteContributor(s), NeoWriteContribution, NeoContributorDiscovery
+      #   - handlers AttributeDefinitionReadHandler, AttributeValueHandler
       - name: Does this change touch custom fields?
         id: cf-changes
         working-directory: etendo_core/modules/com.etendoerp.go
@@ -459,7 +466,8 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"; echo "Not a PR: the custom-fields pass runs."; exit 0
           fi
           files="$(git diff --name-only "origin/$BASE_REF...HEAD")" || { echo "run=true" >> "$GITHUB_OUTPUT"; echo "::warning::Could not diff against origin/$BASE_REF: the custom-fields pass runs."; exit 0; }
-          hits="$(printf '%s\n' "$files" | grep -v -E '^(docs/|src-test/)' | grep -iE '^src/com/etendoerp/go/attributes/|^src-db/database/model/tables/ETGO_ATTR_|custom-?fields?' || true)"
+          CF_PATHS='^src/com/etendoerp/go/attributes/|^src-db/database/model/tables/ETGO_ATTR_|^src/com/etendoerp/go/schemaforge/(NeoCrudHandler|NeoWritePreflight|NeoServletSupport|NeoListContributors?|NeoWriteContributors?|NeoWriteContribution|NeoContributorDiscovery)\.java$|^src/com/etendoerp/go/schemaforge/handlers/(AttributeDefinitionReadHandler|AttributeValueHandler)\.java$'
+          hits="$(printf '%s\n' "$files" | grep -v -E '^(docs/|src-test/)' | grep -iE "custom-?fields?|$CF_PATHS" || true)"
           if [ -n "$hits" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             echo "Custom-fields files changed:"; printf '%s\n' "$hits" | head -20
