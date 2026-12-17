@@ -183,7 +183,7 @@ public class TaxSifOverrideHandler implements NeoHandler {
     m.put("etvfacVatRegime", "em_etvfac_vat_regime");
     m.put("etvfacIGICRegime", "em_etvfac_igic_regime");
     m.put("etvfacIPSIRegime", "em_etvfac_ipsi_regime");
-    m.put("etvfacExemptionCause", "em_etvfac_exemption_cause");
+    m.put(FIELD_EXEMPTION_CAUSE, "em_etvfac_exemption_cause");
     m.put("etvfacCauseNotTaxable", "em_etvfac_cause_not_taxable");
     m.put("tbaiClaveregimeniva", "em_tbai_claveregimeniva");
     m.put("tbaiNonsubjectcause", "em_tbai_nonsubjectcause");
@@ -436,8 +436,8 @@ public class TaxSifOverrideHandler implements NeoHandler {
    * The {@code tax_type} of the active VERI*FACTU configuration of the organization's legal
    * entity (01 IVA, 02 IPSI, 03 IGIC), or {@code null} when there is none. Read by plain SQL on
    * the read-only connection, like {@code SalesRectificativeFiscalDefaults#configExists}: the
-   * VERI*FACTU module is not a declared dependency, and a failed read must neither abort the
-   * request's transaction nor refuse the write, so it answers {@code null}.
+   * VERI*FACTU module is not a declared dependency, so a failed read is logged and answers
+   * {@code null}, which lets the save proceed.
    */
   private static String resolveVerifactuTaxType(String organizationId) {
     try {
