@@ -448,9 +448,11 @@ class RequestTimingFilterTest {
       assertEquals(1, errors.size());
       assertTrue(errors.get(0).matches("^Slow Etendo GO request: DELETE "
           + "/sws/neo/contacts/contact/ABC took \\d+ ms \\(threshold -1 ms\\)$"), errors.get(0));
-      assertEquals(List.of("Etendo GO slow-request detail: "
-          + "[neo method=DELETE spec=contacts entity=contact remove=14210ms]"),
-          capture.messagesAt(Level.WARN));
+      List<String> warnings = capture.messagesAt(Level.WARN);
+      assertEquals(1, warnings.size());
+      assertTrue(warnings.get(0).matches("^Etendo GO slow-request detail: "
+          + "\\[neo method=DELETE spec=contacts entity=contact remove=14210ms\\] "
+          + "elapsed=\\d+ms threshold=-1ms$"), warnings.get(0));
     } finally {
       capture.detach();
     }

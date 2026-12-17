@@ -216,7 +216,7 @@ Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_list sp
   exactly the format above without brackets.
 - `SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE` (ETP-6750) takes the same kind of summary, with the same
   control-character and length rules, but leaves the slow line untouched and logs a second line at `warn`:
-  `Etendo GO slow-request detail: [<detail>]`. Prefer it for a new detail: a bracket before `took` changes
+  `Etendo GO slow-request detail: [<detail>] elapsed=<N>ms threshold=<T>ms`. Prefer it for a new detail: a bracket before `took` changes
   what Datadog parses from the slow line (see *Datadog impact* below).
 - The detail must never hold arguments, filters, record ids, user or tenant data.
 - `McpServlet.doPost` (ETP-6560) sets it right after parsing the JSON-RPC message, before routing:
@@ -237,7 +237,10 @@ Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_batch o
 
 - **NEO REST (ETP-6750):** `NeoServlet` sets `neo method=<M> spec=<spec> entity=<entity>` on the separate
   detail line (`SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE`) right after the path is parsed (entity omitted when the
-  route has none). Read the two lines together through the request's `rid`. A CRUD `DELETE` on the default path appends
+  route has none). The production layout (`config/log4j2-web.xml`, `%d [%t] %-5p %c - %m%n`) does not print
+  `rid`, so do not join the two lines by it (the same limit applies to the other `rid` correlations in this
+  section). The detail line is logged on the same thread right after the slow line: join them by thread name and
+  timestamp, and match its `elapsed=` with the slow line's `took`. A CRUD `DELETE` on the default path appends
   ` remove=<ms>ms`: the time of core's `DefaultJsonDataService.remove`, i.e. its commits, the cascade of
   child collections, the `EntityDeleteEvent` observers and the foreign-key checks, also when it fails. Values are
   limited to `[A-Za-z0-9/_.:-]` and 64 characters. Never a record id, an action, the query string or the body.
@@ -247,7 +250,7 @@ Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_batch o
 
 ```
 Slow Etendo GO request: DELETE /sws/neo/contacts/contact/<id> took 14870 ms (threshold 10000 ms)
-Etendo GO slow-request detail: [neo method=DELETE spec=contacts entity=contact remove=14210ms]
+Etendo GO slow-request detail: [neo method=DELETE spec=contacts entity=contact remove=14210ms] elapsed=14870ms threshold=10000ms
 ```
 
 - **Datadog impact:** none on the NEO slow line, whose text does not change, so the etendo-core log pipeline

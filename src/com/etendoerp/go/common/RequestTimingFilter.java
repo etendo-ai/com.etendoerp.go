@@ -105,7 +105,8 @@ public class RequestTimingFilter implements Filter {
   /**
    * Like {@link #SLOW_REQUEST_DETAIL_ATTRIBUTE}, but the summary goes on a second {@code warn}
    * line and the slow line keeps its exact text, so what the log pipeline parses from it (duration,
-   * message key) does not change (ETP-6750). The two lines share the request id.
+   * message key) does not change (ETP-6750). It is logged on the same thread right after the slow
+   * line, with the same elapsed time.
    */
   public static final String SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE =
       "com.etendoerp.go.slowRequestDetailLine";
@@ -197,7 +198,9 @@ public class RequestTimingFilter implements Filter {
           if (detailLine != null) {
             // warn, not error: it must not count as a second error. Must not repeat the slow
             // line's text either, so searches on it keep counting one line per request.
-            log.warn("Etendo GO slow-request detail: [{}]", detailLine);
+            // elapsed= pairs it with the slow line: the production layout does not print the rid.
+            log.warn("Etendo GO slow-request detail: [{}] elapsed={}ms threshold={}ms", detailLine,
+                elapsedMillis, limit);
           }
         }
       }
