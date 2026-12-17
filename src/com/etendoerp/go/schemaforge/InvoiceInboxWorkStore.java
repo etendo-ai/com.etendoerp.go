@@ -53,6 +53,7 @@ class InvoiceInboxWorkStore {
     private final String targetType;
     private final long attempts;
     private final String extractedData;
+    private boolean email;
     /** Set only when this pass is a reprocess: the stored (possibly edited) document, maybe {@code null}. */
     private final Requeued requeued;
     /** How long the row waited for this pass, in milliseconds; {@value #UNKNOWN_QUEUE} when not known. */
@@ -70,6 +71,12 @@ class InvoiceInboxWorkStore {
     Claimed(String userId, String clientId, String orgId, String targetType, long attempts,
         String extractedData) {
       this(userId, clientId, orgId, targetType, attempts, extractedData, null);
+    }
+
+    Claimed(String userId, String clientId, String orgId, String targetType, long attempts,
+        String extractedData, boolean email) {
+      this(userId, clientId, orgId, targetType, attempts, extractedData);
+      this.email = email;
     }
 
     private Claimed(String userId, String clientId, String orgId, String targetType, long attempts,
@@ -92,6 +99,10 @@ class InvoiceInboxWorkStore {
         long attempts, String extractedData, String currentData) {
       return new Claimed(userId, clientId, orgId, targetType, attempts, extractedData,
           new Requeued(currentData));
+    }
+
+    boolean email() {
+      return email;
     }
 
     String userId() {
@@ -175,7 +186,7 @@ class InvoiceInboxWorkStore {
     Object[] row = (Object[]) session.createNativeQuery("SELECT createdby, ad_client_id, ad_org_id,"
         + " target_type, processing_attempts, extracted_data, current_data, error_detail,"
         + " EXTRACT(EPOCH FROM (now() - created)) * 1000 AS since_created_ms,"
-        + " EXTRACT(EPOCH FROM (now() - updated)) * 1000 AS since_updated_ms"
+        + " EXTRACT(EPOCH FROM (now() - updated)) * 1000 AS since_updated_ms, source"
         + " FROM etgo_incoming_document"
         + " WHERE etgo_incoming_document_id = :id").setParameter(P_ID, id).uniqueResult();
     OBDal.getInstance().commitAndClose();
@@ -186,6 +197,7 @@ class InvoiceInboxWorkStore {
             attempts, (String) row[5], (String) row[6])
         : new Claimed((String) row[0], (String) row[1], (String) row[2], (String) row[3], attempts,
             (String) row[5]);
+    claimed.email = "EMAIL".equals(row[10]);
     // Only the first pass can tell its wait from the row: a later one was made runnable by the worker.
     return attempts == 1 ? claimed.withQueueMillis(firstPassQueueMillis(row, reprocess)) : claimed;
   }
