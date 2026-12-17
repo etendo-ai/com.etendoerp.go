@@ -360,6 +360,41 @@ public class InvoiceInboxIntakeIntegrationTest extends WeldBaseTest {
     }
   }
 
+  @Test
+  public void aNewRowIsMeasuredFromTheStartWithTheExtractionClockRunning() {
+    InvoiceInboxIntake.Result result = ingest(pdf("timed.pdf"));
+
+    assertTrue(String.valueOf(result.getCode()), result.isAccepted());
+    login();
+    String id = result.getIncomingDocumentId();
+    assertEquals("extraction time starts at 0 (not NULL: NULL means not measured)", 1L, count(
+        "SELECT count(*) FROM etgo_incoming_document WHERE etgo_incoming_document_id = :id"
+            + " AND extraction_seconds = 0", "id", id));
+    assertEquals("review time starts at 0", 1L, count(
+        "SELECT count(*) FROM etgo_incoming_document WHERE etgo_incoming_document_id = :id"
+            + " AND review_seconds = 0", "id", id));
+    assertEquals("the total is written once, at the confirmation", 1L, count(
+        "SELECT count(*) FROM etgo_incoming_document WHERE etgo_incoming_document_id = :id"
+            + " AND processing_seconds IS NULL", "id", id));
+    assertEquals("the clock was started on the database clock, in the ingest transaction", 1L,
+        count("SELECT count(*) FROM etgo_incoming_document WHERE etgo_incoming_document_id = :id"
+            + " AND extraction_started IS NOT NULL AND extraction_started <= now()"
+            + " AND extraction_started > now() - interval '5 minutes'", "id", id));
+  }
+
+  @Test
+  public void aRefusedFileLeavesNoRowSoNoClockEither() {
+    String name = marker + "refused-clock.pdf";
+
+    InvoiceInboxIntake.Result result = ingest(part(name, "plain text".getBytes(
+        StandardCharsets.UTF_8)));
+
+    assertFalse(result.isAccepted());
+    login();
+    assertEquals(0L, count("SELECT count(*) FROM etgo_incoming_document WHERE file_name = :n"
+        + " AND extraction_started IS NOT NULL", "n", name));
+  }
+
   // ---------------------------------------------------------------- helpers
 
   /** Installs the F&B group admin context; also what a commit's closed session needs next. */

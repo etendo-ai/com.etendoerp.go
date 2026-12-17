@@ -33,6 +33,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -60,6 +63,7 @@ import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.order.Order;
 import org.openbravo.model.common.order.OrderLine;
 import org.openbravo.model.common.plm.Product;
+import org.openbravo.model.financialmgmt.tax.TaxRate;
 import org.openbravo.model.pricing.pricelist.PriceList;
 import org.openbravo.model.pricing.pricelist.ProductPrice;
 import org.openbravo.service.json.DataResolvingMode;
@@ -362,6 +366,38 @@ class OrderLineDiscountSupportTest {
 
     assertAmount(label, expectedGross, json, OrderLineDiscountSupport.FIELD_LINE_GROSS_AMOUNT);
     assertAmount(label, null, json, OrderLineDiscountSupport.FIELD_LINE_NET_AMOUNT);
+  }
+
+  /**
+   * ETP-6323: on the update path a summary tax derives the gross from its children: net 100 at
+   * 21 % and -15 % is 106, not 121 (the parent's own rate, stubbed here at the wrong 21).
+   */
+  @Test
+  void deriveAmountsOnUpdate_summaryTaxUsesTheChildrenRate() throws Exception {
+    TaxRate vat21 = OrderInvoicePendingAmountTest.childTax("vat21", "21", 10L, false);
+    TaxRate ret15 = OrderInvoicePendingAmountTest.childTax("ret15", "-15", 20L, false);
+    TaxRate summary = OrderInvoicePendingAmountTest.summaryTax(TAX_ID, List.of(vat21, ret15));
+    OBDal dal = mock(OBDal.class);
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    ResultSet rs = mock(ResultSet.class);
+    when(dal.getConnection(false)).thenReturn(conn);
+    when(conn.prepareStatement(anyString())).thenReturn(ps);
+    when(ps.executeQuery()).thenReturn(rs);
+    when(rs.next()).thenReturn(true);
+    when(rs.getDouble(1)).thenReturn(21.0);
+    when(rs.getString(2)).thenReturn("Y");
+    when(dal.get(TaxRate.class, TAX_ID)).thenReturn(summary);
+    JSONObject json = new JSONObject("{\"unitPrice\":100}");
+    JSONObject formState = new JSONObject("{\"orderedQuantity\":1,\"unitPrice\":100,\"tax\":\""
+        + TAX_ID + "\"}");
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      OrderLineDiscountSupport.deriveAmountsOnUpdate(json, formState, new JSONObject("{}"));
+    }
+
+    assertAmount("summary tax", "106", json, OrderLineDiscountSupport.FIELD_LINE_GROSS_AMOUNT);
   }
 
   /**

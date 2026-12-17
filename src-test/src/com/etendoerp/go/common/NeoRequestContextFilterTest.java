@@ -19,7 +19,7 @@ package com.etendoerp.go.common;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -29,6 +29,7 @@ import static org.mockito.Mockito.when;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -378,8 +379,9 @@ class NeoRequestContextFilterTest {
     when(request.getHeader("X-Request-Id")).thenReturn("req-12345678");
     assertEquals("req-12345678", NeoRequestContextFilter.requestId(request));
     when(request.getHeader("X-Request-Id")).thenReturn("bad id\r\n");
-    assertNotNull(NeoRequestContextFilter.requestId(request));
-    assertFalse(NeoRequestContextFilter.requestId(request).contains("bad"));
+    String generated = NeoRequestContextFilter.requestId(request);
+    assertNotEquals("bad id\r\n", generated);
+    assertEquals(generated, UUID.fromString(generated).toString());
 
     assertEquals(TRACE, NeoRequestContextFilter.frontendTraceId(TRACEPARENT));
     assertNull(NeoRequestContextFilter.frontendTraceId("00-xyz"));
@@ -393,5 +395,77 @@ class NeoRequestContextFilterTest {
     assertNull(NeoFeatureContext.validate("window."));
     assertNull(NeoFeatureContext.validate(null));
     assertNull(NeoFeatureContext.validate("window.a_b"));
+  }
+
+  @Test
+  @DisplayName("route() puts spec and entity, and close() removes them")
+  void routeScopeSetsAndRemovesTheKeys() {
+    try (NeoRequestLogContext.Scope scope = NeoRequestLogContext.route("sales-order", "header")) {
+      assertEquals("sales-order", ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+      assertEquals("header", ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
+    }
+    assertNull(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+    assertNull(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
+  }
+
+  @Test
+  @DisplayName("a nested route scope restores the outer values on close")
+  void nestedRouteScopeRestoresTheOuterValues() {
+    try (NeoRequestLogContext.Scope outer = NeoRequestLogContext.route("outer", "e1")) {
+      try (NeoRequestLogContext.Scope inner = NeoRequestLogContext.route("inner", null)) {
+        assertEquals("inner", ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+        assertNull(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
+      }
+      assertEquals("outer", ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+      assertEquals("e1", ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
+    }
+  }
+
+  @Test
+  @DisplayName("a null entity (the /batch route) puts only the spec")
+  void routeWithoutEntityPutsOnlyTheSpec() {
+    try (NeoRequestLogContext.Scope scope = NeoRequestLogContext.route("batch", null)) {
+      assertEquals("batch", ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
+    }
+  }
+
+  @Test
+  @DisplayName("route() never puts a value that is not an opaque id")
+  void routeRejectsNonOpaqueValues() {
+    try (NeoRequestLogContext.Scope scope =
+        NeoRequestLogContext.route("a b", "{\"taxID\":\"B1\"}")) {
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
+    }
+    try (NeoRequestLogContext.Scope scope = NeoRequestLogContext.route("x".repeat(65), "e")) {
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+    }
+  }
+
+  @Test
+  @DisplayName("clear() and wrap() carry the route keys; the filter's clear leaves none behind")
+  void clearAndWrapIncludeTheRouteKeys() {
+    try (NeoRequestLogContext.Scope scope = NeoRequestLogContext.route("s", "e")) {
+      AtomicReference<String> seen = new AtomicReference<>();
+      Runnable wrapped = NeoRequestLogContext.wrap(
+          () -> seen.set(ThreadContext.get(NeoRequestLogContext.NEO_SPEC)));
+      wrapped.run();
+      assertEquals("s", seen.get());
+      NeoRequestLogContext.clear();
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
+    }
+    // closing after clear() must not resurrect anything
+    assertNull(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+  }
+
+  @Test
+  @DisplayName("isOpaque accepts a plain id and refuses anything else")
+  void isOpaqueIsTheSharedCheck() {
+    assertTrue(NeoRequestLogContext.isOpaque("ABC-12_x"));
+    assertFalse(NeoRequestLogContext.isOpaque("a b"));
+    assertFalse(NeoRequestLogContext.isOpaque(""));
+    assertFalse(NeoRequestLogContext.isOpaque(null));
   }
 }

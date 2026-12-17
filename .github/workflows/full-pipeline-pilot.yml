@@ -198,6 +198,39 @@ jobs:
         with:
           args: -Dsonar.coverage.jacoco.xmlReportPaths=${{ steps.jacoco.outputs.xml }} -Dsonar.scanner.socketTimeout=${{ vars.SONAR_SOCKET_TIMEOUT || '60' }} -Dsonar.scanner.responseTimeout=${{ vars.SONAR_RESPONSE_TIMEOUT || '60' }}
 
+  # ETP-6809: a validated push skips the jobs that would save main's Gradle cache, the only one the
+  # mergeblock PRs can read. This one resolves the dependencies of the merged tree into it instead.
+  gradle-cache:
+    name: Gradle cache
+    needs: route
+    if: needs.route.outputs.validated_run != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout etendo_core
+        uses: actions/checkout@v4
+        with:
+          repository: etendo-ai/etendo_core
+          token: ${{ secrets.ETENDOBOT_TOKEN }}
+          ref: ${{ env.CORE_BRANCH }}
+          path: etendo_core
+
+      - name: Checkout com.etendoerp.go
+        uses: actions/checkout@v4
+        with:
+          path: etendo_core/modules/com.etendoerp.go
+
+      - name: Fill the Gradle cache
+        uses: ./etendo_core/modules/com.etendoerp.go/.github/actions/etendo-env
+        with:
+          etendobot_token: ${{ secrets.ETENDOBOT_TOKEN }}
+          nexus_user: ${{ secrets.NEXUS_USER }}
+          nexus_password: ${{ secrets.NEXUS_PASSWORD }}
+          bitbucket_ssh_key: ${{ secrets.BITBUCKET_SSH_KEY }}
+          core_branch: ${{ env.CORE_BRANCH }}
+          module_branch: ${{ env.MODULE_BRANCH }}
+          gradle_cache: warm
+
   go-tests:
     name: Go tests + Sonar + coverage
     # PR Guards (pr-guards.yml) already rejects any other branch into main; this keeps such a PR
@@ -242,6 +275,7 @@ jobs:
           localenv_s3_key: ${{ (github.event_name == 'push' || startsWith(github.head_ref, 'mergeblock/')) && secrets.LOCALENV_CACHE_RW_KEY || secrets.LOCALENV_CACHE_RO_KEY }}
           localenv_s3_secret: ${{ (github.event_name == 'push' || startsWith(github.head_ref, 'mergeblock/')) && secrets.LOCALENV_CACHE_RW_SECRET || secrets.LOCALENV_CACHE_RO_SECRET }}
           localenv_push: ${{ (github.event_name == 'push' || startsWith(github.head_ref, 'mergeblock/')) && '1' || '0' }}
+          gradle_cache: ${{ github.event_name == 'pull_request' && 'restore' || 'save' }}
 
       # Jenkins runs `test --tests "com.etendoerp.go.*"` (the database-free half, finalized by
       # goIsolatedDalTest). Here both halves go in one Gradle invocation, as in the mini pipeline;

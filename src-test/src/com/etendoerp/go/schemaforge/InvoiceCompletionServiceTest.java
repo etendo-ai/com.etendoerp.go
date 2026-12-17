@@ -86,6 +86,79 @@ public class InvoiceCompletionServiceTest {
     return result;
   }
 
+  /**
+   * ETP-6361: the refusal also carries the AD message keys the process named (here the period key,
+   * recognised by {@code NeoProcessService.translateClassicResult}), so a caller that records the
+   * reason can publish an identity instead of prose. Still an {@link OBException}.
+   */
+  @Test
+  public void completeInvoiceOrThrow_businessErrorWithKey_carriesTheMessageKeys() {
+    ProcessInvoiceUtil processInvoiceUtil = mock(ProcessInvoiceUtil.class);
+    when(processInvoiceUtil.process(
+        eq("inv-throw-key"), eq("CO"), eq(""), eq(""), eq(""), any(), any()))
+        .thenReturn(errorResult("@PeriodNotAvailable@"));
+
+    try (MockedStatic<NeoDefaultsService> defaultsMock = Mockito.mockStatic(NeoDefaultsService.class);
+        MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class);
+        MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+
+      defaultsMock.when(() -> NeoDefaultsService.buildVariablesSecureApp(any()))
+          .thenReturn(new VariablesSecureApp("u", "c", "o", "r", "en_US"));
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(processInvoiceUtil);
+
+      OBDal dal = mockDal();
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(Process.class, PROCESS_ID_COMPLETE_INVOICE)).thenReturn(mock(Process.class));
+
+      try {
+        InvoiceCompletionService.completeInvoiceOrThrow("inv-throw-key", null);
+        fail("A business rejection must abort the caller, not return normally");
+      } catch (InvoiceCompletionService.CompletionRefusal e) {
+        assertTrue("The refusal is still an OBException", e instanceof OBException);
+        assertTrue("The period key must travel with the refusal: " + e.messageKeys(),
+            e.messageKeys().contains("PeriodNotAvailable"));
+      }
+    }
+  }
+
+  /**
+   * ETP-6520 on top of ETP-6361: the {@link InvoiceCompletionService.CompletionRefusal} thrown by
+   * {@code completeInvoiceOrThrow} is raised AFTER the service discarded the transaction, so a
+   * creation handler that only maps the exception to a 400 still ends rolled back (once, and never
+   * committed).
+   */
+  @Test
+  public void completeInvoiceOrThrow_aCompletionRefusal_endsRolledBackAndNeverCommitted() {
+    ProcessInvoiceUtil processInvoiceUtil = mock(ProcessInvoiceUtil.class);
+    when(processInvoiceUtil.process(
+        eq("inv-throw-rb"), eq("CO"), eq(""), eq(""), eq(""), any(), any()))
+        .thenReturn(errorResult("@PeriodNotAvailable@"));
+
+    try (MockedStatic<NeoDefaultsService> defaultsMock = Mockito.mockStatic(NeoDefaultsService.class);
+        MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class);
+        MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+
+      defaultsMock.when(() -> NeoDefaultsService.buildVariablesSecureApp(any()))
+          .thenReturn(new VariablesSecureApp("u", "c", "o", "r", "en_US"));
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(processInvoiceUtil);
+      OBDal dal = mockDal();
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(Process.class, PROCESS_ID_COMPLETE_INVOICE)).thenReturn(mock(Process.class));
+
+      try {
+        InvoiceCompletionService.completeInvoiceOrThrow("inv-throw-rb", null);
+        fail("A business rejection must abort the caller, not return normally");
+      } catch (InvoiceCompletionService.CompletionRefusal e) {
+        assertTrue(e.messageKeys().contains("PeriodNotAvailable"));
+      }
+
+      verify(dal, Mockito.times(1)).rollbackAndClose();
+      verify(dal, Mockito.never()).commitAndClose();
+    }
+  }
+
   /** Builds a business-error {@link OBError}, the shape returned when a rule rejects completion. */
   private static OBError errorResult(String message) {
     OBError result = new OBError();
@@ -603,7 +676,9 @@ public class InvoiceCompletionServiceTest {
       assertEquals(403, result.getHttpStatus());
       assertEquals("QUOTA_EXCEEDED",
           result.getBody().getJSONObject("error").getString("code"));
-      verify(dal).rollbackAndClose();
+      // Rolled back once, by the refusal's own path: the generic rollback of ETP-6520 must not
+      // add a second one on top (the refusal is thrown, it is not an answer to discard).
+      verify(dal, Mockito.times(1)).rollbackAndClose();
       assertEquals(null, InvoiceCompletionQuotaHook.takeRefusal());
     }
   }
@@ -734,6 +809,176 @@ public class InvoiceCompletionServiceTest {
 
       kpi.verify(() -> CurrencyConversionKpiTelemetry.invoiceCompleted(any(), any(), any()),
           Mockito.never());
+    }
+  }
+
+  // ── ETP-6520: every non-success answer discards what the transaction wrote ───
+
+  /**
+   * Runs the completion with {@code util} behind {@link ProcessInvoiceUtil} and returns the
+   * {@link OBDal} double, so the test can ask how many times the session was rolled back.
+   * {@code orThrow} selects the creation-handlers' entry point; its refusals are handed to
+   * {@code onRefusal}.
+   */
+  private static OBDal completeWithRollbackProbe(ProcessInvoiceUtil util, String invoiceId,
+      boolean orThrow, java.util.function.Consumer<RuntimeException> onRefusal,
+      java.util.function.Consumer<NeoResponse> onAnswer, Process process) {
+    OBDal dal = mockDal();
+    try (MockedStatic<NeoDefaultsService> defaultsMock = Mockito.mockStatic(NeoDefaultsService.class);
+        MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class);
+        MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      defaultsMock.when(() -> NeoDefaultsService.buildVariablesSecureApp(any()))
+          .thenReturn(new VariablesSecureApp("u", "c", "o", "r", "en_US"));
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(util);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(Process.class, PROCESS_ID_COMPLETE_INVOICE)).thenReturn(process);
+      try {
+        if (orThrow) {
+          InvoiceCompletionService.completeInvoiceOrThrow(invoiceId, null);
+        } else {
+          onAnswer.accept(InvoiceCompletionService.completeInvoice(invoiceId, null));
+        }
+      } catch (RuntimeException e) {
+        onRefusal.accept(e);
+      }
+    }
+    return dal;
+  }
+
+  private static OBDal completeAnswering(ProcessInvoiceUtil util, String invoiceId,
+      java.util.function.Consumer<NeoResponse> onAnswer) {
+    return completeWithRollbackProbe(util, invoiceId, false, e -> {
+      throw e;
+    }, onAnswer, mock(Process.class));
+  }
+
+  /**
+   * A business refusal after the purchase auto-matching has written (a later hook refuses, or the
+   * business-partner currency check that follows the hooks): the process answers an error without
+   * rolling back, so the completion must discard the links and split lines itself.
+   */
+  @Test
+  public void completeInvoice_businessRefusal_rollsTheTransactionBack() {
+    ProcessInvoiceUtil util = processAnswering("inv-rb-400", errorResult("BP currency is not set"));
+    AtomicReference<NeoResponse> answer = new AtomicReference<>();
+
+    OBDal dal = completeAnswering(util, "inv-rb-400", answer::set);
+
+    assertEquals(HttpServletResponse.SC_BAD_REQUEST, answer.get().getHttpStatus());
+    verify(dal, Mockito.times(1)).rollbackAndClose();
+  }
+
+  /** The 500 of a caught exception (the process threw) is a non-200 too: it rolls back. */
+  @Test
+  public void completeInvoice_exceptionAnswered500_rollsTheTransactionBack() {
+    ProcessInvoiceUtil util = mock(ProcessInvoiceUtil.class);
+    when(util.process(eq("inv-rb-500"), eq("CO"), eq(""), eq(""), eq(""), any(), any()))
+        .thenThrow(new IllegalStateException("Purchase invoice matching failed"));
+    AtomicReference<NeoResponse> answer = new AtomicReference<>();
+
+    OBDal dal = completeAnswering(util, "inv-rb-500", answer::set);
+
+    assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, answer.get().getHttpStatus());
+    assertTrue(answer.get().getBody().toString().contains("Purchase invoice matching failed"));
+    verify(dal, Mockito.times(1)).rollbackAndClose();
+  }
+
+  /** A broken installation (no AD_Process 111) answers 500 after the process ran: rolled back. */
+  @Test
+  public void completeInvoice_missingProcessRecordAnswered500_rollsTheTransactionBack() {
+    ProcessInvoiceUtil util = processAnswering("inv-rb-noproc", successResult("Document completed"));
+    AtomicReference<NeoResponse> answer = new AtomicReference<>();
+
+    OBDal dal = completeWithRollbackProbe(util, "inv-rb-noproc", false, e -> {
+      throw e;
+    }, answer::set, null);
+
+    assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, answer.get().getHttpStatus());
+    verify(dal, Mockito.times(1)).rollbackAndClose();
+  }
+
+  /** A success keeps what the transaction wrote: no rollback. */
+  @Test
+  public void completeInvoice_aSuccessIsNeverRolledBack() {
+    ProcessInvoiceUtil util = processAnswering("inv-rb-ok", successResult("Document completed"));
+    AtomicReference<NeoResponse> answer = new AtomicReference<>();
+
+    OBDal dal = completeAnswering(util, "inv-rb-ok", answer::set);
+
+    assertEquals(HttpServletResponse.SC_OK, answer.get().getHttpStatus());
+    verify(dal, Mockito.never()).rollbackAndClose();
+  }
+
+  /** A batch owns the transaction and rolls the whole set back itself: nothing is closed under it. */
+  @Test
+  public void completeInvoice_insideABatchARefusalDoesNotRollBackTheBatchsTransaction() {
+    ProcessInvoiceUtil util = processAnswering("inv-rb-batch", errorResult("BP currency is not set"));
+    AtomicReference<NeoResponse> answer = new AtomicReference<>();
+
+    BatchService.beginCallerOwnedTransaction();
+    OBDal dal;
+    try {
+      dal = completeAnswering(util, "inv-rb-batch", answer::set);
+    } finally {
+      BatchService.endCallerOwnedTransaction();
+    }
+
+    assertEquals("the refusal is still answered", HttpServletResponse.SC_BAD_REQUEST,
+        answer.get().getHttpStatus());
+    verify(dal, Mockito.never()).rollbackAndClose();
+  }
+
+  /** The creation handlers' entry point discards the writes before it throws the refusal. */
+  @Test
+  public void completeInvoiceOrThrow_businessRefusal_rollsBackAndStillThrows() {
+    ProcessInvoiceUtil util = processAnswering("inv-rb-throw", errorResult("BP currency is not set"));
+    AtomicReference<RuntimeException> thrown = new AtomicReference<>();
+
+    OBDal dal = completeWithRollbackProbe(util, "inv-rb-throw", true, thrown::set, r -> { },
+        mock(Process.class));
+
+    assertTrue(thrown.get() instanceof OBException);
+    verify(dal, Mockito.times(1)).rollbackAndClose();
+  }
+
+  @Test
+  public void completeInvoiceOrThrow_infrastructureFailure_rollsBackAndStillThrows() {
+    ProcessInvoiceUtil util = mock(ProcessInvoiceUtil.class);
+    when(util.process(eq("inv-rb-throw500"), eq("CO"), eq(""), eq(""), eq(""), any(), any()))
+        .thenThrow(new IllegalStateException("connection reset"));
+    AtomicReference<RuntimeException> thrown = new AtomicReference<>();
+
+    OBDal dal = completeWithRollbackProbe(util, "inv-rb-throw500", true, thrown::set, r -> { },
+        mock(Process.class));
+
+    assertTrue(thrown.get() instanceof IllegalStateException);
+    verify(dal, Mockito.times(1)).rollbackAndClose();
+  }
+
+  @Test
+  public void completeInvoiceOrThrow_aSuccessIsNeverRolledBack() {
+    ProcessInvoiceUtil util = processAnswering("inv-rb-throw-ok", successResult("Document completed"));
+    AtomicReference<RuntimeException> thrown = new AtomicReference<>();
+
+    OBDal dal = completeWithRollbackProbe(util, "inv-rb-throw-ok", true, thrown::set, r -> { },
+        mock(Process.class));
+
+    assertEquals(null, thrown.get());
+    verify(dal, Mockito.never()).rollbackAndClose();
+  }
+
+  /** The 400 for a blank id is a non-200 like any other: the rule is uniform, not per cause. */
+  @Test
+  public void completeInvoice_blankIdAnswers400AndRollsBackLikeAnyNon200() {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mockDal();
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      NeoResponse answer = InvoiceCompletionService.completeInvoice(" ", null);
+
+      assertEquals(HttpServletResponse.SC_BAD_REQUEST, answer.getHttpStatus());
+      verify(dal, Mockito.times(1)).rollbackAndClose();
     }
   }
 }

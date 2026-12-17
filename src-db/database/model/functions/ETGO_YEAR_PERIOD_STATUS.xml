@@ -1,0 +1,51 @@
+<?xml version="1.0"?>
+  <database name="FUNCTION ETGO_YEAR_PERIOD_STATUS">
+    <function name="ETGO_YEAR_PERIOD_STATUS" type="VARCHAR" volatility="STABLE">
+      <parameter name="p_c_year_id" type="VARCHAR" mode="in">
+        <default/>
+      </parameter>
+      <body><![CDATA[v_min VARCHAR(60);
+v_max VARCHAR(60);
+BEGIN
+  -- ETP-5592 (CP-1/CP-2). Status of a fiscal year for the Calendar list: the core
+  -- C_Period.Status logic (all period controls in one status, else 'M' Mixed) widened
+  -- from one period to every period of the year. Values follow the core reference
+  -- "All Never Opened / All Opened / All Closed / All Permanently Closed / Mixed".
+  -- Stored computed column C_YEAR.EM_ETGO_PERIOD_STATUS.
+  --
+  -- TOTAL FUNCTION. Refresh_Mode = 'S' runs this inside the business transaction, so
+  -- ANY exception raised here rolls back the open/close of a period.
+
+  -- Edge case 1 - null target id: no status.
+  IF p_c_year_id IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  -- Edge case 2 - no periods (or no period controls), or the year was deleted between
+  -- enqueue and recompute: MIN/MAX over zero rows are NULL. Plain SELECT INTO.
+  SELECT MIN(pc.periodstatus), MAX(pc.periodstatus)
+    INTO v_min, v_max
+    FROM c_periodcontrol pc
+    JOIN c_period p ON p.c_period_id = pc.c_period_id
+   WHERE p.c_year_id = p_c_year_id;
+
+  IF v_min IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  -- Edge case 3 - one status for the whole year: that status, passed through unchanged
+  -- (an unexpected code is not normalised). Edge case 4 - several statuses: Mixed.
+  IF v_min = v_max THEN
+    RETURN v_min;
+  END IF;
+  RETURN 'M';
+
+-- Belt and braces: nothing above should raise, but an unforeseen runtime error must
+-- not block the period open/close that enqueued this year.
+EXCEPTION
+  WHEN OTHERS THEN
+    RETURN NULL;
+END ETGO_YEAR_PERIOD_STATUS
+]]></body>
+    </function>
+  </database>

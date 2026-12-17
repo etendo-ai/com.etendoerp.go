@@ -24,6 +24,7 @@ import static com.etendoerp.go.schemaforge.ocr.InboxDocument.D_FOUND;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.D_NONE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.D_UNKNOWN;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_ADDRESS_STATE;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_CANDIDATES;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_CURRENCY_ID;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_DOCUMENT_NO;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_DUPLICATE;
@@ -33,22 +34,29 @@ import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_INDEX;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_INVOICES;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_INVOICE_DATE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_LOCATION_ID;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_MATCHED_BY;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_NOTICES;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_PRODUCT;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_RATE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_STATE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TAX;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TAX_RATE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TOTAL_AMOUNT;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TOTAL_SOURCE;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.MATCHED_HISTORY;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.MATCHED_SUGGESTED;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.N_DUPLICATE_CHECK_UNKNOWN;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.N_DUPLICATE_IN_INBOX;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.N_VENDOR_ADDRESS_MISSING;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.S_AMBIGUOUS;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.S_LINKED;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.TOTAL_PRINTED;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.T_RESOLVED;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -85,10 +93,47 @@ final class InvoiceInboxApplyRecompute {
     }
     if (edit.vendorChanged) {
       JSONObject vendor = edit.vendor();
+      String vendorId = S_LINKED.equals(vendor.optString(K_STATE)) ? vendor.optString(K_ID) : null;
+      refreshSupplierProducts(edit.lookups, vendorId, edit.lines(), edit.row.getExtractedData());
       setNotice(edit, N_VENDOR_ADDRESS_MISSING, S_LINKED.equals(vendor.optString(K_STATE))
           && OcrLookups.AddressState.MISSING.name().equals(vendor.optString(K_ADDRESS_STATE)));
     }
     refreshTotal(edit, ensureCurrency(edit));
+  }
+
+  /**
+   * A history link belongs to the supplier that produced it. A supplier edit leaves all manual
+   * and catalog picks intact and refreshes only those links made by the previous supplier's memory.
+   */
+  static void refreshSupplierProducts(OcrLookups lookups, String vendorId, JSONArray lines,
+      String originalExtraction) throws JSONException {
+    List<JSONObject> stale = new ArrayList<>();
+    List<String> descriptions = new ArrayList<>();
+    JSONArray original = InvoiceInboxSourceText.originalLines(originalExtraction);
+    for (int i = 0; i < lines.length(); i++) {
+      JSONObject line = lines.optJSONObject(i);
+      JSONObject product = line == null ? null : line.optJSONObject(K_PRODUCT);
+      if (product != null && MATCHED_HISTORY.equals(product.optString(K_MATCHED_BY))) {
+        stale.add(line);
+        descriptions.add(StringUtils.defaultString(
+            InvoiceInboxSourceText.forLine(original, line, Integer.MAX_VALUE)));
+      }
+    }
+    if (stale.isEmpty()) {
+      return;
+    }
+    List<JSONObject> refreshed = lookups == null ? List.of()
+        : InboxLineMatcher.resolveProducts(lookups, vendorId, descriptions);
+    for (int i = 0; i < stale.size(); i++) {
+      JSONObject product = i < refreshed.size() ? refreshed.get(i) : new JSONObject();
+      boolean confident = !descriptions.get(i).isEmpty() && S_LINKED.equals(product.optString(K_STATE))
+          && !MATCHED_SUGGESTED.equals(product.optString(K_MATCHED_BY));
+      JSONObject decision = confident ? product : new JSONObject()
+          .put(K_STATE, S_AMBIGUOUS).put(K_ID, JSONObject.NULL)
+          .put(K_CANDIDATES, Optional.ofNullable(product.optJSONArray(K_CANDIDATES))
+              .orElseGet(JSONArray::new));
+      stale.get(i).put(K_PRODUCT, decision);
+    }
   }
 
   /**
@@ -216,7 +261,8 @@ final class InvoiceInboxApplyRecompute {
     if (TOTAL_PRINTED.equals(header.optString(K_TOTAL_SOURCE))) {
       return;
     }
-    InvoiceInboxTotals.Totals totals = InvoiceInboxTotals.totals(edit.lines(), scale);
+    InvoiceInboxTotals.Totals totals = InvoiceInboxTotals.totals(edit.lines(), scale,
+        InvoiceInboxTotals.headerDiscount(header));
     header.put(K_TOTAL_AMOUNT, totals == null ? 0 : totals.total().doubleValue());
   }
 

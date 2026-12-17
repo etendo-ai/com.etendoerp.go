@@ -33,7 +33,7 @@ import org.mockito.InOrder;
 
 /**
  * How the CDI-discovered list contributors are combined: the first non-null page wins, every contributor enriches
- * the response in discovery order.
+ * the response in discovery order, a list through {@code enrichList} and a read by id through {@code enrichRead}.
  *
  * @covers com.etendoerp.go.schemaforge.NeoListContributors
  * @covers com.etendoerp.go.schemaforge.NeoListContributor
@@ -96,11 +96,38 @@ public class NeoListContributorsTest {
   }
 
   @Test
+  public void enrichReadCallsEveryContributorInOrderChainingTheResponse() {
+    NeoResponse original = NeoResponse.error(200, "original");
+    NeoResponse afterFirst = NeoResponse.error(200, "first");
+    NeoResponse afterSecond = NeoResponse.error(200, "second");
+    NeoListContributor first = mock(NeoListContributor.class);
+    NeoListContributor second = mock(NeoListContributor.class);
+    when(first.enrichRead(CONTEXT, original)).thenReturn(afterFirst);
+    when(second.enrichRead(CONTEXT, afterFirst)).thenReturn(afterSecond);
+
+    NeoResponse result = NeoListContributors.enrichRead(List.of(first, second), CONTEXT, original);
+
+    assertSame(afterSecond, result);
+    InOrder order = inOrder(first, second);
+    order.verify(first).enrichRead(CONTEXT, original);
+    order.verify(second).enrichRead(CONTEXT, afterFirst);
+    verify(first, never()).enrichList(any(), any());
+  }
+
+  @Test
+  public void enrichReadWithoutContributorsReturnsTheResponseUnchanged() {
+    NeoResponse original = NeoResponse.error(200, "original");
+
+    assertSame(original, NeoListContributors.enrichRead(List.of(), CONTEXT, original));
+  }
+
+  @Test
   public void theDefaultMethodsDeclineAndLeaveTheResponseUntouched() {
     NeoListContributor plain = new NeoListContributor() { };
     NeoResponse original = NeoResponse.error(200, "original");
 
     assertNull(plain.listPage(CONTEXT, null));
     assertSame(original, plain.enrichList(CONTEXT, original));
+    assertSame(original, plain.enrichRead(CONTEXT, original));
   }
 }

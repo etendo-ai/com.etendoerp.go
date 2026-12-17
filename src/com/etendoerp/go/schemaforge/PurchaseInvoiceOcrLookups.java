@@ -18,12 +18,8 @@
 package com.etendoerp.go.schemaforge;
 
 import java.math.BigDecimal;
-import java.time.LocalDate;
-import java.time.ZoneId;
-import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -35,7 +31,6 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
-import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
@@ -52,7 +47,6 @@ import org.openbravo.model.financialmgmt.tax.TaxRate;
 
 import com.etendoerp.go.schemaforge.DefaultTaxResolver.Determination;
 import com.etendoerp.go.schemaforge.DefaultTaxResolver.Result;
-import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups;
 import com.etendoerp.go.schemaforge.ocr.OcrUnitMatcher;
 import com.etendoerp.go.schemaforge.ocr.TaxIdNormalizer;
@@ -88,29 +82,18 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
   private static final String SYSTEM_CLIENT = "0";
   private static final Logger log = LogManager.getLogger(PurchaseInvoiceOcrLookups.class);
 
-  private static final String SPEC = "purchase-invoice";
-  private static final String HEADER = "header";
   private static final String COLUMN_VENDOR = "C_BPartner_ID";
   private static final String COLUMN_ADDRESS = "C_BPartner_Location_ID";
   private static final int DUPLICATE_LIMIT = 10;
-  private static final int PRODUCT_CANDIDATES = 3;
-  private static final String PRODUCT_MIN_SIMILARITY = "50";
   private static final String KEY_ID = "id";
-  private static final String KEY_NAME = "name";
-  private static final String KEY_DATA = "data";
   private static final String VOIDED = "VO";
   /** The translation entity of a tax: {@code C_Tax_Trl}, not the {@code <Base>Trl} convention. */
   private static final String TAX_TRL = "FinancialMgmtTaxTrl";
 
-  /** What the invoice form hands the vendor selectors. */
-  private static Map<String, String> vendorContext() {
-    return new HashMap<>(Map.of("isSOTrx", "N", "isVendor", "Y"));
-  }
-
   @Override
   public List<Party> searchVendors(String name, int limit) {
     List<Party> parties = new ArrayList<>();
-    for (JSONObject item : selectorItems(COLUMN_VENDOR, name, limit, vendorContext())) {
+    for (JSONObject item : PurchaseInvoiceOcrSelectors.selectorItems(COLUMN_VENDOR, name, limit, PurchaseInvoiceOcrSelectors.vendorContext())) {
       parties.add(new Party(item.optString(KEY_ID), OcrLookupRows.labelOf(item)));
     }
     return parties;
@@ -141,6 +124,23 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
       log.warn("OCR vendor lookup by tax id failed: {}", e.getClass().getSimpleName());
       return List.of();
     }
+  }
+
+  @Override
+  public List<ScoredParty> similarVendors(String name, int minPercent, int limit) {
+    return PurchaseInvoiceOcrVendorSimilarity.similar(name, minPercent, limit);
+  }
+
+  /** An active region the tenant can read, with the country it belongs to (ETP-6361). */
+  @Override
+  public Optional<RegionRef> regionById(String id) {
+    return PurchaseInvoiceOcrVendorSimilarity.regionById(id);
+  }
+
+  /** The country a new vendor's address is created with: Spain when blank, else by ISO code or name. */
+  @Override
+  public Optional<String> countryIdByPrinted(String printed) {
+    return PurchaseInvoiceOcrVendorSimilarity.countryIdByPrinted(printed);
   }
 
   @Override
@@ -258,7 +258,7 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
           "as t where t.id = :id and t.active = true and t.validFromDate <= :date"
               + " and t.salesPurchaseType in ('P', 'B') and t.client.id in (:clients)");
       query.setNamedParameter("id", id);
-      query.setNamedParameter("date", dateOf(invoiceDate));
+      query.setNamedParameter("date", PurchaseInvoiceOcrHelpers.dateOf(invoiceDate));
       query.setNamedParameter("clients",
           List.of(OBContext.getOBContext().getCurrentClient().getId(), "0"));
       query.setMaxResult(1);
@@ -321,27 +321,16 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
   public Optional<DocCurrency> documentCurrency(String vendorId, String organizationId) {
     try {
       OBContext context = OBContext.getOBContext();
-      Organization organization = documentOrganization(organizationId, context);
+      Organization organization = PurchaseInvoiceOcrHelpers.documentOrganization(organizationId, context);
       Currency currency = organization == null ? null : organization.getCurrency();
       if (currency == null && context.getCurrentClient() != null) {
         currency = context.getCurrentClient().getCurrency();
       }
-      return Optional.ofNullable(currency).map(PurchaseInvoiceOcrLookups::describe);
+      return Optional.ofNullable(currency).map(PurchaseInvoiceOcrHelpers::describe);
     } catch (RuntimeException e) {
       log.warn("OCR document currency lookup failed: {}", e.getClass().getSimpleName());
       return Optional.empty();
     }
-  }
-
-  /** The document's organization when given and visible to the tenant, else the session's. */
-  private static Organization documentOrganization(String organizationId, OBContext context) {
-    if (!StringUtils.isBlank(organizationId)) {
-      Organization organization = OBDal.getInstance().get(Organization.class, organizationId);
-      if (organization != null && TenantOwnership.isVisibleToCurrentTenant(organization)) {
-        return organization;
-      }
-    }
-    return context.getCurrentOrganization();
   }
 
   /**
@@ -355,7 +344,7 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
       Currency currency = StringUtils.isBlank(currencyId) ? null
           : OBDal.getInstance().get(Currency.class, currencyId);
       return Optional.ofNullable(currency).filter(TenantOwnership::isVisibleToCurrentTenant)
-          .map(PurchaseInvoiceOcrLookups::describe);
+          .map(PurchaseInvoiceOcrHelpers::describe);
     } catch (RuntimeException e) {
       log.warn("OCR currency lookup failed: {}", e.getClass().getSimpleName());
       return Optional.empty();
@@ -383,7 +372,7 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
           .min(java.util.Comparator
               .comparingInt((Currency c) -> ownClient.equals(c.getClient().getId()) ? 0 : 1)
               .thenComparing(Currency::getId))
-          .map(PurchaseInvoiceOcrLookups::describe);
+          .map(PurchaseInvoiceOcrHelpers::describe);
     } catch (RuntimeException e) {
       log.warn("OCR currency by code lookup failed: {}", e.getClass().getSimpleName());
       return Optional.empty();
@@ -402,7 +391,7 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
     }
     try {
       OBContext context = OBContext.getOBContext();
-      Organization organization = documentOrganization(organizationId, context);
+      Organization organization = PurchaseInvoiceOcrHelpers.documentOrganization(organizationId, context);
       String orgId = organization == null ? null : organization.getId();
       String orgCurrencyId = orgId == null ? null : OBCurrencyUtils.getOrgCurrency(orgId);
       if (orgCurrencyId == null) {
@@ -419,7 +408,7 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
         if (currency != null && Boolean.TRUE.equals(currency.isActive())
             && TenantOwnership.isVisibleToCurrentTenant(currency)
             && symbol.equals(currency.getSymbol())) {
-          out.add(describe(currency));
+          out.add(PurchaseInvoiceOcrHelpers.describe(currency));
         }
       }
       return out;
@@ -427,11 +416,6 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
       log.warn("OCR currency by symbol lookup failed: {}", e.getClass().getSimpleName());
       return List.of();
     }
-  }
-
-  private static DocCurrency describe(Currency currency) {
-    return new DocCurrency(currency.getId(), currency.getISOCode(), currency.getSymbol(),
-        NeoCurrencyPrecision.forCurrencyId(currency.getId()).getAsInt());
   }
 
   @Override
@@ -492,9 +476,14 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
 
   /**
    * The city of each partner's first (oldest) active address, one query for all of them. A failure
-   * only costs the cities: the caller keeps name and tax id.
+   * only costs the cities: the caller keeps name and tax id. Also used by the vendor selector's
+   * tax id and city (ETP-6361, {@code VendorSelectorDetailsPolicy}).
+   *
+   * @param partners the business partners whose city is wanted
+   * @return the city by partner id; a partner with no active address maps to nothing, and the map is
+   *         empty when there are no partners or the lookup failed
    */
-  private static Map<String, String> firstCities(List<BusinessPartner> partners) {
+  public static Map<String, String> firstCities(List<BusinessPartner> partners) {
     Map<String, String> cities = new HashMap<>();
     if (partners.isEmpty()) {
       return cities;
@@ -565,9 +554,9 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
 
   @Override
   public Address vendorAddress(String vendorId) {
-    Map<String, String> context = vendorContext();
+    Map<String, String> context = PurchaseInvoiceOcrSelectors.vendorContext();
     context.put(COLUMN_VENDOR, vendorId);
-    NeoResponse response = selector(COLUMN_ADDRESS, null, 1, context);
+    NeoResponse response = PurchaseInvoiceOcrSelectors.selector(COLUMN_ADDRESS, null, 1, context);
     if (response == null) {
       return new Address(AddressState.UNKNOWN, null);
     }
@@ -609,68 +598,40 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
 
   @Override
   public List<List<Candidate>> productCandidates(List<String> descriptions) {
+    return productCandidates(descriptions, PurchaseInvoiceOcrProductSearch.DEFAULT_CANDIDATES);
+  }
+
+  @Override
+  public List<List<Candidate>> productCandidates(List<String> descriptions, int limit) {
     List<List<Candidate>> out = new ArrayList<>();
     for (String description : descriptions) {
-      out.add(similarProducts(description));
+      out.add(PurchaseInvoiceOcrProductSearch.search(description, limit));
     }
     return out;
   }
 
-  private static List<Candidate> similarProducts(String description) {
-    List<Candidate> candidates = new ArrayList<>();
-    try {
-      JSONObject found = NeoSimSearchEndpoint.searchTerm("Product", description,
-          PRODUCT_CANDIDATES, PRODUCT_MIN_SIMILARITY);
-      JSONArray rows = OcrLookupRows.rowsOf(found);
-      for (int i = 0; rows != null && i < rows.length(); i++) {
-        JSONObject row = rows.getJSONObject(i);
-        if (StringUtils.isBlank(row.optString(KEY_ID, ""))) {
-          continue;
-        }
-        candidates.add(new Candidate(row.optString(KEY_ID), row.optString(KEY_NAME,
-            row.optString("_identifier", row.optString(KEY_ID))),
-            row.has("similarity_percent") ? row.optString("similarity_percent").replaceAll("%\\s*$",
-                "") : null));
-      }
-    } catch (JSONException | ClassNotFoundException | RuntimeException e) {
-      log.warn("OCR product similarity search failed: {}", e.getClass().getSimpleName());
-    }
-    return candidates;
+  @Override
+  public Optional<List<List<HistoryProduct>>> productHistory(String vendorId,
+      List<String> descriptions) {
+    return PurchaseInvoiceProductHistory.find(vendorId, descriptions);
   }
 
   @Override
   public TaxAnswer defaultTax(String locationId, String invoiceDate, BigDecimal rate) {
     try {
-      Result result = PurchaseInvoiceLineHandler.resolveOwned(locationId, null, dateOf(invoiceDate),
+      Result result = PurchaseInvoiceLineHandler.resolveOwned(locationId, null, PurchaseInvoiceOcrHelpers.dateOf(invoiceDate),
           rate);
       if (result == null) {
         return new TaxAnswer(false, null, List.of());
       }
       List<Tax> candidates = new ArrayList<>();
       for (Determination candidate : result.candidates()) {
-        candidates.add(tax(candidate));
+        candidates.add(PurchaseInvoiceOcrHelpers.tax(candidate));
       }
-      return new TaxAnswer(true, result.chosen() == null ? null : tax(result.chosen()), candidates);
+      return new TaxAnswer(true, result.chosen() == null ? null : PurchaseInvoiceOcrHelpers.tax(result.chosen()), candidates);
     } catch (RuntimeException e) {
       log.warn("OCR default tax lookup failed: {}", e.getClass().getSimpleName());
       return new TaxAnswer(false, null, List.of());
-    }
-  }
-
-  private static Tax tax(Determination determination) {
-    return new Tax(determination.taxId(), determination.taxName(), determination.rate());
-  }
-
-  /** Start of day in the server timezone, as {@code defaultTax} reads {@code invoiceDate}; today when blank. */
-  private static Date dateOf(String isoDate) {
-    if (StringUtils.isBlank(isoDate)) {
-      return new Date();
-    }
-    try {
-      return Date.from(LocalDate.parse(isoDate.trim()).atStartOfDay(ZoneId.systemDefault())
-          .toInstant());
-    } catch (DateTimeParseException e) {
-      return new Date();
     }
   }
 
@@ -683,47 +644,6 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
       return info == null ? null : info.getTaxID();
     } catch (RuntimeException e) {
       log.warn("OCR organization tax id lookup failed: {}", e.getClass().getSimpleName());
-      return null;
-    }
-  }
-
-  private static List<JSONObject> selectorItems(String column, String search, int limit,
-      Map<String, String> context) {
-    List<JSONObject> out = new ArrayList<>();
-    NeoResponse response = selector(column, search, limit, context);
-    JSONArray items = response == null || response.getBody() == null ? null
-        : response.getBody().optJSONArray("items");
-    for (int i = 0; items != null && i < items.length(); i++) {
-      JSONObject item = items.optJSONObject(i);
-      if (item != null && !StringUtils.isBlank(item.optString(KEY_ID, ""))) {
-        out.add(item);
-      }
-    }
-    return out;
-  }
-
-  /**
-   * The invoice header's own selector, or {@code null} when it cannot be asked or answers a failure.
-   * Every failure is logged with its kind only (spec missing, HTTP status, exception class): never
-   * document text, names or ids.
-   */
-  private static NeoResponse selector(String column, String search, int limit,
-      Map<String, String> context) {
-    try {
-      SFSpec spec = NeoServletSupport.findSpec(SPEC);
-      if (spec == null) {
-        log.warn("OCR selector {} not asked: spec {} not found", column, SPEC);
-        return null;
-      }
-      NeoResponse response = NeoSelectorService.querySelector(spec.getId(), HEADER, column, search,
-          limit, 0, context);
-      if (response.getHttpStatus() >= 400) {
-        log.warn("OCR selector {} answered HTTP {}", column, response.getHttpStatus());
-        return null;
-      }
-      return response;
-    } catch (RuntimeException e) {
-      log.warn("OCR selector {} lookup failed: {}", column, e.getClass().getSimpleName());
       return null;
     }
   }

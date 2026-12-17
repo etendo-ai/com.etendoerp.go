@@ -100,7 +100,8 @@ public class AttributeDefinitionEventHandlerTest {
   public void wire() throws Exception {
     setObservedEntityCache(null);
     for (String name : new String[] { ETGOAttrDef.PROPERTY_SPEC, ETGOAttrDef.PROPERTY_TABLE,
-        ETGOAttrDef.PROPERTY_DATATYPE }) {
+        ETGOAttrDef.PROPERTY_DATATYPE, ETGOAttrDef.PROPERTY_MANDATORY, ETGOAttrDef.PROPERTY_ACTIVE,
+        ETGOAttrDef.PROPERTY_SEARCHKEY }) {
       Property property = mock(Property.class);
       when(property.getName()).thenReturn(name);
       properties.put(name, property);
@@ -142,6 +143,9 @@ public class AttributeDefinitionEventHandlerTest {
 
     current.put(ETGOAttrDef.PROPERTY_TABLE, requestTable);
     current.put(ETGOAttrDef.PROPERTY_DATATYPE, "T");
+    // ETP-6584: a valid code that the updates below leave unchanged (the code is frozen after creation).
+    current.put(ETGOAttrDef.PROPERTY_SEARCHKEY, "CF_TEST");
+    previous.put(ETGOAttrDef.PROPERTY_SEARCHKEY, "CF_TEST");
   }
 
   @After
@@ -286,6 +290,67 @@ public class AttributeDefinitionEventHandlerTest {
     current.put(ETGOAttrDef.PROPERTY_DATATYPE, "R");
 
     assertRefused(() -> handler.onNew(insert()), ConfigurableAttributeRules.MSG_UNSUPPORTED_TYPE);
+  }
+
+  // --- the code (ETP-6584) ---------------------------------------------------------------------------
+
+  @Test
+  public void aNewDefinitionWithACodeOutsideThePatternIsRefused() {
+    current.put(ETGOAttrDef.PROPERTY_SPEC, spec("S1", "sales-order"));
+    for (String code : new String[] { "with space", "x".repeat(61), "" }) {
+      current.put(ETGOAttrDef.PROPERTY_SEARCHKEY, code);
+
+      assertRefused(() -> handler.onNew(insert()), ConfigurableAttributeRules.MSG_CODE_INVALID);
+    }
+  }
+
+  @Test
+  public void aNewDefinitionWithASixtyCharacterCodeIsAccepted() {
+    current.put(ETGOAttrDef.PROPERTY_SPEC, spec("S1", "sales-order"));
+    current.put(ETGOAttrDef.PROPERTY_SEARCHKEY, "x".repeat(60));
+
+    handler.onNew(insert());
+
+    assertSame(derivedTable, current.get(ETGOAttrDef.PROPERTY_TABLE));
+  }
+
+  @Test
+  public void changingTheCodeOfADefinitionWithoutValuesIsRefused() {
+    SFSpec spec = spec("S1", "sales-order");
+    current.put(ETGOAttrDef.PROPERTY_SPEC, spec);
+    previous.put(ETGOAttrDef.PROPERTY_SPEC, spec);
+    previous.put(ETGOAttrDef.PROPERTY_DATATYPE, "T");
+    current.put(ETGOAttrDef.PROPERTY_SEARCHKEY, "CF_RENAMED");
+    definitionHasValues(0L);
+
+    assertRefused(() -> handler.onUpdate(update()), ConfigurableAttributeRules.MSG_CODE_LOCKED);
+  }
+
+  @Test
+  public void changingTheCodeOfADefinitionWithValuesIsRefused() {
+    SFSpec spec = spec("S1", "sales-order");
+    current.put(ETGOAttrDef.PROPERTY_SPEC, spec);
+    previous.put(ETGOAttrDef.PROPERTY_SPEC, spec);
+    previous.put(ETGOAttrDef.PROPERTY_DATATYPE, "T");
+    current.put(ETGOAttrDef.PROPERTY_SEARCHKEY, "CF_RENAMED");
+    definitionHasValues(4L);
+
+    assertRefused(() -> handler.onUpdate(update()), ConfigurableAttributeRules.MSG_CODE_LOCKED);
+  }
+
+  /** A code created before the pattern existed is frozen, not re-validated: an unrelated update still saves. */
+  @Test
+  public void anUnchangedLegacyCodeOutsideThePatternIsAcceptedOnUpdate() {
+    SFSpec spec = spec("S1", "sales-order");
+    current.put(ETGOAttrDef.PROPERTY_SPEC, spec);
+    previous.put(ETGOAttrDef.PROPERTY_SPEC, spec);
+    previous.put(ETGOAttrDef.PROPERTY_DATATYPE, "T");
+    current.put(ETGOAttrDef.PROPERTY_SEARCHKEY, "legacy code");
+    previous.put(ETGOAttrDef.PROPERTY_SEARCHKEY, "legacy code");
+
+    handler.onUpdate(update());
+
+    assertSame(derivedTable, current.get(ETGOAttrDef.PROPERTY_TABLE));
   }
 
   // --- type and window changes -------------------------------------------------------------------
@@ -436,6 +501,90 @@ public class AttributeDefinitionEventHandlerTest {
     when(event.getTargetInstance()).thenReturn(other);
 
     handler.onDelete(event);
+
+    verify(valuesQuery, never()).uniqueResult();
+  }
+
+  // --- mandatory list fields (ETP-6693) --------------------------------------------------------------
+
+  private void mandatoryList(boolean mandatory, boolean active, String type) {
+    current.put(ETGOAttrDef.PROPERTY_SPEC, spec("S1", "sales-order"));
+    current.put(ETGOAttrDef.PROPERTY_DATATYPE, type);
+    current.put(ETGOAttrDef.PROPERTY_MANDATORY, mandatory);
+    current.put(ETGOAttrDef.PROPERTY_ACTIVE, active);
+  }
+
+  private void previousState(boolean mandatory, boolean active, String type) {
+    previous.put(ETGOAttrDef.PROPERTY_SPEC, current.get(ETGOAttrDef.PROPERTY_SPEC));
+    previous.put(ETGOAttrDef.PROPERTY_DATATYPE, type);
+    previous.put(ETGOAttrDef.PROPERTY_MANDATORY, mandatory);
+    previous.put(ETGOAttrDef.PROPERTY_ACTIVE, active);
+  }
+
+  private void activeOptions(long count) {
+    when(valuesQuery.uniqueResult()).thenReturn(count);
+  }
+
+  @Test
+  public void aListMadeMandatoryWithoutAnActiveOptionIsRefused() {
+    mandatoryList(true, true, "L");
+    previousState(false, true, "L");
+    activeOptions(0L);
+
+    assertRefused(() -> handler.onUpdate(update()), ConfigurableAttributeRules.MSG_MANDATORY_LIST_NEEDS_OPTION);
+  }
+
+  @Test
+  public void aListMadeMandatoryWithAnActiveOptionIsAccepted() {
+    mandatoryList(true, true, "L");
+    previousState(false, true, "L");
+    activeOptions(1L);
+
+    handler.onUpdate(update());
+  }
+
+  @Test
+  public void aNewMandatoryListIsRefusedBecauseItHasNoOptionYet() {
+    mandatoryList(true, true, "L");
+    activeOptions(0L);
+
+    assertRefused(() -> handler.onNew(insert()), ConfigurableAttributeRules.MSG_MANDATORY_LIST_NEEDS_OPTION);
+  }
+
+  @Test
+  public void reactivatingOrRetypingAMandatoryListWithoutAnOptionIsRefused() {
+    mandatoryList(true, true, "L");
+    previousState(true, false, "L"); // reactivation
+    activeOptions(0L);
+    assertRefused(() -> handler.onUpdate(update()), ConfigurableAttributeRules.MSG_MANDATORY_LIST_NEEDS_OPTION);
+
+    previousState(true, true, "T"); // type changed to list
+    assertRefused(() -> handler.onUpdate(update()), ConfigurableAttributeRules.MSG_MANDATORY_LIST_NEEDS_OPTION);
+  }
+
+  @Test
+  public void anAlreadyBoundMandatoryListIsNotCheckedAgain() {
+    mandatoryList(true, true, "L");
+    previousState(true, true, "L");
+
+    handler.onUpdate(update());
+
+    verify(valuesQuery, never()).uniqueResult();
+  }
+
+  @Test
+  public void anOptionalInactiveOrNonListFieldNeedsNoOption() {
+    activeOptions(0L);
+    mandatoryList(false, true, "L");
+    previousState(false, true, "L");
+    handler.onUpdate(update());
+
+    mandatoryList(true, false, "L");
+    handler.onUpdate(update());
+
+    mandatoryList(true, true, "T");
+    previousState(false, true, "T");
+    handler.onUpdate(update());
 
     verify(valuesQuery, never()).uniqueResult();
   }

@@ -120,6 +120,18 @@ public abstract class InvoicePaymentPlanHandler implements NeoHandler {
 
   /** Installment id to {@code [payable, remitted]}. */
   Map<String, BigDecimal[]> fetchAmounts(List<String> ids) {
+    return amountsOf(ids);
+  }
+
+  /**
+   * Installment id to {@code [payable, remitted]}, the one definition of both amounts
+   * ({@link #AMOUNTS_SQL}). Package-visible static so {@link RemittanceLineOutstanding} reads the
+   * very same «free amount» of a due instead of defining a second one.
+   *
+   * @param ids the {@code FIN_Payment_Schedule} ids
+   * @return {@code [payable, remitted]} per id; an id with no row is absent
+   */
+  static Map<String, BigDecimal[]> amountsOf(java.util.Collection<String> ids) {
     Map<String, BigDecimal[]> result = new HashMap<>();
     OBContext.setAdminMode(true);
     try {

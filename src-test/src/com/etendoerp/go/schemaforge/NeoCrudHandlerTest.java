@@ -389,6 +389,41 @@ class NeoCrudHandlerTest {
       verify(servlet).writeResponse(response, hookResponse);
     }
 
+    @Test
+    @DisplayName("ETP-6719: a GET export receives the request's Accept-Language header")
+    void getExportForwardsTheAcceptLanguageHeader() throws Exception {
+      SFSpec spec = mock(SFSpec.class);
+      SFEntity entity = createMockEntity(true, false, false, false, false, false);
+      Tab adTab = mock(Tab.class);
+      Table table = mock(Table.class);
+      HttpServletRequest request = mock(HttpServletRequest.class);
+      HttpServletResponse response = mock(HttpServletResponse.class);
+      NeoServlet.NeoPathInfo pathInfo = new NeoServlet.NeoPathInfo("testSpec", "orders", null);
+      when(spec.getId()).thenReturn("SPEC-1");
+      when(entity.getADTab()).thenReturn(adTab);
+      when(entity.getJavaQualifier()).thenReturn("orderHook");
+      when(adTab.getTable()).thenReturn(table);
+      when(table.getName()).thenReturn("Order");
+      when(servlet.findEntity("SPEC-1", "orders")).thenReturn(entity);
+      Map<String, String> query = new HashMap<>();
+      query.put("export", "csv");
+      when(servlet.extractQueryParams(any())).thenReturn(query);
+      when(request.getHeader("Accept-Language")).thenReturn("es-ES");
+      NeoResponse hookResponse = NeoResponse.ok(new JSONObject());
+      when(servlet.handleWithHooks(eq("orderHook"), any(), eq(request), eq(response)))
+          .thenReturn(hookResponse);
+
+      try (MockedStatic<NeoCsvExportService> csv = Mockito.mockStatic(NeoCsvExportService.class)) {
+        csv.when(() -> NeoCsvExportService.tryExport(any(), any(), any(), any())).thenReturn(true);
+
+        handler.handleWindowEntityCrud(spec, pathInfo, "GET", request, response);
+
+        csv.verify(() -> NeoCsvExportService.tryExport(eq(hookResponse), eq(query), eq("es-ES"),
+            eq(response)));
+      }
+      verify(servlet, never()).writeResponse(any(), any());
+    }
+
     /**
      * ETP-5785: the reference-ownership refusal is answered BEFORE the customization runs. A
      * customization's handle() may persist on its own (ContactsLocationAddressHandler writes under
@@ -1075,6 +1110,9 @@ class NeoCrudHandlerTest {
         batch.when(BatchService::currentJsonService).thenReturn(json);
         filters.when(() -> NeoFieldFilter.forEntity(any(), anyString(), any())).thenReturn(filter);
         filters.when(() -> NeoFieldFilter.forEntity(any(), anyString())).thenReturn(filter);
+        // The GET fetch goes through NeoReadPredicates.fetchRead (ETP-6591): keep it real so the
+        // static mock of the predicates does not swallow core's fetch.
+        preds.when(() -> NeoReadPredicates.fetchRead(any(), any(), any())).thenCallRealMethod();
 
         handler.handleDefault(buildContext(method, recordId, tab(), null, null, query));
       }
@@ -1106,6 +1144,175 @@ class NeoCrudHandlerTest {
 
       assertTrue(params.get(JsonConstants.ADDITIONAL_PROPERTIES_PARAMETER)
           .contains(NeoPropertyPathsTestSupport.PATH_AMOUNT));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // query-parameter guard on the non-HTTP path (ETP-6712)
+  // -------------------------------------------------------------------------
+
+  /**
+   * ETP-6712: {@code NeoServlet} refuses a list parameter core would read as query text for every
+   * REST request; {@code buildDalParams} checks the map it hands to core again, for the callers
+   * that reach it without one. The values are inert placeholders.
+   */
+  @Nested
+  @DisplayName("buildDalParams refuses list parameters core would read as query text (ETP-6712)")
+  class QueryParamGuard {
+
+    private Tab tab(String hqlWhere) {
+      Tab adTab = mock(Tab.class);
+      Table table = mock(Table.class);
+      Window window = mock(Window.class);
+      when(table.getName()).thenReturn("FIN_Payment");
+      when(adTab.getTable()).thenReturn(table);
+      when(adTab.getId()).thenReturn("tab-1");
+      when(adTab.getWindow()).thenReturn(window);
+      when(window.getId()).thenReturn("win-1");
+      when(adTab.getHqlwhereclause()).thenReturn(hqlWhere);
+      when(adTab.getTabLevel()).thenReturn(0L);
+      return adTab;
+    }
+
+    /** handleDefault with every collaborator stubbed; the datasource is never reached on refusal. */
+    private NeoResponse list(Map<String, String> query,
+        org.openbravo.service.json.DefaultJsonDataService[] seen) throws Exception {
+      org.openbravo.service.json.DefaultJsonDataService json;
+      try (MockedStatic<org.openbravo.base.weld.WeldUtils> weld =
+          mockStatic(org.openbravo.base.weld.WeldUtils.class)) {
+        json = mock(org.openbravo.service.json.DefaultJsonDataService.class);
+      }
+      seen[0] = json;
+      when(json.fetch(any())).thenReturn("{\"response\":{\"status\":0,\"data\":[]}}");
+      try (MockedStatic<BatchService> batch = mockStatic(BatchService.class);
+          MockedStatic<NeoFieldFilter> filter = mockStatic(NeoFieldFilter.class);
+          MockedStatic<NeoReadPredicates> preds = mockStatic(NeoReadPredicates.class);
+          MockedStatic<NeoParentTabFilterResolver> parent =
+              mockStatic(NeoParentTabFilterResolver.class);
+          MockedStatic<NeoTabDefaultSort> sort = mockStatic(NeoTabDefaultSort.class);
+          MockedStatic<NeoListAggregateQuery> agg = mockStatic(NeoListAggregateQuery.class);
+          MockedStatic<ModelProvider> models = mockStatic(ModelProvider.class)) {
+        batch.when(BatchService::currentJsonService).thenReturn(json);
+        filter.when(() -> NeoFieldFilter.forEntity(any(), anyString(), any()))
+            .thenReturn(mock(NeoFieldFilter.class));
+        filter.when(() -> NeoFieldFilter.forEntity(any(), anyString()))
+            .thenReturn(mock(NeoFieldFilter.class));
+        ModelProvider provider = mock(ModelProvider.class);
+        models.when(ModelProvider::getInstance).thenReturn(provider);
+        return handler.handleDefault(
+            buildContext("GET", null, tab(null), mock(SFEntity.class), null, query));
+      }
+    }
+
+    private void assertRefusedWith400(NeoResponse response, String parameter) throws Exception {
+      assertEquals(400, response.getHttpStatus());
+      JSONObject error = response.getBody().getJSONObject("error");
+      assertEquals(NeoQueryParamGuard.CODE_REFUSED, error.getString("code"));
+      assertTrue(error.getString("message").contains("'" + parameter + "'"),
+          error.getString("message"));
+    }
+
+    @Test
+    @DisplayName("a refused _sortBy on a list GET is a 400 query_parameter_refused, not a 500")
+    void aRefusedSortOnTheListPathIsA400() throws Exception {
+      org.openbravo.service.json.DefaultJsonDataService[] seen =
+          new org.openbravo.service.json.DefaultJsonDataService[1];
+      Map<String, String> query = new HashMap<>();
+      query.put(JsonConstants.SORTBY_PARAMETER, "fn(name)");
+
+      NeoResponse response = list(query, seen);
+
+      assertRefusedWith400(response, JsonConstants.SORTBY_PARAMETER);
+      verify(seen[0], never()).fetch(any());
+    }
+
+    @Test
+    @DisplayName("a refused criteria on a list GET is a 400 naming criteria")
+    void aRefusedCriteriaOnTheListPathIsA400() throws Exception {
+      org.openbravo.service.json.DefaultJsonDataService[] seen =
+          new org.openbravo.service.json.DefaultJsonDataService[1];
+      Map<String, String> query = new HashMap<>();
+      query.put("criteria", "[{\"operator\":\"exists\",\"existsQuery\":\"x\",\"value\":[]}]");
+
+      assertRefusedWith400(list(query, seen), "criteria");
+      verify(seen[0], never()).fetch(any());
+    }
+
+    @Test
+    @DisplayName("a refused _summary on a list GET is a 400 naming _summary")
+    void aRefusedSummaryOnTheListPathIsA400() throws Exception {
+      org.openbravo.service.json.DefaultJsonDataService[] seen =
+          new org.openbravo.service.json.DefaultJsonDataService[1];
+      Map<String, String> query = new HashMap<>();
+      query.put(JsonConstants.SUMMARY_PARAMETER, "{\"amount\":\"fn\"}");
+
+      assertRefusedWith400(list(query, seen), JsonConstants.SUMMARY_PARAMETER);
+    }
+
+    @Test
+    @DisplayName("a refused parameter on the _distinct path is a 400, not the generic 500")
+    void aRefusedParameterOnTheDistinctPathIsA400() throws Exception {
+      Tab adTab = tab(null);
+      Map<String, String> params = new HashMap<>();
+      params.put("_distinct", "documentStatus");
+      params.put(JsonConstants.SORTBY_PARAMETER, "fn(name)");
+      NeoContext context = buildContext("GET", null, adTab, mock(SFEntity.class), null, params);
+
+      try (MockedStatic<ModelProvider> mpMock = Mockito.mockStatic(ModelProvider.class);
+           MockedStatic<NeoExtensionDispatcher> dispatcher =
+               Mockito.mockStatic(NeoExtensionDispatcher.class);
+           MockedStatic<NeoListAggregateQuery> agg =
+               Mockito.mockStatic(NeoListAggregateQuery.class)) {
+        dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(null);
+        ModelProvider mp = mock(ModelProvider.class);
+        mpMock.when(ModelProvider::getInstance).thenReturn(mp);
+        Entity entity = mock(Entity.class);
+        when(mp.getEntity("FIN_Payment")).thenReturn(entity);
+        Property prop = mock(Property.class);
+        when(prop.getName()).thenReturn("documentStatus");
+        when(prop.isPrimitive()).thenReturn(true);
+        when(entity.getProperty("documentStatus", false)).thenReturn(prop);
+
+        NeoResponse response = (NeoResponse) invokePrivate(handler, "handleDistinctFetch",
+            new Class<?>[] { Tab.class, Map.class, NeoContext.class }, adTab, params, context);
+
+        assertRefusedWith400(response, JsonConstants.SORTBY_PARAMETER);
+        agg.verify(() -> NeoListAggregateQuery.forParams(any()), never());
+      }
+    }
+
+    @Test
+    @DisplayName("the server's own where clause and default sort are not refused; the ETP-5568 strip holds")
+    void serverAddedDefaultsAreNotRefusedAndTheWhereStripHolds() throws Exception {
+      Tab adTab = tab("e.active = true");
+      Map<String, String> query = new HashMap<>();
+      query.put("whereAndFilterClause", "placeholder-clause");
+      query.put("_where", "placeholder-clause");
+      query.put("_neoWhere", "placeholder-clause");
+      query.put("criteria", "[{\"fieldName\":\"name\",\"operator\":\"equals\",\"value\":\"v\"}]");
+      NeoContext context = buildContext("GET", null, adTab, mock(SFEntity.class), null, query);
+
+      try (MockedStatic<NeoTabDefaultSort> sort = mockStatic(NeoTabDefaultSort.class);
+           MockedStatic<ModelProvider> models = mockStatic(ModelProvider.class)) {
+        models.when(ModelProvider::getInstance).thenReturn(mock(ModelProvider.class));
+        // A default sort the guard would refuse if it were the client's: it is the server's.
+        sort.when(() -> NeoTabDefaultSort.applyIfAbsent(any(), any(Tab.class), anyString()))
+            .thenAnswer(inv -> {
+              Map<String, String> p = inv.getArgument(0);
+              p.put(JsonConstants.SORTBY_PARAMETER, "fn(lineNo)");
+              return null;
+            });
+
+        @SuppressWarnings("unchecked")
+        Map<String, String> params = (Map<String, String>) invokePrivate(handler,
+            "buildDalParams", new Class<?>[] { NeoContext.class, Tab.class, String.class },
+            context, adTab, "FIN_Payment");
+
+        assertEquals("(e.active = true)", params.get("whereAndFilterClause"));
+        assertFalse(params.containsKey("_where"));
+        assertFalse(params.containsKey("_neoWhere"));
+        assertEquals("fn(lineNo)", params.get(JsonConstants.SORTBY_PARAMETER));
+      }
     }
   }
 

@@ -799,6 +799,67 @@ class McpWindowDeclaredActionsTest {
       }
     }
 
+    /**
+     * The reason a customization gives for an excluded action replaces the generic one; the refusal
+     * itself (405, nothing run) does not change.
+     */
+    @Test
+    @DisplayName("an excluded action is refused 405 with the reason the customization gives")
+    void excludedActionUsesTheCustomizationsReason() throws Exception {
+      when(handler.agentExcludedActions()).thenReturn(Set.of("cancelPisPayment"));
+      when(handler.agentExcludedReason("cancelPisPayment")).thenReturn("use registerPayment instead");
+
+      JSONObject env = refused(null, "cancelPisPayment").toEnvelope();
+
+      assertEquals(405, env.getInt(McpConstants.KEY_STATUS));
+      String detail = env.getString(McpConstants.KEY_DETAIL);
+      assertTrue(detail.contains("not available through MCP: use registerPayment instead"), detail);
+      assertFalse(detail.contains("keeps it for people only"), detail);
+    }
+
+    @Test
+    @DisplayName("a null, blank or failing reason falls back to the generic one, still 405")
+    void aMissingReasonFallsBackToTheGenericOne() throws Exception {
+      when(handler.agentExcludedActions()).thenReturn(Set.of("cancelPisPayment"));
+      for (Object reason : new Object[] {null, "", "   ", new IllegalStateException("boom")}) {
+        if (reason instanceof RuntimeException) {
+          when(handler.agentExcludedReason("cancelPisPayment")).thenThrow((RuntimeException) reason);
+        } else {
+          when(handler.agentExcludedReason("cancelPisPayment")).thenReturn((String) reason);
+        }
+
+        JSONObject env = refused(null, "cancelPisPayment").toEnvelope();
+
+        assertEquals(405, env.getInt(McpConstants.KEY_STATUS), String.valueOf(reason));
+        assertTrue(env.getString(McpConstants.KEY_DETAIL)
+            .contains("its customization keeps it for people only"), String.valueOf(reason));
+      }
+    }
+
+    /**
+     * The real invoice headers give agents the PIS reason: it says to use registerPayment or to
+     * call bankConnectionGuide on the account, and applies to every PIS action, on both headers.
+     */
+    @Test
+    @DisplayName("the real purchase and sales invoice headers refuse a PIS action with the PIS reason")
+    void pisReasonThroughTheRealInvoiceHandlers() throws Exception {
+      for (NeoHandler real : List.of(new SalesInvoiceHeaderHandler(),
+          new PurchaseInvoiceHeaderHandler())) {
+        when(handler.agentExcludedActions()).thenReturn(real.agentExcludedActions());
+        when(handler.agentExcludedReason(org.mockito.ArgumentMatchers.anyString()))
+            .thenAnswer(inv -> real.agentExcludedReason(inv.getArgument(0)));
+        for (String pis : List.of("pisTemplates", "pisSupplierAccounts", "cancelPisPayment")) {
+          JSONObject env = refused(null, pis).toEnvelope();
+
+          assertEquals(405, env.getInt(McpConstants.KEY_STATUS), pis);
+          String detail = env.getString(McpConstants.KEY_DETAIL);
+          assertTrue(detail.contains("registerPayment"), real + " " + pis + ": " + detail);
+          assertTrue(detail.contains("bankConnectionGuide"), real + " " + pis + ": " + detail);
+          assertFalse(detail.contains("keeps it for people only"), detail);
+        }
+      }
+    }
+
     /** ETP-5692: on the same shipped row, posted gives its own reason and never the SCA one. */
     @Test
     @DisplayName("posted gives its own reason through the real path, not the SCA one")

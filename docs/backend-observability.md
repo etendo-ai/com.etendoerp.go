@@ -53,6 +53,7 @@ Current constants:
 - `backend_portal_session_engaged` (ETP-6209 KPIs)
 - `backend_portal_pdf_downloaded` (ETP-6209 KPIs)
 - `backend_portal_etendo_click` (ETP-6209 KPIs)
+- `backend_invoice_inbox_document_confirmed` (ETP-6051; processing times ETP-6615)
 
 ### When the backend emits to Mixpanel (ETP-5466)
 
@@ -155,6 +156,12 @@ and the W3C `traceparent`.
 - Per-request log4j2 context keys (`request_id`, `feature_key`, `operation`, `ad_user_id`,
   `ad_client_id`, `frontend_trace_id`) are removed in the filter's `finally`, also on an error status
   or an exception. Work handed to another thread uses `NeoRequestLogContext.wrap(Runnable)`.
+- ETP-6278: two more keys, `neo_spec` and `neo_entity`, name the NEO route being served (the MCP
+  tool's spec and entity for `/sws/mcp`). They are opened by `NeoRequestLogContext.route(...)` in
+  `NeoServlet` and `McpToolRouter`, restored on close, set with or without a feature header, and
+  hold internal opaque identifiers only (a value that is not one is not put). `/sws/neo/batch` has
+  only `neo_spec=batch`. A write-failure line also carries its own context in the message
+  (`neo-headless.md` 4.3.8).
 - One JSON line per request with a feature, logger `com.etendoerp.go.telemetry.NeoRequest`:
   `event=neo_request`, `outcome` (`success` < 400, `rejected` 4xx, `error` 5xx, `rollback` when an
   exception left the chain), `operation` (`read`/`write`), `http_status`, `latency_ms`, `dd.trace_id` /
@@ -213,6 +220,26 @@ Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_list sp
   `[A-Za-z0-9/_.:-]` and 64 characters. `resources/read` URIs are not included. A request that fails before
   the message is parsed (authentication, access check, malformed JSON) carries no detail and logs the plain line.
   MCP requests keep the general threshold.
+- `etendo_batch` (ETP-6698) carries its specs per operation or step, so its detail adds
+  `ops=<n> async=<true|false> specs=<a+b>` for the `operations` form (`async` defaults to `true`) or
+  `steps=<n> specs=<a+b>` for the `steps` form (specs starting with `$` are skipped). Specs are
+  distinct, in first-appearance order, sanitized like the other values and cut after 5 with `+...`.
+  Never a body, an operation id or a record id. Malformed arguments leave the detail at `tool=etendo_batch`.
+
+```
+Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_batch ops=3 async=false specs=sales-order+business-partner] took 14210 ms (threshold 10000 ms)
+```
+
+- **Batch breakdown:** `BatchService.executeBatch` (MCP synchronous batch, REST `/sws/neo/batch` and each
+  row of an async job) logs one `warn` when a call takes longer than 10 s, on success and on failure:
+  `[BATCH] slow batch: committed=<bool> <reached> of <n> op(s) reached in <T> ms (preprocess <a> ms, write <b> ms, commit <c> ms); slowest op index <i> spec=<s> entity=<e> took <d> ms; specs=<a+b>`.
+  `preprocess` is the MCP body transforms (0 on REST), `write` the create/delete of each record,
+  `commit` the commit plus the after-commit actions. It never names an operation id, a body or a
+  record id. Correlate it with the slow-request line through the request's `rid` (an async job row runs
+  on a worker thread and has no `rid`). `log.debug` adds one line per operation. The invoice-inbox unit
+  (`executeInCallerTransaction`) is not covered: the caller owns its commit.
+- **Datadog fingerprint change:** `etendo_batch` slow lines also change (`tool=etendo_batch ops=...`);
+  monitors on `tool=etendo_batch] took` must be adjusted.
 - **Datadog fingerprint change:** MCP slow lines no longer match `Slow Etendo GO request: POST /sws/mcp took`;
   monitors and saved searches on that text must be adjusted, and Error Tracking may group them per tool/spec.
   Correlate a slow line with the call's other log lines through the request's `rid`.
@@ -265,6 +292,7 @@ Allowed low-cardinality keys:
 Allowed boolean keys (a non-boolean value is dropped):
 
 - `adjacent` (ETP-5581)
+- `adjusted` (ETP-6051)
 - `ambiguous` (ETP-5581)
 - `chosen_among_alternatives` (ETP-5581)
 - `critical`
@@ -287,6 +315,7 @@ Allowed numeric keys:
 - `days_since_created` (0–36500)
 - `days_since_decided` (0–36500, ETP-5581)
 - `durationMs`
+- `extraction_seconds`, `processing_seconds`, `review_seconds` (0–86400, Doubles of one decimal, ETP-6615)
 - `httpStatus`
 - `invoice_count` (0–1000000, ETP-6247)
 - `pairs_shown`, `pairs_discarded`, `pairs_unchecked`, `pairs_sent_to_panel` (0–1000000, ETP-5581)
@@ -475,6 +504,16 @@ the address is never sent. Reports filter `internal != true`. Interim until the 
 test-account mark exists.
 Implemented once in `NeoInternalTenant` (telemetry package) since ETP-6365, which the Currency
 Conversion KPIs share; the behaviour of these events is unchanged.
+
+**Internal accounts for marketing's analytics (ETP-6648).** `InternalAccounts.isInternal(email)`
+(accounts package) answers whether an account is the team's or a test account, so the SPA marks its
+Google Analytics traffic as internal (`traffic_type: 'internal'`, see schema_forge
+`docs/ops/app-shell-observability.md`). Internal when the address is on a domain of the list above
+(`NeoInternalTenant.isInternalDomain`), has a `+qa…`/`+test…` alias, is on `mailinator.com`, or is in
+the comma-separated list `etendo.go.internal.test.accounts` / env `ETGO_INTERNAL_TEST_ACCOUNTS`
+(default empty; kept in the server's configuration so the browser never sees it). Only the boolean
+leaves the server: `isInternal` in `GET /sws/go/me` and in the `account` of the register, login and
+SSO responses.
 
 **Refusal detection.** REST: `NeoServlet.writeResponse`, status >= 400, `messageKeys` flat, under
 `error`, or under `error.detail.error` (batch envelope). MCP: the tool answer's JSON text (or, on a
@@ -671,6 +710,7 @@ of whose candidates, is the other.
 | `chosen_among_alternatives` | the user discarded one candidate of an ambiguous pair (`discardPair`, an `applySuggestions` `bouncePair` group naming a candidate — the modal's *Excluir*, ETP-6359 — or `dismissPair` naming the candidate) |
 | `channel` | `mcp` for an MCP tool call or MCP batch, else `ui` (the server cannot tell the SPA from another REST client) |
 | `flag_enabled` | always `true` |
+| `internal` | boolean, the tenant owner is on an internal e-mail domain (`NeoInternalTenant`); added to all three bounce events on the sender thread |
 | `ai_assessed` | ETP-6359: the AI second layer had assessed the rejection (an assessment was in the cache). Only when the AI assessed this rejection (a valid assessment is in the cache), always `true` then |
 | `ai_probability` | ETP-6359: 0-100, the percentage the AI gave the outflow the user chose; absent when no outflow was chosen or it was not assessed |
 | `ai_recommended` | ETP-6359: the AI recommended an outflow for the rejection |
@@ -854,6 +894,60 @@ counted.
 | `ad_user_id`, `ad_client_id`, `etgo_account_id`, `tenant_type` | the common identity, captured on the request thread |
 
 Use `internal = false` to leave internal tenants out of the KPI.
+
+## Invoice Inbox KPI (ETP-6051, processing time ETP-6615)
+
+`InvoiceInboxTelemetry` (`schemaforge`) emits ONE event, `backend_invoice_inbox_document_confirmed`, from
+`InvoiceInboxConfirm` after the confirmation committed, only on the document's first transition to
+`CONFIRMED` (an `alreadyConfirmed` answer and a failed confirm send nothing). It is sent on one bounded
+background thread (queue 1000, dropped when full), once, with no retry, and never throws into the request. The
+`ETGO_INCOMING_DOCUMENT` row is the source of truth; the event is a projection.
+
+| Property | Value |
+|---|---|
+| `adjusted` | boolean, the `ADJUSTED` flag the document carried (the confirm never writes it) |
+| `account_id` | the tenant (`AD_Client_ID`) |
+| `extraction_seconds` | Double (one decimal, 0-86400): from the upload until the document leaves `PROCESSING` (pending review or error), summed over its runs, reprocesses included; it includes the wait in the queue and the waits between retries |
+| `review_seconds` | Double (one decimal, 0-86400): the person's active time (review panel, share of the upload, share of the confirmation) |
+| `processing_seconds` | Double (one decimal, 0-86400): `extraction_seconds + review_seconds` |
+| `ad_client_id`, `account_id` | the tenant; `account_id` is the transition alias of `ad_client_id`, same value (it is also set by `InvoiceInboxTelemetry`) |
+| `ad_user_id`, `etgo_account_id`, `tenant_type` | the common identity (ETP-6228), captured on the request thread (`NeoTelemetryService.captureIdentity(clientId, null)`, handed to the sender thread). Each part is present **only when it resolves**: `ad_user_id` when the session user is not the system user; `etgo_account_id` when the client's owner account is found; `tenant_type` (`demo` / `productive`) when the isolated lookup of the client's environment answers within its timeout (otherwise the event goes without it, so a few events lack it) |
+
+**`internal` is NOT sent by this event.** `InvoiceInboxTelemetry` does not set it and the common identity does
+not include it (the `internal` flag is set only by the emitters that call `NeoInternalTenant`, such as
+`AccountingKpiTelemetry`). A Mixpanel filter `internal != true` on this event therefore matches every event
+(null-safe) and does not exclude internal tenants; staff and demo tenants are counted.
+
+The three `*_seconds` travel **all or none**: only when every one is known and within 0-86400 (the
+allow-list and the numeric bounds of `NeoTelemetryService` drop an out-of-range value silently, so
+`InvoiceInboxTelemetry` omits the three instead of sending a partial set). A document created before the
+columns existed was never measured (`NULL`) and its event carries no times. They are not `durationMs`
+(milliseconds, other semantics). The extraction clock follows the ticket's definition: it starts at the upload (or at the reprocess request) and
+stops when the document leaves `PROCESSING`, so it INCLUDES the wait in the queue behind other documents and the
+backoff between retries (a release for a retry does not stop it; the worker's claim does not start it). The queue
+wait is visible separately only in the `inbox-timing` log (`queue_ms`). A row whose values exceed the
+0-86400 s bound (for example a document that stayed in `PROCESSING` over a weekend outage) keeps them in the row, but its
+confirmed event is sent WITHOUT the three properties (all-or-none), so the KPI leaves out exactly the
+slowest cases (a debug log line records it). No record id, file name or amount. The times are frozen once by
+`InvoiceInboxTiming.freezeAtConfirm`; see `docs/neo-headless.md` (Invoice inbox, Processing time).
+
+### Invoice inbox worker timing log (ETP-6615)
+
+`InvoiceInboxProcessor` logs ONE INFO line per processed pass (`com.etendoerp.go.schemaforge.InvoiceInboxProcessor`
+logger), with no names, amounts or file names:
+
+```
+inbox-timing doc=<id> pass=<n> queue_ms=<m> ocr_ms=<m> attempts=<k> match_ms=<m> persist_ms=<m> result=<PENDING_REVIEW|ERROR|released|skipped>
+```
+
+It splits a document's latency into the wait for a worker (`queue_ms`), the OCR call (`ocr_ms`, `attempts` calls: 0
+when the stored extraction was reused), the matcher (`match_ms`) and the final write (`persist_ms`).
+`queue_ms=-1` means it could not be told (a retry made runnable by another node). `released` is a pass that
+gave the row back for a retry or for the sweeper (`docs/neo-headless.md`, Invoice inbox, Processing). Two more
+INFO/WARN lines come with it: `Invoice inbox: N worker thread(s), queue of 200` once at worker creation, and a
+WARN per OCR failure that will be retried (`timeout` or `error`, with the delay). Worker count and OCR budget are
+configurable (`etendo.go.invoiceinbox.workers`, `etendo.go.invoiceinbox.ocr.budgetSeconds`; read once, a Tomcat
+restart applies them).
 
 ## Adding Authoritative Backend KPIs
 

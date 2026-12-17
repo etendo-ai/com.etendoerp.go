@@ -20,12 +20,14 @@ package com.etendoerp.go.schemaforge;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.List;
 
 import javax.servlet.http.HttpServletResponse;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.advpaymentmngt.ProcessInvoiceUtil;
 import org.openbravo.base.exception.OBException;
@@ -91,7 +93,10 @@ import org.openbravo.service.db.DalConnectionProvider;
  *       entities by id.</li>
  *   <li>The rollback on failure is what makes create-and-confirm all-or-nothing: creation handlers
  *       only {@code flush()}, never commit, so a failed completion reverts the header, its lines,
- *       the discount line, the line links and the document-number sequence advance together.</li>
+ *       the discount line, the line links and the document-number sequence advance together.
+ *       Since ETP-6520 that rollback is made here, explicitly, on EVERY non-success answer
+ *       (unless a batch owns the transaction): the process does not roll back by itself when a
+ *       hook refuses, and the purchase auto-matching hook has already written by then.</li>
  * </ul>
  */
 final class InvoiceCompletionService {
@@ -126,6 +131,26 @@ final class InvoiceCompletionService {
    * (ETP-6060) instead of answering it, for the creation handlers that map it themselves.
    */
   private static NeoResponse completeOrRefuse(String invoiceId, OBContext obContext) {
+    return discardUnlessCompleted(completeUnguarded(invoiceId, obContext));
+  }
+
+  /**
+   * ETP-6520: on any answer that is not a success, discards what this transaction wrote (unless a
+   * batch owns it, which rolls back the whole set itself). The completion process closes the
+   * session by itself on most failures, but NOT when a {@code ProcessInvoiceHook.preProcess}
+   * refuses, nor on the business-partner currency check that follows the hooks: there it returns
+   * without a rollback, so whatever an earlier hook wrote (the purchase auto-matching links and
+   * split lines) would otherwise stay in a transaction the REST / MCP caller never rolls back.
+   * Harmless where the process already rolled back: a rollback on a closed session is a no-op.
+   */
+  private static NeoResponse discardUnlessCompleted(NeoResponse response) {
+    if (response.getHttpStatus() != HttpServletResponse.SC_OK) {
+      NeoErrorResponses.rollbackUnlessBatchOwned();
+    }
+    return response;
+  }
+
+  private static NeoResponse completeUnguarded(String invoiceId, OBContext obContext) {
     if (StringUtils.isBlank(invoiceId)) {
       return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST,
           "Missing invoice record id for completion");
@@ -208,9 +233,48 @@ final class InvoiceCompletionService {
     }
     String message = extractMessage(response);
     if (status == HttpServletResponse.SC_BAD_REQUEST) {
-      throw new OBException(message);
+      throw new CompletionRefusal(message, extractMessageKeys(response));
     }
     throw new IllegalStateException(message);
+  }
+
+  /**
+   * A business rejection of the completion: an {@link OBException} (so every existing caller keeps
+   * mapping it to a 400) that also carries the AD message keys the refusal named, e.g. {@code
+   * PeriodNotAvailable} for a document dated in a period that is not open. A caller that records the
+   * reason (the invoice inbox) stores the keys next to the translated text, so the client can
+   * translate by identity instead of by prose.
+   */
+  public static final class CompletionRefusal extends OBException {
+    private static final long serialVersionUID = 1L;
+    private final transient List<String> messageKeys;
+
+    CompletionRefusal(String message, List<String> messageKeys) {
+      super(message);
+      this.messageKeys = messageKeys;
+    }
+
+    /** The AD message keys of the refusal, in order; empty when it named none. */
+    public List<String> messageKeys() {
+      return messageKeys;
+    }
+  }
+
+  /**
+   * The AD message keys a completion response names: top level {@code messageKeys} (the shape of
+   * {@code NeoProcessService.translateClassicResult}) or the nested {@code error.messageKeys}.
+   */
+  private static List<String> extractMessageKeys(NeoResponse response) {
+    JSONObject body = response.getBody();
+    if (body == null) {
+      return List.of();
+    }
+    JSONArray keys = body.optJSONArray("messageKeys");
+    JSONObject error = body.optJSONObject("error");
+    if (keys == null && error != null) {
+      keys = error.optJSONArray("messageKeys");
+    }
+    return InvoiceInboxFailureDetail.messageKeysOf(keys);
   }
 
   /**

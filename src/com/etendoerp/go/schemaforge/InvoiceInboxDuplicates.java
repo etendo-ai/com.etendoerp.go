@@ -31,9 +31,12 @@ import static com.etendoerp.go.schemaforge.ocr.InboxDocument.MAX_DOCUMENT_NO;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.N_DUPLICATE_IN_INBOX;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.S_LINKED;
 
+import java.util.Arrays;
+
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
 
@@ -73,6 +76,66 @@ final class InvoiceInboxDuplicates {
     if (found.length() > 0) {
       document.getJSONArray(K_NOTICES).put(N_DUPLICATE_IN_INBOX);
     }
+  }
+
+  /**
+   * ETP-6361: asks the in-inbox duplicate question again when a document is OPENED, so the warning
+   * follows the inbox as it is now: a twin discarded since the worker ran no longer warns, one
+   * uploaded since does. One bounded query ({@value #MAX_RESULTS} rows at most), limited to the
+   * organizations the role can read. Nothing is written: the stored {@code CURRENT_DATA} is not
+   * touched, only the document being answered.
+   *
+   * @param row      the inbox row the document belongs to
+   * @param document the document being answered; its {@code duplicate.inbox} and the
+   *                 {@code duplicate_in_inbox} notice are replaced
+   * @throws JSONException when the document has no header
+   */
+  static void refreshForOpen(IncomingDocument row, JSONObject document) throws JSONException {
+    JSONObject header = document.optJSONObject(K_HEADER);
+    if (header == null) {
+      return;
+    }
+    replaceInbox(document, find(row, header,
+        Arrays.asList(OBContext.getOBContext().getReadableOrganizations())));
+  }
+
+  /**
+   * Puts {@code found} in {@code duplicate.inbox} and makes the {@code duplicate_in_inbox} notice
+   * agree with it (added when there are rows, removed when there are none; the other notices and
+   * their order are kept). Pure.
+   *
+   * @param document the document to update
+   * @param found    the rows found now
+   * @throws JSONException when the duplicate block cannot be written
+   */
+  static void replaceInbox(JSONObject document, JSONArray found) throws JSONException {
+    JSONObject header = document.optJSONObject(K_HEADER);
+    if (header == null) {
+      return;
+    }
+    JSONObject duplicate = header.optJSONObject(K_DUPLICATE);
+    if (duplicate == null) {
+      duplicate = new JSONObject();
+      header.put(K_DUPLICATE, duplicate);
+    }
+    duplicate.put(K_INBOX, found);
+    JSONArray notices = document.optJSONArray(K_NOTICES);
+    JSONArray next = new JSONArray();
+    boolean present = false;
+    for (int i = 0; notices != null && i < notices.length(); i++) {
+      String notice = notices.optString(i, "");
+      if (N_DUPLICATE_IN_INBOX.equals(notice)) {
+        present = true;
+        if (found.length() == 0) {
+          continue;
+        }
+      }
+      next.put(notices.opt(i));
+    }
+    if (!present && found.length() > 0) {
+      next.put(N_DUPLICATE_IN_INBOX);
+    }
+    document.put(K_NOTICES, next);
   }
 
   /**

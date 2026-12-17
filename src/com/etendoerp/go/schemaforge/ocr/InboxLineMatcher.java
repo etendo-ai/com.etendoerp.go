@@ -35,7 +35,10 @@ import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TAX_LABEL;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TAX_RATE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_UNIT_PRICE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_UNIT_PRINTED;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.MATCHED_EXACT;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.MATCHED_HISTORY;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.MATCHED_SUGGESTED;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.S_AMBIGUOUS;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.S_LINKED;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.S_NEW;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.T_NO_TAX_AT_RATE;
@@ -49,12 +52,15 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.stream.Collectors;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Candidate;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Tax;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
 
@@ -84,16 +90,22 @@ public final class InboxLineMatcher {
     this.newProductDefaults = new InboxNewProductDefaults(lookups, organizationId);
   }
 
+  JSONArray review(JSONArray items, String locationId, String invoiceDate) throws JSONException {
+    return review(items, null, locationId, invoiceDate);
+  }
+
   /**
    * Matches every line.
    *
    * @param items       the sanitized {@code line_items}, may be {@code null}
+   * @param vendorId    the linked vendor, {@code null} when unresolved
    * @param locationId  the vendor's address, {@code null} while unknown (taxes stay pending)
    * @param invoiceDate the invoice date as ISO, or {@code null} for today
    * @return the lines of the inbox document
    * @throws JSONException when an object cannot be built
    */
-  JSONArray review(JSONArray items, String locationId, String invoiceDate) throws JSONException {
+  JSONArray review(JSONArray items, String vendorId, String locationId, String invoiceDate)
+      throws JSONException {
     JSONArray out = new JSONArray();
     if (items == null || items.length() == 0) {
       return out;
@@ -102,16 +114,39 @@ public final class InboxLineMatcher {
     for (int i = 0; i < items.length(); i++) {
       descriptions.add(OcrJson.str(items.optJSONObject(i), K_DESCRIPTION));
     }
-    List<List<Candidate>> candidates = lookups.productCandidates(descriptions);
+    List<JSONObject> products = resolveProducts(lookups, vendorId, descriptions);
     for (int i = 0; i < items.length(); i++) {
-      List<Candidate> forLine = i < candidates.size() ? candidates.get(i) : List.of();
-      out.put(line(i, items.optJSONObject(i), forLine, locationId, invoiceDate));
+      out.put(line(i, items.optJSONObject(i), products.get(i), locationId, invoiceDate));
     }
     return out;
   }
 
-  private JSONObject line(int index, JSONObject item, List<Candidate> candidates,
-      String locationId, String invoiceDate) throws JSONException {
+  /**
+   * Resolves OCR products in line order for the linked vendor, without changing tax or line data.
+   *
+   * @param lookups the catalog and optional OCR memory lookups
+   * @param vendorId the linked vendor identifier, or {@code null} if unresolved
+   * @param descriptions the OCR line descriptions, in document order
+   * @return the product decisions in the same order as the descriptions
+   * @throws JSONException if a product decision cannot be serialized
+   */
+  public static List<JSONObject> resolveProducts(OcrLookups lookups, String vendorId,
+      List<String> descriptions) throws JSONException {
+    List<List<Candidate>> candidates = lookups.productCandidates(descriptions,
+        InboxProductRanking.SEARCH_CANDIDATES);
+    Optional<List<List<HistoryProduct>>> results = lookups.productHistory(vendorId, descriptions);
+    List<List<HistoryProduct>> history = results.orElseGet(List::of);
+    List<JSONObject> products = new ArrayList<>();
+    for (int i = 0; i < descriptions.size(); i++) {
+      List<Candidate> forLine = i < candidates.size() ? candidates.get(i) : List.of();
+      List<HistoryProduct> booked = i < history.size() ? history.get(i) : List.of();
+      products.add(product(descriptions.get(i), forLine, booked, results.isPresent()));
+    }
+    return products;
+  }
+
+  private JSONObject line(int index, JSONObject item, JSONObject product, String locationId,
+      String invoiceDate) throws JSONException {
     BigDecimal rate = OcrJson.decimal(item, "tax_rate");
     JSONObject line = new JSONObject().put(K_INDEX, index)
         .put(K_DESCRIPTION, OcrJson.str(item, K_DESCRIPTION))
@@ -128,8 +163,7 @@ public final class InboxLineMatcher {
     if (OcrJson.filled(printedUnit)) {
       line.put(K_UNIT_PRINTED, printedUnit);
     }
-    line.put(K_PRODUCT, productWithDefaults(OcrJson.str(item, K_DESCRIPTION), candidates,
-        printedUnit));
+    line.put(K_PRODUCT, productWithDefaults(product, printedUnit));
     line.put(K_TAX, tax(rate, locationId, invoiceDate));
     return line;
   }
@@ -140,9 +174,7 @@ public final class InboxLineMatcher {
    * linked or ambiguous product gets none: a linked one keeps its own unit and category, and the
    * printed unit is never applied to it.
    */
-  private JSONObject productWithDefaults(String description, List<Candidate> candidates,
-      String printedUnit) throws JSONException {
-    JSONObject product = product(description, candidates);
+  private JSONObject productWithDefaults(JSONObject product, String printedUnit) throws JSONException {
     if (S_NEW.equals(product.optString(K_STATE))) {
       JSONObject draft = newProductDefaults.draftFor(printedUnit);
       if (draft.length() > 0) {
@@ -190,43 +222,72 @@ public final class InboxLineMatcher {
     return value == null ? JSONObject.NULL : value.doubleValue();
   }
 
-  private static JSONObject product(String description, List<Candidate> candidates)
-      throws JSONException {
-    OcrProductMatch match = OcrProductMatch.classify(description, candidates);
+  /**
+   * The product of one line (ETP-6361). The vendor's history comes first (exactly one booked product
+   * is linked, {@code matchedBy: history}); then {@link InboxProductRanking}: a unique same-name
+   * product is {@code linked} {@code exact}; the best candidate from 70 % of whole-string similarity
+   * is {@code linked} {@code suggested}, chosen for the user (its {@code similarity} is on the line
+   * and on every candidate); the best from 50 % to under 70 % is {@code ambiguous}: candidates listed,
+   * nothing chosen; nothing from 50 % is {@code new}. There is no link by similarity alone.
+   */
+  private static JSONObject product(String description, List<Candidate> candidates,
+      List<HistoryProduct> history, boolean memoryConfigured) throws JSONException {
+    List<HistoryProduct> booked = history.stream().filter(h -> h.id() != null)
+        .collect(Collectors.toList());
+    InboxProductRanking.Outcome outcome = InboxProductRanking.classify(description, candidates,
+        memoryConfigured);
     JSONObject out = new JSONObject();
-    switch (match.state()) {
-      case AUTO_MATCHED:
-        out.put(K_STATE, S_LINKED).put(K_ID, match.chosen().id()).put(K_NAME, match.chosen().name())
-            .put(K_MATCHED_BY, matchedBy(match, description));
+    JSONArray listed = candidatesOf(outcome.ranked());
+    if (booked.size() == 1) {
+      return out.put(K_STATE, S_LINKED).put(K_ID, booked.get(0).id())
+          .put(K_NAME, booked.get(0).name()).put(K_MATCHED_BY, MATCHED_HISTORY)
+          .put(K_CANDIDATES, listed);
+    }
+    switch (outcome.kind()) {
+      case EXACT:
+        out.put(K_STATE, S_LINKED).put(K_ID, outcome.chosen().candidate().id())
+            .put(K_NAME, outcome.chosen().candidate().name()).put(K_MATCHED_BY, MATCHED_EXACT);
         break;
       case SUGGESTED:
         // ETP-6051: the best of several doubtful candidates is chosen for the user, so the line is
         // complete and the review shows it collapsed; the candidates stay to pick another one.
-        out.put(K_STATE, S_LINKED).put(K_ID, match.chosen().id()).put(K_NAME, match.chosen().name())
-            .put(K_MATCHED_BY, MATCHED_SUGGESTED);
+        out.put(K_STATE, S_LINKED).put(K_ID, outcome.chosen().candidate().id())
+            .put(K_NAME, outcome.chosen().candidate().name())
+            .put(K_MATCHED_BY, MATCHED_SUGGESTED)
+            .put(K_SIMILARITY, outcome.chosen().similarity().doubleValue());
+        break;
+      case DOUBTFUL:
+        out.put(K_STATE, S_AMBIGUOUS).put(K_ID, JSONObject.NULL)
+            .put(K_SIMILARITY, outcome.ranked().get(0).similarity().doubleValue());
         break;
       default:
-        out.put(K_STATE, S_NEW).put(K_ID, JSONObject.NULL);
-        break;
+        return none(history, out);
     }
-    return out.put(K_CANDIDATES, candidatesOf(candidates));
+    return out.put(K_CANDIDATES, listed);
   }
 
-  /** {@code exact} when the matched product has the very name of the line, else {@code similarity}. */
-  private static String matchedBy(OcrProductMatch match, String description) {
-    boolean exact = OcrProductMatch.normalizeProductName(match.chosen().name())
-        .equals(OcrProductMatch.normalizeProductName(description));
-    return exact ? "exact" : K_SIMILARITY;
-  }
-
-  private static JSONArray candidatesOf(List<Candidate> candidates) throws JSONException {
-    JSONArray out = new JSONArray();
-    for (Candidate candidate : candidates) {
-      JSONObject json = new JSONObject().put(K_ID, candidate.id()).put(K_NAME, candidate.name());
-      if (candidate.similarity() != null) {
-        json.put(K_SIMILARITY, candidate.similarity());
+  /** No candidate from the floor up: several booked products are a choice, otherwise a new product. */
+  private static JSONObject none(List<HistoryProduct> history, JSONObject out)
+      throws JSONException {
+    if (history.size() > 1) {
+      JSONArray listed = new JSONArray();
+      for (HistoryProduct past : history) {
+        listed.put(new JSONObject().put(K_ID, past.id()).put(K_NAME, past.name()));
       }
-      out.put(json);
+      return out.put(K_STATE, S_AMBIGUOUS).put(K_ID, JSONObject.NULL).put(K_CANDIDATES, listed);
+    }
+    return out.put(K_STATE, S_NEW).put(K_ID, JSONObject.NULL)
+        .put(K_CANDIDATES, new JSONArray());
+  }
+
+  /** The kept candidates, each with its whole-string similarity as a number (0 to 100, two decimals). */
+  private static JSONArray candidatesOf(List<InboxProductRanking.Ranked> ranked)
+      throws JSONException {
+    JSONArray out = new JSONArray();
+    for (InboxProductRanking.Ranked item : ranked) {
+      out.put(new JSONObject().put(K_ID, item.candidate().id())
+          .put(K_NAME, item.candidate().name())
+          .put(K_SIMILARITY, item.similarity().doubleValue()));
     }
     return out;
   }

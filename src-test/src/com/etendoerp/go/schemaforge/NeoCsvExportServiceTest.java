@@ -188,7 +188,7 @@ class NeoCsvExportServiceTest {
     CapturingResponse cap = new CapturingResponse();
     JSONArray rows = new JSONArray().put(new JSONObject().put("id", "b1").put("etgoPhone", phone));
     NeoCsvExportService.tryExport(flatEnvelope(rows),
-        params("export", "csv", "columns", "etgoPhone:Phone"), cap.response);
+        params("export", "csv", "columns", "etgoPhone:Phone"), null, cap.response);
     String[] lines = cap.sw.toString().split(CRLF_SEPARATOR);
     return lines[1];
   }
@@ -220,7 +220,7 @@ class NeoCsvExportServiceTest {
     CapturingResponse cap = new CapturingResponse();
     JSONArray rows = new JSONArray().put(new JSONObject().put("id", "b1").put("note", "+34 910 565 400"));
     NeoCsvExportService.tryExport(flatEnvelope(rows),
-        params("export", "csv", "columns", "note:Note"), cap.response);
+        params("export", "csv", "columns", "note:Note"), null, cap.response);
     assertEquals("\"'+34 910 565 400\"", cap.sw.toString().split(CRLF_SEPARATOR)[1]);
   }
 
@@ -229,7 +229,7 @@ class NeoCsvExportServiceTest {
     CapturingBinaryResponse cap = new CapturingBinaryResponse();
     JSONArray rows = new JSONArray().put(new JSONObject().put("id", "b1").put("etgoPhone", "+34 910 565 400"));
     NeoCsvExportService.tryExport(flatEnvelope(rows),
-        params("export", "xlsx", "columns", "etgoPhone:Phone"), cap.response);
+        params("export", "xlsx", "columns", "etgoPhone:Phone"), null, cap.response);
     assertEquals("+34910565400", cap.sheetRows().get(1).get(0));
     assertEquals(CellType.STRING, cap.cellTypes(1).get(0));
   }
@@ -244,7 +244,7 @@ class NeoCsvExportServiceTest {
         .put(new JSONObject().put("id", "b2").put("name", "Talleres Molina").put("postal", "41002"));
 
     boolean handled = NeoCsvExportService.tryExport(flatEnvelope(rows),
-        params("export", "xlsx", "columns", "name:Razón Social|postal:Código Postal"), cap.response);
+        params("export", "xlsx", "columns", "name:Razón Social|postal:Código Postal"), null, cap.response);
 
     assertTrue(handled);
     assertEquals(
@@ -266,7 +266,7 @@ class NeoCsvExportServiceTest {
         .put("id", "b1").put("postal", "08018").put("importe", "1234.56").put("fecha", "2026-08-31"));
 
     NeoCsvExportService.tryExport(flatEnvelope(rows),
-        params("export", "xlsx", "columns", "postal:CP|importe:Importe|fecha:Fecha:date"), cap.response);
+        params("export", "xlsx", "columns", "postal:CP|importe:Importe|fecha:Fecha:date"), null, cap.response);
 
     assertEquals(List.of(CellType.STRING, CellType.STRING, CellType.STRING), cap.cellTypes(1));
     assertEquals(List.of("08018", "1234.56", "31-08-2026"), cap.sheetRows().get(1));
@@ -283,7 +283,7 @@ class NeoCsvExportServiceTest {
     JSONArray rows = new JSONArray().put(new JSONObject().put("id", "b1").put("name", "=SUM(A1)"));
 
     NeoCsvExportService.tryExport(flatEnvelope(rows),
-        params("export", "xlsx", "columns", "name:Nombre"), cap.response);
+        params("export", "xlsx", "columns", "name:Nombre"), null, cap.response);
 
     assertEquals("=SUM(A1)", cap.sheetRows().get(1).get(0));
     assertEquals(CellType.STRING, cap.cellTypes(1).get(0));
@@ -299,7 +299,7 @@ class NeoCsvExportServiceTest {
     NeoCsvExportService.tryExport(flatEnvelope(rows),
         params("export", "xlsx", "columns", "etgoIsperson:Tipo", "ids", "b2",
             "valueMaps", "{\"etgoIsperson\":{\"true\":\"Persona\",\"false\":\"Empresa\"}}"),
-        cap.response);
+        null, cap.response);
 
     assertEquals(List.of(List.of("Tipo"), List.of("Persona")), cap.sheetRows());
   }
@@ -311,7 +311,7 @@ class NeoCsvExportServiceTest {
 
     NeoCsvExportService.tryExport(flatEnvelope(rows),
         params("export", "xlsx", "filename", "contacts-export.csv", "columns", "name:Nombre"),
-        cap.response);
+        null, cap.response);
 
     verify(cap.response).setHeader(eq("Content-Disposition"), contains("contacts-export.xlsx"));
     verify(cap.response).setContentType(NeoXlsxExportWriter.CONTENT_TYPE);
@@ -325,7 +325,7 @@ class NeoCsvExportServiceTest {
     JSONArray rows = new JSONArray().put(new JSONObject().put("id", "b1").put("name", "Ana"));
 
     NeoCsvExportService.tryExport(flatEnvelope(rows),
-        params("export", "xlsx", "columns", "name:Nombre"), cap.response);
+        params("export", "xlsx", "columns", "name:Nombre"), null, cap.response);
 
     verify(cap.response, never()).getWriter();
   }
@@ -336,7 +336,7 @@ class NeoCsvExportServiceTest {
     JSONArray rows = new JSONArray().put(new JSONObject().put("id", "b1").put("name", "Ana"));
 
     boolean handled = NeoCsvExportService.tryExport(flatEnvelope(rows),
-        params("export", "ods"), cap.response);
+        params("export", "ods"), null, cap.response);
 
     assertFalse(handled, "an unknown format must fall through to the JSON response");
     assertEquals("", cap.csv());
@@ -348,7 +348,7 @@ class NeoCsvExportServiceTest {
     JSONArray rows = new JSONArray().put(new JSONObject().put("id", "b1").put("name", "Ana"));
 
     boolean handled = NeoCsvExportService.tryExport(flatEnvelope(rows),
-        params("export", "XLSX", "columns", "name:Nombre"), cap.response);
+        params("export", "XLSX", "columns", "name:Nombre"), null, cap.response);
 
     assertTrue(handled);
     assertEquals(List.of("Ana"), cap.sheetRows().get(1));
@@ -359,7 +359,7 @@ class NeoCsvExportServiceTest {
     CapturingResponse cap = new CapturingResponse();
     NeoResponse res = envelope("statements", new JSONArray().put(new JSONObject().put("id", "s1")));
 
-    boolean handled = NeoCsvExportService.tryExport(res, params("foo", "bar"), cap.response);
+    boolean handled = NeoCsvExportService.tryExport(res, params("foo", "bar"), null, cap.response);
 
     assertFalse(handled);
     verify(cap.response, never()).getWriter();
@@ -380,7 +380,7 @@ class NeoCsvExportServiceTest {
         params("export", "csv",
             "columns", "documentNo:Document No.|importDate:Import Date:date|note:Note",
             "filename", "Extractos"),
-        cap.response);
+        null, cap.response);
 
     assertTrue(handled);
     String csv = cap.csv();
@@ -403,7 +403,7 @@ class NeoCsvExportServiceTest {
     NeoResponse res = envelope("statements", rows);
 
     NeoCsvExportService.tryExport(res,
-        params("export", "csv", "ids", "s1", "columns", "documentNo:Doc"), cap.response);
+        params("export", "csv", "ids", "s1", "columns", "documentNo:Doc"), null, cap.response);
 
     String csv = cap.csv();
     assertTrue(csv.contains("KEEP"), csv);
@@ -419,7 +419,7 @@ class NeoCsvExportServiceTest {
     NeoResponse res = envelope("lines", rows);
 
     NeoCsvExportService.tryExport(res,
-        params("export", "csv", "columns", "txns.0.documentNo:Transaction"), cap.response);
+        params("export", "csv", "columns", "txns.0.documentNo:Transaction"), null, cap.response);
 
     String csv = cap.csv();
     assertTrue(csv.contains("\"Transaction\""), csv);
@@ -432,7 +432,7 @@ class NeoCsvExportServiceTest {
     JSONArray rows = new JSONArray().put(new JSONObject().put("id", "s1").put("documentNo", "BS-9"));
     NeoResponse res = envelope("statements", rows);
 
-    boolean handled = NeoCsvExportService.tryExport(res, params("export", "csv"), cap.response);
+    boolean handled = NeoCsvExportService.tryExport(res, params("export", "csv"), null, cap.response);
 
     assertTrue(handled);
     String csv = cap.csv();
@@ -447,7 +447,7 @@ class NeoCsvExportServiceTest {
     NeoResponse res = envelope("statements", new JSONArray());
 
     boolean handled = NeoCsvExportService.tryExport(res,
-        params("export", "csv", "columns", "documentNo:Doc|name:Name"), cap.response);
+        params("export", "csv", "columns", "documentNo:Doc|name:Name"), null, cap.response);
 
     assertTrue(handled);
     String csv = cap.csv();
@@ -566,7 +566,7 @@ class NeoCsvExportServiceTest {
     JSONArray rows = new JSONArray().put(new JSONObject().put(CELL_KEY, "value"));
 
     NeoCsvExportService.tryExport(envelope(STATEMENTS_KEY, rows),
-        params(EXPORT_PARAM, CSV_FORMAT, COLUMNS_PARAM, CELL_KEY + ":" + input), cap.response);
+        params(EXPORT_PARAM, CSV_FORMAT, COLUMNS_PARAM, CELL_KEY + ":" + input), null, cap.response);
 
     assertTrue(cap.csv().contains(quotedField(expected)), description + " → " + cap.csv());
   }
@@ -600,7 +600,7 @@ class NeoCsvExportServiceTest {
 
     NeoCsvExportService.tryExport(envelope(STATEMENTS_KEY, rows),
         params(EXPORT_PARAM, CSV_FORMAT, COLUMNS_PARAM, CELL_KEY + ":" + CELL_LABEL),
-        cap.response);
+        null, cap.response);
 
     // The data line is exactly one empty quoted field — not an apostrophe, not the literal
     // string "null".
@@ -624,7 +624,7 @@ class NeoCsvExportServiceTest {
 
     boolean handled = NeoCsvExportService.tryExport(envelope(STATEMENTS_KEY, rows),
         params(EXPORT_PARAM, CSV_FORMAT, COLUMNS_PARAM, CELL_KEY + ":" + CELL_LABEL),
-        cap.response);
+        null, cap.response);
 
     assertTrue(handled, "tryExport declined an export=csv request");
     return cap.csv();
@@ -653,7 +653,7 @@ class NeoCsvExportServiceTest {
         .put(new JSONObject().put("id", "bp2").put("name", "Juan Perez").put("taxID", "K01927367"));
 
     boolean handled = NeoCsvExportService.tryExport(flatEnvelope(rows),
-        params("export", "csv", "columns", "name:nombre comercial *|taxID:cif/nif *"), cap.response);
+        params("export", "csv", "columns", "name:nombre comercial *|taxID:cif/nif *"), null, cap.response);
 
     assertTrue(handled);
     verify(cap.response).setContentType(contains("text/csv"));
@@ -671,7 +671,7 @@ class NeoCsvExportServiceTest {
     JSONArray rows = new JSONArray().put(new JSONObject().put("name", "Blanquiceleste S.A."));
 
     boolean handled = NeoCsvExportService.tryExport(flatEnvelope(rows),
-        params("export", "csv", "columns", "name:nombre comercial|:ciudad|:pais"), cap.response);
+        params("export", "csv", "columns", "name:nombre comercial|:ciudad|:pais"), null, cap.response);
 
     assertTrue(handled);
     String csv = cap.csv();
@@ -690,7 +690,7 @@ class NeoCsvExportServiceTest {
 
     boolean handled = NeoCsvExportService.tryExport(flatEnvelope(rows),
         params("export", "csv", "columns", "businessPartnerCategory$_identifier:categoria"),
-        cap.response);
+        null, cap.response);
 
     assertTrue(handled);
     String csv = cap.csv();
@@ -707,7 +707,7 @@ class NeoCsvExportServiceTest {
     JSONObject responseData = new JSONObject().put("data", new JSONObject().put("id", "bp1"));
     NeoResponse res = NeoResponse.ok(new JSONObject().put("response", responseData));
 
-    boolean handled = NeoCsvExportService.tryExport(res, params("export", "csv"), cap.response);
+    boolean handled = NeoCsvExportService.tryExport(res, params("export", "csv"), null, cap.response);
 
     assertFalse(handled);
     verify(cap.response, never()).getWriter();
@@ -728,7 +728,7 @@ class NeoCsvExportServiceTest {
             "columns", "etgoIsperson:tipo|oBTIKTaxIDKey:clave nif",
             "valueMaps", "{\"etgoIsperson\":{\"true\":\"Persona\",\"false\":\"Empresa\"},"
                 + "\"oBTIKTaxIDKey\":{\"1\":\"NIF\",\"6\":\"Otro documento probatorio\"}}"),
-        cap.response);
+        null, cap.response);
 
     assertTrue(handled);
     String csv = cap.csv();
@@ -752,7 +752,7 @@ class NeoCsvExportServiceTest {
         params("export", "csv",
             "columns", "productType:tipo|name:nombre|blank:vacio",
             "valueMaps", "{\"productType\":{\"I\":\"Articulo\"},\"blank\":{\"\":\"NO\"}}"),
-        cap.response);
+        null, cap.response);
 
     assertTrue(handled);
     String csv = cap.csv();
@@ -770,7 +770,7 @@ class NeoCsvExportServiceTest {
 
     boolean handled = NeoCsvExportService.tryExport(flatEnvelope(rows),
         params("export", "csv", "columns", "productType:tipo", "valueMaps", "{not json"),
-        cap.response);
+        null, cap.response);
 
     assertTrue(handled);
     assertTrue(cap.csv().contains("\"S\""), cap.csv());
@@ -787,10 +787,114 @@ class NeoCsvExportServiceTest {
 
     boolean handled = NeoCsvExportService.tryExport(flatEnvelope(rows),
         params("export", "csv", "columns", "productType:tipo", "valueMaps", valueMaps),
-        cap.response);
+        null, cap.response);
 
     assertTrue(handled);
     assertTrue(cap.csv().contains("\"S\""), cap.csv());
     assertFalse(cap.csv().contains("Servicio"), cap.csv());
+  }
+
+  // ── numbers follow the UI locale (ETP-6719) ─────────────────────────────────
+
+  private static final String BOM = "\uFEFF";
+
+  private static String csvFor(String acceptLanguage, String columns, String value) throws Exception {
+    CapturingResponse cap = new CapturingResponse();
+    JSONArray rows = new JSONArray().put(new JSONObject().put("id", "b1").put("amt", value)
+        .put("name", "Acme"));
+    NeoCsvExportService.tryExport(flatEnvelope(rows),
+        params("export", "csv", "columns", columns), acceptLanguage, cap.response);
+    return cap.csv();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "es_ES", "es_AR", "es-ES,es;q=0.9" })
+  void writesASpanishNegativeAmountUnquotedWithACommaAndNoApostrophe(String header)
+      throws Exception {
+    String csv = csvFor(header, "amt:Importe:amount|name:Nombre", "-57.27");
+
+    assertEquals(BOM + "\"Importe\";\"Nombre\"\r\n-57,27;\"Acme\"\r\n", csv);
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.NullSource
+  @ValueSource(strings = { "", "   ", "en_US", "es", "fr_FR" })
+  void keepsCommaAndDotWhenTheLocaleIsNotSpanish(String header) throws Exception {
+    String csv = csvFor(header, "amt:Importe:amount|name:Nombre", "-57.27");
+
+    assertEquals(BOM + "\"Importe\",\"Nombre\"\r\n-57.27,\"Acme\"\r\n", csv);
+  }
+
+  @Test
+  void stillNeutralizesATextValueInAnAmountColumn() throws Exception {
+    String csv = csvFor("es_ES", "amt:Importe:amount", "=SUM(A1)");
+
+    assertTrue(csv.endsWith("\r\n\"'=SUM(A1)\"\r\n"), csv);
+  }
+
+  @Test
+  void stillNeutralizesANumberInAColumnWithNoNumericType() throws Exception {
+    String csv = csvFor("en_US", "amt:Importe", "-57.27");
+
+    assertTrue(csv.endsWith("\r\n\"'-57.27\"\r\n"), csv);
+  }
+
+  @Test
+  void writesAnExponentAmountAsAPlainNumber() throws Exception {
+    assertTrue(csvFor("en_US", "amt:Importe:amount", "1.0E7").endsWith("\r\n10000000\r\n"));
+  }
+
+  @Test
+  void keepsThePhoneColumnQuotedWhileTheAmountIsNumeric() throws Exception {
+    CapturingResponse cap = new CapturingResponse();
+    JSONArray rows = new JSONArray().put(new JSONObject().put("id", "b1")
+        .put("etgoPhone", "+34 910 565 400").put("amt", "1234.5"));
+
+    NeoCsvExportService.tryExport(flatEnvelope(rows),
+        params("export", "csv", "columns", "etgoPhone:Phone|amt:Importe:amount"), "es_ES",
+        cap.response);
+
+    assertTrue(cap.csv().endsWith("\r\n\"+34910565400\";1234,5\r\n"), cap.csv());
+  }
+
+  @Test
+  void writesAnAmountColumnAsNumericCellsWithOneSharedFormat() throws Exception {
+    CapturingBinaryResponse cap = new CapturingBinaryResponse();
+    JSONArray rows = new JSONArray()
+        .put(new JSONObject().put("id", "b1").put("amt", "-57.27").put("name", "Acme")
+            .put("postal", "08018"))
+        .put(new JSONObject().put("id", "b2").put("amt", "1.0E7").put("name", "=SUM(A1)")
+            .put("postal", "08019"));
+
+    NeoCsvExportService.tryExport(flatEnvelope(rows),
+        params("export", "xlsx", "columns", "amt:Importe:amount|name:Nombre|postal:CP"), "es_ES",
+        cap.response);
+
+    try (Workbook wb = new XSSFWorkbook(new ByteArrayInputStream(cap.out.toByteArray()))) {
+      Sheet sheet = wb.getSheetAt(0);
+      Cell first = sheet.getRow(1).getCell(0);
+      Cell second = sheet.getRow(2).getCell(0);
+      assertEquals(CellType.NUMERIC, first.getCellType());
+      assertEquals(-57.27, first.getNumericCellValue(), 0.0);
+      assertEquals(1.0E7, second.getNumericCellValue(), 0.0);
+      assertEquals("#,##0.00##", first.getCellStyle().getDataFormatString());
+      assertEquals(first.getCellStyle().getIndex(), second.getCellStyle().getIndex());
+      assertEquals(CellType.STRING, sheet.getRow(1).getCell(1).getCellType());
+      assertEquals(CellType.STRING, sheet.getRow(2).getCell(1).getCellType());
+      assertEquals("=SUM(A1)", sheet.getRow(2).getCell(1).getStringCellValue());
+      assertEquals(CellType.STRING, sheet.getRow(1).getCell(2).getCellType());
+      assertEquals("08018", sheet.getRow(1).getCell(2).getStringCellValue());
+    }
+  }
+
+  @Test
+  void writesATextValueTypedAsAmountAsAStringCellInXlsx() throws Exception {
+    CapturingBinaryResponse cap = new CapturingBinaryResponse();
+    JSONArray rows = new JSONArray().put(new JSONObject().put("id", "b1").put("amt", "=SUM(A1)"));
+
+    NeoCsvExportService.tryExport(flatEnvelope(rows),
+        params("export", "xlsx", "columns", "amt:Importe:amount"), null, cap.response);
+
+    assertEquals(CellType.STRING, cap.cellTypes(1).get(0));
   }
 }

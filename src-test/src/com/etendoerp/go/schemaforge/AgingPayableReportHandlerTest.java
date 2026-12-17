@@ -33,8 +33,6 @@ import static org.mockito.Mockito.when;
 import java.util.Collections;
 import java.util.List;
 
-import javax.inject.Named;
-
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -58,12 +56,11 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * distinct from {@code generate_aging_receivable}, mirroring Classic's two separate "Aging Balance
  * Process Definition" reports (Receivables / Payables).
  *
- * <p>Covers exactly the three behaviors that differ from the parent: the side served is always
- * forced to PAYABLES regardless of any {@code recOrPay} in the request, {@code recOrPay} is not
- * part of its declared parameter contract, and its {@code @Named} qualifier is its own (required
- * for CDI resolution, since {@code @Named} is not {@code @Inherited}).
+ * <p>Covers the forced PAYABLES side, the parameter contract, and the separate
+ * {@link NeoExtension} binding for each aging report.
  *
  * @covers com.etendoerp.go.schemaforge.AgingPayableReportHandler
+ * @covers com.etendoerp.go.schemaforge.AgingReportHandler
  */
 class AgingPayableReportHandlerTest {
 
@@ -73,20 +70,21 @@ class AgingPayableReportHandlerTest {
   private static final String AGING_PAYABLE_PROCESS_ID = "EB4C4053F3B94A17A08D1DD7E89CEB7E";
 
   // -------------------------------------------------------------------------
-  // @Named qualifier
+  // Extension binding
   // -------------------------------------------------------------------------
 
   @Test
-  @DisplayName("carries its own @Named qualifier, distinct from the parent's")
-  void carriesOwnNamedQualifier() {
-    Named named = AgingPayableReportHandler.class.getAnnotation(Named.class);
-    assertNotNull(named, "@Named is not @Inherited — a subclass without its own annotation "
-        + "would not be resolvable by WeldUtils.getInstances(NeoHandler.class)");
-    assertEquals("agingPayableReportHandler", named.value());
+  @DisplayName("Binds each handler to its own aging report spec and entity")
+  void bindsEachHandlerToItsOwnReport() {
+    NeoExtension payable = AgingPayableReportHandler.class.getDeclaredAnnotation(NeoExtension.class);
+    assertNotNull(payable);
+    assertEquals("aging-payable", payable.spec());
+    assertEquals("aging-payable", payable.entity());
 
-    Named parentNamed = AgingReportHandler.class.getAnnotation(Named.class);
-    assertNotNull(parentNamed);
-    assertEquals("agingReportHandler", parentNamed.value());
+    NeoExtension receivable = AgingReportHandler.class.getDeclaredAnnotation(NeoExtension.class);
+    assertNotNull(receivable);
+    assertEquals("aging-receivable", receivable.spec());
+    assertEquals("aging-receivable", receivable.entity());
   }
 
   // -------------------------------------------------------------------------

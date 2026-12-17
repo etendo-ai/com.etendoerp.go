@@ -323,6 +323,23 @@ keeps running. `EnsureLegacyPlanScriptTest` fails the build if `ETGO_PLAN` reapp
 `AD_DATASET_TABLE.xml` or as sourcedata, or if the compiled class is not committed. The same rule applies to any other
 table that mixes shipped and runtime rows: seed the shipped rows with a module script.
 
+**Second case: the shared SII exemption causes (ETP-6720).** `AEATSII_CAUSE_EXEMPTION` belongs to
+`org.openbravo.module.sii`, is not in the `AD` dataset and also holds client rows. The
+`sourcedata/AEATSII_CAUSE_EXEMPTION.xml` this module shipped was therefore never loaded by
+`update.database`, and a new installation had an empty "Causa de exención" selector in the invoice
+SIF tab until someone ran data-fix R40 by hand. The file is gone; the module script
+`EnsureSiiExemptionCausesScript` (class committed, same recompile rule) inserts the missing System
+causes (E1-E6, `ad_client_id = '0'`), matched by key because the ids differ between environments. It
+never changes an existing row, so an inactive or renamed System cause stays as it is, and it never
+touches client rows. Key, name and tax type must stay equal to the lists in the schema_forge
+data-fixes R40 and R61.
+
+The GOClient sampledata must not carry its own copy of these causes: the selector lists client and
+System rows together, so after `install.source` GOClient would see each cause twice.
+
+A failing module script fails `update.database`, but not `install.source`: `import.sample.data`
+prints the stack trace and goes on. After a new installation, check the result in the database.
+
 ### 🟠 2.9 The subscription model is OFF on every environment until its operator switches it on
 
 **Ticket:** owner ETP-5046 (decided by Martin, 2026-10-14). Related ETP-5047 (enforcement reads the

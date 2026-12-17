@@ -20,6 +20,7 @@ package com.etendoerp.go.schemaforge;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -272,6 +273,12 @@ final class InvoiceInboxIntake {
         }
         return rejectedByStore(name, stored);
       }
+      // ETP-6615: the extraction clock starts with the row, on the database clock, in the same
+      // transaction (native: UPDATED stays as the insert left it). The ticket measures from the upload,
+      // so the wait in the queue counts.
+      OBDal.getInstance().getSession().createNativeQuery("UPDATE etgo_incoming_document SET "
+          + InvoiceInboxTiming.START_EXTRACTION + " WHERE etgo_incoming_document_id = :id")
+          .setParameter("id", rowId).executeUpdate();
       OBDal.getInstance().commitAndClose();
       return Result.accepted(name, rowId);
     } catch (Exception e) {
@@ -373,6 +380,9 @@ final class InvoiceInboxIntake {
     row.setAdjusted(false);
     row.setReviewed(false);
     row.setProcessingAttempts(0L);
+    // ETP-6615: measured from now on (NULL would mean "not measured"); the clock starts in ingest().
+    row.setExtractionSeconds(BigDecimal.ZERO);
+    row.setReviewSeconds(BigDecimal.ZERO);
     return row;
   }
 

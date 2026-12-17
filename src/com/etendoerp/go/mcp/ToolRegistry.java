@@ -305,7 +305,7 @@ public class ToolRegistry {
       // still refuses. See McpConstants#batchToolEnabled.
       if (McpConstants.batchToolEnabled()) {
         // ETP-6567: the steps form, per account.
-        tools.add(buildBatchTool(McpBatchStepsFlag.isEnabled()));
+        tools.add(buildBatchTool());
         // ETP-5677: the follow-up of etendo_batch {async:true}; published with it.
         tools.add(buildJobStatusTool());
         tools.add(buildJobCancelTool());
@@ -778,7 +778,7 @@ public class ToolRegistry {
       // ETP-5810: a mistyped root argument ('asyn:false') was dropped and the batch ran async,
       // row by row, instead of as the one atomic transaction the agent asked for.
       case McpConstants.TOOL_NEO_BATCH:
-        definition = registry.buildBatchTool(McpBatchStepsFlag.isEnabled()); break;
+        definition = registry.buildBatchTool(); break;
       // ETP-5669: a top-level docAction was silently ignored and the call fell through to the
       // generic executor; the action's own parameters belong under 'parameters'.
       case McpConstants.TOOL_NEO_ACTION: definition = registry.buildActionTool(List.of()); break;
@@ -855,7 +855,9 @@ public class ToolRegistry {
             + "of sales orders only) and each names its parent. Use parentId to read one parent."));
     props.put("limit", numericProp(TYPE_INTEGER, "Maximum number of records to return (default 100)"));
     props.put("offset", numericProp(TYPE_INTEGER, "Number of records to skip for pagination"));
-    props.put("orderBy", stringProp("Column name to sort by, prefix with '-' for descending"));
+    props.put("orderBy", stringProp("Field name to sort by, as etendo_list returns it (a column "
+        + "name is also accepted); prefix with '-' for descending, comma-separate several. "
+        + "A field the entity does not expose is refused."));
     props.put(McpFieldProjection.PARAM_FIELDS, stringArrayProp(
         "Optional projection: return only these field names per row (e.g. "
             + "[\"documentNo\",\"businessPartner\",\"grandTotalAmount\"]). A FK's $_identifier "
@@ -1141,14 +1143,8 @@ public class ToolRegistry {
    * all-or-nothing, which is worse than saying nothing: an agent that believes a failed batch
    * wrote nothing has no reason to look for the records it left behind, and one such orphan
    * survived five days in this project's own benchmark evidence.</p>
-   *
-   * <p>ETP-6567: optionally with the {@code steps} form: every verb as a step, {@code params},
-   * {@code return}, {@code mode} and {@code confirm}. With {@code withSteps} false the input
-   * schema is exactly the one of before the form existed.</p>
-   *
-   * @param withSteps whether the account has the {@code mcp-batch-steps} flag
    */
-  McpToolDefinition buildBatchTool(boolean withSteps) {
+  McpToolDefinition buildBatchTool() {
     Map<String, Object> opProps = new LinkedHashMap<>();
     Map<String, Object> idProp = new LinkedHashMap<>();
     idProp.put("type", McpConstants.TYPE_STRING);
@@ -1221,14 +1217,9 @@ public class ToolRegistry {
             + "the whole batch as ONE atomic transaction and wait for its answer: only for small "
             + "batches that must be all-or-nothing."));
 
-    if (withSteps) {
-      McpBatchStepsSchema.addProps(props);
-    }
-
     return new McpToolDefinition(
         "etendo_batch",
-        (withSteps ? McpBatchStepsSchema.LEAD : "")
-            + "Run a sequence of cross-spec create operations in order. By default it is asynchronous: it "
+        "Run a sequence of cross-spec create operations in order. By default it is asynchronous: it "
             + "returns a jobId at once and the job commits row by row (see 'async' and "
             + "etendo_job_status). With async:false it runs atomically instead: a failure rolls "
             + "the whole batch back, so retry the whole batch after fixing the reported operation. "
@@ -1249,10 +1240,9 @@ public class ToolRegistry {
             + "error:{status,error,detail,seeAlso}} on failure, where 'error' is a stable code "
             + "(validation_error, not_found, method_not_allowed, server_error) naming what to fix "
             + "and 'persisted' is non-empty only in the process-commit case above."
-            + (withSteps ? McpBatchStepsSchema.DESCRIPTION : ""),
-        buildObjectSchema(props, withSteps ? List.of() : List.of("operations")),
-        // ETP-6567: the catalog title says what the tool does for this account.
-        withSteps ? McpToolTitles.forCurrentUser(McpBatchStepsSchema.TITLE_KEY) : null);
+            + " For a flow of different calls (list, then create, then complete...) use "
+            + "etendo_routine with mode 'exec'.",
+        buildObjectSchema(props, List.of("operations")));
   }
 
   // ── Async batch job tools (ETP-5677) ───────────────────────────────────

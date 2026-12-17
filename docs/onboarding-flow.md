@@ -674,20 +674,20 @@ XML files are re-read on every provisioning.
 
 Near-instant onboarding: a background process keeps a small pool of tenants already built by the
 full chain above, and `POST /sws/go/onboarding` hands one of them to the signup instead of building
-one. **Off by default** — with flag `onboarding-tenant-pool` off (see
-`feature-flags-and-tenant-upgrade.md`) onboarding is exactly the classic path.
+one. **Always on** since ETP-6731 retired the `onboarding-tenant-pool` flag. A signup the pool
+cannot serve (a currency, country or language other than EUR / ES / es_ES, a placeholder name, or
+an empty pool) takes the classic path; a pool size of 0 keeps the pool empty.
 
 ### Configuration
 
 | Setting | Property / env | Default |
 |---|---|---|
-| switch | flag `onboarding-tenant-pool` (`etendo.go.flags.onboarding-tenant-pool` / `ETGO_FLAG_ONBOARDING_TENANT_POOL`, or the hosted control plane — Datadog / ConfigCat) | off |
 | pool size (READY tenants kept) | `etendo.go.onboarding.pool.size` / `ETGO_ONBOARDING_POOL_SIZE` | 3 (clamped 0–20) |
 | max age of a READY tenant | `etendo.go.onboarding.pool.maxAgeHours` / `ETGO_ONBOARDING_POOL_MAX_AGE_HOURS` | 168 |
 | provisioning lease | `etendo.go.onboarding.pool.leaseMinutes` / `ETGO_ONBOARDING_POOL_LEASE_MINUTES` | 60 |
 
-The switch reuses the module's OpenFeature flag stack (booleans only); the numbers are plain
-`GoRuntimeProperties`, like every other numeric runtime knob. All in `TenantPoolConfig`.
+The settings are plain `GoRuntimeProperties`, like every other numeric runtime knob. All in
+`TenantPoolConfig`.
 
 ### One chain, two callers
 
@@ -742,7 +742,7 @@ it up, running `CostingBackground` for an empty tenant.
 ### The claim
 
 `PooledTenantClaimService.claim`, first thing in `executeOnboardingProvisioning`. It answers
-`null` — classic path, transparently — when the flag is off, the request is not EUR/ES/es_ES, the
+`null` — classic path, transparently — when the request is not EUR/ES/es_ES, the
 name starts with `POOL-`, the pool is empty, or taking/personalizing the tenant fails. The servlet
 does not attempt a claim when the attempt left a half-built classic client to resume (found by its
 provisioning name, see Overview). The company name plays no part: it may match another client.

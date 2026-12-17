@@ -55,6 +55,8 @@ class PortalDecisionEntry {
   private static final Duration ONE_DAY = Duration.ofDays(1);
   /** A calendar day as the portal API speaks it. */
   private static final String CALENDAR_DAY = "yyyy-MM-dd";
+  /** The System write's operation name, used only in its error logs. */
+  private static final String MINT_OPERATION = "the decision portal link";
 
   private final PortalLinkService linkService;
   private final Clock clock;
@@ -169,6 +171,11 @@ class PortalDecisionEntry {
   /**
    * Mints the portal link: pending and confirmed at once, committed here. Never throws.
    *
+   * <p>The row is written as System ({@code PortalLinkService#writeAsSystem}), not in a session
+   * context the request may bring: a browser that holds an Etendo session brings that session's
+   * context into the portal request, and admin mode alone keeps the client/organization write
+   * check that rejects this tenant's row (ETP-6732, see {@code PortalLinkService#stampUsed}).
+   *
    * @param decisionLinkId the link the decision was requested from
    * @param quotationId the quotation the portal opens on
    * @return the raw token, or {@code null} when nothing was minted
@@ -180,7 +187,9 @@ class PortalDecisionEntry {
       if (!found.isPresent() || StringUtils.isBlank(quotationId) || overDailyLimit(decisionLinkId)) {
         return null;
       }
-      return insertConfirmed(found.get(), quotationId);
+      PortalLink source = found.get();
+      return PortalLinkService.writeAsSystem(MINT_OPERATION,
+          () -> insertConfirmed(source, quotationId));
     } catch (RuntimeException e) {
       log.error("Could not mint the portal link of decision link {}", decisionLinkId, e);
       discardFailedWrite();

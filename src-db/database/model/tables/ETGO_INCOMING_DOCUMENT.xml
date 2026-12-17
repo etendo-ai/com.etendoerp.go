@@ -141,6 +141,22 @@
         <default/>
         <onCreateDefault/>
       </column>
+      <column name="EXTRACTION_SECONDS" primaryKey="false" required="false" type="DECIMAL" size="14,3" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
+      <column name="REVIEW_SECONDS" primaryKey="false" required="false" type="DECIMAL" size="14,3" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
+      <column name="PROCESSING_SECONDS" primaryKey="false" required="false" type="DECIMAL" size="14,3" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
+      <column name="EXTRACTION_STARTED" primaryKey="false" required="false" type="TIMESTAMP" size="7" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
       <foreign-key foreignTable="C_BPARTNER" name="ETGO_INCDOC_BPARTNER_FK">
         <reference local="C_BPARTNER_ID" foreign="C_BPARTNER_ID"/>
       </foreign-key>

@@ -66,6 +66,8 @@ class InvoiceInboxLiveChecksTest {
   private MockedStatic<OBCurrencyUtils> currencyUtils;
   private MockedStatic<DocumentCurrencyRate> rates;
   private MockedStatic<InvoiceInboxReview> review;
+  private MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts;
+  private MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags;
   private OcrLookups lookups;
   private IncomingDocument row;
   private NativeQuery<?> countriesQuery;
@@ -73,6 +75,13 @@ class InvoiceInboxLiveChecksTest {
   @BeforeEach
   @SuppressWarnings({ "unchecked", "rawtypes" })
   void setUp() {
+    // The structured-address flag is pinned off: the real one is read from the local environment's
+    // properties (true on a dev machine), and this class asserts the legacy single-address rule.
+    accounts = mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+    accounts.when(com.etendoerp.go.common.GoAccountResolver::currentAccountEmail).thenReturn(null);
+    flags = mockStatic(com.etendoerp.go.featureflags.GoFeatureFlags.class);
+    flags.when(() -> com.etendoerp.go.featureflags.GoFeatureFlags.isEnabled(anyString(), any()))
+        .thenReturn(false);
     OBDal dal = mock(OBDal.class);
     Session session = mock(Session.class);
     countriesQuery = mock(NativeQuery.class);
@@ -99,6 +108,8 @@ class InvoiceInboxLiveChecksTest {
 
   @AfterEach
   void tearDown() {
+    flags.close();
+    accounts.close();
     review.close();
     rates.close();
     currencyUtils.close();
@@ -156,6 +167,103 @@ class InvoiceInboxLiveChecksTest {
         new JSONObject("{state:'new',extracted:{city:'Madrid',country:'es'}}")));
     assertFalse(InvoiceInboxLiveChecks.vendorAddressUsable(
         new JSONObject("{state:'new',extracted:{city:'Oslo',country:'Norway'}}")));
+  }
+
+  @Test
+  @DisplayName("ETP-6361: the typed countryName (what the SPA patches) is the one checked, not the read country")
+  void aNewVendorsTypedCountryName() throws Exception {
+    assertTrue(InvoiceInboxLiveChecks.vendorAddressUsable(new JSONObject(
+        "{state:'new',extracted:{city:'Paris',country:'Norway',countryName:'France'}}")));
+    assertFalse(InvoiceInboxLiveChecks.vendorAddressUsable(new JSONObject(
+        "{state:'new',extracted:{city:'Paris',country:'France',countryName:'Norway'}}")));
+  }
+
+  // ------------------------------------------------------------------ ETP-6361: structured address
+
+  private static InvoiceInboxValidator.Result verdictWithFlag(boolean flag, String vendor,
+      IncomingDocument row) throws Exception {
+    try (MockedStatic<InvoiceInboxApplyVendorAddress> address =
+        mockStatic(InvoiceInboxApplyVendorAddress.class)) {
+      address.when(InvoiceInboxApplyVendorAddress::structuredEnabled).thenReturn(flag);
+      return InvoiceInboxLiveChecks.verdict(document(vendor, ""), row);
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag ON, a street, city and country are required together, and the verdict names the missing ones")
+  void structuredFlagRequiresStreetCityCountry() throws Exception {
+    InvoiceInboxValidator.Result noStreet = verdictWithFlag(true,
+        "{state:'new',extracted:{city:'Madrid',postalCode:'28001',buildingNumber:'4'}}", row);
+    assertTrue(noStreet.getMissing().contains("vendorAddress"));
+    JSONObject detail = noStreet.toJson().getJSONObject("missingDetail")
+        .getJSONObject("vendorAddress");
+    assertEquals(true, detail.getBoolean("structured"));
+    assertEquals("all", detail.getString("require"));
+    assertEquals("[\"address\"]", detail.getJSONArray("fields").toString());
+
+    InvoiceInboxValidator.Result noCity = verdictWithFlag(true,
+        "{state:'new',extracted:{address:'Calle Mayor 4'}}", row);
+    assertEquals("[\"city\"]", noCity.toJson().getJSONObject("missingDetail")
+        .getJSONObject("vendorAddress").getJSONArray("fields").toString());
+
+    InvoiceInboxValidator.Result onlyBuilding = verdictWithFlag(true,
+        "{state:'new',extracted:{buildingNumber:'4',buildingName:'Torre'}}", row);
+    assertEquals("[\"address\",\"city\"]", onlyBuilding.toJson().getJSONObject("missingDetail")
+        .getJSONObject("vendorAddress").getJSONArray("fields").toString());
+
+    InvoiceInboxValidator.Result badCountry = verdictWithFlag(true,
+        "{state:'new',extracted:{address:'Calle 1',city:'Oslo',countryName:'Norway'}}", row);
+    assertEquals("[\"countryName\"]", badCountry.toJson().getJSONObject("missingDetail")
+        .getJSONObject("vendorAddress").getJSONArray("fields").toString());
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag ON, street + city with no country prints Spain: nothing is missing and no detail is added")
+  void structuredFlagCompleteAddress() throws Exception {
+    InvoiceInboxValidator.Result verdict = verdictWithFlag(true,
+        "{state:'new',extracted:{address:'Calle Mayor 4',city:'Madrid'}}", row);
+
+    assertFalse(verdict.getMissing().contains("vendorAddress"), verdict.getMissing().toString());
+    assertFalse(verdict.toJson().has("missingDetail"));
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag OFF is unchanged at API level: postal + city is enough, a gap is the bare code with no missingDetail")
+  void flagOffKeepsTheFlatRule() throws Exception {
+    InvoiceInboxValidator.Result postalAndCity = verdictWithFlag(false,
+        "{state:'new',extracted:{postalCode:'28001',city:'Madrid'}}", row);
+    assertFalse(postalAndCity.getMissing().contains("vendorAddress"));
+
+    InvoiceInboxValidator.Result nothing = verdictWithFlag(false,
+        "{state:'new',extracted:{name:'Acme'}}", row);
+    assertTrue(nothing.getMissing().contains("vendorAddress"));
+    assertFalse(nothing.toJson().has("missingDetail"), nothing.toJson().toString());
+
+    InvoiceInboxValidator.Result badCountry = verdictWithFlag(false,
+        "{state:'new',extracted:{city:'Oslo',country:'Norway'}}", row);
+    assertTrue(badCountry.getMissing().contains("vendorAddress"));
+    assertFalse(badCountry.toJson().has("missingDetail"));
+  }
+
+  @Test
+  @DisplayName("ETP-6361: a linked vendor with a missing address keeps the code and carries no detail")
+  void linkedVendorHasNoDetail() throws Exception {
+    InvoiceInboxValidator.Result verdict = verdictWithFlag(true,
+        "{state:'linked',id:'V1',addressState:'MISSING'}", row);
+
+    assertTrue(verdict.getMissing().contains("vendorAddress"));
+    assertFalse(verdict.toJson().has("missingDetail"));
+  }
+
+  @Test
+  @DisplayName("ETP-6361: a country stored as id:<c_country_id> is usable; an unknown marker or a bare id is not")
+  void aNewVendorsCountryAsIdMarker() throws Exception {
+    assertTrue(InvoiceInboxLiveChecks.vendorAddressUsable(new JSONObject(
+        "{state:'new',extracted:{city:'Paris',countryName:'id:C_FR'}}")));
+    assertFalse(InvoiceInboxLiveChecks.vendorAddressUsable(new JSONObject(
+        "{state:'new',extracted:{city:'Paris',countryName:'id:C_XX'}}")));
+    assertFalse(InvoiceInboxLiveChecks.vendorAddressUsable(new JSONObject(
+        "{state:'new',extracted:{city:'Paris',countryName:'C_FR'}}")));
   }
 
   @Test
