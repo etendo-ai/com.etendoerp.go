@@ -19898,6 +19898,15 @@ and `run` take `return`, and a step with `etendo_action` is planned and confirme
 confirm** below), with the rules of §4.12.47. They first shipped as the `steps` form of `etendo_batch`
 (ETP-6567), which ETP-6694 removed together with its flag `mcp-batch-steps`.
 
+**Not on the directory connector (ETP-6583).** The connector listed in the Claude and ChatGPT directories
+points at `/mcp?profile=directory` (`McpToolProfile`): only the tools those directories approved. Both refuse a
+single tool that runs reads and writes of any kind, so under that profile `etendo_routine` is not listed whatever
+its flag says, a call by name answers `tool_disabled` (`McpRouterErrorBodies.routinesNotOffered`),
+`etendo_how_to` carries neither the routines guide nor the routines in its description, and `etendo_batch` stops
+pointing at it. The profile is read from the query string on every request and cleared when the request ends;
+without it (or with any other value, the match is exact) the flag alone decides. Adding a tool to this profile
+changes the listed connector, which the directories must review again.
+
 | `mode` | Arguments | What it does |
 |---|---|---|
 | `exec` | `steps`, `return`?, `confirm`?, `plan`? | Runs the steps now; answers an `executionId`. |
