@@ -86,6 +86,7 @@ import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.model.ad.ui.Window;
 import org.openbravo.service.json.JsonConstants;
 
+import com.etendoerp.go.common.RequestTimingFilter;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoDistinctFetchSupport;
@@ -420,6 +421,64 @@ class NeoCrudHandlerTest {
         csv.verify(() -> NeoCsvExportService.tryExport(eq(hookResponse), eq(query), eq(response)));
       }
       verify(servlet, never()).writeResponse(any(), any());
+    }
+
+    /**
+     * Drives a REST DELETE through {@code handleWindowEntityCrud} with a request whose slow-request
+     * detail was already published by the servlet; the hook step stands in for core's remove by
+     * recording a timing on the context it receives (and optionally failing afterwards).
+     */
+    private HttpServletRequest runRestDelete(RuntimeException failure) throws Exception {
+      SFSpec spec = mock(SFSpec.class);
+      SFEntity entity = createMockEntity(false, false, false, false, false, true);
+      Tab adTab = mock(Tab.class);
+      Table table = mock(Table.class);
+      HttpServletRequest request = mock(HttpServletRequest.class);
+      HttpServletResponse response = mock(HttpServletResponse.class);
+      when(spec.getId()).thenReturn("SPEC-1");
+      when(entity.getADTab()).thenReturn(adTab);
+      when(adTab.getTable()).thenReturn(table);
+      when(table.getName()).thenReturn("ADUser");
+      when(servlet.findEntity("SPEC-1", "contact")).thenReturn(entity);
+      when(servlet.extractQueryParams(any())).thenReturn(new HashMap<>());
+      when(request.getAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE))
+          .thenReturn("neo method=DELETE spec=contacts entity=contact");
+      when(servlet.handleWithHooks(any(), any(), eq(request), eq(response)))
+          .thenAnswer(inv -> {
+            NeoContext context = inv.getArgument(1);
+            context.setAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE, 7L);
+            if (failure != null) {
+              throw failure;
+            }
+            return NeoResponse.ok(new JSONObject());
+          });
+      NeoServlet.NeoPathInfo pathInfo = new NeoServlet.NeoPathInfo("contacts", "contact", "REC-1");
+      try (MockedStatic<NeoActionRecordGuard> guard = allowWriteTarget()) {
+        try {
+          handler.handleWindowEntityCrud(spec, pathInfo, "DELETE", request, response);
+        } catch (RuntimeException expected) {
+          if (expected != failure) {
+            throw expected;
+          }
+        }
+      }
+      return request;
+    }
+
+    @Test
+    @DisplayName("a REST DELETE appends the core remove time to the slow-request detail")
+    void restDeleteAppendsTheRemoveTiming() throws Exception {
+      HttpServletRequest request = runRestDelete(null);
+      verify(request).setAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE,
+          "neo method=DELETE spec=contacts entity=contact remove=7ms");
+    }
+
+    @Test
+    @DisplayName("a REST DELETE that fails still appends the core remove time")
+    void failedRestDeleteAppendsTheRemoveTiming() throws Exception {
+      HttpServletRequest request = runRestDelete(new IllegalStateException("boom"));
+      verify(request).setAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE,
+          "neo method=DELETE spec=contacts entity=contact remove=7ms");
     }
 
     /**
@@ -1091,14 +1150,14 @@ class NeoCrudHandlerTest {
     }
 
     @Test
-    @DisplayName("a DELETE records the milliseconds spent in core remove (ETP-6750)")
+    @DisplayName("a DELETE records the milliseconds spent in core remove")
     void deleteRecordsTheRemoveTiming() throws Exception {
       Object millis = runDelete(null).getAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE);
       assertTrue(millis instanceof Long && (Long) millis >= 0L);
     }
 
     @Test
-    @DisplayName("a DELETE whose core remove throws still records the timing (ETP-6750)")
+    @DisplayName("a DELETE whose core remove throws still records the timing")
     void failedDeleteRecordsTheRemoveTiming() throws Exception {
       Object millis = runDelete(new IllegalStateException("boom"))
           .getAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE);
@@ -1106,10 +1165,34 @@ class NeoCrudHandlerTest {
     }
 
     @Test
-    @DisplayName("a GET never records a remove timing (ETP-6750)")
+    @DisplayName("a GET never records a remove timing")
     void getDoesNotRecordTheRemoveTiming() throws Exception {
+      assertNull(runGet().getAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE));
+    }
+
+    private NeoContext runGet() throws Exception {
+      org.openbravo.service.json.DefaultJsonDataService json;
+      try (MockedStatic<org.openbravo.base.weld.WeldUtils> weld =
+          mockStatic(org.openbravo.base.weld.WeldUtils.class)) {
+        json = mock(org.openbravo.service.json.DefaultJsonDataService.class);
+      }
+      when(json.fetch(any())).thenReturn("{\"response\":{\"status\":0,\"data\":[]}}");
       NeoContext context = buildContext("GET", "REC-1", tab(), null, null, null);
-      assertEquals(null, context.getAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE));
+      try (MockedStatic<BatchService> batch = mockStatic(BatchService.class);
+          MockedStatic<NeoFieldFilter> filter = mockStatic(NeoFieldFilter.class);
+          MockedStatic<NeoReadPredicates> preds = mockStatic(NeoReadPredicates.class);
+          MockedStatic<NeoParentTabFilterResolver> parent =
+              mockStatic(NeoParentTabFilterResolver.class);
+          MockedStatic<NeoTabDefaultSort> sort = mockStatic(NeoTabDefaultSort.class);
+          MockedStatic<NeoListAggregateQuery> agg = mockStatic(NeoListAggregateQuery.class)) {
+        batch.when(BatchService::currentJsonService).thenReturn(json);
+        filter.when(() -> NeoFieldFilter.forEntity(any(), anyString(), any()))
+            .thenReturn(mock(NeoFieldFilter.class));
+        filter.when(() -> NeoFieldFilter.forEntity(any(), anyString()))
+            .thenReturn(mock(NeoFieldFilter.class));
+        handler.handleDefault(context);
+      }
+      return context;
     }
   }
 

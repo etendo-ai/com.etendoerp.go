@@ -262,6 +262,7 @@ class NeoServletProcessRequestTest {
 
     org.mockito.Mockito.verify(routers.constructed().get(0))
         .handleSpecRequest(any(), anyString(), any(), any());
+    org.mockito.Mockito.verify(response, org.mockito.Mockito.never()).setStatus(500);
   }
 
   @Test

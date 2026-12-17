@@ -16,6 +16,7 @@
  */
 package com.etendoerp.go.schemaforge;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -100,7 +101,9 @@ class NeoSlowRequestDetailTest {
     HttpServletRequest request = mock(HttpServletRequest.class);
     doThrow(new IllegalStateException("x")).when(request).setAttribute(anyString(), any());
     when(request.getAttribute(ATTR)).thenReturn("neo method=DELETE spec=s");
-    NeoSlowRequestDetail.publishRoute(request, "DELETE", "s", "e");
-    NeoSlowRequestDetail.appendRemoveTiming(request, contextWith(1L));
+    assertDoesNotThrow(() -> {
+      NeoSlowRequestDetail.publishRoute(request, "DELETE", "s", "e");
+      NeoSlowRequestDetail.appendRemoveTiming(request, contextWith(1L));
+    });
   }
 }

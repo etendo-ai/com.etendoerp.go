@@ -28,6 +28,7 @@ import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.Timestamp;
 import java.time.Instant;
 
 import org.hibernate.Session;
@@ -48,9 +49,16 @@ class JdbcSupportAccessStoreTest {
 
   /** Runs revokeOpenAccessesOf with the close statement reporting {@code closed} rows. */
   private static int run(String operator, int closed, Connection connection) throws Exception {
+    return run(operator, closed, connection, mock(PreparedStatement.class));
+  }
+
+  /** Same, with the statement the session revocation runs on handed in so it can be verified. */
+  private static int run(String operator, int closed, Connection connection,
+      PreparedStatement sessions) throws Exception {
     PreparedStatement close = mock(PreparedStatement.class);
     when(close.executeUpdate()).thenReturn(closed);
     when(connection.prepareStatement(anyString())).thenReturn(close);
+    when(connection.prepareStatement(contains(SESSION_SQL))).thenReturn(sessions);
     try (MockedStatic<OBDal> dal = mockStatic(OBDal.class)) {
       OBDal obDal = mock(OBDal.class);
       Session session = mock(Session.class);
@@ -75,19 +83,29 @@ class JdbcSupportAccessStoreTest {
   @Test
   void revokingAnOperatorWithOpenAccessesRevokesTheirSessions() throws Exception {
     Connection connection = mock(Connection.class);
+    PreparedStatement sessions = mock(PreparedStatement.class);
 
-    assertEquals(2, run("OP-1", 2, connection));
+    assertEquals(2, run("OP-1", 2, connection, sessions));
 
     verify(connection, times(2)).prepareStatement(anyString());
-    verify(connection).prepareStatement(contains(SESSION_SQL));
+    verify(sessions).setString(1, SupportEndReason.REVOKED.getCode());
+    verify(sessions).setTimestamp(2, Timestamp.from(NOW));
+    verify(sessions).setString(3, "OP-1");
+    verify(sessions).setString(4, "OP-1");
+    verify(sessions).executeUpdate();
   }
 
   @Test
   void revokingTheRoleForEveryOperatorStillRevokesSessions() throws Exception {
     Connection connection = mock(Connection.class);
+    PreparedStatement sessions = mock(PreparedStatement.class);
 
-    assertEquals(1, run(null, 1, connection));
+    assertEquals(1, run(null, 1, connection, sessions));
 
-    verify(connection).prepareStatement(contains(SESSION_SQL));
+    verify(sessions).setString(1, SupportEndReason.REVOKED.getCode());
+    verify(sessions).setTimestamp(2, Timestamp.from(NOW));
+    verify(sessions).setString(3, null);
+    verify(sessions).setString(4, null);
+    verify(sessions).executeUpdate();
   }
 }
