@@ -3518,6 +3518,25 @@ class McpToolRouterRouteTest {
             .contains("examples"));
       }
     }
+
+    @Test
+    @DisplayName("on the directory connector a call is refused as tool_disabled even with the flag on")
+    void routineRefusedOnTheDirectoryConnector() throws Exception {
+      try (MockedStatic<McpRoutinesFlag> flag = mockStatic(McpRoutinesFlag.class)) {
+        flag.when(McpRoutinesFlag::isEnabled).thenReturn(true);
+        McpToolProfile.enter(McpToolProfile.DIRECTORY);
+        JSONObject result = router.route(McpConstants.TOOL_NEO_ROUTINE,
+            new JSONObject().put("mode", "help"), READ_SCOPES);
+
+        assertTrue(result.getBoolean("isError"));
+        JSONObject body = new JSONObject(
+            result.getJSONArray("content").getJSONObject(0).getString("text"));
+        assertEquals(McpConstants.ERROR_TOOL_DISABLED, body.getString("error"));
+        assertTrue(body.getString("detail").contains("not offered on this connection"));
+      } finally {
+        McpToolProfile.clear();
+      }
+    }
   }
 
   // ── etendo_routine step checks ──────────────────────────────────────────

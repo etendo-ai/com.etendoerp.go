@@ -223,7 +223,7 @@ class NeoCrudHandler {
       // the handler produced as a file attachment instead of the JSON envelope.
       if ("GET".equals(method)
           && NeoCsvExportService.tryExport(neoResponse, queryParams,
-              request.getHeader("Accept-Language"), response)) {
+              response)) {
         return;
       }
       servlet.writeResponse(response, neoResponse);

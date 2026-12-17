@@ -81,7 +81,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CORE_BRANCH: epic/ETP-3504
+  CORE_BRANCH: main
   MODULE_BRANCH: ${{ github.head_ref || github.ref_name }}
   PIPELINES_REPO: https://github.com/etendo-ai/com.etendoerp.jenkins.pipelines.git
   RETENTION_DAYS: 30

@@ -309,15 +309,12 @@ class NeoRequestRouterTest {
       bodyParserMock.when(() -> NeoRequestBodyParser.readRequestBody(request)).thenReturn(null);
       bodyParserMock.when(() -> NeoRequestBodyParser.parseOptionalJsonObject(any()))
           .thenReturn(null);
-      when(request.getHeader("Accept-Language")).thenReturn("es-ES");
-      csvMock.when(() -> NeoCsvExportService.tryExport(any(), any(), any(), eq(response)))
+      csvMock.when(() -> NeoCsvExportService.tryExport(any(), any(), eq(response)))
           .thenReturn(false);
 
       router.handleSpecRequest(pathInfo, "GET", request, response);
 
-      // ETP-6719: the UI locale reaches the export as the raw Accept-Language header.
-      csvMock.verify(() -> NeoCsvExportService.tryExport(eq(handlerResult), any(), eq("es-ES"),
-          eq(response)));
+      csvMock.verify(() -> NeoCsvExportService.tryExport(eq(handlerResult), any(), eq(response)));
       verify(servlet).handleWithHooks(eq("agingReportHandler"), any(), eq(request), eq(response));
       verify(servlet).writeResponse(response, handlerResult);
     }
@@ -625,7 +622,7 @@ class NeoRequestRouterTest {
       bodyParserMock.when(() -> NeoRequestBodyParser.readRequestBody(request)).thenReturn(null);
       bodyParserMock.when(() -> NeoRequestBodyParser.parseOptionalJsonObject(any()))
           .thenReturn(null);
-      csvMock.when(() -> NeoCsvExportService.tryExport(any(), any(), any(), eq(response)))
+      csvMock.when(() -> NeoCsvExportService.tryExport(any(), any(), eq(response)))
           .thenReturn(false);
 
       router.handleReportSpecRequest(spec, pathInfo, "POST", request, response);

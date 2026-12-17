@@ -94,9 +94,9 @@ public class ClosingEntryPredicatesIntegrationTest extends OBBaseTest {
     assertTrue(tb(p, "R", "2026-06-01", true, true));
     assertTrue(tb(p, "C", "2026-06-01", true, true));
     assertTrue(tb(p, "O", "2026-06-01", true, true));
-    assertEquals("R/C dated on dateTo stay out (the closing of the period itself)", false,
+    assertTrue("R dated on dateTo counts (the closing of the period itself)",
         tb(p, "R", TO, true, true));
-    assertEquals(false, tb(p, "C", TO, true, true));
+    assertTrue("C dated on dateTo counts", tb(p, "C", TO, true, true));
     assertTrue("a normal entry on dateTo still counts", tb(p, "N", TO, true, true));
   }
 
