@@ -6,7 +6,7 @@
 # Tests comunes a ventas y compras (src-test/cells/compartidos/ventas-compras.txt)
 @incluye ventas-compras
 
-# --- con mocks (81)
+# --- con mocks (89)
 com.etendoerp.go.inboundmail.InboundMimeMessageTest
 com.etendoerp.go.inboundmail.InvoiceMailSettingsEndpointTest
 com.etendoerp.go.schemaforge.AgingPayableReportHandlerTest
@@ -73,13 +73,17 @@ com.etendoerp.go.schemaforge.PurchaseInvoiceHeaderHandlerTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceLineHandlerTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookupsTest
 com.etendoerp.go.schemaforge.PurchaseInvoicePaymentTermSelectorTest
+com.etendoerp.go.schemaforge.PurchaseInvoiceProductHistoryTest
 com.etendoerp.go.schemaforge.PurchaseOrderHeaderHandlerTest
 com.etendoerp.go.schemaforge.ReturnToVendorShipmentHeaderHandlerTest
 com.etendoerp.go.schemaforge.ReturnToVendorShipmentLineHandlerTest
 com.etendoerp.go.schemaforge.ocr.CopilotOcrServiceClientTest
+com.etendoerp.go.schemaforge.ocr.InboxHistoryProximityTest
 com.etendoerp.go.schemaforge.ocr.InboxLineMatcherTest
 com.etendoerp.go.schemaforge.ocr.InboxMatcherTest
 com.etendoerp.go.schemaforge.ocr.InboxNewProductDefaultsTest
+com.etendoerp.go.schemaforge.ocr.InboxNumberGuardTest
+com.etendoerp.go.schemaforge.ocr.InboxProductDecisionTest
 com.etendoerp.go.schemaforge.ocr.InboxTaxModesTest
 com.etendoerp.go.schemaforge.ocr.InboxVendorMatcherTest
 com.etendoerp.go.schemaforge.ocr.InvoiceInboxTotalsTest
