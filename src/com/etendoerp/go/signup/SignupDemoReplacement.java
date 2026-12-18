@@ -60,6 +60,8 @@ final class SignupDemoReplacement {
   @FunctionalInterface
   interface SystemRunner {
     /**
+     * Runs the given account work.
+     *
      * @param work the work to run
      * @throws SignupException when the work refuses the request
      */
