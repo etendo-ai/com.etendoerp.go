@@ -20,6 +20,7 @@ package com.etendoerp.go.attributes;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -36,6 +37,7 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.access.Role;
 
+import com.etendoerp.go.schemaforge.MessageKeyedException;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
@@ -148,6 +150,28 @@ public class CustomFieldsAdminGateTest {
           english.getString("message"));
       assertEquals(CustomFieldsAdminGate.MSG_ADMIN_ONLY, spanish.getJSONArray("messageKeys").getString(0));
       assertEquals(CustomFieldsAdminGate.MSG_ADMIN_ONLY, english.getJSONArray("messageKeys").getString(0));
+    }
+  }
+
+  /** ETP-6865: the observers' gate refuses a session without a role, and its text follows the request language. */
+  @Test
+  public void requireAdminRefusesASessionWithoutARoleInTheRequestLanguage() {
+    access.when(NeoAccessHelper::resolveCurrentRole).thenReturn(null);
+    messages.close(); // the real NeoMessageText resolves the text
+    OBDal dal = mock(OBDal.class);
+    // No AD_MESSAGE_TRL row: the text comes from the versioned neo_hints catalog.
+    when(dal.getConnection(anyBoolean())).thenThrow(new IllegalStateException("no database"));
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+         MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+         MockedStatic<NeoLanguage> language = mockStatic(NeoLanguage.class)) {
+      obDal.when(OBDal::getInstance).thenReturn(dal);
+      language.when(NeoLanguage::requestCode).thenReturn("es_ES");
+
+      MessageKeyedException refused = assertThrows(MessageKeyedException.class, CustomFieldsAdminGate::requireAdmin);
+
+      assertEquals(CustomFieldsAdminGate.MSG_ADMIN_ONLY, refused.getMessageKey());
+      assertEquals("Solo un administrador puede crear, modificar o borrar campos personalizados.",
+          refused.getMessage());
     }
   }
 }
