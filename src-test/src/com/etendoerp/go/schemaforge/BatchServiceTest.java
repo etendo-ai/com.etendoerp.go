@@ -624,7 +624,7 @@ public class BatchServiceTest {
         JSONObject result = service.executeBatch(productOps(2), op -> {
           if (op.index() == 1) {
             try {
-              Thread.sleep(15);
+              Thread.sleep(250); // outlasts a cold first op (class loading, JIT)
             } catch (InterruptedException e) {
               Thread.currentThread().interrupt();
             }
