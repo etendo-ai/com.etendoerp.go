@@ -302,6 +302,12 @@ included, plus the read predicate), see "NEO contract".
   | `ETGO_CustomFieldMandatoryMissing` | completing a record whose active mandatory fields have no value; the first missing id in `error.field` (ETP-6693, completion guard) |
 
   A row of another client stays a 404 `Record not found`, never a business rule, so it does not reveal the row.
+- **Who configures (ETP-6858).** A write (`POST`/`PUT`/`PATCH`/`DELETE`) to `attributeDefinition` or `enumOption` is
+  for the System Administrator (role `0`) or a client admin role (`AD_Role.IS_CLIENT_ADMIN = 'Y'`), the rule of
+  `NeoAccessHelper.isAdminOrClientAdmin` and of the SPA's `capabilities.isAdminOrClientAdmin`. Any other role, even one
+  granted the "Attribute Definition" window, gets 403 `access_denied` (`ETGO_CustomFieldsAdminOnly`). Checked by
+  `CustomFieldsAdminGate` in the entities' `@NeoExtension` pre-hooks (after the flag), so REST single, batch and MCP
+  all reach it. Reads and `attributeValue` writes are not gated. Classic and direct DAL writes are not covered.
 - The `attribute-definition` spec is hidden from MCP (`SHOWINMCP = N`). The public API (ETP-6584) never calls it:
   it reads definitions from the record's own window (`attrValues=true`, below), so access follows the resource.
 - **The code (`value`) of a definition** matches `^[A-Za-z0-9_]{1,60}$` on create (422 `business_rule`,

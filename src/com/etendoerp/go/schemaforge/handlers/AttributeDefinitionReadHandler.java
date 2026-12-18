@@ -32,6 +32,7 @@ import com.etendoerp.go.attributes.AttributeDefinitionValueCount;
 import com.etendoerp.go.attributes.AttributeListRequest;
 import com.etendoerp.go.attributes.AttributeRecordValues;
 import com.etendoerp.go.attributes.CustomFieldTargets;
+import com.etendoerp.go.attributes.CustomFieldsAdminGate;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -65,7 +66,8 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
   /**
    * Gate of the {@code custom-fields} flag for {@code attributeDefinition}: every surface and channel
    * of the entity, including {@code ?attributeTargets=true}, answers 403 {@code feature_disabled}
-   * while it is off. With the flag on, a write naming a window that does not accept custom fields is
+   * while it is off. With the flag on, a write by a role that is not an administrator answers 403
+   * {@code access_denied} ({@link CustomFieldsAdminGate}, ETP-6858), and a write naming a window that does not accept custom fields is
    * refused with 422 {@code custom_fields_window_not_allowed} (the definition event handler enforces
    * the same rule as a backstop for every write path), and {@code ?attrSpec=} naming such a window
    * with 400. A list read with {@code ?attrRecord=<id>} (and {@code attrSpec}) answers the custom fields of that one
@@ -76,6 +78,10 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
     NeoResponse disabled = CustomFieldsFlag.refusalIfDisabled();
     if (disabled != null) {
       return disabled;
+    }
+    NeoResponse notAdmin = CustomFieldsAdminGate.refusalUnlessAdminWrite(context);
+    if (notAdmin != null) {
+      return notAdmin;
     }
     if (context == null) {
       return null;
