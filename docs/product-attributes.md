@@ -302,6 +302,17 @@ included, plus the read predicate), see "NEO contract".
   | `ETGO_CustomFieldMandatoryMissing` | completing a record whose active mandatory fields have no value; the first missing id in `error.field` (ETP-6693, completion guard) |
 
   A row of another client stays a 404 `Record not found`, never a business rule, so it does not reveal the row.
+- **Who configures (ETP-6858).** A write (`POST`/`PUT`/`PATCH`/`DELETE`) to `attributeDefinition` or `enumOption` is
+  for the System Administrator (role `0`) or a client admin role (`AD_Role.IS_CLIENT_ADMIN = 'Y'`), the rule of
+  `NeoAccessHelper.isAdminOrClientAdmin` and of the SPA's `capabilities.isAdminOrClientAdmin`. Any other role, even one
+  granted the "Attribute Definition" window, gets 403 `access_denied` (`ETGO_CustomFieldsAdminOnly`: "Only an
+  administrator can create, change or delete custom fields." / "Solo un administrador puede crear, modificar o borrar
+  campos personalizados."). Checked by `CustomFieldsAdminGate` in the entities' `@NeoExtension` pre-hooks (after the
+  flag: with the flag off the answer is still `feature_disabled`), so REST single, batch and MCP all reach it. In
+  `/sws/neo/batch` (sync or async) a refused operation fails the batch and the whole batch rolls back. The gate keys
+  on the HTTP method only, so a non-admin `POST` to a selector, callout or defaults sub-endpoint of these entities is
+  refused too (intended: only the admin Settings page uses them). Reads and `attributeValue` writes are not gated.
+  Classic UI and `/ws/dal` writes are not covered yet (follow-up ETP-6865).
 - The `attribute-definition` spec is hidden from MCP (`SHOWINMCP = N`). The public API (ETP-6584) never calls it:
   it reads definitions from the record's own window (`attrValues=true`, below), so access follows the resource.
 - **The code (`value`) of a definition** matches `^[A-Za-z0-9_]{1,60}$` on create (422 `business_rule`,
