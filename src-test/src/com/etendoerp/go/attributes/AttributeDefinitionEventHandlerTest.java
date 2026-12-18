@@ -18,11 +18,13 @@
 package com.etendoerp.go.attributes;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -42,6 +44,7 @@ import org.hibernate.query.Query;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.mockito.MockedStatic;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
@@ -53,9 +56,9 @@ import org.openbravo.client.kernel.event.EntityNewEvent;
 import org.openbravo.client.kernel.event.EntityPersistenceEvent;
 import org.openbravo.client.kernel.event.EntityUpdateEvent;
 import org.openbravo.dal.core.OBContext;
-import org.openbravo.model.ad.access.Role;
 import org.openbravo.dal.core.TriggerHandler;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.access.Role;
 import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.system.Client;
 
@@ -166,9 +169,11 @@ public class AttributeDefinitionEventHandlerTest {
   }
 
   private static void setObservedEntityCache(Entity[] value) throws Exception {
-    Field cache = AttributeDefinitionEventHandler.class.getDeclaredField("entities");
-    cache.setAccessible(true);
-    cache.set(null, value);
+    for (Class<?> observer : new Class<?>[] { AttributeDefinitionEventHandler.class, AttributeTenantWriteGuard.class }) {
+      Field cache = observer.getDeclaredField("entities");
+      cache.setAccessible(true);
+      cache.set(null, value);
+    }
   }
 
   private void ownedBy(String clientId) {
@@ -284,8 +289,56 @@ public class AttributeDefinitionEventHandlerTest {
     when(role.getId()).thenReturn("GO_ADMIN");
     when(role.isClientAdmin()).thenReturn(true);
     current.put(ETGOAttrDef.PROPERTY_SPEC, spec("S1", "sales-order"));
+    EntityNewEvent event = insert();
 
-    handler.onNew(insert());
+    handler.onNew(event);
+
+    // the rules after the gate ran: the table was derived from the window
+    verify(event).setCurrentState(properties.get(ETGOAttrDef.PROPERTY_TABLE), derivedTable);
+  }
+
+  private void actAsARoleThatIsNotAnAdministrator() {
+    when(role.getId()).thenReturn("QA_TESTING_ADMIN");
+    when(role.isClientAdmin()).thenReturn(false);
+  }
+
+  /** The neutral refusal of another tenant's row: never a keyed one, which would confirm that the id exists. */
+  private static void assertOnlyRecordNotFound(Executable write) {
+    OBException refused = assertThrows(OBException.class, write);
+    assertFalse("a keyed refusal reveals the row", refused instanceof MessageKeyedException);
+    assertEquals("Record not found", refused.getMessage());
+  }
+
+  /** The tenant check runs before the admin gate, so a non-admin cannot probe another client's ids either. */
+  @Test
+  public void aNonAdministratorOnAnotherTenantsDefinitionGetsOnlyRecordNotFound() {
+    actAsARoleThatIsNotAnAdministrator();
+    ownedBy(OTHER_CLIENT);
+    current.put(ETGOAttrDef.PROPERTY_SPEC, spec("S1", "sales-order"));
+    previous.put(ETGOAttrDef.PROPERTY_SPEC, current.get(ETGOAttrDef.PROPERTY_SPEC));
+    previous.put(ETGOAttrDef.PROPERTY_DATATYPE, "T");
+    EntityUpdateEvent update = update();
+
+    assertDoesNotThrow(() -> handler.onUpdate(update));
+    assertOnlyRecordNotFound(() -> new AttributeTenantWriteGuard().onUpdate(update));
+    assertOnlyRecordNotFound(() -> handler.onDelete(deletion()));
+    verify(valuesQuery, never()).uniqueResult();
+  }
+
+  /** The rule reads the session's role, not the administrator mode code may have entered on the user's behalf. */
+  @Test
+  public void aNonAdministratorIsRefusedEvenInAdministratorMode() {
+    actAsARoleThatIsNotAnAdministrator();
+    OBContext context = OBContext.getOBContext();
+    when(context.isInAdministratorMode()).thenReturn(true);
+    current.put(ETGOAttrDef.PROPERTY_SPEC, spec("S1", "sales-order"));
+    previous.put(ETGOAttrDef.PROPERTY_SPEC, current.get(ETGOAttrDef.PROPERTY_SPEC));
+    previous.put(ETGOAttrDef.PROPERTY_DATATYPE, "T");
+    valuesInOtherClients(0L, 0L);
+
+    assertRefused(() -> handler.onNew(insert()), CustomFieldsAdminGate.MSG_ADMIN_ONLY);
+    assertRefused(() -> handler.onUpdate(update()), CustomFieldsAdminGate.MSG_ADMIN_ONLY);
+    assertRefused(() -> handler.onDelete(deletion()), CustomFieldsAdminGate.MSG_ADMIN_ONLY);
   }
 
   // --- the table ---------------------------------------------------------------------------------
