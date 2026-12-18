@@ -53,6 +53,7 @@ import org.openbravo.client.kernel.event.EntityNewEvent;
 import org.openbravo.client.kernel.event.EntityPersistenceEvent;
 import org.openbravo.client.kernel.event.EntityUpdateEvent;
 import org.openbravo.dal.core.OBContext;
+import org.openbravo.model.ad.access.Role;
 import org.openbravo.dal.core.TriggerHandler;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.datamodel.Table;
@@ -93,6 +94,8 @@ public class AttributeDefinitionEventHandlerTest {
   private MockedStatic<OBDal> dalStatic;
   private MockedStatic<NeoMessageText> messages;
   private MockedStatic<OBContext> contextStatic;
+  /** The session's role: the System Administrator unless a test says otherwise (ETP-6865). */
+  private final Role role = mock(Role.class);
   private Query<Long> valuesQuery;
 
   @Before
@@ -112,6 +115,8 @@ public class AttributeDefinitionEventHandlerTest {
     ownedBy(OWN_CLIENT);
     OBContext context = mock(OBContext.class);
     when(context.getReadableClients()).thenReturn(new String[] { OWN_CLIENT });
+    when(role.getId()).thenReturn("0");
+    when(context.getRole()).thenReturn(role);
     contextStatic = mockStatic(OBContext.class);
     contextStatic.when(OBContext::getOBContext).thenReturn(context);
 
@@ -250,6 +255,34 @@ public class AttributeDefinitionEventHandlerTest {
 
   @Test
   public void anAllowedWindowIsAccepted() {
+    current.put(ETGOAttrDef.PROPERTY_SPEC, spec("S1", "sales-order"));
+
+    handler.onNew(insert());
+  }
+
+  // --- who configures (ETP-6865) ------------------------------------------------------------------
+
+  /** Classic and /ws/dal skip the NEO gate: the observer refuses a role that only has the window. */
+  @Test
+  public void aRoleThatIsNotAnAdministratorCannotCreateChangeOrDeleteADefinition() {
+    when(role.getId()).thenReturn("QA_TESTING_ADMIN");
+    when(role.isClientAdmin()).thenReturn(false);
+    current.put(ETGOAttrDef.PROPERTY_SPEC, spec("S1", "sales-order"));
+    previous.put(ETGOAttrDef.PROPERTY_SPEC, current.get(ETGOAttrDef.PROPERTY_SPEC));
+    previous.put(ETGOAttrDef.PROPERTY_DATATYPE, "T");
+    definitionHasValues(0L);
+    EntityDeleteEvent delete = mock(EntityDeleteEvent.class);
+    when(delete.getTargetInstance()).thenReturn(definition);
+
+    assertRefused(() -> handler.onNew(insert()), CustomFieldsAdminGate.MSG_ADMIN_ONLY);
+    assertRefused(() -> handler.onUpdate(update()), CustomFieldsAdminGate.MSG_ADMIN_ONLY);
+    assertRefused(() -> handler.onDelete(delete), CustomFieldsAdminGate.MSG_ADMIN_ONLY);
+  }
+
+  @Test
+  public void aClientAdminCanCreateADefinition() {
+    when(role.getId()).thenReturn("GO_ADMIN");
+    when(role.isClientAdmin()).thenReturn(true);
     current.put(ETGOAttrDef.PROPERTY_SPEC, spec("S1", "sales-order"));
 
     handler.onNew(insert());

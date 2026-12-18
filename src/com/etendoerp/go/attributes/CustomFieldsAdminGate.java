@@ -21,6 +21,7 @@ import java.util.List;
 
 import org.openbravo.model.ad.access.Role;
 
+import com.etendoerp.go.schemaforge.MessageKeyedException;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoErrorResponses;
 import com.etendoerp.go.schemaforge.NeoMessageText;
@@ -36,6 +37,10 @@ import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
  * <p>Applied as the pre-hook of the {@code attributeDefinition} and {@code enumOption} customizations, so every NEO
  * channel (REST single, batch, MCP) reaches it. The {@code attributeValue} entity is not gated: values are filled by
  * every user who can edit the record.</p>
+ *
+ * <p>The same rule guards every other write path (Classic, {@code /ws/dal}, any DAL write) in the observers of the
+ * definitions and their options through {@link #requireAdmin()} (ETP-6865). This pre-hook stays: it refuses before
+ * anything is persisted, with the clean {@code 403 access_denied} envelope NEO clients read.</p>
  *
  * <p>The gate keys on the HTTP method only, not on the endpoint type: a non-admin write method to a selector,
  * callout or defaults sub-endpoint of these entities is refused too. Intended: only the admin Settings page uses
@@ -64,11 +69,29 @@ public final class CustomFieldsAdminGate {
     if (context == null || !NeoAccessHelper.isWriteMethod(context.getHttpMethod())) {
       return null;
     }
-    Role role = NeoAccessHelper.resolveCurrentRole();
-    if (role != null && NeoAccessHelper.isAdminOrClientAdmin(role)) {
+    if (currentRoleIsAdmin()) {
       return null;
     }
     return NeoErrorResponses.toResponse(403, CODE_ACCESS_DENIED, NeoMessageText.text(MSG_ADMIN_ONLY),
         List.of(MSG_ADMIN_ONLY));
+  }
+
+  /**
+   * The refusal of a DAL write by a role that is not an administrator, for the observers of the definitions and their
+   * options (ETP-6865). The rule is the session's role, not the administrator mode: code that writes in admin mode
+   * on behalf of a non-admin user is refused too.
+   *
+   * @throws MessageKeyedException {@code ETGO_CustomFieldsAdminOnly} when the current role is not an administrator
+   */
+  static void requireAdmin() {
+    if (!currentRoleIsAdmin()) {
+      throw MessageKeyedException.withArgs(MSG_ADMIN_ONLY);
+    }
+  }
+
+  /** Whether the session's role is the System Administrator or a client admin: the one rule of every path. */
+  private static boolean currentRoleIsAdmin() {
+    Role role = NeoAccessHelper.resolveCurrentRole();
+    return role != null && NeoAccessHelper.isAdminOrClientAdmin(role);
   }
 }

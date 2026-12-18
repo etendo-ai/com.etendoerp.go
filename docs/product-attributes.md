@@ -312,7 +312,12 @@ included, plus the read predicate), see "NEO contract".
   `/sws/neo/batch` (sync or async) a refused operation fails the batch and the whole batch rolls back. The gate keys
   on the HTTP method only, so a non-admin `POST` to a selector, callout or defaults sub-endpoint of these entities is
   refused too (intended: only the admin Settings page uses them). Reads and `attributeValue` writes are not gated.
-  Classic UI and `/ws/dal` writes are not covered yet (follow-up ETP-6865).
+  Every other write path (Classic UI, `/ws/dal`, any DAL write) gets the same rule from the DAL observers
+  (`AttributeDefinitionEventHandler`, `AttributeOptionEventHandler` → `CustomFieldsAdminGate.requireAdmin()`,
+  ETP-6865), refused with the same `ETGO_CustomFieldsAdminOnly` text (from `neo_hints_*`, in the session language).
+  The rule reads the session's role, not the administrator mode: code writing in admin mode on behalf of a non-admin
+  user is refused too. A row of another client still answers only the neutral `Record not found`. The NEO pre-hook
+  stays, so NEO callers keep the clean 403 before anything is persisted.
 - The `attribute-definition` spec is hidden from MCP (`SHOWINMCP = N`). The public API (ETP-6584) never calls it:
   it reads definitions from the record's own window (`attrValues=true`, below), so access follows the resource.
 - **The code (`value`) of a definition** matches `^[A-Za-z0-9_]{1,60}$` on create (422 `business_rule`,

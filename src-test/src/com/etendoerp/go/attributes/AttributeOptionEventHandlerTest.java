@@ -52,6 +52,7 @@ import org.openbravo.client.kernel.event.EntityUpdateEvent;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.core.TriggerHandler;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.access.Role;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.enterprise.Organization;
 
@@ -83,6 +84,8 @@ public class AttributeOptionEventHandlerTest {
   private MockedStatic<TriggerHandler> triggerHandler;
   private MockedStatic<OBDal> dalStatic;
   private MockedStatic<OBContext> contextStatic;
+  /** The session's role: the System Administrator unless a test says otherwise (ETP-6865). */
+  private final Role role = mock(Role.class);
   private MockedStatic<NeoMessageText> messages;
   private Query<Long> usage;
   private PersistenceContext persistence;
@@ -132,6 +135,8 @@ public class AttributeOptionEventHandlerTest {
     OBContext context = mock(OBContext.class);
     when(context.getReadableClients()).thenReturn(new String[] { CLIENT_ID });
     when(context.getReadableOrganizations()).thenReturn(new String[] { ORG_ID });
+    when(role.getId()).thenReturn("0");
+    when(context.getRole()).thenReturn(role);
     contextStatic = mockStatic(OBContext.class);
     contextStatic.when(OBContext::getOBContext).thenReturn(context);
 
@@ -197,6 +202,19 @@ public class AttributeOptionEventHandlerTest {
   public void theOptionEntityIsAuditedLikeEveryOther() {
     assertTrue(Traceable.class.isAssignableFrom(ETGOAttrDefOption.class));
     assertEquals("creationDate", ETGOAttrDefOption.PROPERTY_CREATIONDATE);
+  }
+
+  /** ETP-6865: Classic and /ws/dal skip the NEO gate; the observer refuses a role that only has the window. */
+  @Test
+  public void aRoleThatIsNotAnAdministratorCannotChangeOrDeleteAnOption() {
+    when(role.getId()).thenReturn("QA_TESTING_ADMIN");
+    when(role.isClientAdmin()).thenReturn(false);
+    usedBy(0L);
+    EntityDeleteEvent delete = mock(EntityDeleteEvent.class);
+    when(delete.getTargetInstance()).thenReturn(option);
+
+    assertRefused(CustomFieldsAdminGate.MSG_ADMIN_ONLY, () -> handler.onUpdate(update()));
+    assertRefused(CustomFieldsAdminGate.MSG_ADMIN_ONLY, () -> handler.onDelete(delete));
   }
 
   @Test
