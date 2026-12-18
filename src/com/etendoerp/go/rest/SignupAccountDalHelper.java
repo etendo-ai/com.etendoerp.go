@@ -23,6 +23,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.ad.access.User;
+import org.openbravo.model.ad.system.Client;
 
 import com.etendoerp.go.schemaforge.data.Account;
 import com.etendoerp.go.supportaccess.SupportAccessGuard;
@@ -111,6 +112,37 @@ final class SignupAccountDalHelper {
     account.set(PROPERTY_SIGNUP_STATUS, STATUS_PROVISIONING);
     account.set(PROPERTY_SIGNUP_ERROR, null);
     saveAndCommit(account);
+  }
+
+  /**
+   * ETP-6861 — starts the replacement of the account's demo: the company data the new demo is
+   * created from, and the {@code provisioning} state. The environment column keeps the demo being
+   * replaced until the new one is ready, which is how the worker (and a retry after a failure)
+   * knows it is a replacement and which demo it replaces.
+   */
+  static void markReplacing(Account account, String onboardingDraft) {
+    account.setOnboardingDraft(onboardingDraft);
+    account.set(PROPERTY_SIGNUP_STATUS, STATUS_PROVISIONING);
+    account.set(PROPERTY_SIGNUP_ERROR, null);
+    saveAndCommit(account);
+  }
+
+  /**
+   * ETP-6861 — retires a demo a replacement left behind: its client is deactivated, which takes it
+   * out of the environments the account owns and enters, while its data stays for a later purge.
+   *
+   * @return whether a client with that id existed and is now inactive
+   */
+  static boolean retireEnvironment(String clientId) {
+    Client client = OBDal.getInstance().get(Client.class, clientId);
+    if (client == null) {
+      return false;
+    }
+    client.setActive(false);
+    OBDal.getInstance().save(client);
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    return true;
   }
 
   static void markReady(Account account, String clientId) {
