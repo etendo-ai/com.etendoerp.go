@@ -2720,16 +2720,21 @@ is a warning, not an error.
   first. The backend does not encode any collapse: the SPA decides how to show the band (the candidate list
   is shown EXPANDED for `70 <= similarity <= 80`, 80 included, and COLLAPSED above 80). A manual choice (`selectVendor` / `newVendor`) drops `similarity`; a reprocess re-matches
   every vendor the matcher chose (also by similarity) and keeps the user's.
-- Products per line (ETP-6361, inbox only; the OCR review / MCP flows keep `OcrProductMatch`): the search
+- Products per line (ETP-6361; the decision is shared with the MCP review once the vendor is chosen and the
+  entity keeps the OCR memory, ETP-6364, see *Optional OCR product memory*): the search
   is asked for 10 candidates per line and re-ranked here by `text_similarity_percent` (the whole string,
   not `similarity_percent`, which scores a contained text as 100): similarity descending, then name, then
   id; below 50 dropped; 3 kept. A unique exact normalized name is `linked` / `matchedBy: exact`. The best
   `>= 70` is `linked` / `matchedBy: suggested` (best preselected, `similarity` on the line and on every
-  candidate, numeric). The best in `[50, 70)` is `ambiguous` (candidates listed, `id` null, nothing
-  preselected, the line `similarity` is the best). No candidate `>= 50` is `new`. There is no link by
-  similarity alone any more (`matchedBy: similarity` is never produced for a product). With supplier
-  memory: a single history product is still `linked` / `matchedBy: history`, conflicting history with no
-  catalog candidate stays `ambiguous` with the history alternatives. An `ambiguous` product is
+  candidate, numeric); with supplier memory (ETP-6364) it is preselected only when `InboxNumberGuard` finds
+  the same numbers/codes as the line, otherwise it is `ambiguous` like the next case. The best in `[50, 70)`
+  (50.0 included) is `ambiguous` (candidates listed, `id` null, nothing preselected, the line `similarity` is
+  the best). No candidate `>= 50` is `new`, or, with memory, a typo suggestion (see *Optional OCR product
+  memory*). There is no link by similarity alone any more (`matchedBy: similarity` is never produced for a
+  product). With supplier memory: a single history product is still `linked` / `matchedBy: history`, a
+  near-text history (`InboxHistoryProximity`) links the same way plus `historyMatch: "similar"` (only when
+  the identical history is empty), and several booked products with no catalog candidate stay `ambiguous`
+  with the history alternatives. An `ambiguous` product is
   `line[i].product` in `validation.missing`, so the document is `ERROR` / `MISSING_FIELDS` and confirm is
   refused until the reviewer chooses one (`selectProduct`) or declares it new.
 - Tax per line: `resolved` (vendor with address), `pending_vendor` (new vendor or no address; valid
@@ -3063,10 +3068,11 @@ still guards agreement is each repo's own cases, the DB-backed engine-vs-model i
 one minimal unit per distinct tax). Cases carry optional `scale` per case and `tax.docTaxAmount`
 per line, and `docTaxAmount` on the expected tax rows of a line-based tax.
 
-**Product matching in the inbox.** Entities without OCR memory keep the ETP-6051 catalog
-policy through `OcrProductMatch` (OCR review, MCP). The invoice inbox no longer uses it (ETP-6361):
+**Product matching in the inbox.** The invoice inbox no longer uses `OcrProductMatch` (ETP-6361):
 see *Matching* above (exact name, `suggested` from 70 %, `ambiguous` from 50 % to under 70 %, `new`
-below).
+below). The single-document OCR review and the MCP tool keep the ETP-6051 catalog policy through
+`OcrProductMatch` UNLESS the vendor is chosen and the line entity keeps the OCR memory: then they take
+the inbox's decision (see the next paragraph).
 
 **Optional OCR product memory (ETP-6364).** The line entity may reference a writable internal
 text column through `ETGO_SF_ENTITY.OCR_MEMORY_COLUMN_ID`. The configuration comes from
@@ -3081,8 +3087,66 @@ the linked supplier in the current client and readable organizations. The same t
 automatically with `matchedBy: "history"` when it identifies one active product. Conflicting history
 allows the catalog policy to resolve a confident match, and otherwise the reviewer must choose.
 When the history does not resolve a line, the inbox ranks the catalog by whole-string similarity as
-described in *Matching* (ETP-6361: no typo or 85 % rule, no link by similarity alone). Standalone
-purchase invoice OCR keeps its existing catalog policy.
+described in *Matching* (ETP-6361: no typo or 85 % rule, no link by similarity alone). The
+standalone purchase invoice OCR flow keeps its existing catalog policy.
+
+**The MCP channel applies the memory too (ETP-6364).** `etendo_extract_invoice_document` runs the shared
+decision (`InboxProductDecision`) when the line entity has `ocrMemory` configured (`OcrLookups.productHistory`
+answers present) and the memory vendor is known:
+- **With a chosen `vendor_id`** the memory runs for that vendor, so the answer DOES differ from before this
+  work: identical history, history by proximity, accent-folded catalog search (opt-in of the OCR product search
+  only, see below), the typo suggestion, and the number guard on the 70 % preselection.
+- **Without `vendor_id`**, when the vendor review found exactly ONE vendor whose normalized name equals the
+  printed one (`suggestion.matchedBy: "exact"`; `OcrVendorReview.exactSuggestedVendor()`), the memory runs
+  PROVISIONALLY for that vendor. A `contains` suggestion, several candidates or no suggestion do not count. Every
+  product decision of the document (not only the history ones) carries `basedOnSuggestedVendor: true`, like the tax
+  decisions, and the `batchTemplate` never carries a literal product id for it: the placeholder
+  `{product of line N: call again with vendor_id once the user chose the vendor}` stands in, as
+  `{tax of line N: ...}` does for the taxes. The `supervision` block, the `afterChoosing` text and the tool
+  description say to call again with `vendor_id`, which recomputes the products for the vendor the user chose
+  (no flag, literal ids in the template as before).
+- **Accent folding is opt-in.** `SimSearch.handleSimSearch(..., foldAccents)` defaults to `false` (the plain
+  `upper(col)` comparison the existing trigram indexes serve; every other caller is unchanged). Only
+  `PurchaseInvoiceOcrProductSearch` (`search`, `searchForRanking`, hence `productCandidates`) passes `true` through
+  `NeoSimSearchEndpoint.searchTerm`, so "Cérveza" scores like "Cerveza". The folded form bypasses the `upper(col)`
+  indexes; a large product table would need an expression index on `upper(translate(col, ...))` (follow-up ticket).
+  The webhook parameter is `foldAccents` (default off) and the `etcotp_sim_search` fallback path never folds.
+- **Otherwise** (no chosen vendor and no exact single suggestion, or an entity without memory) the MCP keeps the
+  legacy `OcrProductMatch` catalog policy: a unique same-name product, else one candidate with a search score of
+  90 or more, now behind the number guard (a near name with other numbers stays `suggested`), else only a
+  suggestion. The 85 % plus gap rule and the edit-distance rule of the old three-argument `classify` no longer exist.
+
+The decision comes from the same code as the inbox's, `InboxProductDecision` (history first,
+then `InboxProductRanking` over 10 candidates), rendered in the MCP review's own states:
+
+| Inbox outcome | MCP `product` decision |
+|---|---|
+| `linked` / `matchedBy: history` (one booked product) | `auto_matched`, `match`, `matchedBy: "history"`, not blocking |
+| `linked` / `matchedBy: history` through a NEAR booked text (ETP-6364: only when no identical text was booked, after an exact catalog name; period noise masked, >= 90 % similar, same code tokens and numbers; `InboxHistoryProximity`) | `auto_matched`, `match`, `matchedBy: "history"`, additive `historyMatch: "similar"`, not blocking. The Inbox line stores the same `matchedBy: "history"` plus the same additive `historyMatch: "similar"` on its `product` (ETP-6364, only for this kind; an identical-text history link carries no `historyMatch`, its JSON is unchanged), so the review can label the origin |
+| `ambiguous` from several products booked for near texts | `none`, the booked products as `candidates`, `candidatesFrom: "history"`, `historyMatch: "similar"`, blocking |
+| `linked` / `matchedBy: exact` (unique same name) | `auto_matched`, `match`, `matchedBy: "exact"`, not blocking |
+| `linked` / `matchedBy: suggested` (best from 70 % whose numbers/codes match the line's, `InboxNumberGuard`; otherwise it is the next row) | `suggested`, `suggestion` (+ `similarityPercent`), `matchedBy: "suggested"`, blocking: the user confirms |
+| `ambiguous` (best from 50 % to under 70 %, or from 70 % with different numbers/codes than the line, ETP-6364) | `none`, candidates listed (each with `similarityPercent`), nothing proposed, blocking |
+| `ambiguous` from several booked products and no catalog candidate | `none`, the booked products as `candidates`, `candidatesFrom: "history"`, blocking |
+| `new` with exactly one product one edit away (typo: optimal string alignment distance 1, description of 5 characters or more, or 4 when the single edit is an adjacent transposition ("Agau" for "Agua"), same numbers / single-letter tokens / n-tildes, accents and case ignored) | `suggested`, `suggestion` without `similarityPercent`, `matchedBy: "typo"`, the product as the only candidate, blocking. The Inbox shows it as `linked` / `matchedBy: suggested` without `similarity` |
+| `new` | `none`, no candidates, blocking |
+
+Decision order (inbox and MCP with memory): identical history, catalog exact name, history by proximity,
+catalog >= 70 % (only if the candidate's numbers/codes equal the line's, else it falls to the 50-70 % case), 50 to < 70 %, several-product identical history, typo, new. The number guard (`InboxNumberGuard`: code tokens like `A4`/`500ml` as a multiset; digit-only tokens and single letters only when both sides have them) also stops the standalone `OcrProductMatch` 90 % auto-match from taking a near name with other numbers (it stays `suggested`). The proximity step
+(`OcrLookups.productHistoryNear`, `PurchaseInvoiceProductHistory.findSimilar`) reads, in one vendor-scoped query per
+document, the vendor's 2000 most recently invoiced distinct normalized texts (same population and filters as the
+identical history) and compares in Java: a number directly followed by `día(s)`, `mes(es)`, `semana(s)` or `año(s)` is
+masked as `#` on both sides, the pg_trgm similarity of the masked texts must be >= 90 (inclusive), and the multiset of
+code tokens (letters and digits mixed) and of the remaining numbers must be identical; qualifying lines are grouped by
+product. It is asked only for the lines whose identical-text history is empty.
+The typo step (`InboxProductTypo`) runs only when no candidate reaches 50 % and the history does not hold
+several products; it reads the search's unfiltered candidates. For that, `productCandidates(descriptions, limit)`
+(the form the inbox and this path use) asks the search for scores over 39 (`TYPO_FEED_MIN_SIMILARITY`, the search
+gate is strict and a transposition scores exactly 40); `InboxProductRanking` keeps its own 50 % floor, so nothing under
+50 % is listed, and `productCandidates(descriptions)` (the catalog policy without memory) keeps the score floor 50.
+The new fields (`matchedBy`, `similarityPercent`, `candidatesFrom`) are additive; the states and the rest
+of the shape are the existing ones. Supervision is unchanged: every product decision is still asked to the
+user and nothing is created.
 
 **`ADJUSTED`** is sticky (only ever set) and decided in ONE place, `InvoiceInboxAdjustedPolicy`. An
 operation marks when it changes what is stored (compared at the stored scale, `10` equals `10.0000`,
@@ -8333,6 +8397,17 @@ this fix.
 
 #### 4.12.9 `etendo_batch` is on again, and what still differs (ETP-5335 → ETP-5415)
 
+> **Supplier product memory: MCP and inbox decide alike, with a different vocabulary (ETP-6364).** For a chosen
+> vendor on an entity with OCR memory, `etendo_extract_invoice_document` and the Invoice Inbox take the same
+> decision (`InboxProductDecision`). What still differs by design: the inbox LINKS a `suggested` product (best from
+> 70 %) and lists 50-70 % as `ambiguous`, while the MCP keeps a `suggested` product as a blocking `suggestion` and
+> reports 50-70 % as `none` with candidates, because the MCP supervision rule is that the user confirms every
+> product that is not certain; a vendor suggestion that is not a single exact-name match (similarity, several candidates), or an entity
+> without memory, keeps the older `OcrProductMatch` policy in the MCP. A single exact-name suggested vendor applies the
+> memory provisionally (`basedOnSuggestedVendor: true` on every product decision; the inbox has its own vendor flow and
+> is unaffected). See *Optional OCR product memory*.
+>
+
 > **Tax Report (`tax-report`): converted amounts are rounded ONCE per aggregate, not per line (ETP-6618 / ETP-6744 CP-7).**
 > This is a declared divergence from Etendo Classic's OBMTR30 Invoice Tax Report
 > (`org.openbravo.module.invoiceTaxReportEnhanced30`, `Utility.java`), which converts every line through
@@ -8420,6 +8495,12 @@ this fix.
 > applies the same sort rule to `orderBy`, and the full check to the maps `etendo_widget` and the
 > read providers forward, answering its `422 validation_error` as every MCP argument refusal does.
 > MCP has no `criteria` or `_summary` argument of its own; batch reads nothing.
+
+> **Cuentas list summary is whole-set on REST, page-based on MCP (ETP-6815).** On a REST list of
+> `financial-account/account`, `response.summary` is one grouped query over the whole filtered set
+> (§5.3.4, "Financial account list summary"); MCP `etendo_list` never goes through `handleDefault`,
+> so `NeoListAggregateQuery.of` is null there and `FinancialAccountHandler` aggregates the rows of
+> the returned page instead, active accounts only. Nothing in an MCP response says so.
 
 > **Product Movements sorted by the visible Type label is REST only (ETP-5908).** The REST list
 > of `product/transactions` honours `typeLabelOrder` (§5.3.4.a) when `_sortBy` starts with
@@ -12008,6 +12089,19 @@ A list response carries one page, so a total drawn next to it covers the loaded 
 - `RPVOID` is excluded everywhere. *Deposited* (`total`, `byMethod`, `byCurrency`) = `RPR, RPPC, RDNC, PPM, PWNC`, mirroring `paymentStatuses.js` (`PPM` counts as deposited; `ETGOERR` is pending). `RPAE` («awaiting execution», CP-54) is NOT deposited: the money has not moved, so it is never collected / paid in any breakdown and counts as pending, like `REM_SENT`. *Pending* = every other non-void status; `draftCount` = `pending.count`; `rowCount` = `total.count + pending.count`.
 - `approximate` = a non-zero foreign-currency subtotal was converted. `byCurrency` shows original amounts (never approximate), organization currency first, then amount descending. `byMethod` is sorted by converted amount descending.
 - Cost: one grouped scan per page request over the whole filtered set.
+
+**Financial account list summary** (`FinancialAccountHandler`, `@NeoExtension(spec = "financial-account", entity = "account")`; ETP-6815). `response.summary`, a sibling of `data`, feeds the Cuentas sidebar and covers the WHOLE filtered set, not the loaded page. `FinancialAccountListSummary` runs one grouped query over the same filters as the list (`NeoListAggregateQuery.of(context)`: criteria on `active`/`type`, advanced-filter conditions, read predicates, readable orgs), `select e.currency.id, e.currency.iSOCode, sum(e.currentBalance), count(case when e.eTGOPendingCount > 0 then 1 end) ... group by e.currency.id, e.currency.iSOCode`, groups ordered by balance descending then ISO. `FinancialAccountsPageHandler#buildSummaryFromGroups` folds the groups into the organization currency with `NeoCurrencyTotals` (same rules as the Financial Accounts page: today's rate, a missing rate excludes the currency and is listed, a zero subtotal skips the rate lookup). The shape is unchanged:
+
+```json
+{ "totalBalance":54321.00, "totalBalanceCurrencyIso":"EUR", "totalBalanceApproximate":true,
+  "missingRateCurrencies":["GBP"],
+  "byCurrency":[{"currencyIso":"EUR","total":32000.00}],
+  "pending":{"accountsWithPending":3,"suggestionsReady":0,"byRule":0} }
+```
+
+- **Filter literally.** There is no "active only" guard: the SPA's default Estado = Activa criterion already leaves archived accounts out, and choosing Archivada makes the sidebar show the archived balances. `accountsWithPending` counts accounts whose stored `EM_ETGO_Pending_Count` is greater than zero.
+- **Fallback.** When `NeoListAggregateQuery.of` is `null` (MCP) the summary is built from the rows of the page, active accounts only (the former behaviour, `FinancialAccountsPageHandler#buildSummary`). The `financial-accounts-page` R spec keeps using that page-based builder.
+- **Failure.** The grouped query runs last; a failure is logged and the `summary` key is omitted, the list still answers.
 
 **Document list totals** (`sales-quotation`, `sales-order`, `purchase-order`, `sales-invoice`, `purchase-invoice`; ETP-5757). `response.listTotals`, a sibling of `data`, replaces the client-side footer sum that mixed currencies. `DocumentListTotals` runs one grouped query over the whole filtered set (same filters as the grid, so quotation/order and sales/purchase are separated by the tab where clause, not the page) and folds each column into the organization currency at TODAY's rate (`NeoCurrencyTotals`). Present on every page, also an empty one; a failure is logged and the key omitted; MCP lists do not get it (`NeoListAggregateQuery.of` is `null`).
 

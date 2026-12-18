@@ -90,7 +90,10 @@ public final class OcrReviewAssembler {
     OcrVendorReview vendor = new OcrVendorReview(lookups);
     vendor.review(extraction, chosenVendor);
     String locationId = locationOf(vendor);
-    OcrLineReview lines = reviewLines(extraction, locationId, chosenVendor != null);
+    Party suggestedVendor = chosenVendor == null ? vendor.exactSuggestedVendor() : null;
+    OcrLineReview lines = reviewLines(extraction, locationId,
+        chosenVendor == null ? null : chosenVendor.id(),
+        suggestedVendor == null ? null : suggestedVendor.id());
     notices.addAll(vendor.notices());
     notices.addAll(lines.notices());
 
@@ -113,12 +116,12 @@ public final class OcrReviewAssembler {
   }
 
   private OcrLineReview reviewLines(JSONObject extraction, String locationId,
-      boolean vendorChosen) throws JSONException {
+      String chosenVendorId, String suggestedVendorId) throws JSONException {
     String date = OcrJson.str(extraction, KEY_INVOICE_DATE);
     OcrLineReview lines = new OcrLineReview(lookups, type.getSpec());
     JSONArray rawLines = extraction.optJSONArray(OcrDocType.LINES_KEY);
     lines.review(rawLines == null ? new JSONArray() : rawLines, locationId,
-        OcrJson.filled(date) ? OcrJson.toIsoDate(date) : null, vendorChosen);
+        OcrJson.filled(date) ? OcrJson.toIsoDate(date) : null, chosenVendorId, suggestedVendorId);
     return lines;
   }
 
