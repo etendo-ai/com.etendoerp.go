@@ -22,6 +22,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mockStatic;
 
 import java.util.List;
@@ -100,6 +101,18 @@ public class AttributeEnumOptionHandlerTest {
     adminGate.when(() -> CustomFieldsAdminGate.refusalUnlessAdminWrite(write)).thenReturn(notAdmin);
 
     assertSame(notAdmin, handler.handle(write));
+  }
+
+  /** With the flag off a non-admin write gets feature_disabled, not access_denied: the flag check runs first. */
+  @Test
+  public void whenOffTheFlagRefusalWinsOverTheAdminGate() {
+    flagOff();
+    adminGate.when(() -> CustomFieldsAdminGate.refusalUnlessAdminWrite(any()))
+        .thenReturn(NeoResponse.error(403, "admin only"));
+    NeoContext write = NeoContext.builder().specName("attribute-definition").entityName("enumOption")
+        .httpMethod("POST").build();
+
+    assertSame(DISABLED, handler.handle(write));
   }
 
   @Test

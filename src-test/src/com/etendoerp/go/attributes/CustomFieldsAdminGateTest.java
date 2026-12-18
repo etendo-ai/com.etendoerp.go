@@ -21,21 +21,26 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
+import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
+import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.access.Role;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
+import com.etendoerp.go.schemaforge.util.NeoLanguage;
 
 /**
  * Writes to custom field definitions and options are for the System Administrator or a client admin role
@@ -58,7 +63,7 @@ public class CustomFieldsAdminGateTest {
   @After
   public void close() {
     access.close();
-    messages.close();
+    messages.closeOnDemand();
   }
 
   private void asRole(String id, Boolean clientAdmin) {
@@ -115,5 +120,34 @@ public class CustomFieldsAdminGateTest {
 
     assertNull(CustomFieldsAdminGate.refusalUnlessAdminWrite(request("GET")));
     assertNull(CustomFieldsAdminGate.refusalUnlessAdminWrite(null));
+  }
+
+  /** The refusal text follows the request language; the message key stays the same in every language. */
+  @Test
+  public void theRefusalFollowsTheRequestLanguage() throws Exception {
+    asRole("ROLE_WITH_WINDOW_ACCESS", false);
+    messages.close(); // the real NeoMessageText resolves the text
+    OBDal dal = mock(OBDal.class);
+    // No AD_MESSAGE_TRL row: the text comes from the versioned neo_hints catalog.
+    when(dal.getConnection(anyBoolean())).thenThrow(new IllegalStateException("no database"));
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+         MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+         MockedStatic<NeoLanguage> language = mockStatic(NeoLanguage.class)) {
+      obDal.when(OBDal::getInstance).thenReturn(dal);
+
+      language.when(NeoLanguage::requestCode).thenReturn("es_ES");
+      JSONObject spanish = CustomFieldsAdminGate.refusalUnlessAdminWrite(request("POST")).getBody()
+          .getJSONObject("error");
+      language.when(NeoLanguage::requestCode).thenReturn("en_US");
+      JSONObject english = CustomFieldsAdminGate.refusalUnlessAdminWrite(request("POST")).getBody()
+          .getJSONObject("error");
+
+      assertEquals("Solo un administrador puede crear, modificar o borrar campos personalizados.",
+          spanish.getString("message"));
+      assertEquals("Only an administrator can create, change or delete custom fields.",
+          english.getString("message"));
+      assertEquals(CustomFieldsAdminGate.MSG_ADMIN_ONLY, spanish.getJSONArray("messageKeys").getString(0));
+      assertEquals(CustomFieldsAdminGate.MSG_ADMIN_ONLY, english.getJSONArray("messageKeys").getString(0));
+    }
   }
 }

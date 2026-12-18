@@ -473,6 +473,50 @@ public class BatchServiceTest {
     }
   }
 
+  /**
+   * An operation refused by a pre-hook (403 access_denied, e.g. the custom fields admin gate) rolls
+   * the earlier operations back, points failedAt at it and keeps the hook's code and messageKeys.
+   */
+  @Test
+  public void aPreHookRefusalRollsBackTheEarlierOperationsAndKeepsTheRefusal() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    List<NeoContext> seen = new ArrayList<>();
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+         MockedStatic<NeoServletSupport> support = mockStatic(NeoServletSupport.class);
+         MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
+         MockedStatic<NeoAccountingAccessPolicy> acct =
+             mockStatic(NeoAccountingAccessPolicy.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubWritableEntity(obDal, support, access, acct);
+      support.when(() -> NeoServletSupport.handleWithHooks(any(), any(NeoContext.class), any(),
+          any())).thenAnswer(invocation -> {
+            seen.add(invocation.getArgument(1));
+            if (seen.size() == 3) {
+              return NeoErrorResponses.toResponse(403, "access_denied", "Admins only",
+                  List.of("ETGO_CustomFieldsAdminOnly"));
+            }
+            JSONObject row = new JSONObject().put("id", "rec-" + seen.size());
+            return new NeoResponse(201, new JSONObject().put("response",
+                new JSONObject().put("data", new JSONArray().put(row))));
+          });
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(productOps(3));
+
+      assertFalse(result.getBoolean("committed"));
+      assertTrue(result.getBoolean("atomic"));
+      assertEquals(0, result.getJSONArray("persisted").length());
+      assertEquals(2, result.getJSONObject("failedAt").getInt("index"));
+      assertEquals("op2", result.getJSONObject("failedAt").getString("id"));
+      JSONObject error = result.getJSONObject("error");
+      assertEquals(403, error.getInt("status"));
+      JSONObject hookError = error.getJSONObject("detail").getJSONObject("error");
+      assertEquals("access_denied", hookError.getString("code"));
+      assertEquals("ETGO_CustomFieldsAdminOnly", hookError.getJSONArray("messageKeys").getString(0));
+      verify(obDal).rollbackAndClose();
+      verify(obDal, never()).commitAndClose();
+    }
+  }
+
   /** An exception out of the pipeline is classified, the session rolled back, the claim released. */
   @Test
   public void executeInCallerTransactionClassifiesAnExceptionAndReleasesTheClaim()
