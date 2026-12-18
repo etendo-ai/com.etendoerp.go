@@ -28,6 +28,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
@@ -288,6 +289,22 @@ public class AttributeOptionEventHandlerTest {
     assertRefused(CustomFieldsAdminGate.MSG_ADMIN_ONLY, () -> handler.onNew(insert()));
     assertRefused(CustomFieldsAdminGate.MSG_ADMIN_ONLY, () -> handler.onUpdate(update()));
     assertRefused(CustomFieldsAdminGate.MSG_ADMIN_ONLY, () -> handler.onDelete(deletion()));
+  }
+
+  /** ETP-6865: a client admin role changes and deletes its own client's options; the rules after the gate run. */
+  @Test
+  public void aClientAdminCanChangeAndDeleteAnOptionOfItsOwnClient() {
+    when(role.getId()).thenReturn("GO_ADMIN");
+    when(role.isClientAdmin()).thenReturn(true);
+    usedBy(0L);
+    current.put(ETGOAttrDefOption.PROPERTY_VALUE, "A2");
+    current.put(ETGOAttrDefOption.PROPERTY_NAME, "Option A (renamed)");
+
+    assertDoesNotThrow(() -> handler.onUpdate(update()));
+    assertDoesNotThrow(() -> handler.onDelete(deletion()));
+
+    // one in-use count for the renamed key, one for the deletion: the gate let both through to the rules
+    verify(usage, times(2)).uniqueResult();
   }
 
   @Test

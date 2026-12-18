@@ -539,6 +539,26 @@ public class AttributeDefinitionEventHandlerTest {
     assertRefused(() -> handler.onDelete(deletion()), ConfigurableAttributeRules.MSG_DEFINITION_IN_USE);
   }
 
+  /** ETP-6865: a client admin passes the gate and meets the existing in-use refusal, not the admin one. */
+  @Test
+  public void aClientAdminDeletingADefinitionWithValuesGetsTheInUseRefusal() {
+    when(role.getId()).thenReturn("GO_ADMIN");
+    when(role.isClientAdmin()).thenReturn(true);
+    valuesInOtherClients(0L, 2L);
+
+    assertRefused(() -> handler.onDelete(deletion()), ConfigurableAttributeRules.MSG_DEFINITION_IN_USE);
+  }
+
+  /** ETP-6865: the admin gate runs before the in-use check, so a non-admin never learns the definition has values. */
+  @Test
+  public void aNonAdministratorDeletingADefinitionWithValuesGetsTheAdminRefusal() {
+    actAsARoleThatIsNotAnAdministrator();
+    valuesInOtherClients(0L, 2L);
+
+    assertRefused(() -> handler.onDelete(deletion()), CustomFieldsAdminGate.MSG_ADMIN_ONLY);
+    verify(valuesQuery, org.mockito.Mockito.times(1)).uniqueResult(); // the foreign count only, never the own one
+  }
+
   @Test
   public void aDefinitionWithoutValuesCanBeDeleted() {
     valuesInOtherClients(0L, 0L);
