@@ -67,7 +67,8 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
    * Gate of the {@code custom-fields} flag for {@code attributeDefinition}: every surface and channel
    * of the entity, including {@code ?attributeTargets=true}, answers 403 {@code feature_disabled}
    * while it is off. With the flag on, a write by a role that is not an administrator answers 403
-   * {@code access_denied} ({@link CustomFieldsAdminGate}, ETP-6858), and a write naming a window that does not accept custom fields is
+   * {@code access_denied} ({@link CustomFieldsAdminGate}, ETP-6858), and a write naming a window that does not
+   * accept custom fields is
    * refused with 422 {@code custom_fields_window_not_allowed} (the definition event handler enforces
    * the same rule as a backstop for every write path), and {@code ?attrSpec=} naming such a window
    * with 400. A list read with {@code ?attrRecord=<id>} (and {@code attrSpec}) answers the custom fields of that one

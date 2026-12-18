@@ -36,6 +36,10 @@ import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
  * <p>Applied as the pre-hook of the {@code attributeDefinition} and {@code enumOption} customizations, so every NEO
  * channel (REST single, batch, MCP) reaches it. The {@code attributeValue} entity is not gated: values are filled by
  * every user who can edit the record.</p>
+ *
+ * <p>The gate keys on the HTTP method only, not on the endpoint type: a non-admin write method to a selector,
+ * callout or defaults sub-endpoint of these entities is refused too. Intended: only the admin Settings page uses
+ * them.</p>
  */
 public final class CustomFieldsAdminGate {
 
