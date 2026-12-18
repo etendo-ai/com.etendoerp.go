@@ -117,7 +117,7 @@ class SignupApiServletTest {
   void tearDown() {
     obContext.close();
     System.clearProperty(SignupApiKeys.PROPERTY);
-    System.clearProperty(SignupApiServlet.REPLACE_DEMO_CHANNELS_PROPERTY);
+    System.clearProperty(SignupDemoReplacement.CHANNELS_PROPERTY);
   }
 
   private void call(String method, String path, String key, String json) throws Exception {
@@ -378,7 +378,7 @@ class SignupApiServletTest {
     assertEquals("CHANNEL_NOT_ALLOWED", error().getString("code"));
 
     resetBody();
-    System.setProperty(SignupApiServlet.REPLACE_DEMO_CHANNELS_PROPERTY, "ci, crm");
+    System.setProperty(SignupDemoReplacement.CHANNELS_PROPERTY, "ci, crm");
     call("POST", REPLACE, "");
     assertEquals(403, status);
     verify(signups, never()).replaceDemo(anyString(), any());
@@ -386,7 +386,7 @@ class SignupApiServletTest {
 
   @Test
   void aNamedChannelReplacesTheDemoWithTheGivenChanges() throws Exception {
-    System.setProperty(SignupApiServlet.REPLACE_DEMO_CHANNELS_PROPERTY, "ci,web");
+    System.setProperty(SignupDemoReplacement.CHANNELS_PROPERTY, "ci,web");
     when(signups.replaceDemo(eq(ACCOUNT_ID), any())).thenReturn(ReplaceOutcome.STARTED);
 
     call("POST", REPLACE, "{\"companyName\":\" CI 21-12 \",\"includeSampleData\":true}");
@@ -398,7 +398,7 @@ class SignupApiServletTest {
 
   @Test
   void anEmptyBodyKeepsTheCurrentCompanyData() throws Exception {
-    System.setProperty(SignupApiServlet.REPLACE_DEMO_CHANNELS_PROPERTY, "web");
+    System.setProperty(SignupDemoReplacement.CHANNELS_PROPERTY, "web");
     when(signups.replaceDemo(eq(ACCOUNT_ID), any())).thenReturn(ReplaceOutcome.STARTED);
 
     call("POST", REPLACE, "");
@@ -410,7 +410,7 @@ class SignupApiServletTest {
 
   @Test
   void aBadReplacementBodyIsRefusedBeforeAnythingChanges() throws Exception {
-    System.setProperty(SignupApiServlet.REPLACE_DEMO_CHANNELS_PROPERTY, "web");
+    System.setProperty(SignupDemoReplacement.CHANNELS_PROPERTY, "web");
 
     call("POST", REPLACE, "{\"companyName\":\"  \"}");
     assertEquals(400, status);
@@ -431,7 +431,7 @@ class SignupApiServletTest {
 
   @Test
   void eachRefusalHasItsOwnCode() throws Exception {
-    System.setProperty(SignupApiServlet.REPLACE_DEMO_CHANNELS_PROPERTY, "web");
+    System.setProperty(SignupDemoReplacement.CHANNELS_PROPERTY, "web");
     Object[][] cases = {
         {ReplaceOutcome.NOT_FOUND, 404, "ACCOUNT_NOT_FOUND"},
         {ReplaceOutcome.NOT_INTERNAL, 403, "DOMAIN_NOT_ALLOWED"},

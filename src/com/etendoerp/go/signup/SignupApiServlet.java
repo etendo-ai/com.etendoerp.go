@@ -21,10 +21,8 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.time.LocalDate;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -43,9 +41,7 @@ import org.openbravo.dal.core.OBContext;
 import com.etendoerp.go.accounts.AccessGrantAdmin;
 import com.etendoerp.go.accounts.AccountGroupService;
 import com.etendoerp.go.accounts.DemoExpiryService;
-import com.etendoerp.go.common.GoRuntimeProperties;
 import com.etendoerp.go.rest.AccountRegistrationService;
-import com.etendoerp.go.rest.OnboardingFieldLimits;
 import com.etendoerp.go.rest.SignupAccountService;
 
 /**
@@ -107,12 +103,6 @@ public class SignupApiServlet extends HttpBaseServlet {
   private static final String ACTION_LOGIN_LINK = "/login-link";
   private static final String ACTION_RETRY = "/retry";
   private static final String ACTION_REPLACE_DEMO = "/demo/replace";
-  /**
-   * ETP-6861 — the channels whose key may replace a demo, comma-separated. Empty (the default)
-   * means none: replacing discards an environment, so no key may do it unless named here.
-   */
-  static final String REPLACE_DEMO_CHANNELS_PROPERTY = "etendo.go.signup.replaceDemo.channels";
-  static final String REPLACE_DEMO_CHANNELS_ENV = "ETGO_SIGNUP_REPLACE_DEMO_CHANNELS";
   private static final String ACTION_ENVIRONMENTS = "/environments";
   private static final String ACTION_ACCESS_PASS = "/access-pass";
   private static final String ACTION_ACCESS_GRANTS = "/access-grants/";
@@ -136,9 +126,6 @@ public class SignupApiServlet extends HttpBaseServlet {
   static final String CODE_NOT_OWNED_PRODUCTIVE = "NOT_OWNED_PRODUCTIVE";
   static final String CODE_GRANT_ALREADY_ACTIVE = "GRANT_ALREADY_ACTIVE";
   static final String CODE_PASS_ALREADY_PENDING = "PASS_ALREADY_PENDING";
-  static final String CODE_CHANNEL_NOT_ALLOWED = "CHANNEL_NOT_ALLOWED";
-  static final String CODE_PROVISIONING_IN_PROGRESS = "PROVISIONING_IN_PROGRESS";
-  static final String CODE_OTHER_ENVIRONMENTS = "ACCOUNT_HAS_OTHER_ENVIRONMENTS";
 
   private static final String METHOD_GET = "GET";
   private static final String METHOD_POST = "POST";
@@ -260,100 +247,9 @@ public class SignupApiServlet extends HttpBaseServlet {
       handleRetry(accountId, response);
     } else if (ACTION_REPLACE_DEMO.equals(action)) {
       requireMethod(METHOD_POST, method);
-      handleReplaceDemo(channel, accountId, request, response);
+      writeJson(response, HttpServletResponse.SC_ACCEPTED, SignupDemoReplacement.replace(channel,
+          accountId, readOptionalBody(request), signups, registration, this::runAsSystem));
     }
-  }
-
-  /**
-   * ETP-6861 — {@code POST /accounts/{id}/demo/replace}: the account's demo is replaced by a new
-   * one created in the background, as {@code POST /accounts} creates the first. Answers
-   * {@code 202 provisioning} at once; {@code GET /accounts/{id}} reports {@code ready} when the new
-   * demo is the account's environment, and the old one has then been retired.
-   *
-   * <p>Body, optional: {@code companyName} and {@code includeSampleData}; every other company
-   * value is the account's current one.
-   */
-  private void handleReplaceDemo(String channel, String accountId, HttpServletRequest request,
-      HttpServletResponse response) throws IOException, SignupException, JSONException {
-    if (!replaceDemoChannels().contains(channel)) {
-      throw new SignupException(HttpServletResponse.SC_FORBIDDEN, CODE_CHANNEL_NOT_ALLOWED, null,
-          "This key may not replace demos");
-    }
-    SignupAccountService.DemoReplacement replacement = parseReplacement(readOptionalBody(request));
-    if (replacement.companyName() != null) {
-      runAsSystem(() -> {
-        if (registration.isReservedCompanyName(replacement.companyName())) {
-          throw SignupRequest.badRequest(CODE_RESERVED_COMPANY_NAME,
-              SignupRequest.FIELD_COMPANY_NAME,
-              "This company name is reserved. Choose a different name.");
-        }
-      });
-    }
-    switch (signups.replaceDemo(accountId, replacement)) {
-      case NOT_FOUND:
-        throw accountNotFound();
-      case NOT_INTERNAL:
-        throw new SignupException(HttpServletResponse.SC_FORBIDDEN, CODE_DOMAIN_NOT_ALLOWED, null,
-            "Only accounts of the internal email domains may have their demo replaced");
-      case NOT_VERIFIED:
-        throw conflict(CODE_EMAIL_NOT_VERIFIED, null, "The account has not verified its email");
-      case IN_PROGRESS:
-        throw conflict(CODE_PROVISIONING_IN_PROGRESS, null,
-            "An environment is being created for the account");
-      case FAILED:
-        throw conflict(CODE_ENVIRONMENT_NOT_READY, null,
-            "The account's environment creation failed; retry it instead");
-      case OTHER_ENVIRONMENTS:
-        throw conflict(CODE_OTHER_ENVIRONMENTS, null,
-            "The account has environments other than its demo");
-      default:
-        writeJson(response, HttpServletResponse.SC_ACCEPTED, new JSONObject()
-            .put(FIELD_ACCOUNT_ID, accountId)
-            .put(FIELD_STATUS, "provisioning"));
-    }
-  }
-
-  /** The channels {@value #REPLACE_DEMO_CHANNELS_PROPERTY} names; empty when none. */
-  static Set<String> replaceDemoChannels() {
-    String configured = GoRuntimeProperties.readValue(REPLACE_DEMO_CHANNELS_PROPERTY,
-        REPLACE_DEMO_CHANNELS_ENV, "");
-    Set<String> channels = new HashSet<>();
-    for (String channel : StringUtils.split(StringUtils.defaultString(configured), ',')) {
-      if (StringUtils.isNotBlank(channel)) {
-        channels.add(channel.trim());
-      }
-    }
-    return channels;
-  }
-
-  /** The optional replacement body; a field left out keeps the account's current value. */
-  static SignupAccountService.DemoReplacement parseReplacement(JSONObject body)
-      throws SignupException {
-    String companyName = null;
-    if (body.has(SignupRequest.FIELD_COMPANY_NAME)) {
-      companyName = SignupRequest.optionalText(body, SignupRequest.FIELD_COMPANY_NAME);
-      if (companyName.isEmpty()) {
-        throw SignupRequest.badRequest(SignupRequest.CODE_REQUIRED_FIELD,
-            SignupRequest.FIELD_COMPANY_NAME, "companyName cannot be blank");
-      }
-      if (companyName.length() > OnboardingFieldLimits.CLIENT_NAME) {
-        throw new SignupException(HttpServletResponse.SC_BAD_REQUEST,
-            OnboardingFieldLimits.ERROR_CODE, SignupRequest.FIELD_COMPANY_NAME,
-            OnboardingFieldLimits.CLIENT_NAME, String.format(
-                "Field %s must not exceed %d characters", SignupRequest.FIELD_COMPANY_NAME,
-                OnboardingFieldLimits.CLIENT_NAME));
-      }
-    }
-    Boolean sampleData = null;
-    Object sample = body.opt("includeSampleData");
-    if (sample != null && !JSONObject.NULL.equals(sample)) {
-      if (!(sample instanceof Boolean)) {
-        throw SignupRequest.badRequest(SignupRequest.CODE_INVALID_REQUEST, "includeSampleData",
-            "includeSampleData must be true or false");
-      }
-      sampleData = (Boolean) sample;
-    }
-    return new SignupAccountService.DemoReplacement(companyName, sampleData);
   }
 
   /**
