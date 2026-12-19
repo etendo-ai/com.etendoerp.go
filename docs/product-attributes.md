@@ -302,6 +302,26 @@ included, plus the read predicate), see "NEO contract".
   | `ETGO_CustomFieldMandatoryMissing` | completing a record whose active mandatory fields have no value; the first missing id in `error.field` (ETP-6693, completion guard) |
 
   A row of another client stays a 404 `Record not found`, never a business rule, so it does not reveal the row.
+- **Who configures (ETP-6858).** A write (`POST`/`PUT`/`PATCH`/`DELETE`) to `attributeDefinition` or `enumOption` is
+  for the System Administrator (role `0`) or a client admin role (`AD_Role.IS_CLIENT_ADMIN = 'Y'`), the rule of
+  `NeoAccessHelper.isAdminOrClientAdmin` and of the SPA's `capabilities.isAdminOrClientAdmin`. Any other role, even one
+  granted the "Attribute Definition" window, gets 403 `access_denied` (`ETGO_CustomFieldsAdminOnly`: "Only an
+  administrator can create, change or delete custom fields." / "Solo un administrador puede crear, modificar o borrar
+  campos personalizados."). Checked by `CustomFieldsAdminGate` in the entities' `@NeoExtension` pre-hooks (after the
+  flag: with the flag off the answer is still `feature_disabled`), so REST single, batch and MCP all reach it. In
+  `/sws/neo/batch` (sync or async) a refused operation fails the batch and the whole batch rolls back. The gate keys
+  on the HTTP method only, so a non-admin `POST` to a selector, callout or defaults sub-endpoint of these entities is
+  refused too (intended: only the admin Settings page uses them). Reads and `attributeValue` writes are not gated.
+  Every other write path (Classic datasource, `/ws/dal`, any DAL write) gets the same rule from the DAL observers
+  (`AttributeDefinitionEventHandler`, `AttributeOptionEventHandler` → `CustomFieldsAdminGate.requireAdmin()`,
+  ETP-6865), refused with the same `ETGO_CustomFieldsAdminOnly` text (from `neo_hints_*`, in the session language;
+  no `AD_MESSAGE` row). Shape per channel: `/ws/dal` answers HTTP 500 with an `<ob:error>` body (on `POST`/`PUT` the
+  text is wrapped in exception class names, as `/ws/dal` does for every observer error; `DELETE` gives the plain
+  text); the Classic datasource answers `{"status":-1,"error":{"message":"<text>"}}`. The rule reads the session's
+  role, not the administrator mode: code writing in admin mode on behalf of a non-admin user is refused too
+  (intended). Order of checks: a row of another client still answers only the neutral `Record not found` (tenant
+  check first); for a definition in use a non-admin gets the admin refusal and an admin gets the in-use refusal. The
+  NEO pre-hook stays, so NEO callers keep the clean 403 before anything is persisted.
 - The `attribute-definition` spec is hidden from MCP (`SHOWINMCP = N`). The public API (ETP-6584) never calls it:
   it reads definitions from the record's own window (`attrValues=true`, below), so access follows the resource.
 - **The code (`value`) of a definition** matches `^[A-Za-z0-9_]{1,60}$` on create (422 `business_rule`,
