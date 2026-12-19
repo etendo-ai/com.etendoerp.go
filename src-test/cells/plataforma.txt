@@ -749,7 +749,7 @@ com.etendoerp.go.usageevents.UsageEventTypesTest
 com.etendoerp.go.usageevents.UsageEventWriterJdbcTest
 com.etendoerp.go.usageevents.UsageEventWriterTest
 
-# --- integración (BD) (65)
+# --- integración (BD) (66)
 com.etendoerp.go.accounts.AccessGrantIntegrationTest
 com.etendoerp.go.accounts.AccountGroupServiceIntegrationTest
 com.etendoerp.go.accounts.DemoExpiryIntegrationTest
@@ -796,6 +796,7 @@ com.etendoerp.go.schemaforge.DocActionIdempotencyIntegrationTest
 com.etendoerp.go.schemaforge.DocTemplateConfigStoreIntegrationTest
 com.etendoerp.go.schemaforge.NativeWriteIsolationIntegrationTest
 com.etendoerp.go.schemaforge.NeoAttachmentAuthorizationIntegrationTest
+com.etendoerp.go.schemaforge.NeoBatchScopeSessionIntegrationTest
 com.etendoerp.go.schemaforge.NeoDeclarativeValidationIntegrationTest
 com.etendoerp.go.schemaforge.NeoPropertyPathsQueryIntegrationTest
 com.etendoerp.go.schemaforge.NeoQuotaWriteGateIntegrationTest
