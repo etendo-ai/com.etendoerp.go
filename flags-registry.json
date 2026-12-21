@@ -1611,6 +1611,7 @@
           }
         ]
       },
+      "$deferredItemsClosedComment": "2026-12-21, ETP-6831: public-api-flag-per-key-owner CLOSED — on a public API request (PublicApiKeyAttribution caller on the request bound to RequestContext) CustomFieldsFlag#isEnabled targets the tenant OWNER's account (GoAccountResolver#tenantOwnerAccountEmail: AD_User EM_ETGO_IS_OWNER, then its active ETGO_ACCOUNT) plus the key's tenant, never the key's own user, so every key of a tenant sees the same contract; no owner or an inactive owner reads off. App and MCP stay per person. Evidence: CustomFieldsFlagTest#twoPublicApiKeysOfOneTenantWithDifferentUsersGetTheSameAnswer (failed before, passes after), aPublicApiRequestOnATenantWithNoResolvableOwnerIsOff, aRequestWithoutAPublicApiCallerStaysPerUser; docs/feature-flags-and-tenant-upgrade.md custom-fields 'Public API: per tenant, not per key'. Mirrored in schema_forge flags-registry.json.",
       "deferredItems": [
         {
           "id": "mandatory-not-enforced-system-generated",
@@ -1671,16 +1672,6 @@
           "refs": [
             "AttributeListHql#valueColumn (the sort column; named sortColumn before ETP-6591)",
             "ETP-6591"
-          ]
-        },
-        {
-          "id": "public-api-flag-per-key-owner",
-          "kind": "precondition",
-          "note": "ETP-6584 (decision 3, Román 2026-12-15): on the public API the custom-fields flag resolves for the API key OWNER's account (GoAccountResolver reads the OBContext user the key's token binds), plus the tenant. Therefore two keys of the same tenant owned by different accounts can see different shapes: one gets custom_fields in every response and may write them, the other never sees the member and gets 400 custom_fields_disabled when it sends it. Accepted for alpha. Fix before beta: evaluate the flag per tenant for public API tokens (or target the flag per tenant), so every key of a tenant sees the same contract.",
-          "refs": [
-            "CustomFieldsFlag#isEnabled",
-            "GoAccountResolver#currentAccountEmail",
-            "ETP-6584"
           ]
         },
         {
