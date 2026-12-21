@@ -22,10 +22,11 @@ package com.etendoerp.go.schemaforge;
  * any spec (they are not one entity's customization, so they cannot be a {@link NeoHandler}).
  *
  * <p>Implementations live in their feature package, are annotated {@code @Dependent} and are found with
- * {@code WeldUtils.getInstances}; shared code reaches them only through {@link NeoListContributors}. Both
- * methods must decline cheaply ({@code null} / the response unchanged) for a request they do not handle,
- * because they run for every list of every spec (and every {@code _distinct} value fetch). An entity's own {@link NeoHandler#listPage} always wins
- * over a contributor's page.</p>
+ * {@code WeldUtils.getInstances}; shared code reaches them only through {@link NeoListContributors}. Every
+ * method must decline cheaply ({@code null}, the response unchanged, or {@link NeoListNarrowing#none()}) for a
+ * request it does not handle,
+ * because they run for every list of every spec (and every {@code _distinct} value fetch). An entity's own
+ * {@link NeoHandler#listPage} always wins over a contributor's page.</p>
  */
 public interface NeoListContributor {
 

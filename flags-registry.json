@@ -1611,6 +1611,7 @@
           }
         ]
       },
+      "$deferredItemsClosedComment": "CLOSED 2026-12-21 by ETP-6832 — `attr-filters-not-in-distinct` (kind: precondition) is closed, not deleted quietly: the REST `?_distinct=<field>` value fetch now applies the custom-field filter. `NeoCrudHandler#handleDistinctFetch` ANDs every `NeoListContributor#distinctNarrowing`; `CustomFieldsListContributor#distinctNarrowing` runs the toggle point `CustomFieldsFlag#refusalForListParameters` and returns the same `exists` predicate and binds the list page uses (`AttributeListQuery#distinctNarrowing` → `AttributeListHql`, values bound as parameters, ETP-6712). `AttributeListRequest#refusal` refuses attribute params on `_summary` only. The SPA keeps `attrFilters` in `buildDistinctQuery` (useEntity.js, schema_forge `75fcee03b`). Code commit `b39f3d22d`; evidence: `ProductAttributeQueryIntegrationTest#theRestDistinctFetchAppliesAttributeFilters` (a filter that excludes the sample returns no value, one that includes it returns the sample) and `useEntity.filterComposition.vitest.jsx` (keeps attrFilters in buildDistinctQuery).",
       "deferredItems": [
         {
           "id": "mandatory-not-enforced-system-generated",

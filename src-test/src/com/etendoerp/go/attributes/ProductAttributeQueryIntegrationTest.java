@@ -561,6 +561,17 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     assertEquals(call.body(), 200, call.response.getHttpStatus());
     JSONArray data = call.page().getJSONArray("data");
     assertEquals(data.toString(), 0, data.length());
+
+    // A filter that matches the sample (4 is within 3..5) still offers its value.
+    query.put("attrFilters", "[{\"definitionId\":\"" + defNumber
+        + "\",\"operator\":\"between\",\"start\":3,\"end\":5}]");
+
+    RestCall matching = restList(query);
+
+    assertEquals(matching.body(), 200, matching.response.getHttpStatus());
+    JSONArray matchingData = matching.page().getJSONArray("data");
+    assertEquals(matchingData.toString(), 1, matchingData.length());
+    assertTrue(matchingData.toString(), matchingData.toString().contains(marker + "_SAMPLE"));
   }
 
   /** The page size follows {@code _endRow} but is capped at 10000, which bounds the id list spliced into HQL. */

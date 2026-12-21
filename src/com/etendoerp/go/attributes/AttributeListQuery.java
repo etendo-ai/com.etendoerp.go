@@ -109,15 +109,13 @@ public final class AttributeListQuery {
    * @return the predicate and its binds, or {@link NeoListNarrowing#none()} when the request names no attribute
    *     filter
    * @throws NeoRefusalException (400, keyed and worded in the request language) when an attribute parameter is
-   *     invalid or the request is not the header list of an allowed window
+   *     invalid
    */
   public static NeoListNarrowing distinctNarrowing(NeoContext context) {
     if (!AttributeListRequest.applies(context.getQueryParams())) {
       return NeoListNarrowing.none();
     }
-    if (!CustomFieldTargets.isHeaderRequest(context)) {
-      throw new NeoRefusalException(CustomFieldTargets.windowNotAllowed(400), CustomFieldTargets.MSG_WINDOW_NOT_ALLOWED);
-    }
+    // The window check already ran at the toggle point (CustomFieldsListContributor#distinctNarrowing).
     AttributeListHql hql = hql(context);
     return NeoListNarrowing.of(hql.getPredicate(), hql.getCountBinds());
   }
