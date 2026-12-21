@@ -1163,7 +1163,11 @@ the default sales/purchase tariff version (keyed by direction + client + current
 rule for any new use: the key carries everything the lookup reads, namespaced by the owning class, so
 two operations that would get different answers never share one. The memo is dropped whenever the
 DAL session changes — a process committing mid-batch closes it, and a DAL object loaded before that
-is detached. In an async job the answers that do not belong to a session also cross to the next
+is detached. A `session.clear()` (or `evict`) inside the batch, such as the one `NeoBatchJsonDataService`
+runs after each write, keeps the same session but detaches every object in it, so a remembered DAL
+object the current session no longer contains is dropped and reloaded on its next use (the reload
+counts as a miss) instead of being returned detached, where its first uninitialized lazy read throws
+`LazyInitializationException`. In an async job the answers that do not belong to a session also cross to the next
 committed rows and die with the job, and the DAL answers cross while the job keeps their session
 open (see "Per-job batch state" below).
 When the batch closes it logs one line with the hits and misses per namespace (owning class +
@@ -2355,6 +2359,18 @@ tab resolution (useful when a table has multiple tabs).
 | Declared part size, then the bytes actually written, vs `maxSizeMB` | `File exceeds the maximum allowed size of 10 MB` |
 | File extension against `allowedExtensions` | `File type not allowed: .txt. Allowed types: pdf, doc, ...` |
 | Leading bytes against the signature the extension implies | `File content does not match its .pdf extension` |
+
+**Refused by the container before validation (ETP-6757).** `NeoServlet`'s `@MultipartConfig` reads the body
+first, so these never reach the policy above. They are client errors, logged at `WARN` (never `ERROR`):
+
+| Cause | Response |
+|---|---|
+| Part above `maxFileSize` or request above `maxRequestSize` (`IllegalStateException` from `getPart`) | `413 File exceeds the maximum allowed size of 10 MB` (also for the request limit) |
+| Body truncated, malformed or the client disconnected (`IOException` / `ServletException`) | `400 The uploaded file could not be read` |
+
+Because `maxFileSize` equals `maxSizeMB`, an oversized file sent through `NeoServlet` gets this `413`, not the
+policy's `400`. Only an unexpected failure after the part is read answers `500 Internal error uploading attachment`
+(logged at `ERROR`).
 
 The part's own `Content-Type` is deliberately **not** the check: the caller chooses it, so it
 proves nothing. Renaming `notes.txt` to `notes.pdf` and declaring `Content-Type: application/pdf`
@@ -8692,6 +8708,7 @@ not: `etendo_create` does not run it in shared code, so it is in the table below
 | reading the PDF (ETP-5715) | the browser uploads it to `/sws/copilot/file` and runs `/sws/copilot/executeTool`; since ETP-6554 the copilot module waits at most `copilot.executeTool.timeout.seconds` (**55 s** by default, under a 60 s proxy idle timeout) and then answers **`504` "Copilot tool timed out"**, which the SPA shows as an OCR timeout; nothing is cached, so a retry pays again | the MCP uses its **own client** to the same service (same properties, same two calls, same question and schema from the same configuration) with a **90 s** budget in total: a service that does not answer is `503 ocr_unavailable`, and a successful reading is **cached per staged document** so a retry does not pay again (§4.12.40) | both paths are bounded; neither stops the work already running in the Copilot service (ETP-6605) |
 | the supplier's PDF as the invoice's main attachment (ETP-5715) | the panel attaches it to the new record right after the batch commits (`uploadAndMarkMainAttachment`, `?markAsMain=true`); a failure is non-fatal | the agent attaches the **staged** file with `etendo_request_attachment_upload {staged_document_id, main:true}` after creating the invoice (the same store, no second upload); if it never does, the invoice has no PDF — the same non-fatal outcome | the creation is the agent's `etendo_batch`, not a server flow, so the attach is a separate step |
 | clearing a required field on update (ETP-5726) | `PUT`/`PATCH` of a field AD declares mandatory but the table leaves nullable (e.g. an order's `scheduledDeliveryDate`) with `null` is **accepted** by REST single, `/batch` and the SPA's save path | **refused 422 `validation_error`** with `missingFields[{name,column,type,label}]` (label in the user's language), only for keys the caller actually sent as `null` or `""`; a key left out is never refused. Server-resolved fields, the primary key and the system columns are excluded | MCP-only; REST parity is a follow-up, not done. See §4.12.41 |
+| `custom-fields` flag targeting (ETP-6831) | app REST single and `/sws/neo/batch`, and MCP: per person — the `ETGO_ACCOUNT` email of the request user (`GoAccountResolver.currentAccountEmail`) plus the tenant | public API REST (a request carrying a `PublicApiCaller`, `PublicApiKeyAttribution`): per tenant — the account of the tenant owner (`GoAccountResolver.tenantOwnerAccountEmail`, `AD_User.EM_ETGO_IS_OWNER`) plus the key's tenant, never the key's user; no owner reads off | declared divergence: a ring member who is not the tenant owner sees custom fields in the app but not through that tenant's API keys, and every key of a tenant gets the same contract. Only `CustomFieldsFlag#isEnabled()` branches, on the channel, never on an entity; `capabilities.customFields` (`SFWindowAccessMap`) stays per person. Docs: `feature-flags-and-tenant-upgrade.md` (custom-fields), SF `docs/public-api.md` §4.14. Tests: `CustomFieldsFlagTest`. |
 
 This is a **declared** list, not an unknown one: the point is that the next person to touch either
 path can see what is deliberately unequal. Closing a row means adding the step to
@@ -9711,6 +9728,14 @@ connection as well. Inside a batch, a later failing operation therefore does NOT
 period close or the accounting entries these two actions created or dropped. The batch is not
 refused; a failing Classic close restores the periods it closed, but nothing restores them after
 a later batch failure.
+
+**Divide-up entry of the year close (ETP-6405).** When the accounting schema has a retained-earnings
+account (`C_AcctSchema_GL.RetainedEarning_Acct`; the GOClient onboarding sets account 120, existing
+tenants get it from data-fix `R64-retained-earning-acct`), Classic's `CreateRegFactAcct` also posts a
+divide-up entry (`FactAcctType = 'D'`, dated the year end) that moves the regularized result from the
+income-summary account (129) to it, and the next year's opening carries it on that account.
+`DropRegFactAcct` (undo) removes it with the rest. Undo does not reopen the periods the close closed,
+as in Classic.
 
 **Declared divergence: Stock report, SQL contract vs `InventoryStockReportHandler` / MCP (ETP-6417).**
 The interactive Stock report (`inventory-stock-report` on the dynamic report engine, `dynamic-reports`
@@ -10805,7 +10830,10 @@ never mixes languages. Both are set only once authentication succeeded: a `401` 
 neither do MCP answers.
 
 **Identity (`messageKeys`).** When a recognised text sits in an `error` object, or next to an
-existing `messageKeys` array, its `AD_MESSAGE` key is added there (once). On MCP the root of an
+existing `messageKeys` array, its `AD_MESSAGE` key is added there (once). ETP-6876: on REST, a
+response of status 400 or more that has no `error` object (the root-level `{status, title, message}`
+that `NeoProcessService#translateClassicResult` answers for a failed Classic process, e.g. an invoice
+completion) is treated like an MCP error root: the key goes in a root `messageKeys`. On MCP the root of an
 error tool result is that error object (`McpResponseSanitizer#renderError`, used by
 `McpToolRouter#wrapAsErrorContent(JSONObject)` and by `McpActionEnvelope` for an `isError`
 result), so the key lands at its root: `{status, title, message, error:"validation_error",
@@ -10839,6 +10867,7 @@ A client that needs its own wording keys on `messageKeys`, never on the prose.
 | Field named differently in GO | `ETVFAC_error_code_idtype`, `TBAI_EmptyNifCode`, `TBAI_EmptyPostalCode`, `TBAI_EmptyDir`, `TBAI_EmptyExemptionCause` (ETP-6759: the cause is edited in the tax SIF data, not an organization SIF configuration; the tax name is kept), `TBAI_WithholdingWithoutBase` (ETP-6759: same, for a line whose tax is only a withholding), `TBAI_IncompatibleRegimeKeys` (ETP-6759: the keys are kept), `AEATSII_NULL_FIELD_PUR` (names no field; ETP-6284) |
 | Misleading in both products, corrected in GO only | `TBAI_SetKey`, `TBAI_NullCertificate` |
 | PSD2 bank sync lines of the refresh-first sync (ETP-6500) | `PSD2_ConnectionWentInactive`, `PSD2_ConnectionStaleReconnect`, `PSD2_ImportDateBeyondMaxInterval`, `PSD2_ErrorRetrievingRransactionsForTheAccount`, `PSD2_NoActiveConnectionForAccount` |
+| Gives no way out (ETP-6876) | `DifferentDocumentNo` (core `C_INVOICE_POST`: the document number is already used in the fiscal year; GO names the Document Sequence window and says to create the invoice again, since `documentNo` is read-only on the existing draft) |
 | Literal (no `AD_MESSAGE`) | `siiMissingInvoiceType`, `siiMissingDocumentNo`, `siiDuaRequiredImport`, `siiDuaRequiredCustomsSettlement`, `siiMultiDuaTaxLineDuaRequired`, `siiDuaDateAfterAccountingDate` (ETP-6284) |
 
 `ENTRIES` is the source of truth; keep this table in step with it.
@@ -12070,6 +12099,7 @@ A list response carries one page, so a total drawn next to it covers the loaded 
   - `_distinctSearch=<text>`: case-insensitive contains match on the value (or on the FK target's identifier), ANDed with the filters.
   - `_startRow/_endRow`: page window, capped at 200 values per page; one extra row is read to compute `hasMore`.
   - `criteria`: same format as the list; passes through `isCriteriaWithinLimits`. An old client that sends none gets the unfiltered values as before.
+  - List contributor parameters (ETP-6832): every `NeoListContributor#distinctNarrowing` ANDs its predicate onto the same set, so a parameter that narrows the list page (`attrFilters` / `attrFilterDef`, custom fields) narrows the values too. The predicate is a server-side constant and every request value is a named bind (ETP-6712). The fetch skips the hook pipeline, so a contributor runs its own toggle point there: a parameter it refuses is answered as is (custom fields: the same 403/400 the list gives). REST single only: no other channel serves `_distinct`, so there is no divergence to declare.
   - `_distinct`, `_distinctSearch`, `_sortBy`, `_orderBy` and `id` are stripped before core builds the query (`_distinct` would flip core into FK sub-entity mode, sort adds joins, `id` makes core read one record). Because `id` turns the request into a read by id for `NeoReadPredicates.forRestListGet`, `buildDistinctFilterParams` resolves the `REST_SINGLE` read predicate explicitly in that case: sending `&id=` never widens the values offered. Results are ordered ascending and exclude null values.
 - **A page in the list's own order, narrowed further (ETP-6591).** `remember` keeps the list's `_sortBy` apart (in its own context attribute), so the aggregate's set never carries it; `NeoListAggregateQuery.sortedOf(context)` returns the query over the same params plus that `_sortBy`. Its `idsPage(extraJoin, extraPredicate, extraParams, leadingOrder, first, max)` reads one page of ids as `core's joins + extraJoin + core's where AND (extraPredicate) order by leadingOrder, <core's _sortBy order, which always ends in the id>`, and `count(extraPredicate, extraParams)` the total over the same where without the extra join (the caller guarantees the join never multiplies rows). Both run with `FlushMode.MANUAL`. The fragments are server-side constants on `e`; request values go in `extraParams`, whose names must not start with core's `alias_` nor be OBQuery's `_dal_*` names (either would overwrite a core value). Implementer: the custom-field list filter/sort (`AttributeListQuery`, see `product-attributes.md`), which adds attribute `exists` clauses and a left join on the sorted value row.
 - **Channels.** REST single and REST batch only. MCP lists never go through `handleDefault`, so `of(context)` is `null` there and their responses do not grow.
@@ -13618,7 +13648,12 @@ added a second, MCP-reachable way to run it. **Drift risk:** each is now a dual 
 ETP-6065 (Classic year-close semantics): `generate_report_trial_balance` takes `includeClosingEntries`
 (default false: movements exclude O/R/C entries; true counts O/R/C inside the range, those dated
 `dateTo` included), and `generate_balance_sheet` counts R/C entries only when dated before each end
-date in force; both mirror `report-contract.json`. `generate_report_general_ledger` lists every entry type.
+date in force; both mirror `report-contract.json`. ETP-6405: `generate_balance_sheet` puts the
+not-yet-regularized result of earlier fiscal years on the schema's retained-earnings account
+(`C_AcctSchema_GL.RetainedEarning_Acct`, 120) and keeps only the year of `yearId` on the income-summary
+account (129); without that account both stay on 129. Divide-up entries (`FactAcctType = 'D'`) count
+like R/C. Amounts only: the contract's `result_scope` / `result_from` columns feed the SPA's explanation
+panel and are not returned by the tool. `generate_report_general_ledger` lists every entry type.
 `report-trial-balance` additionally ports `report-grouping.js`'s row-folding post-processing (as
 `TrialBalanceFolding`); `report-journal-entries` nests its own flat SQL result into one object per
 journal entry via `JournalEntriesGrouping` — a shape this handler defines for the MCP response
@@ -20003,9 +20038,9 @@ Usage telemetry records the call with verb `whoami`. Tests: `McpWhoamiToolTest`,
 A flow whose steps the agent already knows — create a customer, its address and an invoice for it, then
 complete the invoice — used to cost one call per step, each one paying the round trip and the context of the
 answer. `etendo_routine` runs those calls in **one** call, in order, each step able to use what an earlier step
-returned, and saves a flow as a **routine** the same user runs again with new values. Behind the
-per-account flag `mcp-routines` (off by default; `docs/feature-flags-and-tenant-upgrade.md`): with it
-off the tool is neither listed nor routed (`tool_disabled`). Design and decisions:
+returned, and saves a flow as a **routine** the same user runs again with new values. Offered to every
+session that can read since ETP-6794 retired its per-account flag `mcp-routines` (GA on 2026-12-16; it was
+off by default, and with it off the tool was neither listed nor routed). Design and decisions:
 `docs/proposals/mcp-routines.md` in schema_forge. Since ETP-6621 a step also takes `forEach` and `when`, `exec`
 and `run` take `return`, and a step with `etendo_action` is planned and confirmed on every call (see **Plan and
 confirm** below), with the rules of §4.12.47. They first shipped as the `steps` form of `etendo_batch`
@@ -20200,7 +20235,7 @@ them an overview of the tools. Two channels now carry it (`McpHowToTool`):
   `etendo_update` after `etendo_get`, `etendo_delete`, `etendo_action`, `etendo_batch` +
   `etendo_job_status`), documents and reports; rules (never invent ids, read the error, confirm an
   irreversible step the user did not ask for, `etendo_feedback`, `docs` topic `mcp`).
-- `ROUTINES`, only where `etendo_routine` is offered (`mcp-routines` flag, `McpRoutinesFlag`): run a saved
+- `ROUTINES`, only where `etendo_routine` is offered (every session with read scope): run a saved
   routine that fits, use `exec` for a known multi-step flow, and after a repeated flow OFFER to save it
   (`save` with `fromExecution`), never without the user's OK.
 
@@ -20220,11 +20255,11 @@ documentation describe Etendo Classic.
   "how/where do I … in Etendo" questions), the model looked up `etendo_how_to` first in 41 of 42 runs;
   `etendo_start_here` in 14, `etendo_help` in 27, and with no such tool it answered from memory in 39.
   - No arguments (any is refused), read scope, read-only/idempotent hints, first in `tools/list`.
-  - Returns `{product, usage, routines?, appUrl?}`. `routines` (flag on) is `{guide, yours, more?}`:
+  - Returns `{product, usage, routines?, appUrl?}`. `routines` is `{guide, yours, more?}`:
     `yours` lists the caller's saved routines by name and description, at most 20, `more` counts the
     rest; a failed lookup leaves `yours` out and keeps the guide. `appUrl` is the instance's app base
     URL when configured.
-  - Its description names routines only when the flag is on (`tools/list` is per caller).
+  - Its description names saved routines.
   - `usage` says `etendo_batch` creates many records as a job and that a flow of different calls is
     `etendo_routine` `exec`.
   - Its `tools/list` entry carries `_meta: {"anthropic/alwaysLoad": true}`, so Claude Code loads it with

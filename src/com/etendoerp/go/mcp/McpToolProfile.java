@@ -28,7 +28,7 @@ package com.etendoerp.go.mcp;
  * list, {@code etendo_how_to}, the {@code etendo_batch} description, the router) reads
  * {@link #routinesOffered()}, so the routine is neither listed, described nor routed. Adding a tool
  * to this profile changes the listed connector, which the directories must review again. Outside
- * the profile the routine still follows its {@code mcp-routines} flag ({@link McpRoutinesFlag}).
+ * the profile the routine is offered to every session.
  *
  * <p>Set and cleared by {@code McpServlet.doPost} around the whole request, so every tool call it
  * makes, routine steps included, sees the same profile. Servlet threads are pooled: an uncleared
@@ -67,11 +67,10 @@ public final class McpToolProfile {
   /**
    * Whether {@code etendo_routine} is offered to the request running on this thread.
    *
-   * @return {@code false} under the {@link #DIRECTORY} profile; otherwise what the
-   *     {@code mcp-routines} flag says for the caller's account
+   * @return {@code false} under the {@link #DIRECTORY} profile; {@code true} otherwise
    */
   public static boolean routinesOffered() {
-    return !isDirectory() && McpRoutinesFlag.isEnabled();
+    return !isDirectory();
   }
 
   /**

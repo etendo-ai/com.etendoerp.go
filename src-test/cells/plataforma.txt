@@ -5,6 +5,7 @@
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=plataforma [-Pkind=mock|integration|all]
 
 # --- con mocks (731)
+com.etendoerp.go.attributes.CustomFieldsListContributorTest
 com.etendoerp.go.mcp.McpListSortCallSiteTest
 com.etendoerp.go.mcp.McpSortResolverTest
 com.etendoerp.go.mcp.McpStepConditionsTest
@@ -460,6 +461,7 @@ com.etendoerp.go.schemaforge.NeoHintsTest
 com.etendoerp.go.schemaforge.NeoHookDispatcherTest
 com.etendoerp.go.schemaforge.NeoListAggregateQueryTest
 com.etendoerp.go.schemaforge.NeoListContributorsTest
+com.etendoerp.go.schemaforge.NeoListNarrowingTest
 com.etendoerp.go.schemaforge.NeoMessageTextTest
 com.etendoerp.go.schemaforge.NeoRecordProcessGuardsTest
 com.etendoerp.go.schemaforge.NeoOpenAPIEndpointTest
@@ -749,7 +751,7 @@ com.etendoerp.go.usageevents.UsageEventTypesTest
 com.etendoerp.go.usageevents.UsageEventWriterJdbcTest
 com.etendoerp.go.usageevents.UsageEventWriterTest
 
-# --- integración (BD) (65)
+# --- integración (BD) (66)
 com.etendoerp.go.accounts.AccessGrantIntegrationTest
 com.etendoerp.go.accounts.AccountGroupServiceIntegrationTest
 com.etendoerp.go.accounts.DemoExpiryIntegrationTest
@@ -796,6 +798,7 @@ com.etendoerp.go.schemaforge.DocActionIdempotencyIntegrationTest
 com.etendoerp.go.schemaforge.DocTemplateConfigStoreIntegrationTest
 com.etendoerp.go.schemaforge.NativeWriteIsolationIntegrationTest
 com.etendoerp.go.schemaforge.NeoAttachmentAuthorizationIntegrationTest
+com.etendoerp.go.schemaforge.NeoBatchScopeSessionIntegrationTest
 com.etendoerp.go.schemaforge.NeoDeclarativeValidationIntegrationTest
 com.etendoerp.go.schemaforge.NeoPropertyPathsQueryIntegrationTest
 com.etendoerp.go.schemaforge.NeoQuotaWriteGateIntegrationTest

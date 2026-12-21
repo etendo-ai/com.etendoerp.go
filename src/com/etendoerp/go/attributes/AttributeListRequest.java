@@ -91,7 +91,7 @@ public final class AttributeListRequest {
   public static final String CODE_ORPHAN_PARAMETER = "custom_fields_orphan_parameter";
   /** Message key of that refusal ({@code neo_hints_*.properties}). */
   public static final String MSG_ORPHAN_PARAMETER = "ETGO_CustomFieldsOrphanParameter";
-  /** {@code error.code} of an attribute parameter on a {@code _distinct} / {@code _summary} value fetch. */
+  /** {@code error.code} of an attribute parameter on a {@code _summary} fetch. */
   public static final String CODE_WITH_LIST_CRITERIA = "custom_fields_with_list_criteria";
   /** Message key of that refusal ({@code neo_hints_*.properties}). */
   public static final String MSG_WITH_LIST_CRITERIA = "ETGO_CustomFieldsWithListCriteria";
@@ -126,8 +126,11 @@ public final class AttributeListRequest {
   static final String MSG_NOT_A_NUMBER = "ETGO_CustomFieldsNotANumber";
   static final String MSG_NOT_A_DATE = "ETGO_CustomFieldsNotADate";
 
-  /** The value-fetch parameters that never read the attribute parameters (accepted debt of the flag). */
-  static final List<String> VALUE_FETCH_PARAMETERS = List.of("_distinct", "_summary");
+  /**
+   * The value-fetch parameters that never read the attribute parameters (accepted debt of the flag,
+   * {@code attr-filters-not-in-aggregates}). {@code _distinct} applies the attribute filter since ETP-6832.
+   */
+  static final List<String> VALUE_FETCH_PARAMETERS = List.of("_summary");
   private static final List<String> FILTER_SATELLITES = List.of(FILTER_MIN, FILTER_MAX, FILTER_PREFIX, FILTER_EQ);
 
   /** A definition the caller has already checked (exists, active, targets the current table, readable client). */
@@ -213,9 +216,9 @@ public final class AttributeListRequest {
    *   <li>400 {@code custom_fields_orphan_parameter}: {@code attrSortDir} without {@code attrSortDef}; an
    *       {@code attrFilterMin/Max/Prefix/Eq} without {@code attrFilterDef}; the single-filter parameters together
    *       with {@code attrFilters} (only one form is read).</li>
-   *   <li>400 {@code custom_fields_with_list_criteria}: a {@code _distinct} / {@code _summary} fetch, which never
-   *       reads the attribute parameters (the values and totals would ignore them). The REST {@code _distinct}
-   *       fetch is answered before this check runs, so there it only guards other callers.</li>
+   *   <li>400 {@code custom_fields_with_list_criteria}: a {@code _summary} fetch, which never reads the attribute
+   *       parameters (the totals would ignore them). A {@code _distinct} value fetch applies the attribute filter
+   *       (ETP-6832, {@link AttributeListQuery#distinctNarrowing}) and is not refused.</li>
    * </ul>
    * The list's own {@code criteria} and {@code _sortBy} combine with the attribute filter and sort (ETP-6591): the
    * attribute page starts from core's query for the same parameters ({@link AttributeListQuery}).
