@@ -763,17 +763,18 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     OBDal.getInstance().flush();
     JSONObject all = restList("sales-order", new HashMap<>(), null).page().getJSONObject("listTotals");
     String orgIso = all.getString("orgCurrencyIso");
-    OBQuery<Order> draftOrders = OBDal.getInstance().createQuery(Order.class,
-        "as o where o.salesTransaction = true and o.documentStatus = 'DR' and o.processed = false"
-            + " and o.currency.iSOCode = :iso and coalesce(o.etgoTotalDiscount, 0) = 0"
-            + " and o.grandTotalAmount > 0 order by o.id");
-    draftOrders.setNamedParameter("iso", orgIso);
-    draftOrders.setMaxResult(2);
-    List<Order> orders = draftOrders.list();
-    assertEquals("client A needs two draft sales orders in the organization currency", 2, orders.size());
+    // Completed orders: the demo data has no draft sales order. Their custom fields are locked for DAL writes
+    // (CustomFieldLock.DOCUMENT), so the two values are inserted natively, which is all a filter needs to read.
+    OBQuery<Order> completedOrders = OBDal.getInstance().createQuery(Order.class,
+        "as o where o.salesTransaction = true and o.documentStatus = 'CO' and o.processed = true"
+            + " and o.currency.iSOCode = :iso and o.grandTotalAmount > 0 order by o.id");
+    completedOrders.setNamedParameter("iso", orgIso);
+    completedOrders.setMaxResult(2);
+    List<Order> orders = completedOrders.list();
+    assertEquals("client A needs two completed sales orders in the organization currency", 2, orders.size());
     Order kept = orders.get(0);
-    newValue(kept.getId(), definition, marker + "_KEEP", null);
-    newValue(orders.get(1).getId(), definition, marker + "_OTHER", null);
+    insertValueNatively(kept, definition, marker + "_KEEP");
+    insertValueNatively(orders.get(1), definition, marker + "_OTHER");
     OBDal.getInstance().flush();
     OBDal.getInstance().commitAndClose();
     asClientA();
@@ -969,6 +970,17 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     }
     NeoListAggregateQuery.remember(context, dalParams);
     return readPredicate;
+  }
+
+  /** A text value of {@code definitionId} for {@code order}, bypassing the DAL events that lock a completed document. */
+  private static void insertValueNatively(Order order, String definitionId, String text) {
+    OBDal.getInstance().getSession().createNativeQuery(
+        "insert into etgo_attr_record_value (etgo_attr_record_value_id, ad_client_id, ad_org_id, createdby, updatedby,"
+            + " record_id, etgo_attr_def_id, value_text) values (get_uuid(), :client, :org, '100', '100', :record,"
+            + " :def, :text)")
+        .setParameter("client", order.getClient().getId()).setParameter("org", order.getOrganization().getId())
+        .setParameter("record", order.getId()).setParameter("def", definitionId).setParameter("text", text)
+        .executeUpdate();
   }
 
   private void newDateValue(String productId, String definitionId, LocalDateTime at) {
