@@ -1634,16 +1634,6 @@
           ]
         },
         {
-          "id": "attr-filters-not-in-distinct",
-          "kind": "precondition",
-          "note": "ETP-6591 (decision D2, Román 2026-12-14): the attribute list page combines with criteria and _sortBy, but a _distinct value fetch never applies the attribute parameters: on REST, NeoCrudHandler#handleDistinctFetch answers before CustomFieldsFlag#refusalForListParameters, so they are silently ignored, and only other callers get 400 custom_fields_with_list_criteria. The SPA leaves attrFilters out of the column-filter dropdown queries. Therefore, with a custom-field filter active, the options of every other column's dropdown come from the list without that filter: the user can pick a value that yields an empty list. Fix before custom fields are opened to external users (ETP-6592): apply the attribute exists clauses on the _distinct path too, then drop the SPA's stripping.",
-          "refs": [
-            "AttributeListRequest#refusal",
-            "NeoCrudHandler#handleDistinctFetch",
-            "ETP-6591"
-          ]
-        },
-        {
           "id": "attr-filters-not-in-aggregates",
           "kind": "precondition",
           "note": "ETP-6591 (decision D3, Román 2026-12-14): NeoListAggregateQuery rebuilds the filtered set from the remembered DAL params, which carry no attribute filter, and _summary with attribute parameters stays refused. Therefore a statusBar / listKpiCards total or a grid summary shown next to a list filtered by a custom field covers the list WITHOUT that filter, silently, and a _summary request answers 400. Components (one trigger, one decision: aggregates must see the attribute filter): (1) NeoListAggregateQuery#groupBy, (2) the _summary refusal. Promote a component to its own item if it is scheduled alone. Fix before custom fields are opened to external users (ETP-6592); first list which opted-in windows show totals.",

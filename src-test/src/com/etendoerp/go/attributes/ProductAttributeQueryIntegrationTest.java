@@ -100,6 +100,7 @@ import com.etendoerp.go.schemaforge.data.SFEntity;
  * @covers com.etendoerp.go.attributes.AttributeListQuery
  * @covers com.etendoerp.go.attributes.AttributeListHql
  * @covers com.etendoerp.go.schemaforge.NeoListAggregateQuery
+ * @covers com.etendoerp.go.attributes.CustomFieldsListContributor
  */
 public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
@@ -538,16 +539,19 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
         call.response.getBody().getJSONObject("error").getString("code"));
   }
 
-  /** The REST {@code _distinct} value fetch is answered before the hooks and ignores the attribute parameters. */
+  /**
+   * The REST {@code _distinct} value fetch narrows the values by the attribute filter, as the list does (ETP-6832):
+   * a column dropdown never offers a value that only rows the custom-field filter hides carry.
+   */
   @Test
-  public void theRestDistinctFetchIgnoresAttributeParameters() throws Exception {
+  public void theRestDistinctFetchAppliesAttributeFilters() throws Exception {
     Map<String, String> query = new HashMap<>();
     query.put("_distinct", "searchKey");
     query.put("criteria", new JSONObject().put("_constructor", "AdvancedCriteria").put("operator", "and")
         .put("criteria", new JSONArray().put(new JSONObject().put("fieldName", "name")
             .put("operator", "equals").put("value", marker + "_SAMPLE")))
         .toString());
-    // The sample product's value of defNumber is 4: applying this filter would leave no value.
+    // The sample product's value of defNumber is 4: this filter leaves no row, so no value.
     query.put("attrFilters", "[{\"definitionId\":\"" + defNumber
         + "\",\"operator\":\"between\",\"start\":100,\"end\":110}]");
 
@@ -556,8 +560,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     assertFalse("the distinct fetch never runs the hooks", call.hooksCalled);
     assertEquals(call.body(), 200, call.response.getHttpStatus());
     JSONArray data = call.page().getJSONArray("data");
-    assertEquals(data.toString(), 1, data.length());
-    assertTrue(data.toString(), data.toString().contains(marker + "_SAMPLE"));
+    assertEquals(data.toString(), 0, data.length());
   }
 
   /** The page size follows {@code _endRow} but is capped at 10000, which bounds the id list spliced into HQL. */
