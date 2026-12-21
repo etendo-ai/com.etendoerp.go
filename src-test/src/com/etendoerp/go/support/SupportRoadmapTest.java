@@ -182,6 +182,41 @@ class SupportRoadmapTest {
     }
 
     @Test
+    @DisplayName("12-17: the user's own sentence ('generar remesas de cobros para mandar al banco') finds 'Remesas de cobros y pagos'")
+    void remittanceQuestionFindsTheItem() {
+      String item = "Remesas de cobros y pagos";
+      assertTrue(matches("¿Puedo generar remesas de cobros para mandar al banco?", item));
+      assertTrue(matches("generar remesas de cobros para enviar al banco", item));
+      assertTrue(matches("remesas de cobros bancarias", item));
+      assertTrue(matches("remesa de cobro", item));
+      assertTrue(matches("remesas", item));
+      // Still negative: the same intent verbs and the bank alone do not match an unrelated item.
+      assertFalse(matches("¿Puedo generar remesas de cobros para mandar al banco?", "Informes de ventas por cliente"));
+      assertFalse(matches("¿Puedo generar remesas de cobros para mandar al banco?", "Cobros y pagos recurrentes"));
+    }
+
+    @Test
+    @DisplayName("12-17: intent verbs (generar, enviar, emitir...) are noise, not part of the distinctive terms")
+    void intentVerbsAreNotDistinctive() {
+      SupportRoadmapMatcher.Topic topic = SupportRoadmapMatcher.parse("generar y enviar remesas");
+      assertEquals(java.util.Set.of("remesa"), topic.words);
+      assertEquals(0, SupportRoadmapMatcher.parse("¿puedo emitir o mandar?").units());
+    }
+
+    @Test
+    @DisplayName("12-17: Spanish plurals fold to the singular on both sides (-s, -es after -ion / -or)")
+    void spanishPluralsFold() {
+      assertEquals("remesa", SupportRoadmapMatcher.stem("remesas"));
+      assertEquals("cobro", SupportRoadmapMatcher.stem("cobros"));
+      assertEquals("conciliacion", SupportRoadmapMatcher.stem("conciliaciones"));
+      assertEquals("error", SupportRoadmapMatcher.stem("errores"));
+      assertEquals("tipo", SupportRoadmapMatcher.stem("tipos"));
+      assertEquals("clase", SupportRoadmapMatcher.stem("clase"));
+      assertEquals(SupportRoadmapMatcher.tokens("remesas de cobros"), SupportRoadmapMatcher.tokens("REMESA de Cobro"));
+      assertTrue(matches("conciliaciones de extractos", "Conciliacion de extracto"));
+    }
+
+    @Test
     @DisplayName("Plurals, accents and case are folded; ES and EN synonyms are one concept")
     void normalisation() {
       assertEquals(SupportRoadmapMatcher.stem("currencies"), SupportRoadmapMatcher.stem("currency"));

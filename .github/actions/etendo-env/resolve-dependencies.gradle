@@ -10,6 +10,13 @@ allprojects {
                     logger.warn("${project.path}:${configuration.name} not resolved: ${e.message?.readLines()?.first()}")
                 }
             }
+            project.tasks.withType(GroovyCompile).each { compile ->
+                try {
+                    compile.groovyClasspath.files
+                } catch (Exception e) {
+                    logger.warn("${compile.path} Groovy classpath not resolved: ${e.message?.readLines()?.first()}")
+                }
+            }
         }
     }
 }

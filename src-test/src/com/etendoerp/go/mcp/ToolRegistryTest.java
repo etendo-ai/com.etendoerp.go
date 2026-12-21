@@ -278,7 +278,8 @@ public class ToolRegistryTest {
 
   /**
    * {@code etendo_batch} only has its operations form: {@code operations} is required, no key of a
-   * flow of steps is declared, and the description points flows to {@code etendo_routine}.
+   * flow of steps is declared, and the description points flows to {@code etendo_routine} — only
+   * where the routine is offered (never on the directory connector, ETP-6583).
    */
   @Test
   @SuppressWarnings("unchecked")
@@ -293,6 +294,14 @@ public class ToolRegistryTest {
     assertTrue(batch.getDescription().startsWith("Run a sequence of cross-spec create operations"));
     assertTrue(batch.getDescription().contains("use etendo_routine with mode 'exec'"));
     assertEquals("Create records in batch", McpToolTitles.resolve(batch, "en_US"));
+
+    McpToolProfile.enter(McpToolProfile.DIRECTORY);
+    try {
+      assertFalse(new ToolRegistry().buildBatchTool().getDescription()
+          .contains("etendo_routine"));
+    } finally {
+      McpToolProfile.clear();
+    }
   }
 
   /** ETP-5677: the job tools address a job, not a spec, and require a jobId. */

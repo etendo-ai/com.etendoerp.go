@@ -697,9 +697,20 @@ final class EtendoGoJwtDalHelper {
    * @return the number of distinct clients linked to the account
    */
   static int countTenantsOwnedByAccountEmail(String accountEmail) {
+    return countTenantsOwnedByAccountEmail(accountEmail, null);
+  }
+
+  /**
+   * @param excludedClientId an environment left out of the count (ETP-6861: the demo a
+   *     replacement replaces); {@code null} counts all
+   */
+  static int countTenantsOwnedByAccountEmail(String accountEmail, String excludedClientId) {
     Set<String> clientIds = new HashSet<>();
     for (User environmentUser : findEnvironmentUsersByAccountEmail(accountEmail)) {
       clientIds.add(environmentUser.getClient().getId());
+    }
+    if (excludedClientId != null) {
+      clientIds.remove(excludedClientId);
     }
     return clientIds.size();
   }

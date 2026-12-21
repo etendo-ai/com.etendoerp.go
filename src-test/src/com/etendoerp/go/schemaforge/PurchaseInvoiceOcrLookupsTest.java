@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -445,25 +446,56 @@ class PurchaseInvoiceOcrLookupsTest {
   class Products {
 
     @Test
+    @DisplayName("ETP-6364: the usual search keeps the score floor 50; only the re-ranking form reaches 39 (the typo rule's feed)")
+    void theSearchFloorIsLowerOnlyForTheRankingForm() throws Exception {
+      simMock.when(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(), anyInt(),
+          anyString(), anyBoolean())).thenReturn(new JSONObject().put("data", new JSONArray()));
+
+      lookups.productCandidates(List.of("Agau"));
+      lookups.productCandidates(List.of("Agau"), 10);
+
+      simMock.verify(() -> NeoSimSearchEndpoint.searchTerm("Product", "Agau", 3, "50", true));
+      simMock.verify(() -> NeoSimSearchEndpoint.searchTerm("Product", "Agau", 10, "39", true));
+    }
+
+    @Test
+    @DisplayName("ETP-6364: every OCR product search folds accents (true) and never uses the 4-argument or false form")
+    void everyProductSearchOptsIntoAccentFolding() throws Exception {
+      simMock.when(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(), anyInt(),
+          anyString(), anyBoolean())).thenReturn(new JSONObject().put("data", new JSONArray()));
+
+      lookups.productCandidates(List.of("Cérveza", "Água"));
+      lookups.productCandidates(List.of("Cérveza"), 10);
+      lookups.productCandidates(List.of("Cérveza"), 1);
+
+      simMock.verify(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(), anyInt(),
+          anyString(), eq(true)), times(4));
+      simMock.verify(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(), anyInt(),
+          anyString(), eq(false)), never());
+      simMock.verify(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(), anyInt(),
+          anyString()), never());
+    }
+
+    @Test
     @DisplayName("ETP-6361: the limit of the two-argument form is the limit of the search; the one-argument form keeps 3")
     void theLimitIsPassedThrough() throws Exception {
       simMock.when(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(), anyInt(),
-          anyString())).thenReturn(new JSONObject().put("data", new JSONArray()));
+          anyString(), anyBoolean())).thenReturn(new JSONObject().put("data", new JSONArray()));
 
       lookups.productCandidates(List.of("Tornillo"), 10);
       lookups.productCandidates(List.of("Tornillo"));
 
       simMock.verify(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(),
-          org.mockito.ArgumentMatchers.eq(10), anyString()));
+          org.mockito.ArgumentMatchers.eq(10), anyString(), anyBoolean()));
       simMock.verify(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(),
-          org.mockito.ArgumentMatchers.eq(3), anyString()));
+          org.mockito.ArgumentMatchers.eq(3), anyString(), anyBoolean()));
     }
 
     @Test
     @DisplayName("each description is one similarity search: Product, 3 candidates, from 50 %")
     void similaritySearchPerDescription() throws Exception {
       simMock.when(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(), anyInt(),
-          anyString())).thenReturn(new JSONObject().put("data", new JSONArray()
+          anyString(), anyBoolean())).thenReturn(new JSONObject().put("data", new JSONArray()
               .put(new JSONObject().put("id", "P1").put("name", "Tornillo M8")
                   .put("similarity_percent", "100.0000%"))
               .put(new JSONObject().put("id", "P2").put("_identifier", "Tuerca M8"))));
@@ -476,20 +508,20 @@ class PurchaseInvoiceOcrLookupsTest {
       assertEquals("100.0000", found.get(0).get(0).similarity());
       assertEquals("Tuerca M8", found.get(0).get(1).name());
       assertNull(found.get(0).get(1).similarity());
-      simMock.verify(() -> NeoSimSearchEndpoint.searchTerm("Product", "Tornillo M8", 3, "50"));
-      simMock.verify(() -> NeoSimSearchEndpoint.searchTerm("Product", "Tuerca", 3, "50"));
+      simMock.verify(() -> NeoSimSearchEndpoint.searchTerm("Product", "Tornillo M8", 3, "50", true));
+      simMock.verify(() -> NeoSimSearchEndpoint.searchTerm("Product", "Tuerca", 3, "50", true));
     }
 
     @Test
     @DisplayName("a row without an id is not a candidate, and a checked failure is per line too")
     void blankIdsAreFilteredAndCheckedFailuresAreCaught() throws Exception {
       simMock.when(() -> NeoSimSearchEndpoint.searchTerm(eq("Product"), eq("a"), anyInt(),
-          anyString())).thenReturn(new JSONObject().put("data", new JSONArray()
+          anyString(), anyBoolean())).thenReturn(new JSONObject().put("data", new JSONArray()
               .put(new JSONObject().put("name", "no id"))
               .put(new JSONObject().put("id", "").put("name", "blank id"))
               .put(new JSONObject().put("id", "P1").put("name", "ok"))));
       simMock.when(() -> NeoSimSearchEndpoint.searchTerm(eq("Product"), eq("b"), anyInt(),
-          anyString())).thenThrow(new ClassNotFoundException("Product"));
+          anyString(), anyBoolean())).thenThrow(new ClassNotFoundException("Product"));
 
       List<List<Candidate>> found = lookups.productCandidates(List.of("a", "b"));
 
@@ -502,7 +534,7 @@ class PurchaseInvoiceOcrLookupsTest {
     @DisplayName("the rows may also come under response.data, like the application reads them")
     void responseDataShape() throws Exception {
       simMock.when(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(), anyInt(),
-          anyString())).thenReturn(new JSONObject().put("response", new JSONObject().put("data",
+          anyString(), anyBoolean())).thenReturn(new JSONObject().put("response", new JSONObject().put("data",
               new JSONArray().put(new JSONObject().put("id", "P1").put("name", "A")))));
 
       assertEquals("P1", lookups.productCandidates(List.of("A")).get(0).get(0).id());
@@ -512,12 +544,12 @@ class PurchaseInvoiceOcrLookupsTest {
     @DisplayName("a blank description, no answer or a failing search is no candidates for that line only")
     void failuresArePerLine() throws Exception {
       simMock.when(() -> NeoSimSearchEndpoint.searchTerm(eq("Product"), eq("good"), anyInt(),
-          anyString())).thenReturn(new JSONObject().put("data", new JSONArray()
+          anyString(), anyBoolean())).thenReturn(new JSONObject().put("data", new JSONArray()
               .put(new JSONObject().put("id", "P1").put("name", "good"))));
       simMock.when(() -> NeoSimSearchEndpoint.searchTerm(eq("Product"), eq("bad"), anyInt(),
-          anyString())).thenThrow(new IllegalStateException("x"));
+          anyString(), anyBoolean())).thenThrow(new IllegalStateException("x"));
       simMock.when(() -> NeoSimSearchEndpoint.searchTerm(eq("Product"), eq(""), anyInt(),
-          anyString())).thenReturn(null);
+          anyString(), anyBoolean())).thenReturn(null);
 
       List<List<Candidate>> found = lookups.productCandidates(List.of("bad", "", "good"));
 
@@ -534,7 +566,7 @@ class PurchaseInvoiceOcrLookupsTest {
     /** The product decision the review raises for one line whose similarity search answers rows. */
     private JSONObject reviewedProduct(JSONArray rows) throws Exception {
       simMock.when(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(), anyInt(),
-          anyString())).thenReturn(new JSONObject().put("data", rows));
+          anyString(), anyBoolean())).thenReturn(new JSONObject().put("data", rows));
       OcrDocType type = new OcrDocType("purchase-invoice", "SimpleOcrTool", "purchase-invoice", "q",
           new JSONObject(), List.of("vendor_name"));
       JSONObject extraction = new JSONObject().put("line_items", new JSONArray().put(new JSONObject()
@@ -572,7 +604,7 @@ class PurchaseInvoiceOcrLookupsTest {
 
     private String stripped(JSONArray rows) throws Exception {
       simMock.when(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(), anyInt(),
-          anyString())).thenReturn(new JSONObject().put("data", rows));
+          anyString(), anyBoolean())).thenReturn(new JSONObject().put("data", rows));
       return lookups.productCandidates(List.of("Servicios web")).get(0).get(0).similarity();
     }
   }
@@ -1390,7 +1422,7 @@ class PurchaseInvoiceOcrLookupsTest {
     private org.openbravo.dal.service.OBCriteria<ProductCategory> categoryCriteria(
         String currentOrg, java.util.Set<String> tree, ProductCategory answer) {
       structure = mock(org.openbravo.dal.security.OrganizationStructureProvider.class);
-      when(structure.getParentTree(anyString(), org.mockito.ArgumentMatchers.anyBoolean()))
+      when(structure.getParentTree(anyString(), anyBoolean()))
           .thenReturn(tree);
       installContext(currentOrg);
       org.openbravo.dal.service.OBCriteria<ProductCategory> criteria =

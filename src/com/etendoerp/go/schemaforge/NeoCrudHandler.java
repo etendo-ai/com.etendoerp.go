@@ -204,7 +204,8 @@ class NeoCrudHandler {
     // with a different projection — and, since
     // ETP-5009, through the same customization read predicates
     // (NeoHandler#readPredicates), so it never offers a value only rows the
-    // list hides carry. The pre/post hooks still do not run for it.
+    // list hides carry, and since ETP-6832 through the list contributors'
+    // narrowing (custom-field filters). The pre/post hooks still do not run for it.
     if ("GET".equals(method) && queryParams != null
         && StringUtils.isNotBlank(queryParams.get(JsonConstants.DISTINCT_PARAMETER))) {
       servlet.writeResponse(response, handleDistinctFetch(adTab, queryParams, neoContext));
@@ -217,7 +218,12 @@ class NeoCrudHandler {
       }
       warnOnClientReadOnlyFields(neoContext);
     }
-    NeoResponse neoResponse = dispatchCrudRequest(entity, neoContext, request, response);
+    NeoResponse neoResponse;
+    try {
+      neoResponse = dispatchCrudRequest(entity, neoContext, request, response);
+    } finally {
+      NeoSlowRequestDetail.appendRemoveTiming(request, neoContext);
+    }
     if (neoResponse != null) {
       // Generic file export: when the GET carries export=csv or export=xlsx, stream the rows
       // the handler produced as a file attachment instead of the JSON envelope.
@@ -666,9 +672,18 @@ class NeoCrudHandler {
         result = executeUpdate(context, dalEntityName, fieldFilter, jsonService, params);
         break;
       }
-      case METHOD_DELETE:
-        result = jsonService.remove(params);
+      case METHOD_DELETE: {
+        // follow-up: Core remove timing in the slow-request detail of MCP and batch deletes
+        long removeStartedAt = System.nanoTime();
+        try {
+          result = jsonService.remove(params);
+        } finally {
+          // ETP-6750: only recorded; the slow-request detail reads it (NeoSlowRequestDetail).
+          context.setAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE,
+              (System.nanoTime() - removeStartedAt) / 1_000_000L);
+        }
         break;
+      }
       default:
         return NeoResponse.error(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
             "Unsupported method: " + context.getHttpMethod());
@@ -1303,6 +1318,9 @@ class NeoCrudHandler {
    * filters) now narrows the values too, so a dropdown offers only values present in the current
    * view. The caller drops the filtered field's own condition to keep its alternatives listed.
    *
+   * <p>ETP-6832: the {@link NeoListContributor}s narrow it as they narrow the list page
+   * ({@link NeoListContributor#distinctNarrowing}), so a custom-field filter narrows the values too.
+   *
    * @param context the request context, from which the params and the customization are resolved
    */
   private NeoResponse handleDistinctFetch(Tab adTab, Map<String, String> queryParams,
@@ -1371,9 +1389,14 @@ class NeoCrudHandler {
 
       Map<String, Object> searchParams = searchPredicate == null ? null
           : Map.of("search", "%" + search.toLowerCase() + "%");
+      // ETP-6832: a list contributor that narrows the list page by its own parameters (custom-field
+      // filters) narrows the values too; a parameter it refuses is answered below as is.
+      NeoListNarrowing narrowing = NeoListNarrowing.of(searchPredicate, searchParams)
+          .and(NeoListContributors.distinctNarrowing(context));
       // fetch one extra row to detect hasMore
       List<Object> results = NeoListAggregateQuery.forParams(params)
-          .distinctValues(projection, searchPredicate, searchParams, startRow, pageSize + 1);
+          .distinctValues(projection, narrowing.getPredicate(),
+              narrowing.getPredicate() == null ? null : narrowing.getParams(), startRow, pageSize + 1);
       boolean hasMore = results.size() > pageSize;
       List<Object> page = hasMore ? new ArrayList<>(results.subList(0, pageSize)) : results;
 

@@ -849,13 +849,11 @@
     },
     {
       "id": "mcp-routines",
-      "flagKey": "mcp-routines",
+      "contribution": true,
       "symbols": [
-        "FLAG_MCP_ROUTINES",
-        "ETGO_FLAG_MCP_ROUTINES",
-        "etendo.go.flags.mcp-routines",
-        "McpRoutinesFlag",
-        "routinesDisabled"
+        "etendo_routine",
+        "McpRoutineTool",
+        "TOOL_NEO_ROUTINE"
       ],
       "paths": [
         "src/com/etendoerp/go/mcp/McpRoutineTool.java",
@@ -864,7 +862,6 @@
         "src/com/etendoerp/go/mcp/McpRoutineHelp.java",
         "src/com/etendoerp/go/mcp/McpRoutineStore.java",
         "src/com/etendoerp/go/mcp/McpRoutineJdbcStore.java",
-        "src/com/etendoerp/go/mcp/McpRoutinesFlag.java",
         "src-db/database/model/tables/ETGO_MCP_ROUTINE.xml",
         "src-db/database/model/tables/ETGO_MCP_ROUTINE_VERSION.xml",
         "src-db/database/model/tables/ETGO_MCP_ROUTINE_EXEC.xml",
@@ -1543,7 +1540,7 @@
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/CustomFieldsFlagTest.java",
-            "note": "Mockito over GoFeatureFlags: isEnabled(email, clientId) publishes the custom-fields key with the Email, lowercase email and clientId attributes; blank or null email omits the email; no OBContext or a failing one gives no client id and never throws; featureDisabled() is 403 feature_disabled with messageKeys [ETGO_CustomFieldsDisabled]; refusalIfDisabled and readPredicatesIfDisabled follow the flag; refusalForListParameters answers null without evaluating the flag when no attr* parameter is present, refuses each of the nine list parameters when off, passes each standalone one (attrGrid, attrFilters, attrFilterDef, attrSortDef) on an allowed header list when on, refuses a dependent one sent alone (attrSortDir, attrFilterMin/Max/Prefix/Eq) with 400 custom_fields_orphan_parameter and answers 400 custom_fields_window_not_allowed on a non-allowed spec or a child entity. The provider-level arms (local property, per-account rule) are GoFeatureFlags own and covered by its tests."
+            "note": "Mockito over GoFeatureFlags: isEnabled(email, clientId) publishes the custom-fields key with the Email, lowercase email and clientId attributes; blank or null email omits the email; no OBContext or a failing one gives no client id and never throws; featureDisabled() is 403 feature_disabled with messageKeys [ETGO_CustomFieldsDisabled]; refusalIfDisabled and readPredicatesIfDisabled follow the flag; refusalForListParameters answers null without evaluating the flag when no attr* parameter is present, refuses each of the nine list parameters when off, passes each standalone one (attrGrid, attrFilters, attrFilterDef, attrSortDef) on an allowed header list when on, refuses a dependent one sent alone (attrSortDir, attrFilterMin/Max/Prefix/Eq) with 400 custom_fields_orphan_parameter and answers 400 custom_fields_window_not_allowed on a non-allowed spec or a child entity. The provider-level arms (local property, per-account rule) are GoFeatureFlags own and covered by its tests. ETP-6831 (extended): on a public API request (a PublicApiCaller bound to the request) isEnabled() targets the tenant owner's account, so two keys of one tenant with different users get the same answer and the gates follow the owner; a tenant whose owner does not resolve is off; a caller with a blank clientId falls back to the context tenant; no request caller, no RequestContext or a failing one keep the per-user path. GoAccountResolverTest covers tenantOwnerAccountEmail (no owner, inactive owner user, missing user row, plus-suffix username, no active account, lookup failures restoring admin mode)."
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeRecordValuesTest.java",
@@ -1611,6 +1608,7 @@
           }
         ]
       },
+      "$deferredItemsClosedComment": "CLOSED 2026-12-21 by ETP-6832 — `attr-filters-not-in-distinct` (kind: precondition) is closed, not deleted quietly: the REST `?_distinct=<field>` value fetch now applies the custom-field filter. `NeoCrudHandler#handleDistinctFetch` ANDs every `NeoListContributor#distinctNarrowing`; `CustomFieldsListContributor#distinctNarrowing` runs the toggle point `CustomFieldsFlag#refusalForListParameters` and returns the same `exists` predicate and binds the list page uses (`AttributeListQuery#distinctNarrowing` → `AttributeListHql`, values bound as parameters, ETP-6712). `AttributeListRequest#refusal` refuses attribute params on `_summary` only. The SPA keeps `attrFilters` in `buildDistinctQuery` (useEntity.js, schema_forge `75fcee03b`). Code commit `b39f3d22d`; evidence: `ProductAttributeQueryIntegrationTest#theRestDistinctFetchAppliesAttributeFilters` (a filter that excludes the sample returns no value, one that includes it returns the sample) and `useEntity.filterComposition.vitest.jsx` (keeps attrFilters in buildDistinctQuery). Also closed — 2026-12-21, ETP-6831: public-api-flag-per-key-owner CLOSED — on a public API request (PublicApiKeyAttribution caller on the request bound to RequestContext) CustomFieldsFlag#isEnabled targets the tenant OWNER's account (GoAccountResolver#tenantOwnerAccountEmail: AD_User EM_ETGO_IS_OWNER, then its active ETGO_ACCOUNT) plus the key's tenant, never the key's own user, so every key of a tenant sees the same contract; no owner or an inactive owner reads off. App and MCP stay per person. Evidence: CustomFieldsFlagTest#twoPublicApiKeysOfOneTenantWithDifferentUsersGetTheSameAnswer (failed before, passes after), aPublicApiRequestOnATenantWithNoResolvableOwnerIsOff, aRequestWithoutAPublicApiCallerStaysPerUser; docs/feature-flags-and-tenant-upgrade.md custom-fields 'Public API: per tenant, not per key'. Mirrored in schema_forge flags-registry.json.",
       "deferredItems": [
         {
           "id": "mandatory-not-enforced-system-generated",
@@ -1631,16 +1629,6 @@
             "CustomFieldRecordCleanup",
             "docs/product-attributes.md — 'Data model and limitations'",
             "ProductAttributeValueRulesIntegrationTest#aDirectSqlDeleteDoesNotCascadeThroughPolymorphicRecordId"
-          ]
-        },
-        {
-          "id": "attr-filters-not-in-distinct",
-          "kind": "precondition",
-          "note": "ETP-6591 (decision D2, Román 2026-12-14): the attribute list page combines with criteria and _sortBy, but a _distinct value fetch never applies the attribute parameters: on REST, NeoCrudHandler#handleDistinctFetch answers before CustomFieldsFlag#refusalForListParameters, so they are silently ignored, and only other callers get 400 custom_fields_with_list_criteria. The SPA leaves attrFilters out of the column-filter dropdown queries. Therefore, with a custom-field filter active, the options of every other column's dropdown come from the list without that filter: the user can pick a value that yields an empty list. Fix before custom fields are opened to external users (ETP-6592): apply the attribute exists clauses on the _distinct path too, then drop the SPA's stripping.",
-          "refs": [
-            "AttributeListRequest#refusal",
-            "NeoCrudHandler#handleDistinctFetch",
-            "ETP-6591"
           ]
         },
         {
@@ -1671,16 +1659,6 @@
           "refs": [
             "AttributeListHql#valueColumn (the sort column; named sortColumn before ETP-6591)",
             "ETP-6591"
-          ]
-        },
-        {
-          "id": "public-api-flag-per-key-owner",
-          "kind": "precondition",
-          "note": "ETP-6584 (decision 3, Román 2026-12-15): on the public API the custom-fields flag resolves for the API key OWNER's account (GoAccountResolver reads the OBContext user the key's token binds), plus the tenant. Therefore two keys of the same tenant owned by different accounts can see different shapes: one gets custom_fields in every response and may write them, the other never sees the member and gets 400 custom_fields_disabled when it sends it. Accepted for alpha. Fix before beta: evaluate the flag per tenant for public API tokens (or target the flag per tenant), so every key of a tenant sees the same contract.",
-          "refs": [
-            "CustomFieldsFlag#isEnabled",
-            "GoAccountResolver#currentAccountEmail",
-            "ETP-6584"
           ]
         },
         {

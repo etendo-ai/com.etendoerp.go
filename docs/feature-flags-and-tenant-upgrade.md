@@ -194,9 +194,8 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `psd2-statement-import-settings` | `etendo.go.flags.psd2-statement-import-settings` | `ETGO_FLAG_PSD2_STATEMENT_IMPORT_SETTINGS` | absent ⇒ **`false`** (PSD2 import settings, `maxFetchInterval` on `accounts` and deleting statements of connected accounts all as before ETP-6151; per account on a hosted arm only; placeholder TTL 2026-12-31). Registered before any code reads it — see its section below |
 | `psd2-sync-refresh` | `etendo.go.flags.psd2-sync-refresh` | `ETGO_FLAG_PSD2_SYNC_REFRESH` | absent ⇒ **`false`** (manual bank sync reads what Salt Edge already holds, as before ETP-6500; on: it asks Salt Edge to refresh first; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `currency-conversion-v2` | `etendo.go.flags.currency-conversion-v2` | `ETGO_FLAG_CURRENCY_CONVERSION_V2` | absent ⇒ **`false`** (Currency Conversion as before ETP-6365: read-only; the manual rate writes, their preview and delete refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
-| `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled` — a write carrying a reference gets the preflight's 422 `REFERENCE_NOT_ALLOWED` first, see its section —, `capabilities.customFields` false; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
+| `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled` — a write carrying a reference gets the preflight's 422 `REFERENCE_NOT_ALLOWED` first, see its section —, `capabilities.customFields` false; per account on a hosted arm only, per tenant owner on the public API; TTL 2027-03-31, placeholder) — see its section below |
 | `dynamic-tax-report` | `etendo.go.flags.dynamic-tax-report` | `ETGO_FLAG_DYNAMIC_TAX_REPORT` | absent ⇒ **`false`** (Tax Report as before ETP-6618: no `data.view`, no view parameters, `bpNameType` declared; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
-| `mcp-routines` | `etendo.go.flags.mcp-routines` | `ETGO_FLAG_MCP_ROUTINES` | absent ⇒ **`false`** (`etendo_routine` neither listed nor routed: the MCP as before ETP-6236; per account on a hosted arm only; TTL 2026-12-01) — see its section below |
 | `company-actions` | `etendo.go.flags.company-actions` | `ETGO_FLAG_COMPANY_ACTIONS` | absent ⇒ **`false`** (invitations accepted from the email link only; no in-app accept/decline, rename, leave or revoke: each answers 403 `feature_disabled`; per account on a hosted arm; TTL 2027-03-31, placeholder) — see its section below |
 | `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
 | `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
@@ -854,7 +853,7 @@ the flag gate from `InvoiceInboxHeaderHandler` (the handler stays: it serves `di
 section and the configuration-table row, and delete the hosted setting. Keep the registry feature
 entry in `etendo_schema_forge`.
 
-### `custom-fields` (ETP-6587) — backend-only, per account, off by default
+### `custom-fields` (ETP-6587) — backend-only, per account (per tenant on the public API), off by default
 
 Gates the **behaviour** of custom fields (etendo-ai/etendo-ai#12, built on the ETP-5977
 configurable-attributes PoC), never its schema. Positive polarity: `true` = custom fields are
@@ -914,13 +913,25 @@ from the status of a write.
 
 **The one gate.** `CustomFieldsFlag` (`com.etendoerp.go.attributes`) is the only reader of
 `GoFeatureFlags.FLAG_CUSTOM_FIELDS`, with the same shape as `InvoiceInboxFlag`: `isEnabled()` (request
-account via `GoAccountResolver.currentAccountEmail()` plus the `OBContext` tenant), `isEnabled(email,
+account via `GoAccountResolver.currentAccountEmail()` plus the `OBContext` tenant; the tenant owner's
+account on a public API request, see *Public API* below), `isEnabled(email,
 clientId)` for callers that do not run as the account owner, and `isEnabledFor(email)` for
 `SFWindowAccessMap`. It caches nothing. Evaluate it at request entry only.
 
 **Targeting.** Per account on the hosted arms: `FeatureFlagContext.forAccount(<ETGO_ACCOUNT email>)`
 plus `clientId`. Write Datadog rules on the lowercase `email` attribute only, against lowercase
 values. With no resolvable account the context carries `clientId` only and the default stays off.
+
+**Public API: per tenant, not per key (ETP-6831).** When the request carries a public API caller
+(`PublicApiKeyAttribution`, read from the request the kernel filter binds to `RequestContext`),
+`isEnabled()` targets the email of the key's tenant **owner** (`GoAccountResolver.tenantOwnerAccountEmail`:
+the `AD_User` flagged `EM_ETGO_IS_OWNER`, then its active `ETGO_ACCOUNT`) plus the key's tenant, never
+the key's own user. Every key of a tenant therefore gets the same `custom_fields` contract. No owner,
+an inactive owner user or an owner without an active account evaluates with no account, which no
+ring matches (off); it never falls back to the key's user. To open custom fields to a tenant's
+integrations, the ring must hold the owner's account email (the `ETGO_ACCOUNT` email, without the
+`+suffix` a later environment's username carries), not the email of the key's user. The app and MCP stay per person. A request with no bound HTTP request (a
+background thread) is evaluated as before, for the `OBContext` user.
 
 **Turning it on locally:** `etendo.go.flags.custom-fields=true` in `Openbravo.properties` (or
 `-Detendo.go.flags.custom-fields=true`, or `ETGO_FLAG_CUSTOM_FIELDS=true` in Tomcat's environment),
@@ -1156,7 +1167,6 @@ changes no Tax Report behaviour, and this one changes no Finance report. Full an
 `TaxReportFlag` and `FLAG_DYNAMIC_TAX_REPORT`, the `bpNameType` branch of `reportParameters()` and
 `capabilities.dynamicTaxReport` (after the SPA stops reading it).
 
-
 ### `company-actions` (ETP-6733) — per account, off by default, shared with the SPA
 
 Gates **answering invitations and acting on a company from the app**. Positive polarity: `true` =
@@ -1180,28 +1190,16 @@ Datadog rules on the lowercase `email` attribute. Locally `etendo.go.flags.compa
 company until the invitation is `ACCEPTED` (`EtendoGoJwtDalHelper.HQL_USER_IS_MEMBER`), the
 `userCount` of "Mis empresas" follows the seat rule (`TenantSeatCounter.SEAT_CONDITION`), and an
 invitee without a company of its own is not reported to HubSpot as a lead.
-### `mcp-routines` (ETP-6236) — backend-only, per account, off by default
 
-> Registry entry `mcp-routines` in `etendo_schema_forge` `flags-registry.json`. The only evaluator is
-> `McpRoutinesFlag` (`GoFeatureFlags.FLAG_MCP_ROUTINES`), evaluated per request for the
-> `ETGO_ACCOUNT` email of the request user; no account reads off.
+### `mcp-routines` — retired (ETP-6794)
 
-Gates the MCP tool `etendo_routine` (several tool calls in one call, and personal, versioned saved
-routines — `docs/neo-headless.md` §4.12.44). Toggle points:
-
-- `ToolRegistry.generateTools` — the tool is listed in `tools/list` only while the flag is on.
-- `McpToolRouter` — a call to it while off answers `tool_disabled` (405) naming the plain
-  alternative, one tool call per step, exactly like the withdrawn `etendo_batch`.
-
-**Not gated:** the tables `ETGO_MCP_ROUTINE`, `ETGO_MCP_ROUTINE_VERSION` and `ETGO_MCP_ROUTINE_EXEC`
-and their rows. Turning the flag off hides the tool; a user's saved routines are back, unchanged,
-when it is turned on again.
-
-**Turning it on locally:** `etendo.go.flags.mcp-routines=true` in `Openbravo.properties` (or
-`ETGO_FLAG_MCP_ROUTINES=true`) and restart Tomcat. On a shared environment, create the
-`mcp-routines` **boolean** setting in Datadog (ConfigCat while it is the fallback) and target the
-accounts that should see the tool. The mcp-tests harness needs it on for a target with
-`routines = true`: without the tool the run is refused before anything is measured.
+The ETP-6236 flag that gated the MCP tool `etendo_routine` is gone: the tool is permanent (GA in Production on
+2026-12-16, decision in ETP-6236; ship branch). `McpRoutinesFlag`, `GoFeatureFlags.FLAG_MCP_ROUTINES` and
+`McpRouterErrorBodies.routinesDisabled` were removed; `etendo_routine` is listed and routed for every session
+with read scope, and `etendo_how_to` always carries the routines guide. The tables `ETGO_MCP_ROUTINE*` and the
+saved routines are unchanged. A leftover `etendo.go.flags.mcp-routines` / `ETGO_FLAG_MCP_ROUTINES` setting is
+no longer read; the Datadog flag is archived once the release without it is deployed everywhere. The mcp-tests
+harness needs nothing for a target with `routines = true`.
 
 ### `mcp-batch-steps` — retired (ETP-6694)
 
@@ -2076,8 +2074,11 @@ redirected to another account or another environment.
 >   `CREATING → CREATED → PAID → PROVISIONING → PROVISIONED`. `isPaidFor` reads it.
 > - **`ETGO_BILLING_EVENT`** (`BillingEventStore`) — one row per provider event id. The unique
 >   constraint `ETGO_BILLEVT_EVENT_UQ` on `EVENT_ID` *is* the idempotency gate: the first delivery
->   inserts the row, every later delivery hits the constraint and only increments
->   `DUPLICATE_COUNT` / `LAST_DUPLICATE_AT`. `EVENT_RESULT` moves `RECEIVED → APPLIED | IGNORED |
+>   inserts the row, every later delivery only increments `DUPLICATE_COUNT` /
+>   `LAST_DUPLICATE_AT`. An id that is already recorded is found by a read before any INSERT, so
+>   a redelivery sends no failing statement and Hibernate logs no duplicate-key ERROR (ETP-6310);
+>   the constraint stays the arbiter for two concurrent first deliveries, which still have exactly
+>   one winner (that race can log the rejection once). `EVENT_RESULT` moves `RECEIVED → APPLIED | IGNORED |
 >   FAILED`, and the three end states are deliberately not equally locked:
 >   - **`APPLIED` is terminal and enforced as such.** Every write of another result carries an
 >     `eventResult <> 'APPLIED'` guard, so a late failure on a redelivery cannot reopen an event

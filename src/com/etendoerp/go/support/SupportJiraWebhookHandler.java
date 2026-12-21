@@ -245,6 +245,7 @@ final class SupportJiraWebhookHandler {
     try {
       SupportConversation conv = store.findConversationByJiraKey(comment.jiraKey);
       if (conv == null) {
+        warnUnmatched(comment.jiraKey, "comment");
         SupportConversationsServlet.writeJson(store, response, 200, new JSONObject().put(FIELD_STATUS, "no_conversation"));
         return;
       }
@@ -326,6 +327,9 @@ final class SupportJiraWebhookHandler {
           conv.setHumanTakeover(false);
           store.saveConversation(conv);
         }
+        if (matches.isEmpty()) {
+          warnUnmatched(jiraKey, "assignee reset");
+        }
         log.info("Human takeover reset via assignee event for Jira ticket {} ({} row(s))", jiraKey, matches.size());
         SupportConversationsServlet.writeJson(store, response, 200,
             new JSONObject().put(FIELD_STATUS, "ok").put(FIELD_JIRA_TICKET_KEY, jiraKey));
@@ -345,6 +349,7 @@ final class SupportJiraWebhookHandler {
       try {
         SupportConversation conv = store.findConversationByJiraKey(jiraKey);
         if (conv == null) {
+          warnUnmatched(jiraKey, "ticket closed");
           SupportConversationsServlet.writeJson(store, response, 200, new JSONObject().put(FIELD_STATUS, "no_conversation"));
           return;
         }
@@ -362,6 +367,22 @@ final class SupportJiraWebhookHandler {
       log.error("Error closing conversation for ticket {}", jiraKey, e);
       SupportConversationsServlet.writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, MSG_INTERNAL_ERROR);
     }
+  }
+
+  /**
+   * Logs (WARN) a webhook event whose Jira issue no conversation is linked to, so that a ticket made without
+   * its link to the chat shows up in the logs instead of being dropped silently. Only the issue key and the
+   * kind of event are logged: no author, text or address.
+   *
+   * @param jiraKey the issue key the event is about
+   * @param event what the event was ("comment", "ticket closed", "assignee reset")
+   */
+  static void warnUnmatched(String jiraKey, String event) {
+    String safeKey = jiraKey == null ? "" : jiraKey.replaceAll("[^A-Za-z0-9_-]", "?");
+    if (safeKey.length() > 40) {
+      safeKey = safeKey.substring(0, 40);
+    }
+    log.warn("Jira webhook ({}) for issue {} ignored: no conversation is linked to that issue key", event, safeKey);
   }
 
   /** Compares only against the DEDICATED bot-identity property ({@code support.jira.bot.email}

@@ -109,6 +109,7 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
     if (foreignValues.uniqueResult() > 0) {
       throw new OBException("Record not found");
     }
+    CustomFieldsAdminGate.requireAdmin();
     if (hasValues(definition.getId())) {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_DEFINITION_IN_USE);
     }
@@ -121,6 +122,7 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
     if (update && !AttributeTenantWriteGuard.ownerIsReadable(event)) {
       return; // another tenant's row: only the guard's neutral "Record not found" may answer, never a rule below
     }
+    CustomFieldsAdminGate.requireAdmin();
     Entity entity = event.getTargetInstance().getEntity();
     Property specProp = entity.getProperty(ETGOAttrDef.PROPERTY_SPEC);
     Property tableProp = entity.getProperty(ETGOAttrDef.PROPERTY_TABLE);

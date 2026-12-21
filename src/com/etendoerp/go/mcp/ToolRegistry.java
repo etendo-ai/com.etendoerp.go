@@ -95,8 +95,9 @@ public class ToolRegistry {
 
     // Always add etendo_discover if user can read
     if (permissions.canRead) {
-      // ETP-6236: evaluated once per listing; it decides etendo_routine and how_to's description.
-      boolean routines = McpRoutinesFlag.isEnabled();
+      // ETP-6236 / ETP-6583: evaluated once per listing; it decides etendo_routine and how_to's
+      // description (never on the directory connector).
+      boolean routines = McpToolProfile.routinesOffered();
       // ETP-6421: the overview of this MCP. First, and named to be found by clients that show the
       // model only tool names; see McpHowToTool.
       tools.add(McpHowToTool.definition(routines));
@@ -109,8 +110,8 @@ public class ToolRegistry {
       tools.add(buildWidgetTool());
       tools.add(buildVectorSearchTool());
       tools.add(buildFeedbackTool());
-      // ETP-6236: offered to every session that can read, behind its flag; each step asks its own
-      // scope.
+      // ETP-6236: offered to every session that can read, except on the directory connector; each
+      // step asks its own scope.
       if (routines) {
         tools.add(McpRoutineTool.definition());
       }
@@ -1240,8 +1241,10 @@ public class ToolRegistry {
             + "error:{status,error,detail,seeAlso}} on failure, where 'error' is a stable code "
             + "(validation_error, not_found, method_not_allowed, server_error) naming what to fix "
             + "and 'persisted' is non-empty only in the process-commit case above."
-            + " For a flow of different calls (list, then create, then complete...) use "
-            + "etendo_routine with mode 'exec'.",
+            + (McpToolProfile.routinesOffered()
+                ? " For a flow of different calls (list, then create, then complete...) use "
+                    + "etendo_routine with mode 'exec'."
+                : ""),
         buildObjectSchema(props, List.of("operations")));
   }
 
