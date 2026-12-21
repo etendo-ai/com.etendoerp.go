@@ -42,6 +42,15 @@ public class CustomFieldsListContributor implements NeoListContributor {
 
   @Override
   public NeoResponse enrichList(NeoContext context, NeoResponse response) {
-    return AttributeGridPayload.requested(context) ? AttributeGridPayload.attach(context, response) : response;
+    NeoResponse grid = AttributeGridPayload.requested(context) ? AttributeGridPayload.attach(context, response)
+        : response;
+    // ETP-6584: the public API's payload; it declines by itself (flag off, another entity, an error response).
+    return CustomFieldValuesPayload.attach(context, grid);
+  }
+
+  /** ETP-6584: a read by id carries the custom fields of its record when asked with {@code attrValues=true}. */
+  @Override
+  public NeoResponse enrichRead(NeoContext context, NeoResponse response) {
+    return CustomFieldValuesPayload.attach(context, response);
   }
 }

@@ -21,6 +21,7 @@ import java.io.IOException;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import com.etendoerp.go.inboundmail.InvoiceMailSettingsEndpoint;
 import com.etendoerp.go.common.GoRuntimeProperties;
 import com.etendoerp.go.schemaforge.webhooks.SFAcctProcessMonitor;
 import com.etendoerp.go.schemaforge.webhooks.SFCostingCadence;
@@ -140,6 +141,10 @@ class NeoPseudoSpecDispatcher {
       //   NeoDocTemplateConfigEndpoint; this branch only routes the verbs it serves.
       case "doctemplateconfig":
         return dispatchDocTemplateConfig(method, request, response);
+
+      case "invoice-mail-settings":
+        servlet.writeResponse(response, new InvoiceMailSettingsEndpoint().handle(request));
+        return true;
 
       // Etendo GO's own webhooks, reached through NEO's own JWT auth instead of the Webhooks
       // module's per-role SMFWHE_DEFINEDWEBHOOK_ROLE grant table (wiped by update.database — see

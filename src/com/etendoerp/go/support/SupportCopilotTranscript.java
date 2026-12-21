@@ -87,6 +87,33 @@ final class SupportCopilotTranscript {
     }
   }
 
+  /**
+   * When the chat's newest assistant reply was saved ({@code ETCOP_MESSAGE.TIME}), or null when the chat or
+   * a reply is not there. Never throws. Used to place the system's notice AFTER the reply of the turn that
+   * asked for it (flag support-jira-create-verify). Admin mode on the request's tenant context.
+   *
+   * @param chatId the Copilot chat id as the support case id: 32 hex characters, upper case
+   */
+  static java.util.Date lastAssistantTime(String chatId) {
+    try {
+      String dashed = toDashedUuid(chatId);
+      Conversation chat = dashed == null ? null : findChat(chatId, dashed);
+      if (chat == null) {
+        return null;
+      }
+      OBCriteria<Message> msgCrit = OBDal.getInstance().createCriteria(Message.class);
+      msgCrit.add(Restrictions.eq(Message.PROPERTY_CONVERSATION, chat));
+      msgCrit.add(Restrictions.eq(Message.PROPERTY_ROLE, "ASSISTANT"));
+      msgCrit.addOrderBy(Message.PROPERTY_TIME, false);
+      msgCrit.setMaxResults(1);
+      Message last = (Message) msgCrit.uniqueResult();
+      return last == null ? null : last.getTime();
+    } catch (RuntimeException e) {
+      log.warn("Last reply of chat {} could not be read: {}", chatId, e.getMessage());
+      return null;
+    }
+  }
+
   private static Conversation findChat(String chatId, String dashed) {
     OBCriteria<Conversation> convCrit = OBDal.getInstance().createCriteria(Conversation.class);
     convCrit.add(Restrictions.or(

@@ -387,6 +387,20 @@ public class AttributeListRequestTest {
     assertEquals(midnight("2026-02-01"), between.getIdsBinds().get("attrV0To"));
   }
 
+  /** ETP-6584: the public API's gte / lte on a date are the whole calendar day, inclusive. */
+  @Test
+  public void dateGreaterOrEqualAndLessOrEqualIncludeTheWholeDay() {
+    AttributeListHql from = hqlOf(op(DAT, "greaterOrEqual", ",\"value\":\"2026-03-01\""));
+    assertTrue(from.getPredicate(), from.getPredicate().endsWith(" and attrf0.dateValue >= :attrV0From)"));
+    assertEquals("from the start of the day", midnight("2026-03-01"), from.getIdsBinds().get("attrV0From"));
+    assertFalse(from.getIdsBinds().containsKey("attrV0To"));
+
+    AttributeListHql until = hqlOf(op(DAT, "lessOrEqual", ",\"value\":\"2026-03-01\""));
+    assertTrue(until.getPredicate(), until.getPredicate().endsWith(" and attrf0.dateValue < :attrV0To)"));
+    assertEquals("up to the end of the day", midnight("2026-03-02"), until.getIdsBinds().get("attrV0To"));
+    assertFalse(until.getIdsBinds().containsKey("attrV0From"));
+  }
+
   @Test
   public void aNumberBetweenIsInclusiveOnBothEnds() {
     AttributeListHql between = hqlOf(op(NUM, "between", ",\"start\":\"1.5\",\"end\":3"));

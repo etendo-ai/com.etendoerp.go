@@ -95,6 +95,8 @@ public final class CspPolicy {
     }
     List<String> connect = new ArrayList<>();
     connect.add("'self'");
+    // The SPA reads back blob: URLs it created (PDF preview sent by email, pdf.js viewer), ETP-6737.
+    connect.add("blob:");
     connect.add(AWS_RUM_ORIGIN);
     connect.addAll(MARKETING_CONNECT_ORIGINS);
     for (String origin : extraConnectOrigins) {

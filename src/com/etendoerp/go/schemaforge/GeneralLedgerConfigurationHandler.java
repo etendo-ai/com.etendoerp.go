@@ -24,7 +24,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-import javax.inject.Named;
 import javax.servlet.http.HttpServletResponse;
 
 import org.apache.commons.lang3.StringUtils;
@@ -51,6 +50,7 @@ import org.openbravo.model.financialmgmt.accounting.coa.AcctSchemaGL;
 import org.openbravo.model.financialmgmt.accounting.coa.ElementValue;
 import org.openbravo.model.financialmgmt.calendar.Calendar;
 
+import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 import com.etendoerp.go.schemaforge.util.PostingAccountCombinations;
 import com.etendoerp.go.schemaforge.util.PostingAccountGuard;
 
@@ -69,20 +69,25 @@ import com.etendoerp.go.schemaforge.util.PostingAccountGuard;
  *   <li>org-owned read-only metadata (calendar + organization label)</li>
  * </ul>
  *
- * <p>This handler is attached to the `General` entity via
- * `entities.generalLedgerConfiguration.javaQualifier = "generalLedgerConfigurationHandler"`.
- * It intercepts:</p>
+ * <p>This handler is bound to the `General` entity by {@link NeoExtension} (ETP-6561; it was
+ * bound by `Java_Qualifier` before). It intercepts:</p>
  *
  * <ul>
  *   <li><b>GET list</b> (`/general-ledger-configuration/General?...`) and returns exactly one
- *       aggregate row in `response.data[0]`.</li>
+ *       aggregate row in `response.data[0]`. Its `general` and `generalAccounts` sections carry
+ *       the `updated` audit token of their row, so a caller can write them back through the
+ *       generic update with a concurrency check (ETP-6561).</li>
+ *   <li><b>GET by id</b> is NOT intercepted: it falls through to the generic read, which returns
+ *       the flat {@link AcctSchema} record with its `updated`, the same shape the generic PUT/PATCH
+ *       accepts. An agent that reads a record to update it must get back what it can write
+ *       (ETP-6561: the aggregate had no `updated`, so MCP agents invented one).</li>
  *   <li><b>POST list</b> (`/general-ledger-configuration/General?...`) and persists the backed
  *       sections (`general`, `defaults`, `dimensions`, `generalAccounts`) in one transaction, then
  *       returns the refreshed aggregate row. A balancing switch left on without its account is
  *       refused with the {@code MISSING_REQUIRED_FIELDS} 400 ({@link GeneralLedgerBalancingRule}).</li>
  * </ul>
  */
-@Named("generalLedgerConfigurationHandler")
+@NeoExtension(spec = "general-ledger-configuration", entity = "General")
 public class GeneralLedgerConfigurationHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(GeneralLedgerConfigurationHandler.class);
@@ -98,6 +103,7 @@ public class GeneralLedgerConfigurationHandler implements NeoHandler {
   private static final String FIELD_CURRENCY = "currency";
   private static final String FIELD_ALLOW_NEGATIVE = "allowNegative";
   private static final String FIELD_ACTIVE = "active";
+  private static final String FIELD_UPDATED = "updated";
 
   /**
    * Business Partner (Contacto) and Product (Producto) accounting-dimension elements are never
@@ -195,7 +201,7 @@ public class GeneralLedgerConfigurationHandler implements NeoHandler {
 
     try {
       OBContext.setAdminMode(true);
-      if (METHOD_GET.equals(context.getHttpMethod())) {
+      if (METHOD_GET.equals(context.getHttpMethod()) && context.getRecordId() == null) {
         return handleAggregateGet(context);
       }
       if (METHOD_POST.equals(context.getHttpMethod())) {
@@ -358,6 +364,7 @@ public class GeneralLedgerConfigurationHandler implements NeoHandler {
   private JSONObject buildGeneral(AggregateState state) throws JSONException {
     JSONObject out = new JSONObject();
     out.put("id", state.schema.getId());
+    out.put(FIELD_UPDATED, NeoDateFormat.toAuditToken(state.schema.getUpdated()));
     out.put("name", state.schema.getName());
     out.put("gAAP", state.schema.getGAAP());
     out.put(FIELD_ACCRUAL, bool(state.schema.isAccrual()));
@@ -379,6 +386,7 @@ public class GeneralLedgerConfigurationHandler implements NeoHandler {
   private JSONObject buildGeneralAccounts(AcctSchemaGL generalAccounts) throws JSONException {
     JSONObject out = new JSONObject();
     out.put("id", generalAccounts.getId());
+    out.put(FIELD_UPDATED, NeoDateFormat.toAuditToken(generalAccounts.getUpdated()));
     out.put(FIELD_SUSPENSE_BALANCING_USE, bool(generalAccounts.isSuspenseBalancingUse()));
     out.put(FIELD_SUSPENSE_BALANCING, toCombinationId(generalAccounts.getSuspenseBalancing()));
     // UseSuspenseError / SuspenseError_Acct are not exposed: core posting never reads them.
@@ -466,13 +474,13 @@ public class GeneralLedgerConfigurationHandler implements NeoHandler {
 
   private void applyGeneralChanges(AggregateState state, JSONObject general) {
     if (general.has("name")) {
-      state.schema.setName(trimmedOrNull(general.optString("name", null)));
+      state.schema.setName(textOf(general, "name"));
     }
     if (general.has("gAAP")) {
-      state.schema.setGAAP(trimmedOrNull(general.optString("gAAP", null)));
+      state.schema.setGAAP(textOf(general, "gAAP"));
     }
     if (general.has(FIELD_DESCRIPTION)) {
-      state.schema.setDescription(trimmedOrNull(general.optString(FIELD_DESCRIPTION, null)));
+      state.schema.setDescription(textOf(general, FIELD_DESCRIPTION));
     }
     // FIELD_ACCRUAL is intentionally NOT applied here: Etendo Go doesn't support Caja
     // (cash-basis) for taxes, so accrual must stay fixed to Devengo (ETP-5372). The
@@ -481,7 +489,7 @@ public class GeneralLedgerConfigurationHandler implements NeoHandler {
     // negativos" checkbox was removed entirely from the General tab (ETP-4947). The
     // constant is still used by buildGeneral() to report the current persisted value.
     if (general.has(FIELD_CURRENCY) && !general.isNull(FIELD_CURRENCY)) {
-      String currencyId = trimmedOrNull(general.optString(FIELD_CURRENCY, null));
+      String currencyId = textOf(general, FIELD_CURRENCY);
       if (currencyId != null) {
         Currency currency = TenantOwnership.loadOwned(Currency.class, currencyId);
         if (currency == null) {
@@ -572,7 +580,7 @@ public class GeneralLedgerConfigurationHandler implements NeoHandler {
 
     for (int i = 0; i < dimensions.length(); i++) {
       JSONObject item = dimensions.optJSONObject(i);
-      String id = item != null ? trimmedOrNull(item.optString("id", null)) : null;
+      String id = item != null ? textOf(item, "id") : null;
       AcctSchemaElement row = id != null ? byId.get(id) : null;
       if (row != null && item.has(FIELD_ACTIVE) && !LOCKED_DIMENSION_TYPES.contains(row.getType())) {
         if (bool(row.isMandatory()) && !item.optBoolean(FIELD_ACTIVE)) {
@@ -631,8 +639,13 @@ public class GeneralLedgerConfigurationHandler implements NeoHandler {
     return Boolean.TRUE.equals(value);
   }
 
-  private String trimmedOrNull(String value) {
-    return StringUtils.trimToNull(value);
+  /**
+   * The trimmed text at {@code key}, or {@code null} when it is absent, blank or JSON
+   * {@code null}. ETP-6561: {@code optString} turns JSON {@code null} into the string "null",
+   * which a client re-sending the aggregate it read would otherwise store.
+   */
+  private String textOf(JSONObject obj, String key) {
+    return obj.isNull(key) ? null : StringUtils.trimToNull(obj.optString(key, null));
   }
 
   private Object toCombinationId(Object combo) {

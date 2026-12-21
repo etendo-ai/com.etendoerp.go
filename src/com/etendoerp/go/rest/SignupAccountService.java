@@ -36,7 +36,9 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.access.User;
 
+import com.etendoerp.go.accounts.AccessGrantService;
 import com.etendoerp.go.accounts.AccountGroupService;
 import com.etendoerp.go.accounts.DemoExpiryService;
 import com.etendoerp.go.hubspot.HubSpotOutbox;
@@ -119,6 +121,30 @@ public class SignupAccountService {
     /** Only a failed creation is retried; a running or finished one is left alone. */
     NOT_FAILED,
     STARTED
+  }
+
+  /** Why a demo was not replaced, or that its replacement started (ETP-6861). */
+  public enum ReplaceOutcome {
+    /** No account the signup API created has that id. */
+    NOT_FOUND,
+    /** The account's email is outside the internal domains. */
+    NOT_INTERNAL,
+    /** The account has not verified its email (it never used a login link). */
+    NOT_VERIFIED,
+    /** An environment is being created for the account right now. */
+    IN_PROGRESS,
+    /** The account's environment failed to be created: that is {@link #retry}'s job. */
+    FAILED,
+    /** The account owns or enters another environment than its demo: not replaced, never guessed. */
+    OTHER_ENVIRONMENTS,
+    STARTED
+  }
+
+  /**
+   * What a replacement may change of the company data its new demo is created from; {@code null}
+   * keeps the value the account's current data has.
+   */
+  public record DemoReplacement(String companyName, Boolean includeSampleData) {
   }
 
   private final TransactionalAuthEmailSender emailSender;
@@ -233,6 +259,83 @@ public class SignupAccountService {
   }
 
   /**
+   * ETP-6861 — replaces the account's demo with a new one, created in the background exactly as
+   * its first one was. The current demo stays active until the new one is ready and is then
+   * retired; if the creation fails, the current demo is kept and {@link #retry} runs it again.
+   *
+   * <p>Only for an internal account (its email in the internal domains, and verified) whose sole
+   * environment is the demo the signup API created: an account with a productive environment, an
+   * invitation into someone else's, or more than one demo is refused rather than guessed at.
+   *
+   * @param accountId the account the signup created
+   * @param replacement what changes in the company data; nothing else does
+   * @return whether the replacement started, or why not
+   */
+  public ReplaceOutcome replaceDemo(String accountId, DemoReplacement replacement) {
+    ReplaceOutcome outcome = SystemContext.call(OPERATION, () -> {
+      Account account = SignupAccountDalHelper.findSignupAccount(accountId);
+      if (account == null) {
+        return ReplaceOutcome.NOT_FOUND;
+      }
+      String status = SignupAccountDalHelper.status(account);
+      if (SignupAccountDalHelper.STATUS_PROVISIONING.equals(status)) {
+        return ReplaceOutcome.IN_PROGRESS;
+      }
+      if (!SignupAccountDalHelper.STATUS_READY.equals(status)) {
+        return ReplaceOutcome.FAILED;
+      }
+      if (!AccessGrantService.isAllowedEmail(account.getEmail())) {
+        return ReplaceOutcome.NOT_INTERNAL;
+      }
+      if (account.get(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED) == null) {
+        return ReplaceOutcome.NOT_VERIFIED;
+      }
+      String demo = SignupAccountDalHelper.environment(account);
+      if (!onlyEnvironmentIs(account.getEmail(), demo)) {
+        return ReplaceOutcome.OTHER_ENVIRONMENTS;
+      }
+      SignupAccountDalHelper.markReplacing(account,
+          replacedDraft(account.getOnboardingDraft(), replacement));
+      log.info("Signup account {}: replacing demo {}", accountId, demo);
+      return ReplaceOutcome.STARTED;
+    });
+    if (outcome == ReplaceOutcome.STARTED) {
+      worker.accept(() -> provisionInBackground(accountId));
+    }
+    return outcome;
+  }
+
+  /** Whether the account's environments are exactly {@code clientId}, and it is one. */
+  private static boolean onlyEnvironmentIs(String email, String clientId) {
+    if (clientId == null) {
+      return false;
+    }
+    List<User> users = EtendoGoJwtDalHelper.findEnvironmentUsersByAccountEmail(email);
+    return !users.isEmpty()
+        && users.stream().allMatch(user -> clientId.equals(user.getClient().getId()));
+  }
+
+  /** The account's company data with the replacement's changes; nothing else is touched. */
+  static String replacedDraft(String draft, DemoReplacement replacement) {
+    if (StringUtils.isBlank(draft)) {
+      throw new IllegalStateException("The account has no company data to create from");
+    }
+    try {
+      JSONObject stored = new JSONObject(draft);
+      JSONObject form = stored.getJSONObject("form");
+      if (replacement.companyName() != null) {
+        form.put("clientName", replacement.companyName());
+      }
+      if (replacement.includeSampleData() != null) {
+        form.put("includeSampleData", replacement.includeSampleData().booleanValue());
+      }
+      return stored.toString();
+    } catch (JSONException e) {
+      throw new IllegalStateException("The account's company data is not valid JSON", e);
+    }
+  }
+
+  /**
    * Issues a fresh one-time login link for an account whose environment is ready, replacing any
    * earlier one, and optionally mails it in the ready message.
    *
@@ -282,6 +385,9 @@ public class SignupAccountService {
       }
       EtendoGoJwtServlet.SignupProvisioningResult result = provision(accountId, pending);
       SystemContext.run(OPERATION, () -> recordOutcome(accountId, result));
+      if (result.created() && pending.replacing() != null) {
+        retireReplacedDemo(accountId, pending.replacing());
+      }
       if (result.created() && pending.sendEmails()) {
         LoginLink link = issueLoginLink(accountId, true, pending.language());
         if (!link.emailSent()) {
@@ -301,8 +407,34 @@ public class SignupAccountService {
   private EtendoGoJwtServlet.SignupProvisioningResult provision(String accountId,
       Pending pending) {
     try (PrintWriter discarded = new PrintWriter(Writer.nullWriter())) {
-      return provisioner.get().provisionSignupEnvironment(accountId, pending.email(),
-          pending.name(), pending.form(), new OnboardingStreamWriter(discarded));
+      OnboardingStreamWriter progress = new OnboardingStreamWriter(discarded);
+      return pending.replacing() == null
+          ? provisioner.get().provisionSignupEnvironment(accountId, pending.email(),
+              pending.name(), pending.form(), progress)
+          : provisioner.get().provisionSignupEnvironment(accountId, pending.email(),
+              pending.name(), pending.form(), progress, pending.replacing());
+    }
+  }
+
+  /**
+   * ETP-6861 — the new demo is ready and recorded: the one it replaced is retired. A failure here
+   * leaves the account working on its new demo with the old one still active; it is logged, and
+   * the next replacement is refused ({@link ReplaceOutcome#OTHER_ENVIRONMENTS}) until someone
+   * deactivates it, rather than leaving two demos unnoticed.
+   */
+  private static void retireReplacedDemo(String accountId, String replacedClientId) {
+    try {
+      boolean retired = SystemContext.call(OPERATION,
+          () -> SignupAccountDalHelper.retireEnvironment(replacedClientId));
+      if (retired) {
+        log.info("Signup account {}: demo {} retired", accountId, replacedClientId);
+      } else {
+        log.warn("Signup account {}: replaced demo {} no longer exists", accountId,
+            replacedClientId);
+      }
+    } catch (RuntimeException e) {
+      log.error("Signup account {}: the new demo is ready but demo {} could not be retired",
+          accountId, replacedClientId, e);
     }
   }
 
@@ -352,9 +484,14 @@ public class SignupAccountService {
     }
   }
 
-  /** What the worker needs from the account, read before the long provisioning starts. */
+  /**
+   * What the worker needs from the account, read before the long provisioning starts.
+   *
+   * @param replacing the demo a replacement replaces (ETP-6861): the environment the account
+   *     still points at while it is being provisioned again; {@code null} for a first creation
+   */
   private record Pending(String email, String name, JSONObject form, boolean sendEmails,
-      String language) {
+      String language, String replacing) {
     static Pending of(Account account) {
       if (account == null) {
         return null;
@@ -367,7 +504,8 @@ public class SignupAccountService {
         JSONObject form = new JSONObject(draft).getJSONObject("form");
         return new Pending(account.getEmail(), account.getName(), form,
             SignupAccountDalHelper.sendsEmails(account),
-            StringUtils.trimToNull(form.optString("language", "")));
+            StringUtils.trimToNull(form.optString("language", "")),
+            SignupAccountDalHelper.environment(account));
       } catch (JSONException e) {
         throw new IllegalStateException("The account's company data is not valid JSON", e);
       }

@@ -18,12 +18,18 @@
 package com.etendoerp.go.attributes;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
@@ -41,6 +47,7 @@ import org.hibernate.query.spi.QueryImplementor;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.mockito.MockedStatic;
 import org.openbravo.base.exception.OBException;
 import org.openbravo.base.model.Entity;
@@ -48,10 +55,12 @@ import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.model.Property;
 import org.openbravo.base.structure.Traceable;
 import org.openbravo.client.kernel.event.EntityDeleteEvent;
+import org.openbravo.client.kernel.event.EntityNewEvent;
 import org.openbravo.client.kernel.event.EntityUpdateEvent;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.core.TriggerHandler;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.access.Role;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.enterprise.Organization;
 
@@ -83,6 +92,8 @@ public class AttributeOptionEventHandlerTest {
   private MockedStatic<TriggerHandler> triggerHandler;
   private MockedStatic<OBDal> dalStatic;
   private MockedStatic<OBContext> contextStatic;
+  /** The session's role: the System Administrator unless a test says otherwise (ETP-6865). */
+  private final Role role = mock(Role.class);
   private MockedStatic<NeoMessageText> messages;
   private Query<Long> usage;
   private PersistenceContext persistence;
@@ -132,6 +143,8 @@ public class AttributeOptionEventHandlerTest {
     OBContext context = mock(OBContext.class);
     when(context.getReadableClients()).thenReturn(new String[] { CLIENT_ID });
     when(context.getReadableOrganizations()).thenReturn(new String[] { ORG_ID });
+    when(role.getId()).thenReturn("0");
+    when(context.getRole()).thenReturn(role);
     contextStatic = mockStatic(OBContext.class);
     contextStatic.when(OBContext::getOBContext).thenReturn(context);
 
@@ -197,6 +210,101 @@ public class AttributeOptionEventHandlerTest {
   public void theOptionEntityIsAuditedLikeEveryOther() {
     assertTrue(Traceable.class.isAssignableFrom(ETGOAttrDefOption.class));
     assertEquals("creationDate", ETGOAttrDefOption.PROPERTY_CREATIONDATE);
+  }
+
+  /** ETP-6865: Classic and /ws/dal skip the NEO gate; the observer refuses a role that only has the window. */
+  @Test
+  public void aRoleThatIsNotAnAdministratorCannotChangeOrDeleteAnOption() {
+    when(role.getId()).thenReturn("QA_TESTING_ADMIN");
+    when(role.isClientAdmin()).thenReturn(false);
+    usedBy(0L);
+    EntityDeleteEvent delete = mock(EntityDeleteEvent.class);
+    when(delete.getTargetInstance()).thenReturn(option);
+
+    assertRefused(CustomFieldsAdminGate.MSG_ADMIN_ONLY, () -> handler.onUpdate(update()));
+    assertRefused(CustomFieldsAdminGate.MSG_ADMIN_ONLY, () -> handler.onDelete(delete));
+  }
+
+  private void actAsARoleThatIsNotAnAdministrator() {
+    when(role.getId()).thenReturn("QA_TESTING_ADMIN");
+    when(role.isClientAdmin()).thenReturn(false);
+  }
+
+  private EntityNewEvent insert() {
+    EntityNewEvent event = mock(EntityNewEvent.class);
+    when(event.getTargetInstance()).thenReturn(option);
+    when(event.getCurrentState(any(Property.class)))
+        .thenAnswer(i -> current.get(((Property) i.getArgument(0)).getName()));
+    return event;
+  }
+
+  private EntityDeleteEvent deletion() {
+    EntityDeleteEvent event = mock(EntityDeleteEvent.class);
+    when(event.getTargetInstance()).thenReturn(option);
+    return event;
+  }
+
+  /** The neutral refusal of another tenant's row: never a keyed one, which would confirm that the id exists. */
+  private static void assertOnlyRecordNotFound(Executable write) {
+    OBException refused = assertThrows(OBException.class, write);
+    assertFalse("a keyed refusal reveals the row", refused instanceof MessageKeyedException);
+    assertEquals("Record not found", refused.getMessage());
+  }
+
+  /** ETP-6865: a role that only has the window cannot add an option through Classic or /ws/dal either. */
+  @Test
+  public void aRoleThatIsNotAnAdministratorCannotAddAnOption() {
+    actAsARoleThatIsNotAnAdministrator();
+
+    assertRefused(CustomFieldsAdminGate.MSG_ADMIN_ONLY, () -> handler.onNew(insert()));
+    verify(usage, never()).uniqueResult();
+  }
+
+  /** The tenant check runs before the admin gate, so a non-admin cannot probe another client's ids either. */
+  @Test
+  public void aNonAdministratorOnAnotherTenantsOptionGetsOnlyRecordNotFound() {
+    actAsARoleThatIsNotAnAdministrator();
+    Client other = mock(Client.class);
+    when(other.getId()).thenReturn("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+    when(option.getClient()).thenReturn(other);
+    when(definition.getClient()).thenReturn(other);
+    EntityUpdateEvent update = update();
+    EntityDeleteEvent delete = deletion();
+
+    assertDoesNotThrow(() -> handler.onUpdate(update));
+    assertDoesNotThrow(() -> handler.onDelete(delete));
+    assertOnlyRecordNotFound(() -> new AttributeTenantWriteGuard().onUpdate(update));
+    assertOnlyRecordNotFound(() -> new AttributeTenantWriteGuard().onDelete(delete));
+    verify(usage, never()).uniqueResult();
+  }
+
+  /** The rule reads the session's role, not the administrator mode code may have entered on the user's behalf. */
+  @Test
+  public void aNonAdministratorIsRefusedEvenInAdministratorMode() {
+    actAsARoleThatIsNotAnAdministrator();
+    OBContext context = OBContext.getOBContext();
+    when(context.isInAdministratorMode()).thenReturn(true);
+    usedBy(0L);
+
+    assertRefused(CustomFieldsAdminGate.MSG_ADMIN_ONLY, () -> handler.onNew(insert()));
+    assertRefused(CustomFieldsAdminGate.MSG_ADMIN_ONLY, () -> handler.onUpdate(update()));
+    assertRefused(CustomFieldsAdminGate.MSG_ADMIN_ONLY, () -> handler.onDelete(deletion()));
+  }
+
+  /** ETP-6865: a client admin role changes and deletes its own client's options; the rules after the gate run. */
+  @Test
+  public void aClientAdminCanChangeAndDeleteAnOptionOfItsOwnClient() {
+    when(role.getId()).thenReturn("GO_ADMIN");
+    when(role.isClientAdmin()).thenReturn(true);
+    usedBy(0L);
+    current.put(ETGOAttrDefOption.PROPERTY_VALUE, "A2");
+    current.put(ETGOAttrDefOption.PROPERTY_NAME, "Option A (renamed)");
+
+    assertDoesNotThrow(() -> handler.onUpdate(update()));
+    assertDoesNotThrow(() -> handler.onDelete(deletion()));
+
+    // one in-use count for the renamed key, one for the deletion: the gate let both through to the rules
+    verify(usage, times(2)).uniqueResult();
   }
 
   @Test

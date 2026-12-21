@@ -56,8 +56,10 @@ import com.etendoerp.go.schemaforge.data.IncomingDocument;
 /**
  * ETP-6361 — the purge of discarded invoice inbox documents, as the Log Clean Up utility's cleaner
  * of {@code ETGO_Incoming_Document}. The configuration row (table {@code ETGO_INCOMING_DOCUMENT},
- * column {@code DISCARDED_AT}, 90 days, {@code status = 'DISCARDED'}) is created by
- * {@code InvoiceInboxPurgeConfigStartup} when the table has none (it is not reference data); the
+ * column {@code DISCARDED_AT}, 90 days, {@code status = 'DISCARDED'}, id
+ * {@code BF500BA6669D4054A6CA0474E86D0F23}) is shipped as reference data of this module (dataset
+ * "Invoice Inbox Discarded Documents Purge",
+ * {@code referencedata/standard/Invoice_Inbox_Discarded_Documents_Purge.xml}); the
  * work is the default cleaner's, plus one thing it cannot do: the default cleaner is a
  * bulk {@code delete} in HQL, which never reaches the attachment manager, so the files of the
  * document would stay on disk and in {@code C_File} for ever. This cleaner first deletes the

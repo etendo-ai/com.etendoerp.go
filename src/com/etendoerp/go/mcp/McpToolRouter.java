@@ -544,7 +544,10 @@ public class McpToolRouter {
     params.put(JsonConstants.NOCOUNT_PARAMETER, "false");
 
     if (StringUtils.isNotBlank(orderBy)) {
-      params.put(JsonConstants.SORTBY_PARAMETER, McpQuerySupport.withIdTieBreak(orderBy));
+      // ETP-6104: a field core cannot resolve was a 500 or a silently unsorted page; refuse it here.
+      params.put(JsonConstants.SORTBY_PARAMETER, McpSortResolver.sortByParameter(orderBy,
+          ModelProvider.getInstance().getEntityByTableName(adTab.getTable().getDBTableName()),
+          sfEntity, NeoPropertyPaths.of(fieldFilter), entityName));
     }
     // ETP-5611: same default as the REST list — a child tab without orderBy follows the AD tab's
     // order-by instead of the random id order.
@@ -1134,10 +1137,7 @@ public class McpToolRouter {
     String recordId = args.getString("id");
     JSONObject fields = args.getJSONObject(McpConstants.PARAM_FIELDS);
     String updated = args.getString(McpConstants.PARAM_UPDATED);
-    if (StringUtils.isBlank(updated) || "null".equals(updated)) {
-      throw McpRoutingException.missingArgument(
-          "Missing required argument: " + McpConstants.PARAM_UPDATED, McpConstants.PARAM_UPDATED);
-    }
+    McpUpdatedToken.require(updated);
 
     SFSpec spec = McpToolRouterSupport.findActiveSpecByName(specName);
     SFEntity sfEntity = McpToolRouterSupport.resolveIncludedEntityOrExplain(spec, entityName);

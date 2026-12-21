@@ -95,9 +95,12 @@ public class ToolRegistry {
 
     // Always add etendo_discover if user can read
     if (permissions.canRead) {
+      // ETP-6236 / ETP-6583: evaluated once per listing; it decides etendo_routine and how_to's
+      // description (never on the directory connector).
+      boolean routines = McpToolProfile.routinesOffered();
       // ETP-6421: the overview of this MCP. First, and named to be found by clients that show the
       // model only tool names; see McpHowToTool.
-      tools.add(McpHowToTool.definition());
+      tools.add(McpHowToTool.definition(routines));
       // etendo-ai#53: the call an agent should make first about the session.
       tools.add(McpWhoamiToolDefinition.definition());
       tools.add(buildDiscoverTool());
@@ -107,8 +110,11 @@ public class ToolRegistry {
       tools.add(buildWidgetTool());
       tools.add(buildVectorSearchTool());
       tools.add(buildFeedbackTool());
-      // ETP-6236: offered to every session that can read; each step asks its own scope.
-      tools.add(McpRoutineTool.definition());
+      // ETP-6236: offered to every session that can read, except on the directory connector; each
+      // step asks its own scope.
+      if (routines) {
+        tools.add(McpRoutineTool.definition());
+      }
     }
 
     // Query all active specs
@@ -802,7 +808,7 @@ public class ToolRegistry {
       // etendo-ai#53: only includePermissions; anything else is refused.
       case McpConstants.TOOL_NEO_WHOAMI: definition = McpWhoamiToolDefinition.definition(); break;
       // ETP-6421: no arguments; anything passed is refused.
-      case McpConstants.TOOL_NEO_HOW_TO: definition = McpHowToTool.definition(); break;
+      case McpConstants.TOOL_NEO_HOW_TO: definition = McpHowToTool.definition(false); break;
       case McpConstants.TOOL_NEO_ROUTINE: definition = McpRoutineTool.definition(); break;
       default: return Optional.empty();
     }
@@ -850,7 +856,9 @@ public class ToolRegistry {
             + "of sales orders only) and each names its parent. Use parentId to read one parent."));
     props.put("limit", numericProp(TYPE_INTEGER, "Maximum number of records to return (default 100)"));
     props.put("offset", numericProp(TYPE_INTEGER, "Number of records to skip for pagination"));
-    props.put("orderBy", stringProp("Column name to sort by, prefix with '-' for descending"));
+    props.put("orderBy", stringProp("Field name to sort by, as etendo_list returns it (a column "
+        + "name is also accepted); prefix with '-' for descending, comma-separate several. "
+        + "A field the entity does not expose is refused."));
     props.put(McpFieldProjection.PARAM_FIELDS, stringArrayProp(
         "Optional projection: return only these field names per row (e.g. "
             + "[\"documentNo\",\"businessPartner\",\"grandTotalAmount\"]). A FK's $_identifier "
@@ -1233,8 +1241,10 @@ public class ToolRegistry {
             + "error:{status,error,detail,seeAlso}} on failure, where 'error' is a stable code "
             + "(validation_error, not_found, method_not_allowed, server_error) naming what to fix "
             + "and 'persisted' is non-empty only in the process-commit case above."
-            + " For a flow of different calls (list, then create, then complete...) use "
-            + "etendo_routine with mode 'exec'.",
+            + (McpToolProfile.routinesOffered()
+                ? " For a flow of different calls (list, then create, then complete...) use "
+                    + "etendo_routine with mode 'exec'."
+                : ""),
         buildObjectSchema(props, List.of("operations")));
   }
 

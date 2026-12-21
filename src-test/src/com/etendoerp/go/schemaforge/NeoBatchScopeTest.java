@@ -30,6 +30,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -59,6 +60,7 @@ public class NeoBatchScopeTest {
       NeoBatchScope.close(null);
     }
     NeoBatchScope.closeJob(null);
+    NeoBatchScope.endDeferredAfterCommit(null);
   }
 
   @Test
@@ -378,6 +380,84 @@ public class NeoBatchScopeTest {
       NeoBatchScope.close(next);
     }
     assertEquals("a rolled-back batch leaks nothing into the next one", 0, runs.get());
+  }
+
+  /**
+   * ETP-6584: a single write whose commit its caller defers queues its actions without becoming a
+   * batch; they are handed back, not run, and run only through {@code runAll}.
+   */
+  @Test
+  public void testADeferredWriteQueuesItsActionsAndHandsThemBack() {
+    AtomicInteger runs = new AtomicInteger();
+    List<Runnable> previous = NeoBatchScope.deferAfterCommit();
+    NeoBatchScope.runAfterCommit(runs::incrementAndGet);
+    List<Runnable> queued = NeoBatchScope.endDeferredAfterCommit(previous);
+
+    assertNull("deferring is not a batch", NeoBatchScope.current());
+    assertEquals("nothing runs before the caller commits", 0, runs.get());
+    assertEquals(1, queued.size());
+    NeoBatchScope.runAll(queued);
+    assertEquals(1, runs.get());
+    NeoBatchScope.runAfterCommit(runs::incrementAndGet);
+    assertEquals("after the end, actions run at once again", 2, runs.get());
+  }
+
+  @Test
+  public void testEndingANestedDeferralRestoresTheOuterQueue() {
+    AtomicInteger outer = new AtomicInteger();
+    AtomicInteger inner = new AtomicInteger();
+    List<Runnable> beforeOuter = NeoBatchScope.deferAfterCommit();
+    List<Runnable> beforeInner = NeoBatchScope.deferAfterCommit();
+    NeoBatchScope.runAfterCommit(inner::incrementAndGet);
+    List<Runnable> innerQueue = NeoBatchScope.endDeferredAfterCommit(beforeInner);
+    NeoBatchScope.runAfterCommit(outer::incrementAndGet);
+    List<Runnable> outerQueue = NeoBatchScope.endDeferredAfterCommit(beforeOuter);
+
+    assertNull("the outermost deferral had no queue before it", beforeOuter);
+    assertNotNull(beforeInner);
+    assertEquals(1, innerQueue.size());
+    assertEquals("the outer queue takes the actions queued after the inner end", 1, outerQueue.size());
+    NeoBatchScope.runAll(innerQueue);
+    assertEquals(1, inner.get());
+    assertEquals(0, outer.get());
+    NeoBatchScope.runAll(outerQueue);
+    assertEquals(1, outer.get());
+  }
+
+  @Test
+  public void testABatchScopeOpenedInsideADeferralKeepsItsOwnActions() {
+    AtomicInteger batchRuns = new AtomicInteger();
+    List<Runnable> previous = NeoBatchScope.deferAfterCommit();
+    NeoBatchScope before = NeoBatchScope.open(false);
+    try {
+      NeoBatchScope.runAfterCommit(batchRuns::incrementAndGet);
+      NeoBatchScope.runAfterCommitActions();
+    } finally {
+      NeoBatchScope.close(before);
+    }
+    List<Runnable> deferred = NeoBatchScope.endDeferredAfterCommit(previous);
+
+    assertEquals("the batch ran its action at its own commit", 1, batchRuns.get());
+    assertTrue("the deferred queue never saw it", deferred.isEmpty());
+  }
+
+  @Test
+  public void testEndingWithoutADeferralHandsBackNothing() {
+    assertTrue(NeoBatchScope.endDeferredAfterCommit(null).isEmpty());
+  }
+
+  @Test
+  public void testRunAllSwallowsAFailingActionAndRunsTheNext() {
+    AtomicInteger runs = new AtomicInteger();
+    List<Runnable> actions = new ArrayList<>();
+    actions.add(() -> {
+      throw new IllegalStateException("telemetry down");
+    });
+    actions.add(runs::incrementAndGet);
+
+    NeoBatchScope.runAll(actions);
+
+    assertEquals(1, runs.get());
   }
 
   @Test

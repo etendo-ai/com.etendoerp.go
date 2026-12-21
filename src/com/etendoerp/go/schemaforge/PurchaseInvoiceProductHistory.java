@@ -34,6 +34,8 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.common.invoice.InvoiceLine;
 import org.openbravo.dal.service.OBDal;
 
+import com.etendoerp.go.schemaforge.ocr.InboxHistoryProximity;
+import com.etendoerp.go.schemaforge.ocr.InboxHistoryProximity.HistoryText;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 
 /**
@@ -60,19 +62,48 @@ final class PurchaseInvoiceProductHistory {
   private static final String NORMALIZED_DESCRIPTION = "lower(translate(btrim(regexp_replace("
       + "il.%s, '\\s+', ' ', 'g')), :accented, :unaccented))";
 
-  private static final String SQL = "SELECT %1$s AS term,"
-      + " p.m_product_id, p.name, count(*) AS line_count, max(i.dateinvoiced) AS last_date"
-      + " FROM c_invoiceline il"
+  /**
+   * The population both queries read, in one place so the identical-text history and the proximity
+   * corpus cannot drift apart: the vendor's completed or closed purchase invoice lines with an active
+   * product, of the session's client and readable organizations.
+   */
+  private static final String SOURCE_FILTER = " FROM c_invoiceline il"
       + " JOIN c_invoice i ON i.c_invoice_id = il.c_invoice_id"
       + " JOIN m_product p ON p.m_product_id = il.m_product_id"
       + " WHERE i.issotrx = 'N' AND i.c_bpartner_id = :vendorId"
       + " AND i.docstatus IN ('CO', 'CL') AND i.ad_client_id = :clientId AND p.isactive = 'Y'"
       + " AND il.isactive = 'Y' AND i.isactive = 'Y' AND il.ad_client_id = i.ad_client_id"
       + " AND (p.ad_client_id = i.ad_client_id OR p.ad_client_id = '0')"
-      + " AND i.ad_org_id IN (:orgs) AND il.ad_org_id IN (:orgs) AND p.ad_org_id IN (:orgs)"
+      + " AND i.ad_org_id IN (:orgs) AND il.ad_org_id IN (:orgs) AND p.ad_org_id IN (:orgs)";
+
+  private static final String SQL = "SELECT %1$s AS term,"
+      + " p.m_product_id, p.name, count(*) AS line_count, max(i.dateinvoiced) AS last_date"
+      + SOURCE_FILTER
       + " AND %1$s IN (:terms)"
       + " GROUP BY 1, p.m_product_id, p.name"
       + " ORDER BY 1, line_count DESC, last_date DESC, p.m_product_id";
+
+  /**
+   * Most distinct normalized texts of a vendor read for the proximity match (ETP-6364), the most
+   * recently invoiced first. It bounds the work of one document to one vendor-scoped query and
+   * {@code lines x MAX_PROXIMITY_TEXTS} trigram comparisons; texts older than the newest ones are
+   * not considered.
+   */
+  static final int MAX_PROXIMITY_TEXTS = 2000;
+
+  /**
+   * The vendor's distinct normalized texts with their product, line count and last invoice date, for
+   * the {@link #MAX_PROXIMITY_TEXTS} most recent texts. Same population and filters as {@link #SQL}.
+   */
+  private static final String PROXIMITY_SQL = "WITH h AS (SELECT %1$s AS term,"
+      + " p.m_product_id AS pid, p.name AS pname, count(*) AS line_count,"
+      + " to_char(max(i.dateinvoiced), 'YYYYMMDD') AS last_date"
+      + SOURCE_FILTER
+      + " AND il.%2$s IS NOT NULL AND btrim(il.%2$s) <> ''"
+      + " GROUP BY 1, p.m_product_id, p.name),"
+      + " t AS (SELECT term FROM h GROUP BY term ORDER BY max(last_date) DESC, term LIMIT :cap)"
+      + " SELECT h.term, h.pid, h.pname, h.line_count, h.last_date"
+      + " FROM h JOIN t ON t.term = h.term";
 
   private PurchaseInvoiceProductHistory() {
   }
@@ -101,6 +132,72 @@ final class PurchaseInvoiceProductHistory {
    */
   static Optional<List<List<HistoryProduct>>> find(String vendorId, List<String> descriptions) {
     return memoryColumn().map(column -> find(vendorId, descriptions, column));
+  }
+
+  /**
+   * The history by proximity of each description for the vendor (ETP-6364), in one query: the
+   * products booked for texts that differ from the description only by period noise
+   * ({@link InboxHistoryProximity}). Only meaningful for lines whose identical-text {@link #find}
+   * came back empty; a blank description never matches.
+   *
+   * @param vendorId     the vendor, {@code null} or blank for none (no query)
+   * @param descriptions one per line
+   * @return one list per description, same order, most frequent first, empty when nothing is near;
+   *         empty optional when the entity keeps no memory
+   */
+  static Optional<List<List<HistoryProduct>>> findSimilar(String vendorId,
+      List<String> descriptions) {
+    return memoryColumn().map(column -> findSimilar(vendorId, descriptions, column));
+  }
+
+  private static List<List<HistoryProduct>> findSimilar(String vendorId, List<String> descriptions,
+      Property column) {
+    List<String> terms = new ArrayList<>(descriptions.size());
+    boolean any = false;
+    for (String description : descriptions) {
+      String term = normalize(description);
+      terms.add(term);
+      any = any || !term.isEmpty();
+    }
+    String[] orgs = OBContext.getOBContext().getReadableOrganizations();
+    List<HistoryText> corpus = !any || StringUtils.isBlank(vendorId) || orgs.length == 0
+        ? List.of() : proximityTexts(vendorId, column, orgs);
+    List<List<HistoryProduct>> out = new ArrayList<>(terms.size());
+    // Prepared lazily on the first non-empty term, then reused by every line of the document.
+    InboxHistoryProximity.Corpus prepared = null;
+    for (String term : terms) {
+      if (corpus.isEmpty() || term.isEmpty()) {
+        out.add(List.of());
+        continue;
+      }
+      if (prepared == null) {
+        prepared = InboxHistoryProximity.prepare(corpus);
+      }
+      out.add(prepared.similar(term));
+    }
+    return out;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static List<HistoryText> proximityTexts(String vendorId, Property column,
+      String[] orgs) {
+    // The identifier comes from the validated AD column and DAL property, never from OCR input.
+    String normalized = String.format(Locale.ROOT, NORMALIZED_DESCRIPTION, column.getColumnName());
+    String sql = String.format(Locale.ROOT, PROXIMITY_SQL, normalized, column.getColumnName());
+    List<Object[]> rows = OBDal.getInstance().getSession().createNativeQuery(sql)
+        .setParameter("accented", ACCENTED)
+        .setParameter("unaccented", UNACCENTED)
+        .setParameter("vendorId", vendorId)
+        .setParameter("clientId", OBContext.getOBContext().getCurrentClient().getId())
+        .setParameterList("orgs", Arrays.asList(orgs))
+        .setParameter("cap", MAX_PROXIMITY_TEXTS)
+        .list();
+    List<HistoryText> corpus = new ArrayList<>(rows.size());
+    for (Object[] row : rows) {
+      corpus.add(new HistoryText((String) row[0], (String) row[1], (String) row[2],
+          ((Number) row[3]).intValue(), (String) row[4]));
+    }
+    return corpus;
   }
 
   static Optional<Property> memoryColumn() {

@@ -227,7 +227,9 @@ final class McpRoutineTool {
 
   /**
    * Routes one {@code etendo_routine} call: every step is a call of the router, under the same role
-   * and scopes.
+   * and scopes. Not offered on the directory connector (ETP-6583): there it is refused like any
+   * withdrawn tool, so an agent that learned the name elsewhere gets a stable answer instead of a
+   * silent success on a path that is withheld.
    *
    * @param args    the tool arguments
    * @param runner  the router, one tool call per step
@@ -237,6 +239,9 @@ final class McpRoutineTool {
    */
   static JSONObject route(JSONObject args, McpRoutineSteps.StepRunner runner,
       McpStepsPlan.StepChecker checker) throws JSONException {
+    if (McpToolProfile.isDirectory()) {
+      return McpToolRouter.wrapAsErrorContent(McpRouterErrorBodies.routinesNotOffered());
+    }
     return new McpRoutineTool(new McpRoutineJdbcStore(), Owner::current, runner, checker)
         .handle(args);
   }

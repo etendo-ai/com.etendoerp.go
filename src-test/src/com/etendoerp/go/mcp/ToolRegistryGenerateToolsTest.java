@@ -263,6 +263,38 @@ class ToolRegistryGenerateToolsTest {
     }
 
     @Test
+    @DisplayName("Directory profile: no etendo_routine and how_to does not name it")
+    void directoryProfileLeavesTheRoutineOut() {
+      mockSpecCriteria(Collections.emptyList());
+      McpToolProfile.enter(McpToolProfile.DIRECTORY);
+      try {
+        List<McpToolDefinition> tools = registry.generateTools(scopesOf("neo:read"));
+        List<String> names = toolNames(tools);
+        assertFalse(names.contains(McpConstants.TOOL_NEO_ROUTINE), names.toString());
+        assertFalse(tools.get(0).getDescription().contains("routine"),
+            tools.get(0).getDescription());
+      } finally {
+        McpToolProfile.clear();
+      }
+      // Cleared, the next request on this thread gets the routine again.
+      assertTrue(toolNames(registry.generateTools(scopesOf("neo:read")))
+          .contains(McpConstants.TOOL_NEO_ROUTINE));
+    }
+
+    @Test
+    @DisplayName("Any other profile value offers the routine")
+    void unknownProfileOffersEverything() {
+      mockSpecCriteria(Collections.emptyList());
+      McpToolProfile.enter("Directory");
+      try {
+        assertTrue(toolNames(registry.generateTools(scopesOf("neo:read")))
+            .contains(McpConstants.TOOL_NEO_ROUTINE));
+      } finally {
+        McpToolProfile.clear();
+      }
+    }
+
+    @Test
     @DisplayName("etendo_feedback is exposed at neo:read scope, not only at write scopes")
     void feedbackToolIsReadScoped() {
       SFSpec spec = createWindowSpecWithWindow(SPEC_SALES_ORDER, WINDOW_ID);

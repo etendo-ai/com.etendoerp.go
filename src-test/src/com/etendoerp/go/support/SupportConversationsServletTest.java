@@ -425,6 +425,60 @@ class SupportConversationsServletTest {
       org.codehaus.jettison.json.JSONObject out = new org.codehaus.jettison.json.JSONObject(capture.toString());
       assertEquals(true, out.getBoolean("unifiedSupportCopilot"));
       assertEquals(false, out.getBoolean("copilotNativeSupport"));
+      assertEquals(false, out.getBoolean("supportRoadmapTool"), "explicit false when off");
+    }
+
+    @Test
+    @DisplayName("Epic ETP-3504 (12-14): publishes supportRoadmapTool as the core resolves it")
+    void publishesRoadmapToolCapability() throws Exception {
+      StringWriter capture = new StringWriter();
+      HttpServletResponse response = mockResponse(capture);
+      HttpServletRequest request = authenticatedRequest("/capabilities", null);
+
+      try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
+           MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+           MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
+        mockObDal(dalMock);
+        flagsMock.when(() -> SupportFeatureFlags.unifiedSupportCopilot(any(), any())).thenReturn(true);
+        flagsMock.when(() -> SupportFeatureFlags.copilotNativeSupport(any(), any())).thenReturn(true);
+        flagsMock.when(() -> SupportFeatureFlags.supportRoadmapTool(any(), any())).thenReturn(true);
+
+        new SupportConversationsServlet().doGet(request, response);
+      }
+
+      assertEquals(true, new org.codehaus.jettison.json.JSONObject(capture.toString()).getBoolean("supportRoadmapTool"));
+    }
+
+    @Test
+    @DisplayName("Epic ETP-3504 (12-14): publishes supportAnswerQuality, supportTurnLogging, supportStrongModel and supportCodeSearch, "
+        + "each as the core resolves it, and explicit false when off")
+    void publishesTheNewSupportCapabilities() throws Exception {
+      for (boolean on : new boolean[] { false, true }) {
+        StringWriter capture = new StringWriter();
+        HttpServletResponse response = mockResponse(capture);
+        HttpServletRequest request = authenticatedRequest("/capabilities", null);
+
+        try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
+             MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+             MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+             MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
+          mockObDal(dalMock);
+          flagsMock.when(() -> SupportFeatureFlags.supportAnswerQuality(any(), any())).thenReturn(on);
+          flagsMock.when(() -> SupportFeatureFlags.supportTurnLogging(any(), any())).thenReturn(on);
+          flagsMock.when(() -> SupportFeatureFlags.supportStrongModel(any(), any())).thenReturn(on);
+          flagsMock.when(() -> SupportFeatureFlags.supportCodeSearch(any(), any())).thenReturn(on);
+          flagsMock.when(() -> SupportFeatureFlags.supportUserFeatures(any(), any())).thenReturn(on);
+
+          new SupportConversationsServlet().doGet(request, response);
+        }
+
+        org.codehaus.jettison.json.JSONObject out = new org.codehaus.jettison.json.JSONObject(capture.toString());
+        for (String key : new String[] { "supportAnswerQuality", "supportTurnLogging", "supportStrongModel", "supportCodeSearch",
+            "supportUserFeatures" }) {
+          assertEquals(on, out.getBoolean(key), key);
+        }
+      }
     }
   }
 
@@ -2122,12 +2176,21 @@ class SupportConversationsServletTest {
       boolean flagOn = true;
       SupportConversation existing;
       SupportConversation created = mockConversation(CHAT_ID);
+      OBDal dal;
+      /** The message the background job adds to the chat. */
+      final SupportMessage message = mock(SupportMessage.class);
+      /** Runs after the request, still inside the static mocks (the background job). */
+      Runnable drain = () -> { };
+      /** When the chat's newest assistant reply was saved (null: none). */
+      java.util.Date replyTime;
       List<String> transcript = List.of("Cliente: hola", "Asistente: dime");
       String email = "ana@cliente.test";
       String path = PATH;
       final SessionHandler sessionHandler = mock(SessionHandler.class);
       /** What {@code OBDal.get(Copilot chat)} knows: stubbed per test. */
       boolean unifiedFlag = false;
+      boolean roadmapFlag = false;
+      boolean verifyFlag = false;
       long contentLength = 0;
 
       Run() throws Exception {
@@ -2149,7 +2212,10 @@ class SupportConversationsServletTest {
           shMock.when(SessionHandler::getInstance).thenReturn(sessionHandler);
           flagsMock.when(() -> SupportFeatureFlags.copilotNativeSupport(any(), any())).thenReturn(flagOn);
           flagsMock.when(() -> SupportFeatureFlags.unifiedSupportCopilot(any(), any())).thenReturn(unifiedFlag);
+          flagsMock.when(() -> SupportFeatureFlags.supportRoadmapTool(any(), any())).thenReturn(roadmapFlag);
+          flagsMock.when(() -> SupportFeatureFlags.supportJiraCreateVerify(any(), any())).thenReturn(verifyFlag);
           OBDal obDal = mockObDal(dalMock);
+          dal = obDal;
           User authUser = mockUser(USER_ID);
           Client authClient = mock(Client.class);
           Organization authOrg = mock(Organization.class);
@@ -2157,10 +2223,12 @@ class SupportConversationsServletTest {
           when(obDal.get(Client.class, CLIENT_ID)).thenReturn(authClient);
           when(obDal.get(Organization.class, ORG_ID)).thenReturn(authOrg);
           when(obDal.get(SupportConversation.class, CHAT_ID)).thenReturn(existing);
-          stubProvider(providerMock, created, null);
+          stubProvider(providerMock, created, message);
           sicMock.when(() -> SupportIntegrationClient.getUserEmail(any(), anyString())).thenReturn(email);
           trMock.when(() -> SupportCopilotTranscript.read(anyString(), anyString())).thenReturn(transcript);
+          trMock.when(() -> SupportCopilotTranscript.lastAssistantTime(anyString())).thenReturn(replyTime);
           new SupportConversationsServlet().doPost(request, response);
+          drain.run();
         }
       }
 
@@ -2174,6 +2242,18 @@ class SupportConversationsServletTest {
       when(conv.getJiraTicketKey()).thenReturn(key);
       when(conv.isHumanTakeover()).thenReturn(takeover);
       when(conv.getStatus()).thenReturn(status);
+      return conv;
+    }
+
+    /** A case whose ticket key getter follows its setter, as the real entity does. */
+    private SupportConversation trackedCase(String key, String status) {
+      SupportConversation conv = openCase(key, false, status);
+      String[] current = { key };
+      when(conv.getJiraTicketKey()).thenAnswer(i -> current[0]);
+      org.mockito.Mockito.doAnswer(i -> {
+        current[0] = i.getArgument(0);
+        return null;
+      }).when(conv).setJiraTicketKey(any());
       return conv;
     }
 
@@ -2449,6 +2529,515 @@ class SupportConversationsServletTest {
       verify(run.response).setStatus(200);
       assertEquals("248", new org.codehaus.jettison.json.JSONObject(jira.calls.get(0).body)
           .getString("requestTypeId"));
+    }
+
+    @Test
+    @DisplayName("Roadmap tool flag off: suggestion and bug are unknown kinds (400, no ticket), as before")
+    void userKindsRefusedWithoutTheRoadmapFlag() throws Exception {
+      for (String kind : new String[] { "suggestion", "bug" }) {
+        Run run = new Run();
+        run.post("{\"reason\":\"Que admita ARS\",\"kind\":\"" + kind + "\"}");
+        verify(run.response).setStatus(400);
+        assertEquals("Field kind must be \"person\" or \"system_failure\"",
+            run.json().getJSONObject("error").getString("message"));
+      }
+      assertTrue(jira.to("/rest/servicedeskapi/request").isEmpty());
+    }
+
+    @Test
+    @DisplayName("Roadmap tool flag on: a suggestion opens a support-type ticket and keeps the case with the agent (no human takeover), "
+        + "even with no error in the context, and without any ticket-on-escalation-only flag (that one only governs ValerIA)")
+    void suggestionOpensASupportTicket() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+
+      run.post("{\"reason\":\"Que las cuentas financieras admitan ARS\",\"kind\":\"suggestion\"}");
+
+      verify(run.response).setStatus(200);
+      assertEquals("EGS-77", run.json().getString("ticket"));
+      assertEquals(false, run.json().getBoolean("alreadyEscalated"));
+      org.codehaus.jettison.json.JSONObject created = new org.codehaus.jettison.json.JSONObject(jira.calls.get(0).body);
+      assertEquals("247", created.getString("requestTypeId"));
+      assertTrue(created.getJSONObject("requestFieldValues").getString("summary").startsWith("[Sugerencia de producto]"));
+      // An idea is a ticket, not a hand-off: the case follows it (so Jira's comments and closure reach the chat)
+      // but there is no takeover, and the ticket is not moved to "Work in progress" nor assigned, so nothing
+      // can read it as a person handling the chat.
+      verify(run.created).setJiraTicketKey("EGS-77");
+      verify(run.created, never()).setHumanTakeover(true);
+      assertTrue(jira.to("/transitions").isEmpty());
+      assertTrue(jira.to("/assignee").isEmpty());
+    }
+
+    @Test
+    @DisplayName("Roadmap tool flag on: a bug the user reports opens a Bug-type ticket with no error in the context (system_failure "
+        + "would be refused here)")
+    void userReportedBugOpensABugTicket() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+
+      run.post("{\"reason\":\"El asistente se contradice\",\"kind\":\"bug\"}");
+
+      verify(run.response).setStatus(200);
+      org.codehaus.jettison.json.JSONObject created = new org.codehaus.jettison.json.JSONObject(jira.calls.get(0).body);
+      assertEquals("248", created.getString("requestTypeId"));
+      assertTrue(created.getJSONObject("requestFieldValues").getString("summary")
+          .startsWith("[Fallo reportado por el usuario]"));
+      verify(run.created).setJiraTicketKey("EGS-77");
+      verify(run.created, never()).setHumanTakeover(true);
+      assertTrue(jira.to("/transitions").isEmpty());
+      assertTrue(jira.to("/assignee").isEmpty());
+
+      Run failure = new Run();
+      failure.roadmapFlag = true;
+      failure.post("{\"reason\":\"x\",\"kind\":\"system_failure\"}");
+      verify(failure.response).setStatus(400);
+      assertEquals("not_a_system_failure", failure.json().getString("error"));
+    }
+
+    @Test
+    @DisplayName("A suggestion or a bug on a case that already has a ticket never reuses it: it gets its own new ticket and the case "
+        + "(ticket, takeover) is left alone")
+    void suggestionOnACaseWithoutTakeoverStaysWithTheAgent() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+      run.existing = openCase("EGS-5", false, "open");
+
+      run.post("{\"reason\":\"Otra idea\",\"kind\":\"suggestion\"}");
+
+      verify(run.response).setStatus(200);
+      assertEquals("EGS-77", run.json().getString("ticket"));
+      assertEquals(1, jira.to("/rest/servicedeskapi/request").size(), "its own ticket");
+      verify(run.existing, never()).setJiraTicketKey(anyString());
+      verify(run.existing, never()).setHumanTakeover(anyBoolean());
+      assertTrue(jira.to("/issueLink").isEmpty(), "not linked to the case's ticket either");
+
+      Run bug = new Run();
+      bug.roadmapFlag = true;
+      bug.existing = openCase("EGS-5", false, "open");
+      bug.post("{\"reason\":\"Se contradice\",\"kind\":\"bug\"}");
+      verify(bug.response).setStatus(200);
+      assertEquals("EGS-77", bug.json().getString("ticket"));
+      assertEquals(2, jira.to("/rest/servicedeskapi/request").size(), "the bug is another ticket");
+      verify(bug.existing, never()).setJiraTicketKey(anyString());
+    }
+
+
+    @Test
+    @DisplayName("A suggestion on a chat whose case has no ticket yet links the ticket and the reporter to that case, "
+        + "keeps it open and does NOT hand it to a person (the Jira webhook finds the chat by that key)")
+    void suggestionLinksTheCaseWithoutTakeover() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+      run.existing = trackedCase(null, "open");
+
+      run.post("{\"reason\":\"Otra idea\",\"kind\":\"suggestion\"}");
+
+      verify(run.response).setStatus(200);
+      verify(run.existing).setJiraTicketKey("EGS-77");
+      verify(run.existing).setJiraReporterAccountId("acc-reporter");
+      verify(run.existing, never()).setHumanTakeover(anyBoolean());
+      verify(run.existing, never()).setStatus(anyString());
+      assertTrue(jira.to("/transitions").isEmpty() && jira.to("/assignee").isEmpty());
+    }
+
+    @Test
+    @DisplayName("A suggestion on a closed case without ticket reopens it for the new ticket (so the comments show up)")
+    void suggestionReopensAClosedCaseWithoutTicket() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+      run.existing = openCase(null, false, "closed");
+
+      run.post("{\"reason\":\"Otra idea\",\"kind\":\"suggestion\"}");
+
+      verify(run.existing).setStatus("open");
+      verify(run.existing).setJiraTicketKey("EGS-77");
+    }
+
+    @Test
+    @DisplayName("Flag on (async): the job links a suggestion's ticket to the chat's EXISTING case (key + reporter), "
+        + "no takeover, and the notice still goes to the chat")
+    void asyncSuggestionLinksTheExistingCase() throws Exception {
+      Run run = verified();
+      run.existing = trackedCase(null, "open");
+
+      postAndRunJobs(run, IDEA, false);
+
+      verify(run.response).setStatus(202);
+      verify(run.existing).setJiraTicketKey("EGS-77");
+      verify(run.existing).setJiraReporterAccountId("acc-reporter");
+      verify(run.existing, never()).setHumanTakeover(true);
+      verify(run.message).setText("Abrimos el caso EGS-77 con tu sugerencia. Gracias.");
+    }
+
+    @Test
+    @DisplayName("Flag on (async): a ticket found by the retry's search (no early link) is linked at the end, bug included")
+    void asyncRecoveredTicketIsLinked() throws Exception {
+      jira.createStatus = -1;
+      jira.searchReplies.add(new SupportJiraEscalation.Reply(200, "{\"issues\":[{\"key\":\"EGS-680\"}]}"));
+      Run run = verified();
+      run.existing = trackedCase(null, "open");
+
+      postAndRunJobs(run, "{\"reason\":\"El asistente se contradice\",\"kind\":\"bug\"}", false);
+
+      verify(run.existing).setJiraTicketKey("EGS-680");
+      verify(run.existing, never()).setHumanTakeover(true);
+    }
+
+    @Test
+    @DisplayName("Flag on (async): a case that already follows another ticket keeps it; the new suggestion is left unlinked "
+        + "and the reporter is not touched")
+    void asyncSuggestionDoesNotOverwriteAnotherTicket() throws Exception {
+      Run run = verified();
+      run.existing = openCase("EGS-5", false, "open");
+
+      postAndRunJobs(run, IDEA, false);
+
+      verify(run.existing, never()).setJiraTicketKey(anyString());
+      verify(run.existing, never()).setJiraReporterAccountId(anyString());
+      verify(run.existing, never()).setHumanTakeover(anyBoolean());
+      verify(run.message).setText("Abrimos el caso EGS-77 con tu sugerencia. Gracias.");
+    }
+
+    // --- flag support-jira-create-verify: accepted at once, the ticket is made in the background ---
+
+    private final List<Runnable> queued = new java.util.ArrayList<>();
+    private final List<Runnable> queuedLater = new java.util.ArrayList<>();
+    private final List<Long> laterDelays = new java.util.ArrayList<>();
+    private int jiraCallsAtAccept = -1;
+    private SupportEscalationJob.Dispatcher previousDispatcher;
+    private java.util.function.LongConsumer previousSleeper;
+    private java.util.function.LongSupplier previousJobClock;
+    private long previousWait;
+
+    @BeforeEach
+    void backgroundJobsUnderTestControl() {
+      SupportEscalationJob.reset();
+      previousDispatcher = SupportEscalationJob.dispatcher;
+      previousSleeper = SupportEscalationJob.sleeper;
+      previousJobClock = SupportEscalationJob.clock;
+      SupportEscalationJob.sleeper = ms -> { };
+      previousWait = SupportEscalationJob.turnWaitMs;
+      SupportEscalationJob.turnWaitMs = 0; // the tests that wait for the turn set it
+      SupportJiraEscalation.sleeper = ms -> { };
+      // Mockito's static mocks are thread-local: the job runs on the test's thread, inside Run.post, once the reply is out.
+      SupportEscalationJob.dispatcher = new SupportEscalationJob.Dispatcher() {
+        @Override
+        public void run(String name, Runnable task) {
+          jiraCallsAtAccept = jira.calls.size();
+          queued.add(task);
+        }
+
+        @Override
+        public void later(String name, long delayMs, Runnable task) {
+          laterDelays.add(delayMs);
+          queuedLater.add(task);
+        }
+      };
+    }
+
+    @AfterEach
+    void restoreBackgroundJobs() {
+      SupportEscalationJob.dispatcher = previousDispatcher;
+      SupportEscalationJob.sleeper = previousSleeper;
+      SupportEscalationJob.clock = previousJobClock;
+      SupportEscalationJob.turnWaitMs = previousWait;
+      SupportEscalationJob.reset();
+    }
+
+    private Run verified() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+      run.verifyFlag = true;
+      return run;
+    }
+
+    private static final String IDEA = "{\"reason\":\"Que el agente pueda consultar el roadmap\",\"kind\":\"suggestion\"}";
+
+    private void postAndRunJobs(Run run, String body, boolean alsoLater) throws Exception {
+      run.drain = () -> {
+        while (!queued.isEmpty()) {
+          queued.remove(0).run();
+        }
+        while (alsoLater && !queuedLater.isEmpty()) {
+          queuedLater.remove(0).run();
+        }
+      };
+      run.post(body);
+    }
+
+    @Test
+    @DisplayName("Flag on: the escalation is accepted at once (202 pending + request id) BEFORE any Jira call; then the ticket is made, "
+        + "the chat gets 'Abrimos el caso EGS-77 con tu sugerencia' from the system, and the case is not handed over")
+    void acceptedAtOnceThenTheTicketAndTheNotice() throws Exception {
+      Run run = verified();
+
+      postAndRunJobs(run, IDEA, false);
+
+      verify(run.response).setStatus(202);
+      assertEquals("pending", run.json().getString("status"));
+      assertTrue(run.json().getString("requestId").length() > 10);
+      assertEquals(0, jiraCallsAtAccept, "no Jira call before the reply");
+      assertEquals(1, jira.to("/rest/servicedeskapi/request").size());
+      verify(run.message).setText("Abrimos el caso EGS-77 con tu sugerencia. Gracias.");
+      verify(run.message).setSender("system");
+      verify(run.message).setConversation(run.created);
+      // The new case is saved BEFORE the message that refers to it (real run: transient-instance error otherwise).
+      List<Object> saved = new java.util.ArrayList<>();
+      org.mockito.Mockito.mockingDetails(run.dal).getInvocations().stream()
+          .filter(i -> i.getMethod().getName().equals("save")).forEach(i -> saved.add(i.getArguments()[0]));
+      assertTrue(saved.indexOf(run.created) >= 0 && saved.indexOf(run.created) < saved.indexOf(run.message));
+      verify(run.created, org.mockito.Mockito.atLeastOnce()).setHumanTakeover(false);
+      verify(run.created, never()).setHumanTakeover(true);
+      verify(run.created).setJiraTicketKey("EGS-77");
+      verify(run.created, org.mockito.Mockito.atLeastOnce()).setUnread(true);
+      assertTrue(jira.to("/transitions").isEmpty() && jira.to("/assignee").isEmpty());
+    }
+
+    @Test
+    @DisplayName("Flag on: a bug says 'para revisar el fallo'; a person hand-off links the case, hands the chat over and says a person will answer here")
+    void noticePerKindAndPersonHandOff() throws Exception {
+      Run bug = verified();
+      postAndRunJobs(bug, "{\"reason\":\"El asistente se contradice\",\"kind\":\"bug\"}", false);
+      verify(bug.response).setStatus(202);
+      verify(bug.message).setText("Abrimos el caso EGS-77 para revisar el fallo.");
+
+      Run person = verified();
+      postAndRunJobs(person, BODY_PERSON, false);
+      verify(person.response).setStatus(202);
+      verify(person.created).setJiraTicketKey("EGS-77");
+      verify(person.created).setHumanTakeover(true);
+      verify(person.message).setText("Abrimos el caso EGS-77. Una persona del equipo te responderá en este chat.");
+      assertEquals(1, jira.to("/transitions").size());
+    }
+
+    @Test
+    @DisplayName("Flag on: Jira's create times out but made the ticket: the search by reference finds it, ONE create call, and the notice has its key")
+    void timeoutThenTheSearchFindsTheTicket() throws Exception {
+      jira.createStatus = -1;
+      jira.searchReplies.add(new SupportJiraEscalation.Reply(200, "{\"issues\":[{\"key\":\"EGS-680\"}]}"));
+      Run run = verified();
+
+      postAndRunJobs(run, IDEA, false);
+
+      verify(run.response).setStatus(202);
+      assertEquals(1, jira.to("/rest/servicedeskapi/request").size(), "no duplicate");
+      assertEquals(1, jira.to("/search/jql").size());
+      verify(run.message).setText("Abrimos el caso EGS-680 con tu sugerencia. Gracias.");
+      assertTrue(queuedLater.isEmpty() && laterDelays.isEmpty(), "nothing to retry");
+    }
+
+    @Test
+    @DisplayName("Flag on: a first attempt that finds nothing is retried; the retry looks for the ticket BEFORE creating another "
+        + "(the late-indexed one is found: still one create call)")
+    void retryLooksBeforeCreating() throws Exception {
+      jira.createStatus = -1;
+      for (int i = 0; i < SupportJiraEscalation.RECOVERY_SEARCHES; i++) {
+        jira.searchReplies.add(new SupportJiraEscalation.Reply(200, "{\"issues\":[]}"));
+      }
+      jira.searchReplies.add(new SupportJiraEscalation.Reply(200, "{\"issues\":[{\"key\":\"EGS-690\"}]}"));
+      Run run = verified();
+
+      postAndRunJobs(run, IDEA, false);
+
+      assertEquals(1, jira.to("/rest/servicedeskapi/request").size(), "the retry did not create a second ticket");
+      verify(run.message).setText("Abrimos el caso EGS-690 con tu sugerencia. Gracias.");
+      verify(run.message, never()).setText(SupportEscalationJob.MSG_FAILED);
+    }
+
+    @Test
+    @DisplayName("Flag on: every attempt fails: ONE failure message, a late retry is scheduled, and when that fails too nothing more is "
+        + "said (an ERROR is logged) and the same request can be sent again; a late retry that works adds the notice with the key")
+    void allAttemptsFail() throws Exception {
+      jira.createStatus = -1;
+      Run run = verified();
+
+      postAndRunJobs(run, IDEA, false);
+
+      verify(run.message, org.mockito.Mockito.times(1)).setText(SupportEscalationJob.MSG_FAILED);
+      assertEquals(List.of(SupportEscalationJob.lateRetryMs), laterDelays);
+      assertEquals(SupportEscalationJob.attemptBackoffMs.length, jira.to("/rest/servicedeskapi/request").size(),
+          "one create per attempt");
+      assertEquals("pending", run.json().getString("status"));
+
+      // The late retry fails as well: no second failure message, and the request is forgotten.
+      runLateRetry();
+      verify(run.message, org.mockito.Mockito.times(1)).setText(SupportEscalationJob.MSG_FAILED);
+      assertEquals(null, SupportEscalationJob.rememberedRequest(CHAT_ID, "suggestion", "Que el agente pueda consultar el roadmap"));
+    }
+
+    @Test
+    @DisplayName("Flag on: the notice waits until the turn that asked for the escalation has saved its reply, then is stamped AFTER it "
+        + "(never above the agent's answer); if the reply was saved later than the ticket, the stamp is reply + 1 ms")
+    void noticeSortsAfterTheReplyOfItsTurn() throws Exception {
+      SupportEscalationJob.turnWaitMs = 60_000L;
+      Run run = verified(); // no reply saved yet
+      postAndRunJobs(run, IDEA, false);
+      verify(run.response).setStatus(202);
+      verify(run.message, never()).setText(anyString());
+      assertEquals(List.of(SupportEscalationJob.turnPollMs), laterDelays, "waits and polls again");
+      assertEquals(1, jira.to("/rest/servicedeskapi/request").size(), "the ticket itself is not delayed");
+
+      // The turn ends: its reply is saved a little after the ticket was made (and after "now": a skewed or slow clock).
+      java.util.Date reply = new java.util.Date(System.currentTimeMillis() + 10 * 60_000L);
+      Run later = new Run();
+      later.flagOn = false;
+      later.replyTime = reply;
+      later.drain = () -> {
+        while (!queuedLater.isEmpty()) {
+          queuedLater.remove(0).run();
+        }
+      };
+      later.post(IDEA);
+      verify(later.message).setText("Abrimos el caso EGS-77 con tu sugerencia. Gracias.");
+      org.mockito.ArgumentCaptor<java.util.Date> stamp = org.mockito.ArgumentCaptor.forClass(java.util.Date.class);
+      verify(later.message).setMessageDate(stamp.capture());
+      assertEquals(reply.getTime() + 1, stamp.getValue().getTime(), "one millisecond after the reply");
+    }
+
+    @Test
+    @DisplayName("Flag on: when the reply is already saved the notice is posted at once, stamped now (not before the reply); "
+        + "a chat that never saves a reply gets its notice after the wait, not never")
+    void noticeWhenTheReplyIsSavedOrNeverComes() throws Exception {
+      SupportEscalationJob.turnWaitMs = 60_000L;
+      Run saved = verified();
+      saved.replyTime = new java.util.Date(System.currentTimeMillis() + 1_000L); // saved right after the request
+      postAndRunJobs(saved, IDEA, false);
+      verify(saved.message).setText("Abrimos el caso EGS-77 con tu sugerencia. Gracias.");
+      assertTrue(laterDelays.isEmpty());
+
+      // Never saved: after turnWaitMs of polls the notice goes out anyway.
+      queued.clear();
+      Run never = verified();
+      postAndRunJobs(never, "{\"reason\":\"otra idea distinta\",\"kind\":\"suggestion\"}", false);
+      verify(never.message, never()).setText(anyString());
+      SupportEscalationJob.turnWaitMs = SupportEscalationJob.turnPollMs * 2;
+      Run carrier = new Run();
+      carrier.flagOn = false;
+      carrier.drain = () -> {
+        int guard = 0;
+        while (!queuedLater.isEmpty() && guard++ < 50) {
+          queuedLater.remove(0).run();
+        }
+      };
+      carrier.post(IDEA);
+      verify(carrier.message).setText("Abrimos el caso EGS-77 con tu sugerencia. Gracias.");
+    }
+
+    /** Runs the scheduled late retry inside the static mocks (a harmless refused request carries it). */
+    private Run runLateRetry() throws Exception {
+      Run carrier = new Run();
+      carrier.flagOn = false;
+      carrier.drain = () -> {
+        while (!queuedLater.isEmpty()) {
+          queuedLater.remove(0).run();
+        }
+      };
+      carrier.post(IDEA);
+      return carrier;
+    }
+
+    @Test
+    @DisplayName("Flag on: when every attempt failed, a late retry that works adds the notice with the key (the failure was said once)")
+    void lateRetrySucceeds() throws Exception {
+      jira.createStatus = -1;
+      Run run = verified();
+      postAndRunJobs(run, IDEA, false);
+      verify(run.message, org.mockito.Mockito.times(1)).setText(SupportEscalationJob.MSG_FAILED);
+
+      jira.createStatus = 201;
+      Run late = runLateRetry();
+
+      verify(late.message).setText("Abrimos el caso EGS-77 con tu sugerencia. Gracias.");
+      verify(run.message, org.mockito.Mockito.times(1)).setText(SupportEscalationJob.MSG_FAILED);
+    }
+
+    @Test
+    @DisplayName("Flag on: the same escalation repeated within minutes starts no second job and gets the same request id; another reason, "
+        + "another kind or the window gone starts a new one; flag off never dedupes")
+    void repeatedEscalationIsNotStartedTwice() throws Exception {
+      long[] now = { 1_000_000L };
+      SupportEscalationJob.clock = () -> now[0];
+      Run first = verified();
+      postAndRunJobs(first, IDEA, false);
+      String id = first.json().getString("requestId");
+      assertEquals(1, jira.to("/rest/servicedeskapi/request").size());
+
+      now[0] += 60_000;
+      Run again = verified();
+      postAndRunJobs(again, "{\"reason\":\"  que el agente pueda  consultar el ROADMAP \",\"kind\":\"suggestion\"}", false);
+      verify(again.response).setStatus(202);
+      assertEquals(id, again.json().getString("requestId"));
+      assertEquals(1, jira.to("/rest/servicedeskapi/request").size(), "no second ticket");
+      verify(again.message, never()).setText(anyString());
+
+      Run other = verified();
+      postAndRunJobs(other, "{\"reason\":\"Que el agente pueda consultar el roadmap\",\"kind\":\"bug\"}", false);
+      assertEquals(2, jira.to("/rest/servicedeskapi/request").size());
+
+      now[0] += SupportEscalationJob.WINDOW_MS + 1;
+      Run late = verified();
+      postAndRunJobs(late, IDEA, false);
+      assertEquals(3, jira.to("/rest/servicedeskapi/request").size());
+
+      Run off = new Run();
+      off.roadmapFlag = true;
+      off.post(IDEA);
+      verify(off.response).setStatus(200);
+      assertEquals(4, jira.to("/rest/servicedeskapi/request").size(), "flag off: synchronous, nothing deduplicated");
+    }
+
+    @Test
+    @DisplayName("Flag on: Jira not configured is still an immediate 503 ticket_unavailable (nothing to retry)")
+    void notConfiguredIsStillRefusedAtOnce() throws Exception {
+      jira.useConfig(JiraConfig.of(null, null, null));
+      Run run = verified();
+
+      postAndRunJobs(run, IDEA, false);
+
+      verify(run.response).setStatus(503);
+      assertEquals("ticket_unavailable", run.json().getString("error"));
+      assertTrue(queued.isEmpty());
+    }
+
+    @Test
+    @DisplayName("A real escalation to a person on a case that has a ticket and no takeover reuses it and hands the chat over")
+    void personEscalationAfterASuggestionHandsOver() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+      run.existing = openCase("EGS-5", false, "open");
+
+      run.post(BODY_PERSON);
+
+      verify(run.response).setStatus(200);
+      assertEquals("EGS-5", run.json().getString("ticket"));
+      assertTrue(jira.to("/rest/servicedeskapi/request").isEmpty(), "no second ticket");
+      verify(run.existing).setHumanTakeover(true);
+    }
+
+    @Test
+    @DisplayName("Kinds person and system_failure keep handing the chat to a person, with the roadmap flag on or off")
+    void realSupportKeepsTheHandOff() throws Exception {
+      for (boolean roadmap : new boolean[] { false, true }) {
+        Run run = new Run();
+        run.roadmapFlag = roadmap;
+        run.post(BODY_PERSON);
+        verify(run.response).setStatus(200);
+        verify(run.created).setHumanTakeover(true);
+      }
+    }
+
+    @Test
+    @DisplayName("Roadmap tool flag on: the insisting user does not get a second ticket, the first one is answered alreadyEscalated")
+    void insistingUserGetsNoSecondTicket() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+      run.existing = openCase("EGS-5", true, "open");
+
+      run.post("{\"reason\":\"Que admita ARS\",\"kind\":\"suggestion\"}");
+
+      verify(run.response).setStatus(200);
+      assertEquals(true, run.json().getBoolean("alreadyEscalated"));
+      assertTrue(jira.to("/rest/servicedeskapi/request").isEmpty());
     }
 
     @Test
@@ -3157,6 +3746,7 @@ class SupportConversationsServletTest {
       final StringWriter capture = new StringWriter();
       HttpServletResponse response;
       boolean flagOn = true;
+      boolean roadmapFlag = false;
       String serverName = "app.etendo.ai";
 
       Run() throws Exception {
@@ -3171,6 +3761,7 @@ class SupportConversationsServletTest {
              MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
              MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
           flagsMock.when(() -> SupportFeatureFlags.copilotNativeSupport(any(), any())).thenReturn(flagOn);
+          flagsMock.when(() -> SupportFeatureFlags.supportRoadmapTool(any(), any())).thenReturn(roadmapFlag);
           OBDal obDal = mockObDal(dalMock);
           User authUser = mockUser(USER_ID);
           Client authClient = mock(Client.class);
@@ -3218,6 +3809,34 @@ class SupportConversationsServletTest {
       String issuesUrl = fake.to("/search/issues").get(0).decodedUrl();
       assertTrue(issuesUrl.contains("coste") && issuesUrl.contains("producto"), issuesUrl);
       assertFalse(run.capture.toString().contains(RID), "the request id never leaves");
+    }
+
+    @Test
+    @DisplayName("skipRoadmap with the roadmap-tool flag on: GitHub is not asked, the rest still works")
+    void skipRoadmapWithTheToolFlag() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+
+      run.post("{\"question\":\"Por qué falla el coste del producto\",\"skipRoadmap\":true,\"context\":{\"errors\":["
+          + "{\"message\":\"No standard cost defined\",\"path\":\"/sws/neo/product\",\"request_id\":\"" + RID + "\"}]}}");
+
+      verify(run.response).setStatus(200);
+      assertTrue(fake.to("/graphql").isEmpty() && fake.to("/search/issues").isEmpty());
+      assertEquals(0, run.json().getJSONArray("roadmap").length());
+      assertEquals(0, run.json().getJSONArray("issues").length());
+      assertEquals(1, run.json().getJSONArray("knownErrors").length());
+    }
+
+    @Test
+    @DisplayName("skipRoadmap without the roadmap-tool flag is ignored: the old behaviour cannot be switched by a body field")
+    void skipRoadmapIgnoredWithoutTheToolFlag() throws Exception {
+      Run run = new Run();
+
+      run.post("{\"question\":\"Por qué falla el coste del producto\",\"skipRoadmap\":true}");
+
+      verify(run.response).setStatus(200);
+      assertFalse(fake.to("/graphql").isEmpty());
+      assertEquals(1, run.json().getJSONArray("roadmap").length());
     }
 
     @Test
@@ -3292,6 +3911,545 @@ class SupportConversationsServletTest {
       Run bad = new Run();
       bad.post("not json");
       verify(bad.response).setStatus(400);
+    }
+  }
+  // -------------------------------------------------------------------------
+  // doPost — roadmap (check_roadmap tool, Epic ETP-3504 12-14, flag support-roadmap-tool)
+  // -------------------------------------------------------------------------
+  @Nested
+  @DisplayName("doPost — /roadmap (check_roadmap tool)")
+  class DoPostRoadmap {
+
+    private static final String PATH = "/roadmap";
+    private static final String BODY = "{\"topic\":\"cuentas financieras en todas las monedas (ARS)\"}";
+
+    private SupportDiagnosticsTest.FakeHttp fake;
+    private SupportDiagnostics.Http previousHttp;
+    private java.util.function.Supplier<SupportDiagnosticsConfig> previousConfig;
+
+    @BeforeEach
+    void installFakes() {
+      fake = new SupportDiagnosticsTest.FakeHttp();
+      previousHttp = SupportDiagnostics.http;
+      previousConfig = SupportDiagnostics.configSource;
+      SupportDiagnostics.http = fake;
+      SupportDiagnostics.configSource = () -> SupportDiagnosticsTest.ALL_ON;
+      SupportRoadmap.resetCache();
+      SupportDiagnostics.resetRateLimit();
+      fake.responder = c -> {
+        if (c.url.contains("/graphql")) {
+          return SupportDiagnosticsTest.ok("{\"data\":{\"organization\":{\"projectV2\":{\"items\":{\"pageInfo\":"
+              + "{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"content\":{\"title\":\"Multimoneda en cuentas "
+              + "bancarias\",\"body\":\"Cuentas en cualquier moneda\"},\"fieldValues\":{\"nodes\":[{\"name\":\"Planned\","
+              + "\"field\":{\"name\":\"Status\"}}]}}]}}}}}");
+        }
+        return SupportDiagnosticsTest.ok("{\"items\":[]}");
+      };
+    }
+
+    @AfterEach
+    void removeFakes() {
+      SupportDiagnostics.http = previousHttp;
+      SupportDiagnostics.configSource = previousConfig;
+      SupportRoadmap.resetCache();
+      SupportDiagnostics.resetRateLimit();
+    }
+
+    private class Run {
+      final StringWriter capture = new StringWriter();
+      HttpServletResponse response;
+      boolean flagOn = true;
+      /** Flag support-user-features: the items matched to a product flag say whether it is on for the user. */
+      boolean userFeatures = false;
+      /** The BFF's shared secret header ({@link SupportBffAuth#HEADER}); null: the browser's own call, without it. */
+      String secret = "bff-secret";
+
+      Run() throws Exception {
+        response = mockResponse(capture);
+      }
+
+      void post(String body) throws Exception {
+        HttpServletRequest request = authenticatedRequest(PATH, body);
+        when(request.getHeader(SupportBffAuth.HEADER)).thenReturn(secret);
+        try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
+             MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+             MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+             MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
+          flagsMock.when(() -> SupportFeatureFlags.supportRoadmapTool(any(), any())).thenReturn(flagOn);
+          flagsMock.when(() -> SupportFeatureFlags.supportUserFeatures(any(), any())).thenReturn(userFeatures);
+          OBDal obDal = mockObDal(dalMock);
+          User authUser = mockUser(USER_ID);
+          Client authClient = mock(Client.class);
+          Organization authOrg = mock(Organization.class);
+          when(obDal.get(User.class, USER_ID)).thenReturn(authUser);
+          when(obDal.get(Client.class, CLIENT_ID)).thenReturn(authClient);
+          when(obDal.get(Organization.class, ORG_ID)).thenReturn(authOrg);
+          new SupportConversationsServlet().doPost(request, response);
+        }
+      }
+
+      JSONObject json() throws Exception {
+        return new JSONObject(capture.toString());
+      }
+    }
+
+    @Test
+    @DisplayName("Flag off: 404 as if the endpoint did not exist, and not a single outbound call")
+    void flagOff() throws Exception {
+      Run run = new Run();
+      run.flagOn = false;
+
+      run.post(BODY);
+
+      verify(run.response).setStatus(404);
+      assertTrue(fake.calls.isEmpty());
+    }
+
+    @Test
+    @DisplayName("Only the AI BFF may call it: without its shared secret (the browser's own call) or with a wrong one it is a 403 "
+        + "and not a single outbound call; with no secret configured in the core the endpoint does not exist (404)")
+    void onlyTheBffMayCall() throws Exception {
+      Run missing = new Run();
+      missing.secret = null;
+      missing.post(BODY);
+      verify(missing.response).setStatus(403);
+
+      Run wrong = new Run();
+      wrong.secret = "bff-secre";
+      wrong.post(BODY);
+      verify(wrong.response).setStatus(403);
+      Run longer = new Run();
+      longer.secret = "bff-secret-and-more";
+      longer.post(BODY);
+      verify(longer.response).setStatus(403);
+      assertTrue(fake.calls.isEmpty());
+
+      SupportDiagnostics.configSource = () -> SupportDiagnosticsConfig.builder().githubToken("ghp_secret")
+          .githubRepo("etendo-ai/etendo-ai").roadmapOwner("etendo-ai").roadmapNumber(1).build();
+      Run unset = new Run();
+      unset.post(BODY);
+      verify(unset.response).setStatus(404);
+      assertTrue(fake.calls.isEmpty());
+    }
+
+    @Test
+    @DisplayName("Flag on: 200 with the matching item, its status in plain language and the lookup status")
+    void flagOn() throws Exception {
+      Run run = new Run();
+
+      run.post(BODY);
+
+      verify(run.response).setStatus(200);
+      JSONObject out = run.json();
+      assertEquals("found", out.getString("status"));
+      assertEquals("Multimoneda en cuentas bancarias", out.getJSONArray("items").getJSONObject(0).getString("titulo"));
+      assertEquals("planificado", out.getJSONArray("items").getJSONObject(0).getString("estado"));
+    }
+
+    @Test
+    @DisplayName("Flag support-user-features: the items matched to a product flag carry flag and enabledForUser (by key or by name); "
+        + "off, the answer has neither")
+    void itemsCarryTheUsersFeatures() throws Exception {
+      SupportUserFeatures.Catalog original = SupportUserFeatures.catalog.get();
+      java.util.function.BiFunction<String, String, SupportUserFeatures.Evaluator> originalEvaluators = SupportUserFeatures.evaluators.get();
+      SupportUserFeatures.evaluators.set((email, client) -> key -> "sepa-remittances".equals(key));
+      fake.responder = c -> c.url.contains("/graphql")
+          ? SupportDiagnosticsTest.ok("{\"data\":{\"organization\":{\"projectV2\":{\"items\":{\"pageInfo\":"
+              + "{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":["
+              + "{\"content\":{\"title\":\"Remesas de cobros y pagos\",\"body\":\"Generar remesas para el banco\"},\"fieldValues\":{\"nodes\":[{\"name\":\"In progress\",\"field\":{\"name\":\"Status\"}}]}},"
+              + "{\"content\":{\"title\":\"Historial de Movimiento por Producto (ETP-5908)\",\"body\":\"Movimientos de un producto\"},\"fieldValues\":{\"nodes\":[{\"name\":\"Beta\",\"field\":{\"name\":\"Status\"}}]}}"
+              + "]}}}}}")
+          : SupportDiagnosticsTest.ok("{\"items\":[]}");
+      try {
+        Run on = new Run();
+        on.userFeatures = true;
+        on.post("{\"topic\":\"remesas de cobros\"}");
+        verify(on.response).setStatus(200);
+        JSONObject remittances = on.json().getJSONArray("items").getJSONObject(0);
+        assertEquals("sepa-remittances", remittances.getString("flag"));
+        assertTrue(remittances.getBoolean("enabledForUser"));
+
+        SupportRoadmap.resetCache();
+        SupportDiagnostics.resetRateLimit();
+        Run movements = new Run();
+        movements.userFeatures = true;
+        movements.post("{\"topic\":\"historial de movimientos de un producto\"}");
+        JSONObject history = movements.json().getJSONArray("items").getJSONObject(0);
+        assertEquals("product-movements-tab", history.getString("flag"));
+        assertFalse(history.getBoolean("enabledForUser"));
+
+        SupportRoadmap.resetCache();
+        SupportDiagnostics.resetRateLimit();
+        Run off = new Run();
+        off.post("{\"topic\":\"remesas de cobros\"}");
+        JSONObject plain = off.json().getJSONArray("items").getJSONObject(0);
+        assertFalse(plain.has("flag"));
+        assertFalse(plain.has("enabledForUser"));
+      } finally {
+        SupportUserFeatures.evaluators.set(originalEvaluators);
+        SupportUserFeatures.catalog.set(original);
+      }
+    }
+
+    @Test
+    @DisplayName("Rate limit, the one of /diagnostics: the 11th call of the same user within a minute is a 429 and costs no call")
+    void rateLimited() throws Exception {
+      for (int i = 0; i < SupportDiagnostics.RATE_LIMIT; i++) {
+        Run ok = new Run();
+        ok.post(BODY);
+        verify(ok.response).setStatus(200);
+      }
+      int callsBefore = fake.calls.size();
+
+      Run limited = new Run();
+      limited.post(BODY);
+
+      verify(limited.response).setStatus(429);
+      verify(limited.response).setHeader(eq("Retry-After"), anyString());
+      assertEquals(callsBefore, fake.calls.size());
+    }
+
+    @Test
+    @DisplayName("Bad requests: no topic, a blank topic and a body that is not JSON are 400; a failing GitHub is still a 200 unavailable")
+    void badRequestsAndFailSoft() throws Exception {
+      Run none = new Run();
+      none.post("{}");
+      verify(none.response).setStatus(400);
+
+      Run blank = new Run();
+      blank.post("{\"topic\":\"   \"}");
+      verify(blank.response).setStatus(400);
+
+      Run bad = new Run();
+      bad.post("not json");
+      verify(bad.response).setStatus(400);
+      assertTrue(fake.calls.isEmpty());
+
+      fake.responder = c -> new SupportDiagnostics.Reply(500, "");
+      Run down = new Run();
+      down.post(BODY);
+      verify(down.response).setStatus(200);
+      assertEquals("unavailable", down.json().getString("status"));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // doPost — /features
+  // -------------------------------------------------------------------------
+
+  @Nested
+  @DisplayName("doPost — /features (my_features tool)")
+  class DoPostFeatures {
+
+    private static final String PATH = "/features";
+
+    private SupportDiagnostics.Http previousHttp;
+    private java.util.function.Supplier<SupportDiagnosticsConfig> previousConfig;
+    private java.util.function.BiFunction<String, String, SupportUserFeatures.Evaluator> previousEvaluators;
+
+    @BeforeEach
+    void installFakes() {
+      previousHttp = SupportDiagnostics.http;
+      previousConfig = SupportDiagnostics.configSource;
+      previousEvaluators = SupportUserFeatures.evaluators.get();
+      SupportDiagnostics.http = new SupportDiagnosticsTest.FakeHttp();
+      SupportDiagnostics.configSource = () -> SupportDiagnosticsTest.ALL_ON;
+      SupportUserFeatures.evaluators.set((email, client) -> key -> "sepa-remittances".equals(key));
+      SupportDiagnostics.resetRateLimit();
+    }
+
+    @AfterEach
+    void removeFakes() {
+      SupportDiagnostics.http = previousHttp;
+      SupportDiagnostics.configSource = previousConfig;
+      SupportUserFeatures.evaluators.set(previousEvaluators);
+      SupportDiagnostics.resetRateLimit();
+    }
+
+    private class Run {
+      final StringWriter capture = new StringWriter();
+      HttpServletResponse response;
+      boolean flagOn = true;
+      String secret = "bff-secret";
+
+      Run() throws Exception {
+        response = mockResponse(capture);
+      }
+
+      void post() throws Exception {
+        HttpServletRequest request = authenticatedRequest(PATH, "{}");
+        when(request.getHeader(SupportBffAuth.HEADER)).thenReturn(secret);
+        try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
+             MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+             MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+             MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
+          flagsMock.when(() -> SupportFeatureFlags.supportUserFeatures(any(), any())).thenReturn(flagOn);
+          OBDal obDal = mockObDal(dalMock);
+          User authUser = mockUser(USER_ID);
+          Client authClient = mock(Client.class);
+          Organization authOrg = mock(Organization.class);
+          when(obDal.get(User.class, USER_ID)).thenReturn(authUser);
+          when(obDal.get(Client.class, CLIENT_ID)).thenReturn(authClient);
+          when(obDal.get(Organization.class, ORG_ID)).thenReturn(authOrg);
+          new SupportConversationsServlet().doPost(request, response);
+        }
+      }
+
+      JSONObject json() throws Exception {
+        return new JSONObject(capture.toString());
+      }
+    }
+
+    @Test
+    @DisplayName("Flag off: 404 as if the endpoint did not exist")
+    void flagOff() throws Exception {
+      Run run = new Run();
+      run.flagOn = false;
+      run.post();
+      verify(run.response).setStatus(404);
+    }
+
+    @Test
+    @DisplayName("Only the AI BFF may call it: no secret or a wrong one is a 403; with no secret configured in the core it is a 404")
+    void onlyTheBffMayCall() throws Exception {
+      Run missing = new Run();
+      missing.secret = null;
+      missing.post();
+      verify(missing.response).setStatus(403);
+
+      Run wrong = new Run();
+      wrong.secret = "bff-secre";
+      wrong.post();
+      verify(wrong.response).setStatus(403);
+
+      SupportDiagnostics.configSource = () -> SupportDiagnosticsConfig.builder().githubToken("ghp_secret")
+          .githubRepo("etendo-ai/etendo-ai").roadmapOwner("etendo-ai").roadmapNumber(1).build();
+      Run unset = new Run();
+      unset.post();
+      verify(unset.response).setStatus(404);
+    }
+
+    @Test
+    @DisplayName("Flag on: 200 with the state of every product flag (key, enabled, jira, title) and nothing else")
+    void flagOn() throws Exception {
+      Run run = new Run();
+      run.post();
+
+      verify(run.response).setStatus(200);
+      JSONObject out = run.json();
+      assertEquals(1, out.length());
+      org.json.JSONArray features = out.getJSONArray("features");
+      assertEquals(SupportUserFeatures.catalog.get().features.size(), features.length());
+      boolean remittances = false;
+      for (int i = 0; i < features.length(); i++) {
+        JSONObject f = features.getJSONObject(i);
+        assertFalse(f.getString("key").startsWith("support-"));
+        if ("sepa-remittances".equals(f.getString("key"))) {
+          remittances = f.getBoolean("enabled");
+        } else {
+          assertFalse(f.getBoolean("enabled"), f.getString("key"));
+        }
+      }
+      assertTrue(remittances);
+    }
+
+    @Test
+    @DisplayName("Rate limit, the one of /roadmap: the 11th call of the same user within a minute is a 429")
+    void rateLimited() throws Exception {
+      for (int i = 0; i < SupportDiagnostics.RATE_LIMIT; i++) {
+        Run ok = new Run();
+        ok.post();
+        verify(ok.response).setStatus(200);
+      }
+      Run limited = new Run();
+      limited.post();
+      verify(limited.response).setStatus(429);
+      verify(limited.response).setHeader(eq("Retry-After"), anyString());
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // doPost — /code-search
+  // -------------------------------------------------------------------------
+
+  @Nested
+  @DisplayName("doPost — code search")
+  class DoPostCodeSearch {
+
+    private static final String PATH = "/code-search";
+    private static final String BODY = "{\"query\":\"FinancialAccount currency\"}";
+
+    private SupportDiagnosticsTest.FakeHttp fake;
+    private SupportDiagnostics.Http previousHttp;
+    private java.util.function.Supplier<SupportDiagnosticsConfig> previousConfig;
+
+    @BeforeEach
+    void installFakes() {
+      fake = new SupportDiagnosticsTest.FakeHttp();
+      previousHttp = SupportDiagnostics.http;
+      previousConfig = SupportDiagnostics.configSource;
+      SupportDiagnostics.http = fake;
+      SupportDiagnostics.configSource = () -> SupportDiagnosticsTest.ALL_ON;
+      SupportDiagnostics.resetRateLimit();
+      SupportCodeSearch.reset();
+      fake.responder = c -> SupportDiagnosticsTest.ok("{\"items\":[{\"path\":\"src/FinancialAccountService.java\","
+          + "\"repository\":{\"full_name\":\"etendo-ai/com.etendoerp.go\"},\"text_matches\":[{\"fragment\":"
+          + "\"String[] CURRENCIES = {\\\"EUR\\\", \\\"USD\\\", \\\"GBP\\\"};\"}]}]}");
+    }
+
+    @AfterEach
+    void removeFakes() {
+      SupportDiagnostics.http = previousHttp;
+      SupportDiagnostics.configSource = previousConfig;
+      SupportDiagnostics.resetRateLimit();
+      SupportCodeSearch.reset();
+    }
+
+    private class Run {
+      final StringWriter capture = new StringWriter();
+      HttpServletResponse response;
+      boolean flagOn = true;
+      /** The BFF's shared secret header ({@link SupportBffAuth#HEADER}); null: the browser's own call, without it. */
+      String secret = "bff-secret";
+
+      Run() throws Exception {
+        response = mockResponse(capture);
+      }
+
+      void post(String body) throws Exception {
+        HttpServletRequest request = authenticatedRequest(PATH, body);
+        when(request.getHeader(SupportBffAuth.HEADER)).thenReturn(secret);
+        try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
+             MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+             MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+             MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
+          flagsMock.when(() -> SupportFeatureFlags.supportCodeSearch(any(), any())).thenReturn(flagOn);
+          OBDal obDal = mockObDal(dalMock);
+          User authUser = mockUser(USER_ID);
+          Client authClient = mock(Client.class);
+          Organization authOrg = mock(Organization.class);
+          when(obDal.get(User.class, USER_ID)).thenReturn(authUser);
+          when(obDal.get(Client.class, CLIENT_ID)).thenReturn(authClient);
+          when(obDal.get(Organization.class, ORG_ID)).thenReturn(authOrg);
+          new SupportConversationsServlet().doPost(request, response);
+        }
+      }
+
+      JSONObject json() throws Exception {
+        return new JSONObject(capture.toString());
+      }
+    }
+
+    @Test
+    @DisplayName("Flag off: 404 as if the endpoint did not exist, and not a single outbound call")
+    void flagOff() throws Exception {
+      Run run = new Run();
+      run.flagOn = false;
+
+      run.post(BODY);
+
+      verify(run.response).setStatus(404);
+      assertTrue(fake.calls.isEmpty());
+    }
+
+    @Test
+    @DisplayName("Only the AI BFF may call it: without its shared secret (the browser's own call) or with a wrong one it is a 403 "
+        + "and not a single outbound call; with no secret configured in the core the endpoint does not exist (404)")
+    void onlyTheBffMayCall() throws Exception {
+      Run missing = new Run();
+      missing.secret = null;
+      missing.post(BODY);
+      verify(missing.response).setStatus(403);
+
+      Run wrong = new Run();
+      wrong.secret = "bff-secre";
+      wrong.post(BODY);
+      verify(wrong.response).setStatus(403);
+      Run longer = new Run();
+      longer.secret = "bff-secret-and-more";
+      longer.post(BODY);
+      verify(longer.response).setStatus(403);
+      assertTrue(fake.calls.isEmpty());
+
+      SupportDiagnostics.configSource = () -> SupportDiagnosticsConfig.builder().githubToken("ghp_secret")
+          .githubRepo("etendo-ai/etendo-ai").roadmapOwner("etendo-ai").roadmapNumber(1).build();
+      Run unset = new Run();
+      unset.post(BODY);
+      verify(unset.response).setStatus(404);
+      assertTrue(fake.calls.isEmpty());
+    }
+
+    @Test
+    @DisplayName("Flag on: 200 with repo, path and a fragment, from the org-restricted code search")
+    void flagOn() throws Exception {
+      Run run = new Run();
+
+      run.post(BODY);
+
+      verify(run.response).setStatus(200);
+      JSONObject out = run.json();
+      assertEquals("found", out.getString("status"));
+      assertEquals("src/FinancialAccountService.java", out.getJSONArray("results").getJSONObject(0).getString("path"));
+      assertTrue(fake.to("/search/code").get(0).decodedUrl().contains("org:etendo-ai"));
+    }
+
+    @Test
+    @DisplayName("Structured input: {terms, area} is searched (Spanish terms folded to English) and 200 found; empty terms are a 400; query still works")
+    void structuredTerms() throws Exception {
+      Run run = new Run();
+      run.post("{\"terms\":[\"factura\",\"numero\",\"secuencia\"],\"area\":\"invoice\"}");
+      verify(run.response).setStatus(200);
+      assertEquals("found", run.json().getString("status"));
+      assertTrue(fake.to("/search/code").get(0).decodedUrl().contains("q=invoice documentno sequence org:etendo-ai"),
+          fake.to("/search/code").get(0).decodedUrl());
+
+      Run empty = new Run();
+      empty.post("{\"terms\":[],\"area\":\"invoice\"}");
+      verify(empty.response).setStatus(400);
+
+      Run old = new Run();
+      old.post(BODY);
+      verify(old.response).setStatus(200);
+    }
+
+    @Test
+    @DisplayName("Rate limit, the one of /diagnostics: the 11th call of the same user within a minute is a 429 and costs no call")
+    void rateLimited() throws Exception {
+      for (int i = 0; i < SupportDiagnostics.RATE_LIMIT; i++) {
+        Run ok = new Run();
+        ok.post(BODY);
+        verify(ok.response).setStatus(200);
+      }
+      int callsBefore = fake.calls.size();
+
+      Run limited = new Run();
+      limited.post(BODY);
+
+      verify(limited.response).setStatus(429);
+      assertEquals(callsBefore, fake.calls.size());
+    }
+
+    @Test
+    @DisplayName("Bad requests are 400; a GitHub that refuses the token (403) is a 200 unavailable, never an error")
+    void badRequestsAndFailSoft() throws Exception {
+      Run none = new Run();
+      none.post("{}");
+      verify(none.response).setStatus(400);
+
+      Run blank = new Run();
+      blank.post("{\"query\":\"  \"}");
+      verify(blank.response).setStatus(400);
+
+      Run bad = new Run();
+      bad.post("not json");
+      verify(bad.response).setStatus(400);
+      assertTrue(fake.calls.isEmpty());
+
+      fake.responder = c -> new SupportDiagnostics.Reply(403, "{\"message\":\"Resource not accessible\"}");
+      Run down = new Run();
+      down.post(BODY);
+      verify(down.response).setStatus(200);
+      assertEquals("unavailable", down.json().getString("status"));
     }
   }
 }

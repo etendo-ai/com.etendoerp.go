@@ -257,6 +257,15 @@ final class SupportDiagnostics {
    *     {@code serverLog} only when there is something to say; never {@code null}
    */
   static JSONObject run(String question, JSONObject context, String environment) {
+    return run(question, context, environment, true);
+  }
+
+  /**
+   * Like {@link #run(String, JSONObject, String)}; with {@code includeGithub} false the roadmap and the open
+   * issues are not looked up (they read empty): the Copilot that has the {@code check_roadmap} tool asks for
+   * them itself, and the per-turn lookup would only spend GitHub quota.
+   */
+  static JSONObject run(String question, JSONObject context, String environment, boolean includeGithub) {
     JSONObject out = new JSONObject();
     JSONArray roadmap = new JSONArray();
     JSONArray issues = new JSONArray();
@@ -265,13 +274,17 @@ final class SupportDiagnostics {
     try {
       long deadline = System.nanoTime() + totalBudget.toNanos();
       SupportDiagnosticsConfig config = configSource.get();
-      Future<JSONArray> roadmapPart = submit(() -> SupportGithubInsights.roadmap(question, config));
-      Future<JSONArray> issuesPart = submit(() -> SupportGithubInsights.issues(question, config));
+      Future<JSONArray> roadmapPart = includeGithub
+          ? submit(() -> SupportGithubInsights.roadmap(question, config)) : null;
+      Future<JSONArray> issuesPart = includeGithub
+          ? submit(() -> SupportGithubInsights.issues(question, config)) : null;
       Future<String> logPart = submit(() -> SupportBackendLogs.summary(context, environment, config));
       // Local and instant: no need for a thread.
       knownErrors = SupportKnownErrors.render(SupportKnownErrors.find(context));
-      roadmap = await(roadmapPart, deadline, roadmap, FIELD_ROADMAP);
-      issues = await(issuesPart, deadline, issues, FIELD_ISSUES);
+      if (includeGithub) {
+        roadmap = await(roadmapPart, deadline, roadmap, FIELD_ROADMAP);
+        issues = await(issuesPart, deadline, issues, FIELD_ISSUES);
+      }
       serverLog = await(logPart, deadline, "", FIELD_SERVER_LOG);
       out.put(FIELD_ROADMAP, roadmap);
       out.put(FIELD_ISSUES, issues);

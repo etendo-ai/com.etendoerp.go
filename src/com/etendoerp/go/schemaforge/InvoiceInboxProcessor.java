@@ -358,6 +358,11 @@ public final class InvoiceInboxProcessor {
       return;
     }
     OBContext.setOBContext(claimed.userId(), roleId, claimed.clientId(), claimed.orgId());
+    if (claimed.email() && !hasEmailScope(claimed, roleId)) {
+      log.warn("Invoice inbox: mail document {} has an invalid technical scope", id);
+      endWithError(id, ERR_SERVICE, pass);
+      return;
+    }
     // Admin mode, as on every NEO and MCP request: it only skips the role's entity-access check, which
     // the Schema Forge configuration tables (spec, entity, field) read by the selector lookups fail
     // for a business role. The DAL still filters every query by the role's readable clients and
@@ -374,6 +379,15 @@ public final class InvoiceInboxProcessor {
       }
       return null;
     });
+  }
+
+  private static boolean hasEmailScope(Claimed claimed, String roleId) {
+    OBContext context = OBContext.getOBContext();
+    return roleId.equals(context.getRole().getId())
+        && claimed.userId().equals(context.getUser().getId())
+        && claimed.clientId().equals(context.getCurrentClient().getId())
+        && claimed.orgId().equals(context.getCurrentOrganization().getId())
+        && InvoiceInboxEmailIntake.supportsMailScope(context, claimed.orgId());
   }
 
   /** Ends the row in {@code ERROR} with a code, and notes it in the pass. */
