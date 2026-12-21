@@ -560,8 +560,9 @@ Async batch rows are observed in the worker as each row finishes.
   moved by the lag (except past Mixpanel's 5-day limit, where it is sent dated now).
 - `documentAt` is the row's last update: right after the first completion it is the completion or
   posting moment; when several documents already exist (a tenant that was productive before the
-  event shipped) it is the earliest `updated` across the seven tables, which can be later than the
-  real first completion. Such tenants have no cohort event and fall outside every KPI.
+  event shipped) it is the earliest `updated` across the seven tables (each probe query orders by
+  `updated`), which is later than the real first completion when that document was edited after
+  completing (seen in production: invoices completed at signup, `updated` 46 days later). Such tenants have no cohort event and fall outside every KPI.
 - `operation` of `backend_first_document_processed` comes from the row's `Posted` flag. For
   `backend_period_refused` it is the action name, else the HTTP method or MCP verb.
 - *Probe lag:* the probe runs ~5 s after a write, or at the end of the tenant's 60 s window; a

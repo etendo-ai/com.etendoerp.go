@@ -138,10 +138,14 @@ public final class AccountingKpiTelemetry {
   static final List<String> PROBE_TABLES = List.of("c_invoice", "m_inout", "fin_payment",
       "gl_journal", "m_movement", "m_inventory", "fin_bankstatement");
 
-  /** One constant query per period-controlled table; each binds only the tenant id. */
+  /**
+   * One constant query per period-controlled table; each binds only the tenant id and returns the
+   * tenant's least recently updated processed row (the scan reads the tenant's rows anyway: no
+   * client index).
+   */
   static final List<String> PROBE_QUERIES = PROBE_TABLES.stream()
       .map(table -> "SELECT updated, posted FROM " + table
-          + " WHERE ad_client_id = ? AND (processed = 'Y' OR posted = 'Y') LIMIT 1")
+          + " WHERE ad_client_id = ? AND (processed = 'Y' OR posted = 'Y') ORDER BY updated LIMIT 1")
       .collect(Collectors.toUnmodifiableList());
 
   /**
@@ -503,9 +507,9 @@ public final class AccountingKpiTelemetry {
   }
 
   /**
-   * The earliest-updated processed document across the probe tables, or {@code null}. Each table
-   * gives one row (any); right after the first completion there is normally just that one, so its
-   * {@code updated} is the completion or posting moment.
+   * The earliest-updated processed document across the probe tables, or {@code null}. Right after
+   * the first completion there is normally just that one, so its {@code updated} is the completion
+   * or posting moment; a document edited after completing reports its later edit.
    */
   private static FirstDocument findFirstDocument(Connection conn, String clientId)
       throws SQLException {

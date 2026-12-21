@@ -792,6 +792,17 @@ public class AccountingKpiTelemetryTest {
         new JSONObject().put("messageKeys", new JSONArray().put("Unrelated"))).isEmpty());
   }
 
+  @Test
+  public void probeQueriesReturnTheLeastRecentlyUpdatedProcessedRowPerTable() {
+    assertEquals(AccountingKpiTelemetry.PROBE_TABLES.size(),
+        AccountingKpiTelemetry.PROBE_QUERIES.size());
+    for (int i = 0; i < AccountingKpiTelemetry.PROBE_TABLES.size(); i++) {
+      String query = AccountingKpiTelemetry.PROBE_QUERIES.get(i);
+      assertTrue(query, query.contains(" FROM " + AccountingKpiTelemetry.PROBE_TABLES.get(i) + " "));
+      assertTrue(query, query.endsWith("ORDER BY updated LIMIT 1"));
+    }
+  }
+
   // ── Helpers ──────────────────────────────────────────────────────────────────────────────────
 
   private MockedStatic<OBContext> clientContext() {
