@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge.handlers;
 
 import java.util.List;
 
+import com.etendoerp.go.attributes.CustomFieldsAdminGate;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoExtension;
@@ -32,14 +33,16 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  * <p>Bound with {@link NeoExtension}, which {@code NeoExtensionDispatcher} resolves for every
  * surface on every channel (REST single and batch, MCP), so the pre-hook refusal covers reads,
  * creates, updates and deletes alike. {@link CustomFieldsFlag} stays the one evaluator of the
- * key. With the flag on it answers {@code null} and the default handling runs unchanged.</p>
+ * key. With the flag on, a write by a role that is not an administrator is refused
+ * ({@link CustomFieldsAdminGate}, ETP-6858); otherwise the default handling runs unchanged.</p>
  */
 @NeoExtension(spec = "attribute-definition", entity = "enumOption")
 public class AttributeEnumOptionHandler implements NeoHandler {
 
   @Override
   public NeoResponse handle(NeoContext context) {
-    return CustomFieldsFlag.refusalIfDisabled();
+    NeoResponse disabled = CustomFieldsFlag.refusalIfDisabled();
+    return disabled != null ? disabled : CustomFieldsAdminGate.refusalUnlessAdminWrite(context);
   }
 
   /**

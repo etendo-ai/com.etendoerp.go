@@ -24,6 +24,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -79,6 +82,47 @@ class NeoTelemetryServiceTest {
       assertTrue(lines.stream().anyMatch(l -> l.contains("etendo_list") && !l.contains("clientId=")),
           "an event without a tenant keeps the old line: " + lines);
     }
+  }
+
+  /** ETP-6230: an event detected after the fact is dated at the moment it describes. */
+  @Test
+  void emitWithAnExplicitInstantDatesTheEventThere() {
+    RecordingSink sink = new RecordingSink();
+    Instant now = Instant.parse("2026-12-21T12:00:00Z");
+    NeoTelemetryService service = new NeoTelemetryService(sink, System::nanoTime,
+        Clock.fixed(now, ZoneOffset.UTC));
+    Instant at = Instant.parse("2026-12-20T08:30:00Z");
+
+    service.emit(NeoTelemetryEvents.BACKEND_FIRST_DOCUMENT_PROCESSED,
+        mapOf("source", "spa", "documentAt", at.toString()), "CLIENT-1", at);
+
+    assertEquals(at, sink.last().getTimestamp());
+    assertEquals("CLIENT-1", sink.last().getClientId());
+  }
+
+  @Test
+  void emitWithANullInstantFallsBackToTheClock() {
+    RecordingSink sink = new RecordingSink();
+    Instant now = Instant.parse("2026-12-21T12:00:00Z");
+    NeoTelemetryService service = new NeoTelemetryService(sink, System::nanoTime,
+        Clock.fixed(now, ZoneOffset.UTC));
+
+    service.emit(NeoTelemetryEvents.BACKEND_FIRST_DOCUMENT_PROCESSED, mapOf("source", "spa"),
+        "CLIENT-1", null);
+
+    assertEquals(now, sink.last().getTimestamp());
+  }
+
+  @Test
+  void documentAtPassesTheAllowlist() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    service.emit(NeoTelemetryEvents.BACKEND_FIRST_DOCUMENT_PROCESSED,
+        mapOf("documentAt", "2026-12-20T08:30:00Z", "randomKey", "x"));
+
+    assertEquals("2026-12-20T08:30:00Z", sink.last().getProperties().get("documentAt"));
+    assertFalse(sink.last().getProperties().containsKey("randomKey"));
   }
 
   @Test

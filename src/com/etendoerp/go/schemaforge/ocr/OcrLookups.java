@@ -33,7 +33,7 @@ import java.util.Optional;
  * {@link AddressState#UNKNOWN} / unknown flags, never an exception, because the review must still
  * answer. Nothing here creates or changes anything.</p>
  */
-public interface OcrLookups {
+public interface OcrLookups extends OcrSupplierMemory {
 
   /** A business partner as the selector lists it. */
   final class Party {
@@ -1040,6 +1040,10 @@ public interface OcrLookups {
    * description instead of its usual three (ETP-6361): the invoice inbox re-ranks them by
    * whole-string similarity, which the search itself does not order by.
    *
+   * <p>This form also reaches lower search scores than the one-argument form (ETP-6364: the feed of
+   * the typo rule, see {@link InboxProductTypo}); the caller applies its own similarity floor, so the
+   * extra candidates are never listed as such.</p>
+   *
    * <p>Default: the usual answer, whatever the limit.</p>
    *
    * @param descriptions one per line, blank allowed
@@ -1048,18 +1052,6 @@ public interface OcrLookups {
    */
   default List<List<Candidate>> productCandidates(List<String> descriptions, int limit) {
     return productCandidates(descriptions);
-  }
-
-  /**
-   * Reads the product memory for OCR lines when their entity opts in.
-   *
-   * @param vendorId the linked vendor, nullable
-   * @param descriptions the source description of each OCR line
-   * @return an ordered list of matches for each line, or an empty optional when memory is disabled
-   */
-  default Optional<List<List<HistoryProduct>>> productHistory(String vendorId,
-      List<String> descriptions) {
-    return Optional.empty();
   }
 
   /**

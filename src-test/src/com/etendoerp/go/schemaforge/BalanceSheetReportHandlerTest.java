@@ -137,13 +137,13 @@ class BalanceSheetReportHandlerTest {
   }
 
   @Test
-  @DisplayName("amountCase counts R/C entries only before each end date (closing-aware)")
+  @DisplayName("amountCase counts R/C/D entries only before each end date (closing-aware)")
   void amountCaseIsClosingAware() {
     String sql = handler.amountCase("yearId", false, null, true, "dateTo");
 
-    assertTrue(sql.contains("fa.factaccttype NOT IN ('R', 'C') OR fa.dateacct < (SELECT MAX("),
+    assertTrue(sql.contains("fa.factaccttype NOT IN ('R', 'C', 'D') OR fa.dateacct < (SELECT MAX("),
         "year end bound: " + sql);
-    assertTrue(sql.contains("fa.factaccttype NOT IN ('R', 'C') OR fa.dateacct < :dateTo"),
+    assertTrue(sql.contains("fa.factaccttype NOT IN ('R', 'C', 'D') OR fa.dateacct < :dateTo"),
         "dateTo bound: " + sql);
   }
 
@@ -161,7 +161,7 @@ class BalanceSheetReportHandlerTest {
   void factsCtesDoNotExcludeClosingEntriesGlobally() {
     String sql = handler.factsCtes("1", "0", "");
 
-    assertFalse(sql.contains("NOT IN ('R', 'C')"));
+    assertFalse(sql.contains("NOT IN ('R', 'C'"));
   }
 
   // -------------------------------------------------------------------------
@@ -175,5 +175,77 @@ class BalanceSheetReportHandlerTest {
 
     assertTrue(sql.contains("facts AS MATERIALIZED ("), sql);
     assertFalse(sql.contains("facts AS ("), sql);
+  }
+
+  // -------------------------------------------------------------------------
+  // retained earnings split (ETP-6405)
+  // -------------------------------------------------------------------------
+
+  private static final String YEAR_START =
+      "(SELECT MIN(p.startdate) FROM c_period p WHERE p.c_year_id = :yearId)";
+  private static final String REF_YEAR_START =
+      "(SELECT MIN(p.startdate) FROM c_period p WHERE p.c_year_id = :referenceYearId)";
+
+  @Test
+  @DisplayName("retained CTE is the retained-earnings account, falling back to income summary")
+  void retainedCteFallsBackToIncomeSummary() {
+    String sql = handler.factsCtes("1", "0", "").replaceAll("\\s+", " ");
+
+    assertTrue(sql.contains("retained AS ( SELECT COALESCE((SELECT vc.account_id FROM c_acctschema_gl gl"
+        + " JOIN c_validcombination vc ON vc.c_validcombination_id = gl.retainedearning_acct"), sql);
+    assertTrue(sql.contains("(SELECT node_id FROM income_summary)) AS node_id"), sql);
+  }
+
+  @Test
+  @DisplayName("net_income splits the current year from the earlier years by the year start")
+  void netIncomeSplitsCurrentAndPriorYears() {
+    String sql = handler.factsCtes("MAIN", "0", "");
+
+    assertTrue(sql.contains("SUM(CASE WHEN fa.dateacct < " + YEAR_START
+        + " THEN 0 ELSE MAIN END) AS dr_minus_cr"), sql);
+    assertTrue(sql.contains("SUM(CASE WHEN fa.dateacct < " + YEAR_START
+        + " THEN MAIN ELSE 0 END) AS prior_dr_minus_cr"), sql);
+  }
+
+  @Test
+  @DisplayName("facts unions posted, the income summary row (current) and the retained row (prior)")
+  void factsUnionsIncomeSummaryAndRetainedRows() {
+    String sql = handler.factsCtes("1", "0", "").replaceAll("\\s+", " ");
+
+    assertTrue(sql.contains("SELECT (SELECT node_id FROM income_summary), "
+        + "(SELECT dr_minus_cr FROM net_income), (SELECT dr_minus_cr_ref FROM net_income)"), sql);
+    assertTrue(sql.contains("SELECT (SELECT node_id FROM retained), "
+        + "(SELECT prior_dr_minus_cr FROM net_income), "
+        + "(SELECT prior_dr_minus_cr_ref FROM net_income)"), sql);
+    assertTrue(sql.contains("facts AS MATERIALIZED ("), sql);
+  }
+
+  @Test
+  @DisplayName("without comparison the reference columns stay 0 and referenceYearId is not used")
+  void withoutComparisonReferenceYearIsNotReferenced() {
+    String sql = handler.factsCtes("1", AbstractAccountTreeReportHandler.NO_REFERENCE_AMOUNT, "");
+
+    assertFalse(sql.contains(":referenceYearId"), sql);
+    assertTrue(sql.contains("SUM(0) AS dr_minus_cr_ref"), sql);
+    assertTrue(sql.contains("SUM(0) AS prior_dr_minus_cr_ref"), sql);
+  }
+
+  @Test
+  @DisplayName("with comparison the reference columns split on the reference year start")
+  void withComparisonReferenceColumnsUseReferenceYearStart() {
+    String sql = handler.factsCtes("MAIN", "REF", "");
+
+    assertTrue(sql.contains("SUM(CASE WHEN fa.dateacct < " + REF_YEAR_START
+        + " THEN 0 ELSE REF END) AS dr_minus_cr_ref"), sql);
+    assertTrue(sql.contains("SUM(CASE WHEN fa.dateacct < " + REF_YEAR_START
+        + " THEN REF ELSE 0 END) AS prior_dr_minus_cr_ref"), sql);
+  }
+
+  @Test
+  @DisplayName("generated SQL has no Postgres :: cast (Hibernate named-parameter parsing)")
+  void generatedSqlHasNoPostgresCasts() {
+    assertFalse(handler.factsCtes("1", "0", "").contains("::"));
+    assertFalse(handler.factsCtes("MAIN", "REF", "").contains("::"));
+    assertFalse(handler.amountCase("yearId", false, null, true, "dateTo").contains("::"));
   }
 }

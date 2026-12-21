@@ -384,7 +384,10 @@ public final class GoFeatureFlags {
    * unconditionally.
    *
    * <p><b>Targeted per account</b>, as {@link #FLAG_INVOICE_INBOX}: the context carries the account
-   * email and {@code clientId}. The local arm is {@code etendo.go.flags.custom-fields} /
+   * email and {@code clientId}. <b>On the public API it is per tenant</b> (ETP-6831): a request
+   * carrying a public API caller is targeted on the email of the tenant's owner account, never on
+   * the key's own user, so every key of a tenant sees the same contract (see
+   * {@code CustomFieldsFlag#isEnabled()}). The local arm is {@code etendo.go.flags.custom-fields} /
    * {@code ETGO_FLAG_CUSTOM_FIELDS}. Backend-only; TTL 2027-03-31, a placeholder until the alpha
    * rollout (ETP-6592) is planned with product.
    */
@@ -684,22 +687,6 @@ public final class GoFeatureFlags {
    * backend returns. TTL 2027-03-31 (placeholder).
    */
   public static final String FLAG_PSD2_SYNC_REFRESH = "psd2-sync-refresh";
-
-  /**
-   * ETP-6236 — whether the MCP offers {@code etendo_routine}: several tool calls in one call, and
-   * personal, versioned routines saved to run them again. <b>Positive polarity, off by default</b>:
-   * unset, unreachable or not a boolean reads {@code false}, and the tool is neither listed in
-   * {@code tools/list} nor routed (a call by name answers {@code tool_disabled}). Saved routines
-   * and executions stay in their tables while it is off.
-   *
-   * <p><b>Per account</b> on a hosted arm (Datadog or ConfigCat), evaluated for the
-   * {@code ETGO_ACCOUNT} email of the request user; locally {@code etendo.go.flags.mcp-routines} /
-   * {@code ETGO_FLAG_MCP_ROUTINES} is a plain per-environment boolean. Its only evaluator is
-   * {@code McpRoutinesFlag}.
-   *
-   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. TTL 2026-12-01.
-   */
-  public static final String FLAG_MCP_ROUTINES = "mcp-routines";
 
   /**
    * ETP-6365 — the redesigned <b>Currency Conversion</b> window: manual conversion rates written

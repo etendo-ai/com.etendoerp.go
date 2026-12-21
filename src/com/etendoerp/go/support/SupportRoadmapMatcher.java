@@ -86,7 +86,10 @@ final class SupportRoadmapMatcher {
         + "desarrollando desarrollar desarrollo desarrollan planear planeado planeada previsto prevista prevee "
         + "saber podra podran puedan pueda puede poder posible gustaria quisiera implementar implementado "
         + "funcionalidad funcion feature roadmap hoja ruta crear creacion permitir permita agregar anadir "
-        + "etendo app aplicacion sistema equipo cuando futuro proximo proxima proximamente pronto";
+        + "etendo app aplicacion sistema equipo cuando futuro proximo proxima proximamente pronto "
+        // Intent verbs of the question ("can I generate X and send it to the bank"): they say what the user wants to
+        // do, never which feature, so an item that names only X still covers the topic (ETP-6751).
+        + "generar generacion emitir emision mandar enviar envio hacer realizar gestionar usar utilizar tener";
     for (String w : extra.split("\\s+")) {
       NOISE.add(stem(fold(w)));
     }
@@ -113,10 +116,16 @@ final class SupportRoadmapMatcher {
     return Normalizer.normalize(text.toLowerCase(Locale.ROOT), Normalizer.Form.NFD).replaceAll("\\p{Mn}", "");
   }
 
-  /** Light plural folding, the same on both sides: currencies to currency, cuentas to cuenta. */
+  /**
+   * Light plural folding, the same on both sides: currencies to currency, cuentas to cuenta, remesas to remesa,
+   * conciliaciones to conciliacion, errores to error.
+   */
   static String stem(String word) {
     if (word.length() > 5 && word.endsWith("ies")) {
       return word.substring(0, word.length() - 3) + "y";
+    }
+    if (word.length() > 6 && (word.endsWith("iones") || word.endsWith("ores"))) {
+      return word.substring(0, word.length() - 2);
     }
     if (word.length() > 3 && word.endsWith("s") && !word.endsWith("ss")) {
       return word.substring(0, word.length() - 1);

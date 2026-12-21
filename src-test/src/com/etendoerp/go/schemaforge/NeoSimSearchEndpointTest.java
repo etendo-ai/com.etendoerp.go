@@ -17,6 +17,7 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.Assert.assertEquals;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -114,7 +115,7 @@ public class NeoSimSearchEndpointTest {
 
     try (MockedStatic<SimSearch> simSearchMock = mockStatic(SimSearch.class)) {
       simSearchMock
-          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString()))
+          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString(), anyBoolean()))
           .thenThrow(new ClassNotFoundException("NotAnEntity"));
 
       NeoResponse resp = endpoint.handle(req);
@@ -130,7 +131,7 @@ public class NeoSimSearchEndpointTest {
 
     try (MockedStatic<SimSearch> simSearchMock = mockStatic(SimSearch.class)) {
       simSearchMock
-          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString()))
+          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString(), anyBoolean()))
           .thenThrow(new RuntimeException("boom"));
 
       NeoResponse resp = endpoint.handle(req);
@@ -149,16 +150,16 @@ public class NeoSimSearchEndpointTest {
 
     try (MockedStatic<SimSearch> simSearchMock = mockStatic(SimSearch.class)) {
       simSearchMock
-          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString()))
+          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString(), anyBoolean()))
           .thenReturn(result);
 
       NeoResponse resp = endpoint.handle(req);
 
       assertEquals(200, resp.getHttpStatus());
       simSearchMock.verify(
-          () -> SimSearch.handleSimSearch("Espana", "Country", 5, "40"), times(1));
+          () -> SimSearch.handleSimSearch("Espana", "Country", 5, "40", false), times(1));
       simSearchMock.verify(
-          () -> SimSearch.handleSimSearch("Argentina", "Country", 5, "40"), times(1));
+          () -> SimSearch.handleSimSearch("Argentina", "Country", 5, "40", false), times(1));
     }
   }
 
@@ -194,14 +195,14 @@ public class NeoSimSearchEndpointTest {
       trl.when(() -> NeoTrl.baseNameForTranslation("Country", "España", "es_ES"))
           .thenReturn("Spain");
       simSearchMock
-          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString()))
+          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString(), anyBoolean()))
           .thenReturn(result);
 
       NeoResponse resp = endpoint.handle(req);
 
       assertEquals(200, resp.getHttpStatus());
       simSearchMock.verify(
-          () -> SimSearch.handleSimSearch("Spain", "Country", 1, "30"), times(1));
+          () -> SimSearch.handleSimSearch("Spain", "Country", 1, "30", false), times(1));
     }
   }
 
@@ -223,14 +224,14 @@ public class NeoSimSearchEndpointTest {
       trl.when(() -> NeoTrl.baseNameForTranslation(anyString(), anyString(), anyString()))
           .thenReturn(null);
       simSearchMock
-          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString()))
+          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString(), anyBoolean()))
           .thenReturn(result);
 
       NeoResponse resp = endpoint.handle(req);
 
       assertEquals(200, resp.getHttpStatus());
       simSearchMock.verify(
-          () -> SimSearch.handleSimSearch("Sparta", "Country", 1, "30"), times(1));
+          () -> SimSearch.handleSimSearch("Sparta", "Country", 1, "30", false), times(1));
     }
   }
 
@@ -244,13 +245,13 @@ public class NeoSimSearchEndpointTest {
 
     try (MockedStatic<SimSearch> simSearchMock = mockStatic(SimSearch.class)) {
       simSearchMock
-          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString()))
+          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString(), anyBoolean()))
           .thenReturn(result);
 
       JSONObject found = NeoSimSearchEndpoint.searchTerm("Product", "Tornillo 'M8'", 3, "50");
 
       assertEquals(answer, found);
-      simSearchMock.verify(() -> SimSearch.handleSimSearch("Tornillo M8", "Product", 3, "50"),
+      simSearchMock.verify(() -> SimSearch.handleSimSearch("Tornillo M8", "Product", 3, "50", false),
           times(1));
     }
   }
@@ -277,12 +278,53 @@ public class NeoSimSearchEndpointTest {
       trl.when(() -> NeoTrl.baseNameForTranslation("Product", "Tornillo", "es_ES"))
           .thenReturn("Screw");
       simSearchMock
-          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString()))
+          .when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(), anyString(), anyBoolean()))
           .thenReturn(result);
 
       NeoSimSearchEndpoint.searchTerm("Product", "Tornillo", 3, "50");
 
-      simSearchMock.verify(() -> SimSearch.handleSimSearch("Screw", "Product", 3, "50"), times(1));
+      simSearchMock.verify(() -> SimSearch.handleSimSearch("Screw", "Product", 3, "50", false), times(1));
+    }
+  }
+
+  @Test
+  public void searchTermFoldsAccentsOnlyWhenAskedTo() throws Exception {
+    WSResult result = mock(WSResult.class);
+    when(result.getJSONResponse()).thenReturn(mock(JSONObject.class));
+
+    try (MockedStatic<SimSearch> simSearchMock = mockStatic(SimSearch.class)) {
+      simSearchMock.when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(),
+          anyString(), anyBoolean())).thenReturn(result);
+
+      NeoSimSearchEndpoint.searchTerm("Product", "Cérveza", 3, "50");
+      NeoSimSearchEndpoint.searchTerm("Product", "Cérveza", 3, "50", false);
+      simSearchMock.verify(() -> SimSearch.handleSimSearch("Cérveza", "Product", 3, "50", false),
+          times(2));
+      simSearchMock.verify(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(),
+          anyString(), org.mockito.ArgumentMatchers.eq(true)), org.mockito.Mockito.never());
+
+      NeoSimSearchEndpoint.searchTerm("Product", "Cérveza", 3, "50", true);
+      simSearchMock.verify(() -> SimSearch.handleSimSearch("Cérveza", "Product", 3, "50", true),
+          times(1));
+    }
+  }
+
+  @Test
+  public void theRestEndpointNeverFoldsAccents() throws Exception {
+    WSResult result = mock(WSResult.class);
+    when(result.getJSONResponse()).thenReturn(mock(JSONObject.class));
+    HttpServletRequest req = requestWith("Product", "[\"Cérveza\", \"Água\"]", "3", "50");
+
+    try (MockedStatic<SimSearch> simSearchMock = mockStatic(SimSearch.class)) {
+      simSearchMock.when(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(),
+          anyString(), anyBoolean())).thenReturn(result);
+
+      assertEquals(200, new NeoSimSearchEndpoint().handle(req).getHttpStatus());
+
+      simSearchMock.verify(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(),
+          anyString(), org.mockito.ArgumentMatchers.eq(false)), times(2));
+      simSearchMock.verify(() -> SimSearch.handleSimSearch(anyString(), anyString(), anyInt(),
+          anyString(), org.mockito.ArgumentMatchers.eq(true)), org.mockito.Mockito.never());
     }
   }
 }

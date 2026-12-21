@@ -63,11 +63,17 @@ public class Fiscal390PreloadAggregatorTest {
   /** A submitted 303 whose raw [27] accrued / [29] deductible give the result, plus overrides. */
   private static Decl303 decl(String period, String accrued, String deductible, String tipo,
       Map<Integer, BigDecimal> overrides) {
+    return decl(2026, period, accrued, deductible, tipo, overrides);
+  }
+
+  /** {@link #decl(String, String, String, String, Map)} for the 303 design of {@code year}. */
+  private static Decl303 decl(int year, String period, String accrued, String deductible,
+      String tipo, Map<Integer, BigDecimal> overrides) {
     Decl303 d = new Decl303("id-" + period, period, "submitted", true, 0);
     d.source = Fiscal390PreloadSupport.SOURCE_SNAPSHOT;
     d.tipo = tipo;
     d.boxes = Fiscal390PreloadAggregator.effectiveBoxes(boxes(27, accrued, 29, deductible),
-        overrides, 2026, period);
+        overrides, year, period);
     return d;
   }
 
@@ -156,6 +162,32 @@ public class Fiscal390PreloadAggregatorTest {
     assertEquals("20.00", in(r, Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT));
     assertEquals("1000.00", in(r, "INGRESAR_01"));
     assertEquals("980.00", in(r, "INGRESAR_02"));
+  }
+
+  /**
+   * The 2027 design drops the period-01 exclusion: a monthly January keeps its [112] (off [71] and
+   * in Σ[112]); the same January of 2026 still drops it, and a 2027 quarter still cannot carry it.
+   */
+  @Test
+  public void testFuelAdvancePaymentOfJanuaryIsKeptFrom2027Only() {
+    Result r2027 = Fiscal390PreloadAggregator.addFuelAdvancePayment(
+        Fiscal390PreloadAggregator.aggregate(Arrays.asList(
+            decl(2027, "01", "1000", "0", "I", boxes(112, "50")),
+            decl(2027, "02", "1000", "0", "I", boxes(112, "20"))), false), 2027);
+    assertEquals("70.00", in(r2027, Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT));
+    assertEquals("950.00", in(r2027, "INGRESAR_01"));
+    assertEquals("980.00", in(r2027, "INGRESAR_02"));
+
+    Result r2026 = Fiscal390PreloadAggregator.addFuelAdvancePayment(
+        Fiscal390PreloadAggregator.aggregate(Arrays.asList(
+            decl(2026, "01", "1000", "0", "I", boxes(112, "50")),
+            decl(2026, "02", "1000", "0", "I", boxes(112, "20"))), false), 2026);
+    assertEquals("20.00", in(r2026, Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT));
+    assertEquals("1000.00", in(r2026, "INGRESAR_01"));
+
+    Decl303 quarter2027 = decl(2027, "T1", "1000", "0", "I", boxes(112, "50"));
+    assertFalse(quarter2027.boxes.containsKey(112));
+    assertEquals(bd("1000.00"), quarter2027.boxes.get(71));
   }
 
   /** Before the 2026 design no 303 has [112]: a stored one is dropped, even for a monthly 02. */

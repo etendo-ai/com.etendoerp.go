@@ -95,8 +95,6 @@ class ToolRegistryGenerateToolsTest {
 
   private MockedStatic<OBDal> obDalMock;
   private MockedStatic<NeoAccessUtils> accessMock;
-  /** ETP-6236: etendo_routine is behind its flag; off unless a test turns it on. */
-  private MockedStatic<McpRoutinesFlag> routinesFlagMock;
 
   private ToolRegistry registry;
 
@@ -119,8 +117,6 @@ class ToolRegistryGenerateToolsTest {
     // access denial override this with a spec-specific stub.
     accessMock.when(() -> NeoAccessUtils.hasReportSpecAccess(any(), anyString()))
         .thenReturn(true);
-    routinesFlagMock = mockStatic(McpRoutinesFlag.class);
-    routinesFlagMock.when(McpRoutinesFlag::isEnabled).thenReturn(false);
     registry = new ToolRegistry();
   }
 
@@ -131,9 +127,6 @@ class ToolRegistryGenerateToolsTest {
     }
     if (accessMock != null) {
       accessMock.close();
-    }
-    if (routinesFlagMock != null) {
-      routinesFlagMock.close();
     }
   }
 
@@ -257,27 +250,22 @@ class ToolRegistryGenerateToolsTest {
       assertTrue(names.contains(McpConstants.TOOL_NEO_WIDGET));
       assertTrue(names.contains(McpConstants.TOOL_NEO_VECTOR_SEARCH));
       assertTrue(names.contains(McpConstants.TOOL_NEO_FEEDBACK), names.toString());
-      assertEquals(7, tools.size(), names.toString());
+      assertEquals(8, tools.size(), names.toString());
     }
 
     @Test
-    @DisplayName("etendo_routine is listed after the read built-ins only while its flag is on")
-    void routineToolFollowsItsFlag() {
+    @DisplayName("etendo_routine is listed right after the read built-ins")
+    void routineToolFollowsTheReadBuiltIns() {
       mockSpecCriteria(Collections.emptyList());
-      assertFalse(toolNames(registry.generateTools(scopesOf("neo:read")))
-          .contains(McpConstants.TOOL_NEO_ROUTINE));
-
-      routinesFlagMock.when(McpRoutinesFlag::isEnabled).thenReturn(true);
       List<String> names = toolNames(registry.generateTools(scopesOf("neo:read")));
       assertEquals(names.indexOf(McpConstants.TOOL_NEO_FEEDBACK) + 1,
           names.indexOf(McpConstants.TOOL_NEO_ROUTINE), names.toString());
     }
 
     @Test
-    @DisplayName("Directory profile: no etendo_routine and how_to does not name it, even with the flag on")
+    @DisplayName("Directory profile: no etendo_routine and how_to does not name it")
     void directoryProfileLeavesTheRoutineOut() {
       mockSpecCriteria(Collections.emptyList());
-      routinesFlagMock.when(McpRoutinesFlag::isEnabled).thenReturn(true);
       McpToolProfile.enter(McpToolProfile.DIRECTORY);
       try {
         List<McpToolDefinition> tools = registry.generateTools(scopesOf("neo:read"));
@@ -294,10 +282,9 @@ class ToolRegistryGenerateToolsTest {
     }
 
     @Test
-    @DisplayName("Any other profile value leaves the flag alone to decide")
+    @DisplayName("Any other profile value offers the routine")
     void unknownProfileOffersEverything() {
       mockSpecCriteria(Collections.emptyList());
-      routinesFlagMock.when(McpRoutinesFlag::isEnabled).thenReturn(true);
       McpToolProfile.enter("Directory");
       try {
         assertTrue(toolNames(registry.generateTools(scopesOf("neo:read")))
@@ -485,7 +472,7 @@ class ToolRegistryGenerateToolsTest {
       assertTrue(names.contains(McpConstants.TOOL_NEO_WIDGET));
       assertTrue(names.contains(McpConstants.TOOL_NEO_VECTOR_SEARCH));
       assertTrue(names.contains(McpConstants.TOOL_NEO_FEEDBACK), names.toString());
-      assertEquals(7, tools.size(), names.toString());
+      assertEquals(8, tools.size(), names.toString());
     }
 
     @Test
@@ -522,7 +509,7 @@ class ToolRegistryGenerateToolsTest {
       assertTrue(names.contains(McpConstants.TOOL_NEO_WIDGET));
       assertTrue(names.contains(McpConstants.TOOL_NEO_VECTOR_SEARCH));
       assertTrue(names.contains(McpConstants.TOOL_NEO_FEEDBACK), names.toString());
-      assertEquals(7, tools.size(), names.toString());
+      assertEquals(8, tools.size(), names.toString());
     }
 
     @Test
@@ -658,7 +645,7 @@ class ToolRegistryGenerateToolsTest {
       assertEquals(List.of(McpConstants.PURPOSE_IMAGE), enumOf(tools.stream()
           .filter(t -> McpConstants.TOOL_NEO_REQUEST_UPLOAD.equals(t.getName())).findFirst()
           .orElseThrow(), McpConstants.PARAM_PURPOSE));
-      assertEquals(9, tools.size(), names.toString());
+      assertEquals(10, tools.size(), names.toString());
     }
   }
 

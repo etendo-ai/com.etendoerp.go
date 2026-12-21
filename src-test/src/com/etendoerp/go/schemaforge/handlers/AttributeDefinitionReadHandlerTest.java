@@ -45,6 +45,7 @@ import org.openbravo.dal.service.OBDal;
 import com.etendoerp.go.attributes.AttributeDefinitionValueCount;
 import com.etendoerp.go.attributes.AttributeRecordValues;
 import com.etendoerp.go.attributes.CustomFieldTargets;
+import com.etendoerp.go.attributes.CustomFieldsAdminGate;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
@@ -65,6 +66,7 @@ public class AttributeDefinitionReadHandlerTest {
 
   private final AttributeDefinitionReadHandler handler = new AttributeDefinitionReadHandler();
   private MockedStatic<CustomFieldsFlag> flag;
+  private MockedStatic<CustomFieldsAdminGate> adminGate;
   private MockedStatic<CustomFieldTargets> targets;
   private MockedStatic<NeoMessageText> messages;
   private MockedStatic<OBDal> dalStatic;
@@ -73,6 +75,7 @@ public class AttributeDefinitionReadHandlerTest {
   @Before
   public void mockTheCollaborators() {
     flag = mockStatic(CustomFieldsFlag.class);
+    adminGate = mockStatic(CustomFieldsAdminGate.class); // unstubbed: every role passes
     targets = mockStatic(CustomFieldTargets.class, CALLS_REAL_METHODS);
     messages = mockStatic(NeoMessageText.class);
     messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
@@ -84,6 +87,7 @@ public class AttributeDefinitionReadHandlerTest {
   @After
   public void close() {
     flag.close();
+    adminGate.close();
     targets.close();
     messages.close();
     dalStatic.close();
@@ -130,6 +134,26 @@ public class AttributeDefinitionReadHandlerTest {
 
     assertSame(DISABLED, handler.handle(request("GET", attrSpec("bank-statement"), null)));
     assertSame(DISABLED, handler.handle(null));
+  }
+
+  /** ETP-6858: a write by a role that is not an administrator is refused before any rule of the definition. */
+  @Test
+  public void whenOnTheAdminGateRefusalIsReturned() {
+    flagOn();
+    NeoResponse notAdmin = NeoResponse.error(403, "admin only");
+    NeoContext write = request("POST", null, new JSONObject());
+    adminGate.when(() -> CustomFieldsAdminGate.refusalUnlessAdminWrite(write)).thenReturn(notAdmin);
+
+    assertSame(notAdmin, handler.handle(write));
+  }
+
+  @Test
+  public void whenOffTheFlagRefusalWinsOverTheAdminGate() {
+    flagOff();
+    adminGate.when(() -> CustomFieldsAdminGate.refusalUnlessAdminWrite(any()))
+        .thenReturn(NeoResponse.error(403, "admin only"));
+
+    assertSame(DISABLED, handler.handle(request("POST", null, new JSONObject())));
   }
 
   @Test

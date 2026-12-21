@@ -34,6 +34,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.PrintWriter;
 import java.io.StringWriter;
@@ -46,12 +47,14 @@ import java.util.Date;
 import java.util.Properties;
 import java.util.zip.ZipInputStream;
 
+import javax.servlet.ServletException;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import javax.servlet.http.Part;
 
 import org.hibernate.Session;
 import org.hibernate.query.NativeQuery;
+import org.apache.logging.log4j.Level;
 import org.junit.After;
 import org.junit.BeforeClass;
 import org.codehaus.jettison.json.JSONObject;
@@ -59,6 +62,7 @@ import org.junit.Test;
 import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import com.etendoerp.go.mcp.LogCapture;
 import org.openbravo.base.exception.OBException;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
@@ -759,6 +763,85 @@ public class NeoAttachmentsHelperTest {
 
     assertEquals(400, response.getHttpStatus());
     assertEquals("Missing 'file' part", errorMessage(response));
+  }
+
+  /**
+   * Runs {@code handleUpload} with a request whose {@code getPart("file")} throws the given
+   * failure, and checks the answer, that nothing was stored or rolled back, and that only a
+   * WARN (never an ERROR) was logged.
+   */
+  private void assertGetPartFailureIsAClientError(Throwable failure, int expectedStatus,
+      String expectedMessage) throws Exception {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getContentType()).thenReturn("multipart/form-data");
+    when(request.getPart("file")).thenThrow(failure);
+    OBDal dal = mock(OBDal.class);
+
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<NeoAttachmentStore> storeMock = Mockito.mockStatic(NeoAttachmentStore.class);
+        LogCapture logs = new LogCapture(NeoAttachmentsHelper.class)) {
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      NeoResponse response = NeoAttachmentsHelper.handleUpload("C_Order", "REC1", request, false);
+
+      assertEquals(expectedStatus, response.getHttpStatus());
+      assertTrue(errorMessage(response).contains(expectedMessage));
+      storeMock.verifyNoInteractions();
+      verify(dal, never()).rollbackAndClose();
+      assertTrue(logs.events().stream().anyMatch(e -> e.getLevel() == Level.WARN));
+      assertTrue(logs.events().stream().noneMatch(e -> e.getLevel().isMoreSpecificThan(Level.ERROR)));
+    }
+  }
+
+  /**
+   * Verifies a part or request refused by the container's size limits is a 413, not a 500.
+   */
+  @Test
+  public void handleUploadAnswers413WhenContainerRefusesTheSize() throws Exception {
+    assertGetPartFailureIsAClientError(new IllegalStateException("size limit"), 413, "10 MB");
+  }
+
+  /**
+   * Verifies a truncated or aborted multipart body is a 400, not a 500.
+   */
+  @Test
+  public void handleUploadAnswers400WhenTheMultipartBodyCannotBeRead() throws Exception {
+    assertGetPartFailureIsAClientError(new EOFException("Unexpected EOF"), 400,
+        "The uploaded file could not be read");
+  }
+
+  /**
+   * Verifies a malformed multipart body is a 400, not a 500.
+   */
+  @Test
+  public void handleUploadAnswers400WhenTheMultipartBodyIsMalformed() throws Exception {
+    assertGetPartFailureIsAClientError(new ServletException("bad multipart"), 400,
+        "The uploaded file could not be read");
+  }
+
+  /**
+   * Verifies an unexpected failure after the part is obtained is still a 500 with an ERROR log.
+   */
+  @Test
+  public void handleUploadAnswers500WhenThePartFailsUnexpectedly() throws Exception {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    Part part = mock(Part.class);
+    when(request.getContentType()).thenReturn("multipart/form-data");
+    when(request.getPart("file")).thenReturn(part);
+    when(part.getSize()).thenThrow(new RuntimeException("boom"));
+    OBDal dal = mock(OBDal.class);
+
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        LogCapture logs = new LogCapture(NeoAttachmentsHelper.class)) {
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      NeoResponse response = NeoAttachmentsHelper.handleUpload("C_Order", "REC1", request, false);
+
+      assertEquals(500, response.getHttpStatus());
+      assertEquals("Internal error uploading attachment", errorMessage(response));
+      verify(dal).rollbackAndClose();
+      assertTrue(logs.events().stream().anyMatch(e -> e.getLevel() == Level.ERROR));
+    }
   }
 
   /**

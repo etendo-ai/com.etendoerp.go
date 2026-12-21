@@ -89,6 +89,13 @@ public final class InboxDocument {
   public static final String K_PRODUCT = "product";
   public static final String K_TAX = "tax";
   public static final String K_SIMILARITY = "similarity";
+  /**
+   * Product key (ETP-6364): {@code "similar"} when the history link was made through a NEAR booked text,
+   * not an identical one (history by proximity). Absent for every other link. The MCP review renders the
+   * same key and value.
+   */
+  public static final String K_HISTORY_MATCH = "historyMatch";
+  public static final String HISTORY_MATCH_SIMILAR = "similar";
   public static final String K_RATE = "rate";
   /** Line key (ETP-6050): the discount of the line, percent 0-100; absent means 0. */
   public static final String K_DISCOUNT = "discount";
