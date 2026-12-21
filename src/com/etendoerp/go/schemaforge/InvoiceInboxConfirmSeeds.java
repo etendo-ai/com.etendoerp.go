@@ -26,6 +26,7 @@ import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
 import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.schemaforge.util.AddressLineSplitter;
 import com.etendoerp.go.schemaforge.util.StructuredAddressComposer;
 
 /**
@@ -52,6 +53,12 @@ import com.etendoerp.go.schemaforge.util.StructuredAddressComposer;
 final class InvoiceInboxConfirmSeeds {
 
   static final String K_ADDRESS = "address";
+  /**
+   * The optional second address line (ETP-6361), typed in the review only while the
+   * {@code structured-address-for-sepa} flag is off; sent as {@code addressLine2}. With the flag on
+   * the second line is composed from the building number and name, so this key is ignored.
+   */
+  static final String K_ADDRESS2 = "address2";
   static final String K_POSTAL_CODE = "postalCode";
   static final String K_CITY = "city";
   static final String K_COUNTRY = "country";
@@ -219,7 +226,9 @@ final class InvoiceInboxConfirmSeeds {
    * {@code buildingName} is always sent as it is. Otherwise (the OCR only ever prints one combined
    * free-text line, also when only a building name was typed) it is split into street and number the way a person reading the invoice would; a blank
    * {@code buildingNumber} is left for {@link StructuredAddressComposer#effectiveBuildingNumber}'s
-   * own {@code "s/n"} fallback rather than invented here.</p>
+   * own {@code "s/n"} fallback rather than invented here. With the flag off, the optional
+   * {@code address2} typed in the review is sent as {@code addressLine2}; with it on it is ignored
+   * silently (the composer builds Address2).</p>
    *
    * <p>This form seeds no region; see {@link #addressBody(JSONObject, String, String)}.</p>
    *
@@ -248,158 +257,50 @@ final class InvoiceInboxConfirmSeeds {
     JSONObject body = new JSONObject().put(K_COUNTRY, countryId);
     String addressLine = text(extracted, K_ADDRESS);
     putIfPresent(body, "addressLine1", addressLine);
+    boolean structured = StructuredAddressComposer.isEnabled(GoAccountResolver.currentAccountEmail());
+    if (!structured) {
+      // Flat layout only: with the flag on, Address2 is composed from the building number and name.
+      putIfPresent(body, "addressLine2", text(extracted, K_ADDRESS2));
+    }
     putIfPresent(body, K_POSTAL_CODE, text(extracted, K_POSTAL_CODE));
     putIfPresent(body, "cityName", text(extracted, K_CITY));
     putIfPresent(body, K_REGION, regionId);
-    if (StructuredAddressComposer.isEnabled(GoAccountResolver.currentAccountEmail())) {
+    if (structured) {
       String number = text(extracted, K_BUILDING_NUMBER);
       String buildingName = text(extracted, K_BUILDING_NAME);
-      String[] streetAndNumber = number.isEmpty() ? splitStreetAndNumber(addressLine)
-          : new String[] {addressLine, number};
-      putIfPresent(body, "streetName", streetAndNumber[0]);
-      putIfPresent(body, K_BUILDING_NUMBER, streetAndNumber[1]);
+      String street = addressLine;
+      if (number.isEmpty()) {
+        // A document read while the flag was off, or a number the OCR line did not carry: the same
+        // split the OCR applies when the flag is on (InboxMatcher), so the result is what the form
+        // would have shown. An explicit number (typed or seeded) is never split again.
+        AddressLineSplitter.Parts parts = AddressLineSplitter.split(addressLine,
+            text(extracted, K_POSTAL_CODE), text(extracted, K_CITY));
+        street = parts.street();
+        number = parts.number();
+        if (buildingName.isEmpty()) {
+          buildingName = parts.detail();
+        }
+      }
+      putIfPresent(body, "streetName", street);
+      putIfPresent(body, K_BUILDING_NUMBER, number);
       putIfPresent(body, K_BUILDING_NAME, buildingName);
     }
     return body;
   }
 
   /**
-   * Splits a free-text OCR address line into a Street Name and a Building Number (ETP-5806
-   * follow-up). Pragmatic, scoped to the invoice-inbox OCR use case, not a general address parser:
-   *
-   * <ol>
-   *   <li>"Street[,] Number" (e.g. {@code "Calle Mayor 45"}) — the overwhelmingly common order for
-   *       the Spanish/European vendor addresses this flow sees.</li>
-   *   <li>"Number[,] Street" (e.g. {@code "45 Main Street"}) — the reverse order, still realistic.</li>
-   *   <li>No number token found at either end — the whole line becomes the Street Name and the
-   *       Building Number is left blank, rather than failing: a blank Building Number with a
-   *       present Street Name falls back to {@code "s/n"} downstream (see
-   *       {@link StructuredAddressComposer#effectiveBuildingNumber}).</li>
-   * </ol>
-   *
-   * <p>Implemented as a manual character scan rather than two regexes. The natural regex shape
-   * for each order — an unbounded free-text run immediately followed by an unbounded
-   * separator run, e.g. {@code (.+?)[\s,]+(\d+[A-Za-z]?)} — has two adjacent, non-possessive
-   * repetitions that can both match the same whitespace/comma characters, which is the textbook
-   * polynomial-backtracking shape (CWE-1333): on adversarial input such as a long run of
-   * separators with no number, the engine retries the split point up to {@code O(n)} times, each
-   * retry rescanning the remaining separator run, for {@code O(n^2)} total work. The OCR text this
-   * method parses is extracted from a scanned document and not meaningfully length- or
-   * content-bounded, so it is treated as adversarial input here. A single forward/backward scan is
-   * {@code O(n)} with no backtracking possible, and reproduces the exact split semantics the two
-   * regexes had.
+   * The street and the building number of a free-text OCR address line (ETP-5806 follow-up): the first
+   * two parts of {@link AddressLineSplitter#split(String)}, which holds the rules. A floor/door
+   * fragment the splitter recognises is not part of this result; {@link #addressBody} uses the full
+   * result.
    *
    * @param addressLine the raw, possibly blank, printed address line
    * @return a 2-element array: {@code [streetName, buildingNumber]}, each possibly blank, never
    *     {@code null}
    */
   static String[] splitStreetAndNumber(String addressLine) {
-    String trimmed = StringUtils.trim(addressLine);
-    if (StringUtils.isBlank(trimmed)) {
-      return new String[] {"", ""};
-    }
-    String[] trailing = trailingNumberSplit(trimmed);
-    if (trailing.length > 0) {
-      return trailing;
-    }
-    String[] leading = leadingNumberSplit(trimmed);
-    if (leading.length > 0) {
-      return leading;
-    }
-    return new String[] {trimmed, ""};
-  }
-
-  /** Sentinel returned by {@link #trailingNumberSplit(String)} and {@link #leadingNumberSplit(String)}
-   * when the input does not match their shape (java:S1168: empty array, never {@code null}). */
-  private static final String[] NO_NUMBER_SPLIT = new String[0];
-
-  /**
-   * The "Street[,] Number" order: a trailing run of digits with an optional single trailing
-   * letter, preceded by a non-empty run of whitespace/comma separators, preceded by at least one
-   * more character. Mirrors the full-string match of the former
-   * {@code (.+?)[\s,]+(\d+[A-Za-z]?)\s*$} regex, without its backtracking shape.
-   *
-   * @param trimmed the already-trimmed, non-blank address line
-   * @return {@code [street, number]}, or an empty array when the line does not end in that shape
-   */
-  private static String[] trailingNumberSplit(String trimmed) {
-    int length = trimmed.length();
-    int numberEnd = length;
-    if (numberEnd > 0 && isAsciiLetter(trimmed.charAt(numberEnd - 1))) {
-      numberEnd--;
-    }
-    int digitsStart = numberEnd;
-    while (digitsStart > 0 && isAsciiDigit(trimmed.charAt(digitsStart - 1))) {
-      digitsStart--;
-    }
-    if (digitsStart == numberEnd) {
-      return NO_NUMBER_SPLIT;
-    }
-    int sepStart = digitsStart;
-    while (sepStart > 0 && isSeparator(trimmed.charAt(sepStart - 1))) {
-      sepStart--;
-    }
-    if (sepStart == digitsStart || sepStart == 0) {
-      return NO_NUMBER_SPLIT;
-    }
-    String street = StringUtils.stripEnd(trimmed.substring(0, sepStart).trim(), ", ");
-    String number = trimmed.substring(digitsStart, length);
-    return new String[] {street, number};
-  }
-
-  /**
-   * The "Number[,] Street" order: a leading run of digits with an optional single trailing
-   * letter, followed by a non-empty run of whitespace/comma separators, followed by at least one
-   * more character. Mirrors the full-string match of the former
-   * {@code ^\s*(\d+[A-Za-z]?)[\s,]+(.+)$} regex, without its backtracking shape.
-   *
-   * @param trimmed the already-trimmed, non-blank address line
-   * @return {@code [street, number]}, or an empty array when the line does not start in that shape
-   */
-  private static String[] leadingNumberSplit(String trimmed) {
-    int length = trimmed.length();
-    int digitsStart = 0;
-    while (digitsStart < length && isWhitespace(trimmed.charAt(digitsStart))) {
-      digitsStart++;
-    }
-    int numberEnd = digitsStart;
-    while (numberEnd < length && isAsciiDigit(trimmed.charAt(numberEnd))) {
-      numberEnd++;
-    }
-    if (numberEnd == digitsStart) {
-      return NO_NUMBER_SPLIT;
-    }
-    if (numberEnd < length && isAsciiLetter(trimmed.charAt(numberEnd))) {
-      numberEnd++;
-    }
-    int sepEnd = numberEnd;
-    while (sepEnd < length && isSeparator(trimmed.charAt(sepEnd))) {
-      sepEnd++;
-    }
-    if (sepEnd == numberEnd || sepEnd == length) {
-      return NO_NUMBER_SPLIT;
-    }
-    String number = trimmed.substring(digitsStart, numberEnd);
-    String street = trimmed.substring(sepEnd).trim();
-    return new String[] {street, number};
-  }
-
-  private static boolean isAsciiDigit(char c) {
-    return c >= '0' && c <= '9';
-  }
-
-  private static boolean isAsciiLetter(char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-  }
-
-  /** Matches regex {@code \s} (ASCII, default flags): space, tab, newline, vertical tab, form
-   * feed or carriage return. */
-  private static boolean isWhitespace(char c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == (char) 0x0B || c == '\f' || c == '\r';
-  }
-
-  private static boolean isSeparator(char c) {
-    return isWhitespace(c) || c == ',';
+    AddressLineSplitter.Parts parts = AddressLineSplitter.split(addressLine);
+    return new String[] {parts.street(), parts.number()};
   }
 
   /** Lowercase with the accents removed, trimmed: the comparison of a printed country. */

@@ -26,8 +26,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import javax.inject.Named;
-
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
@@ -43,6 +41,7 @@ import org.openbravo.service.json.JsonConstants;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
+import com.etendoerp.go.schemaforge.NeoExtension;
 import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.TenantOwnership;
@@ -102,9 +101,10 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  *       the GL Item's name silently stale.</li>
  * </ul>
  *
- * <p>{@code @Named} only — never a normal CDI scope. See CLAUDE.md §NeoHandler Pattern.
+ * <p>Bound by {@code @NeoExtension} (ETP-6104; was {@code @Named("chart-of-accounts")} + the row's
+ * {@code Java_Qualifier}). Never a normal CDI scope. See CLAUDE.md §NeoHandler Pattern.
  */
-@Named("chart-of-accounts")
+@NeoExtension(spec = "chart-of-accounts", entity = "elementValue")
 public class ChartOfAccountsHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(ChartOfAccountsHandler.class);
@@ -206,6 +206,10 @@ public class ChartOfAccountsHandler implements NeoHandler {
       + "  AND fa.ad_client_id = :clientId "
       + "GROUP BY fa.account_id";
 
+  /** {@link #SQL_YTD_BALANCES} for the given posting accounts only (ETP-6104). */
+  private static final String SQL_YTD_BALANCES_OF_ACCOUNTS = SQL_YTD_BALANCES.replace(
+      "GROUP BY ", "  AND fa.account_id IN (:accountIds) GROUP BY ");
+
   /**
    * SQL used for the CoA list endpoint. It intentionally bypasses
    * {@code DefaultJsonDataService}, whose readable-client filtering can return an empty list
@@ -269,6 +273,30 @@ public class ChartOfAccountsHandler implements NeoHandler {
       return saveValidation.validateSave(context);
     }
     return null;
+  }
+
+  /**
+   * ETP-6104: the list serves posting accounts only, as the app does — summary accounts are the
+   * tree's headings. Excluded in the query itself so the page and its {@code totalRows} agree: the
+   * post-hook used to drop them from a page core had already paged and counted, which answered an
+   * MCP list sorted by name with 0 rows and totalRows 0. A caller that filters on the summary
+   * flag itself (by property or column name) asked for headings on purpose and gets its filter.
+   *
+   * <p>Applies to the generic list reads (MCP {@code etendo_list}); the REST list is served by
+   * {@link #fetchElementValuesDirectly}, whose SQL already reads {@code issummary = 'N'}.</p>
+   */
+  @Override
+  public List<String> readPredicates(NeoContext context) {
+    Map<String, String> params = context.getQueryParams();
+    if (params != null && params.keySet().stream().anyMatch(ChartOfAccountsHandler::isSummaryKey)) {
+      return Collections.emptyList();
+    }
+    return List.of("e.summaryLevel = false");
+  }
+
+  /** The summary flag as a filter key: its DAL property or its DB column, in any case. */
+  private static boolean isSummaryKey(String key) {
+    return "summaryLevel".equalsIgnoreCase(key) || "IsSummary".equalsIgnoreCase(key);
   }
 
   /**
@@ -643,13 +671,12 @@ public class ChartOfAccountsHandler implements NeoHandler {
         String clientId = obCtx.getCurrentClient().getId();
         TreeData treeData = loadTreeData(clientId);
         applyHierarchyMetadata(data, treeData);
-        Map<String, BigDecimal[]> ytdBalances = computeYtdBalances(clientId, treeData.nodeParentMap);
+        // ETP-6104: a page of posting accounts needs only their own balances, no rollup: read
+        // fact_acct by account (indexed) instead of the client's whole year.
+        List<String> leafPageIds = isSummaryMap.containsValue(Boolean.TRUE) ? null : ids;
+        Map<String, BigDecimal[]> ytdBalances = computeYtdBalances(clientId, treeData.nodeParentMap,
+            leafPageIds);
         applyYtdBalances(data, ytdBalances);
-      }
-      // Show only subaccounts (issummary = 'N') — summary/group accounts are navigation
-      // artefacts only; the UI groups rows by parentCode4 instead.
-      if (containsSummaryRows(isSummaryMap)) {
-        filterToSubaccounts(data, isSummaryMap, context.getPreviousResult().getBody());
       }
     }
 
@@ -726,36 +753,6 @@ public class ChartOfAccountsHandler implements NeoHandler {
       OBContext.restorePreviousMode();
     }
     return result;
-  }
-
-  /**
-   * Removes summary accounts ({@code IsSummary = 'Y'}) from the list response in-place.
-   * Rebuilds the {@code response.data} JSONArray keeping only posting/subaccounts,
-   * and updates {@code response.totalRows} to match.
-   */
-  private static void filterToSubaccounts(JSONArray data, Map<String, Boolean> isSummaryMap,
-      JSONObject responseBody) throws Exception {
-    JSONArray filtered = new JSONArray();
-    for (int i = 0; i < data.length(); i++) {
-      JSONObject entry = data.optJSONObject(i);
-      if (entry == null) {
-        continue;
-      }
-      String id = entry.optString("id", null);
-      Boolean isSummary = id != null ? isSummaryMap.get(id) : null;
-      if (!Boolean.TRUE.equals(isSummary)) {
-        filtered.put(entry);
-      }
-    }
-    JSONObject response = responseBody.optJSONObject(RESP_RESPONSE);
-    if (response != null) {
-      response.put("data", filtered);
-      response.put(RESP_TOTAL_ROWS, filtered.length());
-    }
-  }
-
-  private static boolean containsSummaryRows(Map<String, Boolean> isSummaryMap) {
-    return isSummaryMap.values().stream().anyMatch(Boolean.TRUE::equals);
   }
 
   // ── B. Hierarchy metadata ──────────────────────────────────────────────────
@@ -938,7 +935,7 @@ public class ChartOfAccountsHandler implements NeoHandler {
     JSONArray ancestors = ChartOfAccountsTreeMath.buildAncestorChain(id, tree.nodeParentMap,
         tree.nodeValueMap, tree.nodeNameMap, tree.nodeElementLevelMap);
     // ETP-5399: resolved from this row's DIRECT PARENT, not the row's own id. Every real GET
-    // list row here is a leaf (issummary = 'N' at the SQL level — see filterToSubaccounts), and
+    // list row here is a leaf (issummary = 'N' at the SQL level — see readPredicates), and
     // a leaf's direct parent is always the Breakdown-level grouping node whose Value is the
     // correct new-subaccount prefix (confirmed: this client's whole wired tree has zero
     // exceptions to the E -> E|C -> D -> S level chain). This is the corrected, structural
@@ -977,12 +974,14 @@ public class ChartOfAccountsHandler implements NeoHandler {
    *
    * @param clientId      the {@code AD_Client_ID} of the current tenant
    * @param nodeParentMap tree parent relationship (from {@link #loadTreeData})
+   * @param leafIds       posting accounts to read alone, without rollup; {@code null} reads every
+   *                      account of the client and rolls the totals up to the summary accounts
    * @return map of {@code C_ElementValue_ID} → {@code [ytdDebit, ytdCredit, ytdBalance]};
    *         empty map when no fiscal year is active
    */
   @SuppressWarnings("unchecked")
   private Map<String, BigDecimal[]> computeYtdBalances(String clientId,
-      Map<String, String> nodeParentMap) {
+      Map<String, String> nodeParentMap, List<String> leafIds) {
     OBContext.setAdminMode(true);
     try {
       // 1. Find the current fiscal year
@@ -1000,9 +999,12 @@ public class ChartOfAccountsHandler implements NeoHandler {
       // 2. Aggregate YTD balances for all posting accounts
       NativeQuery<Object> balQry = (NativeQuery<Object>) OBDal.getInstance()
           .getSession()
-          .createNativeQuery(SQL_YTD_BALANCES);
+          .createNativeQuery(leafIds == null ? SQL_YTD_BALANCES : SQL_YTD_BALANCES_OF_ACCOUNTS);
       balQry.setParameter("yearId", yearId);
       balQry.setParameter(PARAM_CLIENT_ID, clientId);
+      if (leafIds != null) {
+        balQry.setParameterList("accountIds", leafIds);
+      }
       List<Object> balRows = balQry.list();
 
       Map<String, BigDecimal[]> balances = new HashMap<>(balRows.size() * 2);
@@ -1015,8 +1017,10 @@ public class ChartOfAccountsHandler implements NeoHandler {
         balances.put(accountId, new BigDecimal[]{debit, credit, balance});
       }
 
-      // 3. Roll up leaf totals to summary/parent accounts in-memory
-      rollupBalances(balances, nodeParentMap);
+      // 3. Roll up leaf totals to summary/parent accounts in-memory (a leaf-only page has none)
+      if (leafIds == null) {
+        rollupBalances(balances, nodeParentMap);
+      }
 
       return balances;
 

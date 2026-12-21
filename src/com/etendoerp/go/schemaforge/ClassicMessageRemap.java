@@ -45,7 +45,8 @@ import com.etendoerp.go.usage.IsolatedDalRead;
 /**
  * Replaces, on NEO's way out, the text of a Classic module message that names Classic-only UI (a
  * tab, a process, a window, a field label that differs in Etendo GO) with a GO-authored text in the
- * request language (ETP-6158).
+ * request language (ETP-6158). Also rewords a Classic message that names no Classic UI but gives the
+ * user no way out (ETP-6876, {@code DifferentDocumentNo}: GO says where to fix it).
  *
  * <p><b>Why here.</b> The Spanish fiscal modules (VERI*FACTU, TicketBAI, SII, AEAT 303/349/390)
  * share their {@code AD_MESSAGE} rows with Classic, so the rows themselves cannot change. The text
@@ -87,7 +88,9 @@ import com.etendoerp.go.usage.IsolatedDalRead;
  * language's bundle lacks the key, and the Classic text left as is when neither has it.
  *
  * <p><b>Identity.</b> When the recognised text sits next to a {@code messageKeys} array, or inside
- * an {@code error} object (or at the root of an MCP error result, {@link #applyToErrorBody}), its
+ * an {@code error} object (or at the root of an MCP error result, {@link #applyToErrorBody}, or,
+ * on REST, at the root of any response of status 400 or more that has no {@code error} object, the
+ * shape of a failed Classic process result such as an invoice completion, ETP-6876), its
  * {@code AD_MESSAGE} key is added there, so a client keyed on the identity keeps finding it. A text
  * that is already the GO text of an entry, in any catalog language, is recognised too: the key is
  * published and the text left alone, so the remap is idempotent and the key survives a text that
@@ -125,7 +128,8 @@ public final class ClassicMessageRemap {
    * The catalogued messages: only messages a GO user can actually trigger (a message GO never
    * shows is left out, ETP-6158). To add one: add the entry here and its text to BOTH
    * {@code messages/neo_hints_es.properties} and {@code neo_hints_en.properties} under the same key
-   * (see neo-headless.md §4.17).
+   * (see neo-headless.md §4.17). Groups A-D reword texts that name Classic-only UI or a field
+   * labelled differently in GO; group E (ETP-6876) rewords a message that gives no way out.
    */
   static final List<Entry> ENTRIES = List.of(
       // A — the text names Classic-only UI
@@ -148,6 +152,13 @@ public final class ClassicMessageRemap {
       Entry.ofAdMessage("TBAI_EmptyNifCode"),
       Entry.ofAdMessage("TBAI_EmptyPostalCode"),
       Entry.ofAdMessage("TBAI_EmptyDir"),
+      // ETP-6759: raised on Confirmar and on a TicketBAI send; the Classic text names the
+      // organization SIF configuration, GO edits the cause in the tax SIF data.
+      Entry.ofAdMessage("TBAI_EmptyExemptionCause"),
+      // ETP-6759: same moments; a line whose tax is only a withholding declares no base.
+      Entry.ofAdMessage("TBAI_WithholdingWithoutBase"),
+      // ETP-6759: same moments; the IVA regime keys of the taxes cannot go in one invoice.
+      Entry.ofAdMessage("TBAI_IncompatibleRegimeKeys"),
       // ETP-6284 (QA CP-21b): raised by AEATSII_C_INVOICE_POST_EP on completion; it names no field.
       Entry.ofAdMessage("AEATSII_NULL_FIELD_PUR"),
       // C — misleading in both products, corrected in GO only
@@ -161,6 +172,9 @@ public final class ClassicMessageRemap {
       Entry.ofAdMessage("PSD2_ImportDateBeyondMaxInterval"),
       Entry.ofAdMessage("PSD2_ErrorRetrievingRransactionsForTheAccount"),
       Entry.ofAdMessage("PSD2_NoActiveConnectionForAccount"),
+      // E — ETP-6876: core's C_INVOICE_POST refuses a completion whose document number is already
+      // taken in the fiscal year. Classic text gives no way out; GO says how to recover.
+      Entry.ofAdMessage("DifferentDocumentNo"),
       // Literal Classic sentences with no AD_MESSAGE (SIIUtils.invoicePreviousValidations,
       // ETP-5745). GO labels: sifDataTabs.field.invoiceType ("Tipo factura") and the purchase
       // invoice's POReference override ("Nº documento"), see purchase-invoice.md.
@@ -220,7 +234,17 @@ public final class ClassicMessageRemap {
    */
   public static NeoResponse apply(NeoResponse response, String language) {
     if (response != null) {
-      applyToBody(response.getBody(), language);
+      JSONObject body = response.getBody();
+      // ETP-6876: a status >= 400 body with no `error` object (a failed Classic process result) is
+      // itself the error object, so a recognised key goes in a root messageKeys. Decided by shape,
+      // never by what the response is about.
+      boolean rootIsError = response.getHttpStatus() >= 400 && body != null
+          && !(body.opt(KEY_ERROR) instanceof JSONObject);
+      if (rootIsError) {
+        visitRoot(body, KEY_ERROR, language);
+      } else {
+        applyToBody(response.getBody(), language);
+      }
     }
     return response;
   }

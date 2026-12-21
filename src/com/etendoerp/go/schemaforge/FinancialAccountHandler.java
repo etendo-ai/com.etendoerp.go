@@ -559,10 +559,13 @@ public class FinancialAccountHandler implements NeoHandler {
    * {@code deleteBlockedReason} (ETP-4871) follow the same rule — one batched query for the
    * whole page, never {@link FinancialAccountDeleteSupport#findDeleteBlockers} called per row.
    *
-   * <p>The summary deliberately aggregates only the rows present in <b>this</b> response rather
-   * than the loader's own universe: the generic CRUD already applied the role's readable-org and
-   * window-access filters, so aggregating anything wider would show totals for accounts the caller
-   * cannot see.
+   * <p>The {@code summary} covers the WHOLE filtered set, not the page: it comes from one grouped
+   * query over the same filters as the list ({@link NeoListAggregateQuery}, group by currency),
+   * so the generic CRUD's readable-org / window-access / criteria filters apply to it too. It
+   * follows the filter literally (no "active only" guard): the list's default Estado=Activa
+   * criterion excludes archived accounts, and selecting Archivada shows their balances. When the
+   * request did not go through the default list path (MCP, {@code NeoListAggregateQuery.of} is
+   * {@code null}) it falls back to aggregating the rows of this page, active accounts only.
    */
   private void injectDerivedFields(NeoContext context, JSONArray dataArr) throws Exception {
     FinancialAccountsPageHandler loaders = pageLoaders();
@@ -585,6 +588,26 @@ public class FinancialAccountHandler implements NeoHandler {
       }
     }
 
+    JSONObject envelope = context.getPreviousResult().getBody().optJSONObject("response");
+    if (envelope == null) {
+      return;
+    }
+    // Last query on purpose: a failed grouped query aborts the Postgres transaction and anything
+    // after it would fail too. A failure is logged and the key omitted — the list must never fail
+    // because its sidebar could not be computed.
+    List<FinancialAccountListSummary.Group> groups;
+    try {
+      groups = loadSummaryGroups(context);
+    } catch (Exception e) {
+      log.warn("financial-account afterHandle: could not build the whole-set list summary: {}",
+          e.getMessage());
+      return;
+    }
+    if (groups != null) {
+      envelope.put(FIELD_SUMMARY,
+          loaders.buildSummaryFromGroups(groups, loaders.resolveOrgCurrency()));
+      return;
+    }
     // Iterate `byId` (loader order: isdefault DESC, name ASC) rather than the CRUD's
     // row order, so `summary.byCurrency` keeps the same sequence the accounts-page
     // handler produced and the sidebar's currency list does not visibly reorder.
@@ -594,13 +617,22 @@ public class FinancialAccountHandler implements NeoHandler {
         visible.add(entry.getValue());
       }
     }
+    // Converted into the login org's functional currency (ETP-5580). Never call buildSummary
+    // without the org currency: the null fallback is the raw cross-currency sum the bug was.
+    envelope.put(FIELD_SUMMARY, loaders.buildSummary(visible, loaders.resolveOrgCurrency()));
+  }
 
-    JSONObject envelope = context.getPreviousResult().getBody().optJSONObject("response");
-    if (envelope != null) {
-      // Converted into the login org's functional currency (ETP-5580). Never call buildSummary
-      // without the org currency: the null fallback is the raw cross-currency sum the bug was.
-      envelope.put(FIELD_SUMMARY, loaders.buildSummary(visible, loaders.resolveOrgCurrency()));
-    }
+  /**
+   * Package-private seam: the per-currency groups of the list's whole filtered set, or {@code null}
+   * when this request did not go through the default list path (MCP: {@code
+   * NeoListAggregateQuery.of} is {@code null}), so unit tests can stub it without the DAL.
+   *
+   * @param context the request context
+   * @return one group per currency of the filtered set, or {@code null}
+   */
+  List<FinancialAccountListSummary.Group> loadSummaryGroups(NeoContext context) {
+    NeoListAggregateQuery query = NeoListAggregateQuery.of(context);
+    return query == null ? null : FinancialAccountListSummary.load(query);
   }
 
   /**
@@ -819,7 +851,7 @@ public class FinancialAccountHandler implements NeoHandler {
     String iban = StringUtils.trimToEmpty(FinancialAccountCountrySupport.bodyString(body, FIELD_IBAN));
     String swift = body.optString(FIELD_SWIFT_CODE, "").trim();
 
-    NeoResponse nameError = validateRenamedName(name, id);
+    NeoResponse nameError = FinancialAccountSupport.validateRenamedName(name, id, this::nameExists);
     if (nameError != null) {
       return nameError;
     }
@@ -1062,29 +1094,6 @@ public class FinancialAccountHandler implements NeoHandler {
   // ---------------------------------------------------------------------------
   // The pure body validators (validateAmountTolerance, validateLengths, isArchivingRequest) live in
   // FinancialAccountSupport since ETP-5447, to keep this class under java:S1448.
-
-  /**
-   * Validates the name an update is trying to set. A {@code null} name means the caller never sent
-   * the field, so a partial update that does not rename the account skips these checks entirely —
-   * which is why this cannot reuse {@link FinancialAccountSupport#validateLengths}, whose blank
-   * check is unconditional.
-   */
-  private NeoResponse validateRenamedName(String name, String id) {
-    if (name == null) {
-      return null;
-    }
-    if (StringUtils.isBlank(name)) {
-      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, "Name is required");
-    }
-    if (name.length() > NAME_MAX_LENGTH) {
-      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, "Name is too long");
-    }
-    if (nameExists(name, id)) {
-      return NeoResponse.error(HttpServletResponse.SC_CONFLICT,
-          "An account with this name already exists");
-    }
-    return null;
-  }
 
   void injectDefaultMatchingAlgorithm(JSONObject body) throws JSONException {
     if (StringUtils.isNotBlank(body.optString(FIELD_MATCHING_ALGORITHM, ""))) {

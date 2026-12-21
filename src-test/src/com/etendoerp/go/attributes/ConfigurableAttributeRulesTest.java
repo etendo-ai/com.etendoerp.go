@@ -55,6 +55,28 @@ public class ConfigurableAttributeRulesTest {
     }
   }
 
+  // --- the code of a definition (ETP-6584) ------------------------------------------------------------
+
+  @Test
+  public void aCodeOfOneToSixtyLettersDigitsOrUnderscoresIsAccepted() {
+    for (String code : new String[] { "a", "Z", "7", "_", "CF_Colour_01", repeat('x', 60) }) {
+      assertNull(code, ConfigurableAttributeRules.checkDefinitionCode(code));
+    }
+  }
+
+  @Test
+  public void aCodeOutsideThePatternIsRefused() {
+    for (String code : new String[] { null, "", repeat('x', 61), "with space", "dash-ed", "dot.ted", "año",
+        "colour\n", "\ncolour", "custom_fields.code" }) {
+      assertEquals(String.valueOf(code), ConfigurableAttributeRules.MSG_CODE_INVALID,
+          ConfigurableAttributeRules.checkDefinitionCode(code));
+    }
+  }
+
+  private static String repeat(char c, int times) {
+    return String.valueOf(c).repeat(times);
+  }
+
   @Test
   public void aTextDefinitionNeedsExactlyATextValue() {
     assertNull(ConfigurableAttributeRules.checkValueColumns("T", "red", null));
@@ -128,5 +150,33 @@ public class ConfigurableAttributeRulesTest {
     assertNull(ConfigurableAttributeRules.checkValueInput("42", null));
     assertNull(ConfigurableAttributeRules.checkValueInput(-0.000123456789, null));
     assertNull(ConfigurableAttributeRules.checkValueInput(7, null));
+  }
+
+  /** ETP-6747: the DAL refused a longer text with a raw 500; the rule counts as the DAL does. */
+  @Test
+  public void aTextLongerThanTheLimitIsRefusedAndOneOfTheLimitFits() {
+    assertEquals(ConfigurableAttributeRules.MSG_VALUE_TOO_LONG,
+        ConfigurableAttributeRules.checkTextLength("x".repeat(2001), 2000));
+    assertNull(ConfigurableAttributeRules.checkTextLength("x".repeat(2000), 2000));
+    assertNull(ConfigurableAttributeRules.checkTextLength("", 2000));
+    assertNull(ConfigurableAttributeRules.checkTextLength(null, 2000));
+    assertNull(ConfigurableAttributeRules.checkTextLength(123456, 3));
+  }
+
+  @Test
+  public void theTextLimitIsTheFieldLengthOfTheModelColumn() {
+    org.openbravo.base.model.Property property = org.mockito.Mockito.mock(org.openbravo.base.model.Property.class);
+    org.mockito.Mockito.when(property.getFieldLength()).thenReturn(2000);
+    org.openbravo.base.model.Entity entity = org.mockito.Mockito.mock(org.openbravo.base.model.Entity.class);
+    org.mockito.Mockito.when(entity.getProperty("textValue")).thenReturn(property);
+    org.openbravo.base.model.ModelProvider provider = org.mockito.Mockito.mock(
+        org.openbravo.base.model.ModelProvider.class);
+    org.mockito.Mockito.when(provider.getEntity("ETGO_Attr_Record_Value")).thenReturn(entity);
+    try (org.mockito.MockedStatic<org.openbravo.base.model.ModelProvider> model = org.mockito.Mockito.mockStatic(
+        org.openbravo.base.model.ModelProvider.class)) {
+      model.when(org.openbravo.base.model.ModelProvider::getInstance).thenReturn(provider);
+
+      assertEquals(2000, ConfigurableAttributeRules.textValueMaxLength());
+    }
   }
 }

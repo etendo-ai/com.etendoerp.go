@@ -22,6 +22,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mockStatic;
 
 import java.util.List;
@@ -31,6 +32,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 
+import com.etendoerp.go.attributes.CustomFieldsAdminGate;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoResponse;
@@ -47,15 +49,18 @@ public class AttributeEnumOptionHandlerTest {
 
   private final AttributeEnumOptionHandler handler = new AttributeEnumOptionHandler();
   private MockedStatic<CustomFieldsFlag> flag;
+  private MockedStatic<CustomFieldsAdminGate> adminGate;
 
   @Before
   public void mockTheGate() {
     flag = mockStatic(CustomFieldsFlag.class);
+    adminGate = mockStatic(CustomFieldsAdminGate.class); // unstubbed: every role passes
   }
 
   @After
   public void closeTheGate() {
     flag.close();
+    adminGate.close();
   }
 
   private void flagOn() {
@@ -84,6 +89,30 @@ public class AttributeEnumOptionHandlerTest {
     flagOn();
 
     assertNull(handler.handle(get()));
+  }
+
+  /** ETP-6858: with the flag on, a write by a role that is not an administrator is refused. */
+  @Test
+  public void handleReturnsTheAdminGateRefusalWhenOn() {
+    flagOn();
+    NeoResponse notAdmin = NeoResponse.error(403, "admin only");
+    NeoContext write = NeoContext.builder().specName("attribute-definition").entityName("enumOption")
+        .httpMethod("POST").build();
+    adminGate.when(() -> CustomFieldsAdminGate.refusalUnlessAdminWrite(write)).thenReturn(notAdmin);
+
+    assertSame(notAdmin, handler.handle(write));
+  }
+
+  /** With the flag off a non-admin write gets feature_disabled, not access_denied: the flag check runs first. */
+  @Test
+  public void whenOffTheFlagRefusalWinsOverTheAdminGate() {
+    flagOff();
+    adminGate.when(() -> CustomFieldsAdminGate.refusalUnlessAdminWrite(any()))
+        .thenReturn(NeoResponse.error(403, "admin only"));
+    NeoContext write = NeoContext.builder().specName("attribute-definition").entityName("enumOption")
+        .httpMethod("POST").build();
+
+    assertSame(DISABLED, handler.handle(write));
   }
 
   @Test

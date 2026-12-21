@@ -48,6 +48,13 @@ inputs:
     description: "'1' uploads a new snapshot to the shared cache (needs the read-write keys), '0' only reads."
     required: false
     default: '0'
+  gradle_cache:
+    description: >-
+      'restore' only reads the Gradle cache, 'save' also saves it at the job's end when its key had
+      no exact entry, 'warm' resolves the dependencies into it and saves it without building the
+      environment.
+    required: false
+    default: restore
 
 outputs:
   schema_forge_branch:
@@ -130,6 +137,7 @@ runs:
         path: etendo_core/schema_forge
 
     - name: Checkout etendo-localenv
+      if: inputs.gradle_cache != 'warm'
       uses: actions/checkout@v4
       with:
         repository: etendo-ai/etendo-localenv
@@ -137,12 +145,39 @@ runs:
         ref: main
         path: etendo-localenv
 
-    # After the checkouts: the Gradle cache keys on the build files of the core and the modules.
     - uses: actions/setup-java@v4
       with:
         distribution: temurin
         java-version: '17'
-        cache: gradle
+
+    # After the checkouts: the Gradle cache keys on the build files of the core and the modules.
+    # ETP-6809: setup-java's `cache: gradle` only restored an exact key, and a PR can only read the
+    # entries of its own ref and of main, so every mergeblock PR downloaded everything in its three
+    # jobs at once (Maven Central answered 429) and saved a ~320 MB copy no other run could use.
+    # As in the mini pipeline, a PR restores read-only, falling back through restore-keys, and only
+    # main saves: its full runs, and the gradle-cache job of a push that skips them.
+    - name: Gradle cache
+      id: gradle-cache
+      if: inputs.gradle_cache != 'restore'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: gradle-${{ runner.os }}-${{ hashFiles('etendo_core/**/*.gradle*', 'etendo_core/**/gradle-wrapper.properties') }}
+        restore-keys: |
+          gradle-${{ runner.os }}-
+
+    - name: Gradle cache (read-only)
+      if: inputs.gradle_cache == 'restore'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: gradle-${{ runner.os }}-${{ hashFiles('etendo_core/**/*.gradle*', 'etendo_core/**/gradle-wrapper.properties') }}
+        restore-keys: |
+          gradle-${{ runner.os }}-
 
     # ETP-6465: `up` downloads PostgreSQL (zonky, from Maven Central) and Tomcat into
     # $LOCALENV_CACHE/bin on every fresh runner, and Maven Central answers 429 to the shared runner
@@ -150,6 +185,7 @@ runs:
     # into the PostgreSQL tree, hence its version in that key. Tomcat has its own entry because
     # this action runs `up --no-tomcat`: it is saved by the first job that starts Tomcat.
     - name: Binary versions
+      if: inputs.gradle_cache != 'warm'
       id: le-bins
       shell: bash
       run: |
@@ -159,12 +195,14 @@ runs:
         done
 
     - name: Cache the PostgreSQL binaries
+      if: inputs.gradle_cache != 'warm'
       uses: actions/cache@v4
       with:
         path: ${{ runner.temp }}/localenv-cache/bin/pg-*
         key: localenv-pg-${{ runner.os }}-${{ runner.arch }}-${{ steps.le-bins.outputs.PG_VERSION }}-vec${{ steps.le-bins.outputs.PGVECTOR_VERSION }}
 
     - name: Cache the Tomcat binaries
+      if: inputs.gradle_cache != 'warm'
       uses: actions/cache@v4
       with:
         path: ${{ runner.temp }}/localenv-cache/bin/apache-tomcat-*
@@ -217,7 +255,16 @@ runs:
     # With LOCALENV_PUSH=1 `up` uploads the new snapshot in a detached background sync that the
     # job's end would cut, so `cache sync` waits for it (it says "sync already running" until the
     # lock is free).
+    - name: Resolve the Gradle dependencies
+      if: inputs.gradle_cache == 'warm' && steps.gradle-cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: etendo_core
+      run: |
+        ./gradlew prepareConfig
+        ./gradlew --init-script "$GITHUB_ACTION_PATH/resolve-dependencies.gradle" resolveAllDependencies
+
     - name: Build the environment
+      if: inputs.gradle_cache != 'warm'
       shell: bash
       working-directory: etendo_core
       env:
@@ -260,6 +307,7 @@ runs:
 
     # Jenkins copies these into the deployed webapp too: onboarding reads them from the classpath.
     - name: Copy the onboarding sampledata into the webapp
+      if: inputs.gradle_cache != 'warm'
       shell: bash
       working-directory: etendo_core
       run: |

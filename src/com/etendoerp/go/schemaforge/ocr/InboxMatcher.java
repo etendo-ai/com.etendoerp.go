@@ -62,15 +62,19 @@ import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.common.GoAccountResolver;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Address;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.AddressState;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicate;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicates;
+import com.etendoerp.go.schemaforge.util.AddressLineSplitter;
+import com.etendoerp.go.schemaforge.util.StructuredAddressComposer;
 
 /**
  * Builds the {@code CURRENT_DATA} document of the invoice inbox from a sanitized extraction
@@ -87,8 +91,15 @@ public final class InboxMatcher {
   /** Decimals of a discount percent (as a line's). */
   private static final int DISCOUNT_SCALE = 4;
 
+  private static final String K_ADDRESS = "address";
+  private static final String K_POSTAL_CODE = "postalCode";
+  private static final String K_CITY = "city";
+  private static final String K_BUILDING_NUMBER = "buildingNumber";
+  private static final String K_BUILDING_NAME = "buildingName";
+
   private final OcrLookups lookups;
   private final String organizationId;
+  private final BooleanSupplier structuredAddress;
 
   /**
    * Creates the matcher for the session's current organization.
@@ -107,8 +118,57 @@ public final class InboxMatcher {
    *                       new product ({@code null}: the session's current one)
    */
   public InboxMatcher(OcrLookups lookups, String organizationId) {
+    this(lookups, organizationId, InboxMatcher::structuredAddressOfCurrentAccount);
+  }
+
+  /**
+   * Creates the matcher with an explicit structured-address decision (tests).
+   *
+   * @param lookups           the lookups of the document type
+   * @param organizationId    see {@link #InboxMatcher(OcrLookups, String)}
+   * @param structuredAddress whether a new vendor's address line is split into street, number and
+   *                          building name, asked once per {@link #build}
+   */
+  InboxMatcher(OcrLookups lookups, String organizationId, BooleanSupplier structuredAddress) {
     this.lookups = lookups;
     this.organizationId = organizationId;
+    this.structuredAddress = structuredAddress;
+  }
+
+  /**
+   * Whether this matcher splits a new vendor's address line (the structured-address decision).
+   *
+   * @return {@code true} when the line is split into street, number and building name
+   */
+  public boolean structuredAddress() {
+    return structuredAddress.getAsBoolean();
+  }
+
+  /**
+   * The same matcher with the structured-address decision fixed. A reprocess uses it to build the
+   * previous reading in both layouts, so a stored vendor of either shape is told from an edit
+   * ({@code InvoiceInboxReprocessMerge}).
+   *
+   * @param on whether the address line is split
+   * @return a matcher over the same lookups and organization
+   */
+  public InboxMatcher withStructuredAddress(boolean on) {
+    return new InboxMatcher(lookups, organizationId, () -> on);
+  }
+
+  /**
+   * Whether the {@code structured-address-for-sepa} flag is on for the account of the user whose
+   * context the worker runs in ({@code InvoiceInboxProcessor} sets the context of the user who owns
+   * the document before it matches). The same account the review form resolves the flag for, in the
+   * usual case of one person reviewing their own inbox; the flag is evaluated per account, so it
+   * needs no request. Any failure is off: the address then stays as the single line it was read.
+   */
+  private static boolean structuredAddressOfCurrentAccount() {
+    try {
+      return StructuredAddressComposer.isEnabled(GoAccountResolver.currentAccountEmail());
+    } catch (RuntimeException e) {
+      return false;
+    }
   }
 
   /**
@@ -154,7 +214,7 @@ public final class InboxMatcher {
     JSONObject issuer = extraction.optJSONObject("issuer");
     String name = OcrJson.str(extraction, "vendor_name");
     String taxId = OcrJson.str(issuer, "tax_id_raw");
-    return new JSONObject().put(K_NAME, OcrJson.filled(name) ? name : OcrJson.str(issuer, K_NAME))
+    JSONObject vendor = new JSONObject().put(K_NAME, OcrJson.filled(name) ? name : OcrJson.str(issuer, K_NAME))
         .put(K_TAX_ID, OcrJson.filled(taxId) ? taxId : OcrJson.str(extraction, "tax_id"))
         .put("address", OcrJson.str(extraction, "vendor_address"))
         .put("postalCode", OcrJson.str(extraction, "vendor_postal_code"))
@@ -162,6 +222,34 @@ public final class InboxMatcher {
         .put("country", OcrJson.str(extraction, "vendor_country"))
         .put("email", OcrJson.str(extraction, "vendor_email"))
         .put("phone", OcrJson.str(extraction, "vendor_phone"));
+    if (structuredAddress.getAsBoolean()) {
+      splitStructuredAddress(vendor);
+    }
+    return vendor;
+  }
+
+  /**
+   * ETP-6361: with the structured-address flag on, the form of a new vendor has a street, a building
+   * number and a building name field, while the OCR reads one printed line. The line is split here, once,
+   * when the document is built, so the form already shows (and the person can edit) what will be
+   * saved. The number and the floor/door fragment are seeded only when the split finds them; a line it
+   * cannot split stays whole in the street. The postal code and city read separately are stripped from
+   * the end of the line when they repeat there. See {@link AddressLineSplitter}.
+   */
+  private static void splitStructuredAddress(JSONObject vendor) throws JSONException {
+    String line = vendor.optString(K_ADDRESS, "");
+    if (!OcrJson.filled(line)) {
+      return;
+    }
+    AddressLineSplitter.Parts parts = AddressLineSplitter.split(line,
+        vendor.optString(K_POSTAL_CODE, ""), vendor.optString(K_CITY, ""));
+    vendor.put(K_ADDRESS, parts.street());
+    if (!parts.number().isEmpty()) {
+      vendor.put(K_BUILDING_NUMBER, parts.number());
+    }
+    if (!parts.detail().isEmpty()) {
+      vendor.put(K_BUILDING_NAME, parts.detail());
+    }
   }
 
   /** Address of a linked vendor; writes its state into the vendor block and returns the location. */

@@ -52,6 +52,7 @@ import org.hibernate.Session;
 import org.hibernate.jdbc.ReturningWork;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.stubbing.Answer;
@@ -2107,6 +2108,49 @@ class InvoiceInboxApplyTest {
   }
 
   @Test
+  void address2IsStoredTrimmedWithOrWithoutTheFlag() throws Exception {
+    for (boolean on : new boolean[] {false, true}) {
+      useVendor(SPAIN_VENDOR);
+      try (MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts =
+          mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+          MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags = structuredFlag(on, accounts)) {
+        assertSaved(apply("{op:'newVendor',fields:{address2:' Piso 2 '}}"));
+      }
+
+      assertEquals("Piso 2",
+          header().getJSONObject("vendor").getJSONObject("extracted").getString("address2"), "flag " + on);
+      assertTrue(state.adjusted);
+    }
+  }
+
+  @Test
+  void address2IsBoundedBySixtyCharacters() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    assertRefusal(apply("{op:'newVendor',fields:{address2:'" + "B".repeat(61) + "'}}"), 422,
+        "invalid_value");
+    assertSaved(apply("{op:'newVendor',fields:{address2:'" + "B".repeat(60) + "'}}"));
+    assertEquals(60,
+        header().getJSONObject("vendor").getJSONObject("extracted").getString("address2").length());
+  }
+
+  @Test
+  void aBlankAddress2ClearsIt() throws Exception {
+    useVendor("{state:'new',candidates:[],extracted:{name:'ACME SL',taxId:'B1',countryName:'Spain',"
+        + "address2:'Piso 2'},addressState:'UNKNOWN',locationId:null}");
+
+    assertSaved(apply("{op:'newVendor',fields:{address2:'  '}}"));
+
+    assertEquals("", header().getJSONObject("vendor").getJSONObject("extracted").optString("address2", ""));
+    assertTrue(state.adjusted);
+  }
+
+  @Test
+  void anUnknownVendorKeyIsStillRefusedNextToAddress2() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    assertRefusal(apply("{op:'newVendor',fields:{address2:'Piso 2',address3:'x'}}"), 400, "invalid_request");
+  }
+
+  @Test
   void resendingAnUntouchedLongOcrAddressIsANoOpButNewLongInputIsRefused() throws Exception {
     String longAddress = "C".repeat(70);
     useVendor("{state:'new',candidates:[],extracted:{name:'ACME SL',taxId:'B1',address:'"
@@ -2239,6 +2283,95 @@ class InvoiceInboxApplyTest {
     assertFalse(product.has("new"));
     assertEquals("P3", product.getJSONArray("candidates").getJSONObject(0).getString("id"));
     assertTrue(state.adjusted);
+  }
+
+  private static final String SIMILAR_HISTORY_PRODUCT = "{state:'linked',id:'P1',name:'Alquiler',"
+      + "matchedBy:'history',historyMatch:'similar',candidates:[{id:'P3',name:'Prod3'}]}";
+
+  @Test
+  @DisplayName("ETP-6364: picking a product on a near-history link drops historyMatch: manual, no stale key, candidates kept")
+  void selectProductOnASimilarHistoryLinkDropsHistoryMatch() throws Exception {
+    useProduct(0, SIMILAR_HISTORY_PRODUCT);
+
+    assertSaved(apply("{op:'selectProduct',index:0,id:'P2'}"));
+
+    JSONObject product = lineAt(0).getJSONObject("product");
+    assertEquals("linked", product.getString("state"));
+    assertEquals("manual", product.getString("matchedBy"));
+    assertEquals("P2", product.getString("id"));
+    assertFalse(product.has("historyMatch"));
+    assertEquals("P3", product.getJSONArray("candidates").getJSONObject(0).getString("id"));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: re-selecting the near-history product itself is the no-op it always was: the stored product is untouched")
+  void reselectingASimilarHistoryProductChangesNothing() throws Exception {
+    useProduct(0, SIMILAR_HISTORY_PRODUCT);
+    String before = commit();
+
+    assertSaved(apply("{op:'selectProduct',index:0,id:'P1'}"));
+
+    assertEquals("similar", lineAt(0).getJSONObject("product").getString("historyMatch"));
+    assertEquals("history", lineAt(0).getJSONObject("product").getString("matchedBy"));
+    assertEquals(before, commit());
+  }
+
+  @Test
+  @DisplayName("ETP-6364: asking for a new product on a near-history link replaces it: state new, userCreated, no historyMatch, no matchedBy")
+  void newProductOnASimilarHistoryLinkDropsHistoryMatch() throws Exception {
+    useProduct(0, SIMILAR_HISTORY_PRODUCT);
+
+    assertSaved(apply("{op:'newProduct',index:0,name:'Mine'}"));
+
+    JSONObject product = lineAt(0).getJSONObject("product");
+    assertEquals("new", product.getString("state"));
+    assertTrue(product.isNull("id"));
+    assertFalse(product.has("historyMatch"));
+    assertFalse(product.has("matchedBy"));
+    assertTrue(product.getBoolean("userCreated"));
+    assertEquals("Mine", product.getJSONObject("new").getString("name"));
+  }
+
+  private JSONArray refreshedFromMemory() throws Exception {
+    OcrLookups memory = mock(OcrLookups.class);
+    List<String> descriptions = List.of("d0", "d1", "d2", "d3");
+    when(memory.productHistory("V2", descriptions)).thenReturn(Optional.of(List.of(
+        List.of(new HistoryProduct("H0", "Identical", 4)), List.of(), List.of(), List.of())));
+    when(memory.productHistoryNear("V2", List.of("d1", "d2", "d3"))).thenReturn(Optional.of(List.of(
+        List.of(new HistoryProduct("N1", "Near", 2)), List.of(), List.of())));
+    when(memory.productCandidates(eq(descriptions), anyInt())).thenReturn(List.of(List.of(),
+        List.of(), List.of(new OcrLookups.Candidate("C2", "d2", "100", "100", "exact")),
+        List.of()));
+    String stale = "{state:'linked',id:'OLD',matchedBy:'history',historyMatch:'similar'}";
+    JSONArray lines = new JSONArray("[{index:0,product:" + stale + "},{index:1,product:" + stale
+        + "},{index:2,product:" + stale + "},{index:3,product:" + stale + "}]");
+
+    InvoiceInboxApplyRecompute.refreshSupplierProducts(memory, "V2", lines,
+        "{line_items:[{description:'d0'},{description:'d1'},{description:'d2'},{description:'d3'}]}");
+    return lines;
+  }
+
+  @Test
+  @DisplayName("ETP-6364: a supplier change replaces the whole stale product: identical history, catalog exact and nothing carry no historyMatch; a near history carries similar")
+  void aSupplierChangeNeverKeepsAStaleHistoryMatch() throws Exception {
+    JSONArray lines = refreshedFromMemory();
+
+    JSONObject identical = lines.getJSONObject(0).getJSONObject("product");
+    assertEquals("H0", identical.getString("id"));
+    assertEquals("history", identical.getString("matchedBy"));
+    assertFalse(identical.has("historyMatch"));
+    JSONObject near = lines.getJSONObject(1).getJSONObject("product");
+    assertEquals("N1", near.getString("id"));
+    assertEquals("history", near.getString("matchedBy"));
+    assertEquals("similar", near.getString("historyMatch"));
+    JSONObject exact = lines.getJSONObject(2).getJSONObject("product");
+    assertEquals("C2", exact.getString("id"));
+    assertEquals("exact", exact.getString("matchedBy"));
+    assertFalse(exact.has("historyMatch"));
+    JSONObject none = lines.getJSONObject(3).getJSONObject("product");
+    assertEquals("ambiguous", none.getString("state"));
+    assertFalse(none.has("historyMatch"));
+    assertFalse(none.has("matchedBy"));
   }
 
   @Test
@@ -2657,7 +2790,13 @@ class InvoiceInboxApplyTest {
     use(doc()).getJSONObject("header").put("vendor", op("{state:'new',extracted:{name:'Acme',"
         + "taxId:'B1'},candidates:[]}"));
 
-    apply("{op:'setHeader',documentNo:'F-9'}");
+    // Pinned to the flat layout: the live verdict reads the real flag, which a local environment
+    // may have on (then the countries are read from the database).
+    try (MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts =
+        mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+        MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags = structuredFlag(false, accounts)) {
+      apply("{op:'setHeader',documentNo:'F-9'}");
+    }
 
     JSONObject validation = saved().getJSONObject("validation");
     assertFalse(validation.getBoolean("valid"));

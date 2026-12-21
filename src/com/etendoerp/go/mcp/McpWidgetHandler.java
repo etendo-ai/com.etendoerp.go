@@ -28,6 +28,7 @@ import org.openbravo.dal.core.OBContext;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoHandler;
+import com.etendoerp.go.schemaforge.NeoQueryParamGuard;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.WidgetAccessPolicy;
 import com.etendoerp.go.schemaforge.WidgetPeriod;
@@ -120,6 +121,11 @@ final class McpWidgetHandler {
         String key = keys.next();
         queryParams.put(key, params.optString(key, null));
       }
+    }
+    // ETP-6712: the widget handler is called directly, so the NeoServlet gate never sees these.
+    String refused = NeoQueryParamGuard.findRefusedParameter(queryParams);
+    if (refused != null) {
+      throw McpRequestRefusals.queryParameterNotAccepted(refused);
     }
 
     NeoContext context = NeoContext.builder()

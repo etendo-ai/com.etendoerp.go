@@ -27,6 +27,7 @@ import org.openbravo.dal.service.OBDal;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoRefusalException;
 import com.etendoerp.go.schemaforge.NeoListAggregateQuery;
+import com.etendoerp.go.schemaforge.NeoListNarrowing;
 import com.etendoerp.go.schemaforge.NeoListPage;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -81,12 +82,7 @@ public final class AttributeListQuery {
     if (list == null) {
       throw AttributeListRequest.invalid(MSG_LIST_READ_ONLY);
     }
-    // The fragments read e.client and e.organization: the listed table must carry them.
-    AttributeTargetResolver.entity(context.getAdTab() == null ? null : context.getAdTab().getTable());
-    SFSpec targetSpec = context.getSfEntity().getETGOSFSpec();
-    AttributeListRequest request = AttributeListRequest.parse(q, id -> definition(id, targetSpec));
-    AttributeListHql hql = AttributeListHql.build(request,
-        Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
+    AttributeListHql hql = hql(context);
 
     int start = parseInt(q.get("_startRow"), 0);
     int size = Math.min(Math.max(parseInt(q.get("_endRow"), 99) - start + 1, 1), MAX_PAGE);
@@ -101,6 +97,37 @@ public final class AttributeListQuery {
       total = (long) start + page.size() + (page.size() >= size ? 1 : 0);
     }
     return new NeoListPage(page, total);
+  }
+
+  /**
+   * The attribute filter of a {@code ?_distinct=<field>} value fetch (ETP-6832): the same {@code exists} predicate
+   * and binds the list page ANDs onto core's query ({@link AttributeListHql}), so the values offered are those of
+   * the rows the list returns. The attribute sort does not apply: the values have their own order. The caller ran
+   * the toggle point ({@link CustomFieldsFlag#refusalForListParameters}) first.
+   *
+   * @param context the {@code _distinct} fetch context
+   * @return the predicate and its binds, or {@link NeoListNarrowing#none()} when the request names no attribute
+   *     filter
+   * @throws NeoRefusalException (400, keyed and worded in the request language) when an attribute parameter is
+   *     invalid
+   */
+  public static NeoListNarrowing distinctNarrowing(NeoContext context) {
+    if (!AttributeListRequest.applies(context.getQueryParams())) {
+      return NeoListNarrowing.none();
+    }
+    // The window check already ran at the toggle point (CustomFieldsListContributor#distinctNarrowing).
+    AttributeListHql hql = hql(context);
+    return NeoListNarrowing.of(hql.getPredicate(), hql.getCountBinds());
+  }
+
+  /** The attribute fragments of a header list request: its definitions resolved, its parameters parsed. */
+  private static AttributeListHql hql(NeoContext context) {
+    // The fragments read e.client and e.organization: the listed table must carry them.
+    AttributeTargetResolver.entity(context.getAdTab() == null ? null : context.getAdTab().getTable());
+    SFSpec targetSpec = context.getSfEntity().getETGOSFSpec();
+    AttributeListRequest request = AttributeListRequest.parse(context.getQueryParams(),
+        id -> definition(id, targetSpec));
+    return AttributeListHql.build(request, Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
   }
 
   /** The definition must be active, belong to the request's window (spec) and to a readable client. */

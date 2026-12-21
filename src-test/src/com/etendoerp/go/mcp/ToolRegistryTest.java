@@ -224,7 +224,7 @@ public class ToolRegistryTest {
   @Test
   @SuppressWarnings("unchecked")
   public void testBuildBatchToolSchema() {
-    McpToolDefinition tool = new ToolRegistry().buildBatchTool(false);
+    McpToolDefinition tool = new ToolRegistry().buildBatchTool();
 
     assertEquals("etendo_batch", tool.getName());
     assertNotNull(tool.getDescription());
@@ -277,44 +277,31 @@ public class ToolRegistryTest {
   }
 
   /**
-   * ETP-6567: with the {@code mcp-batch-steps} flag off the input schema of {@code etendo_batch} is
-   * the one of before the steps form existed; with it on the form is declared and {@code operations}
-   * is no longer the only way in.
+   * {@code etendo_batch} only has its operations form: {@code operations} is required, no key of a
+   * flow of steps is declared, and the description points flows to {@code etendo_routine} — only
+   * where the routine is offered (never on the directory connector, ETP-6583).
    */
   @Test
   @SuppressWarnings("unchecked")
-  public void testBatchToolDeclaresStepsOnlyWithItsFlag() {
-    Map<String, Object> off = new ToolRegistry().buildBatchTool(false).getInputSchema();
-    Map<String, Object> offProps = (Map<String, Object>) off.get("properties");
-    assertEquals(List.of("operations"), off.get("required"));
+  public void testBatchToolHasOnlyTheOperationsForm() {
+    McpToolDefinition batch = new ToolRegistry().buildBatchTool();
+    Map<String, Object> schema = batch.getInputSchema();
+    Map<String, Object> props = (Map<String, Object>) schema.get("properties");
+    assertEquals(List.of("operations"), schema.get("required"));
     for (String key : List.of("steps", "params", "return", "mode", "confirm")) {
-      assertFalse(key + " must not be declared with the flag off", offProps.containsKey(key));
+      assertFalse(key + " must not be declared", props.containsKey(key));
     }
-    assertEquals(off, new ToolRegistry().buildBatchTool(false).getInputSchema());
+    assertTrue(batch.getDescription().startsWith("Run a sequence of cross-spec create operations"));
+    assertTrue(batch.getDescription().contains("use etendo_routine with mode 'exec'"));
+    assertEquals("Create records in batch", McpToolTitles.resolve(batch, "en_US"));
 
-    McpToolDefinition on = new ToolRegistry().buildBatchTool(true);
-    Map<String, Object> onProps = (Map<String, Object>) on.getInputSchema().get("properties");
-    for (String key : List.of("operations", "steps", "params", "return", "mode", "confirm")) {
-      assertNotNull(key + " must be declared with the flag on", onProps.get(key));
+    McpToolProfile.enter(McpToolProfile.DIRECTORY);
+    try {
+      assertFalse(new ToolRegistry().buildBatchTool().getDescription()
+          .contains("etendo_routine"));
+    } finally {
+      McpToolProfile.clear();
     }
-    assertFalse("one of operations/steps is required, checked in code",
-        on.getInputSchema().containsKey("required"));
-    Map<String, Object> steps = (Map<String, Object>) onProps.get("steps");
-    Map<String, Object> item = (Map<String, Object>) steps.get("items");
-    Map<String, Object> itemProps = (Map<String, Object>) item.get("properties");
-    for (String key : List.of("id", "tool", "args", "forEach", "when", "returnResult")) {
-      assertNotNull(key, itemProps.get(key));
-    }
-    assertEquals(List.of("id", "tool", "args"), item.get("required"));
-    assertTrue(on.getDescription().contains("'steps'"));
-    assertFalse(new ToolRegistry().buildBatchTool(false).getDescription().contains("'steps'"));
-    // The first words and the title name both forms only when the flag offers them.
-    assertTrue(on.getDescription().startsWith(McpBatchStepsSchema.LEAD));
-    assertTrue(new ToolRegistry().buildBatchTool(false).getDescription()
-        .startsWith("Run a sequence of cross-spec create operations"));
-    assertEquals("Run a batch of operations", McpToolTitles.resolve(on, "en_US"));
-    assertEquals("Create records in batch",
-        McpToolTitles.resolve(new ToolRegistry().buildBatchTool(false), "en_US"));
   }
 
   /** ETP-5677: the job tools address a job, not a spec, and require a jobId. */

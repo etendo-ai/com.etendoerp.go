@@ -223,6 +223,8 @@ public class McpServlet extends HttpServlet {
       return;
     }
 
+    // ETP-6583: bind the tool profile the URL names (see McpToolProfile); cleared in the finally.
+    McpToolProfile.enter(request.getParameter(McpToolProfile.PARAM));
     McpUsageTelemetry.setCurrentSessionKey(
         StringUtils.trimToNull(request.getHeader(McpUsageTelemetry.HEADER_SESSION_ID)));
     // ETP-6557: the agent chat conversation the Etendo copilot says this call belongs to.
@@ -306,6 +308,7 @@ public class McpServlet extends HttpServlet {
       McpUsageTelemetry.clearCurrentConversationKey();
       McpUsageTelemetry.clearCurrentClient();
       McpUsageTelemetry.clearCurrentTenant();
+      McpToolProfile.clear();
       NeoWriteChannel.restore(previousChannel);
       NeoWriteChannel.restoreCaller(previousCaller);
       closeQuietly(printRenders);

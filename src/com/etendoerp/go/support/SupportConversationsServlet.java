@@ -63,6 +63,12 @@ import com.etendoerp.go.schemaforge.data.SupportMessage;
  *                                                              escalate the Jira ticket (flag-gated)
  *   POST /sws/support/diagnostics                            — Copilot native support: roadmap, open
  *                                                              issues, known errors and server log (flag-gated)
+ *   POST /sws/support/roadmap                                — Copilot native support: roadmap lookup of
+ *                                                              one topic (flag support-roadmap-tool)
+ *   POST /sws/support/code-search                            — Copilot native support: read-only code search
+ *                                                              of the org, for internal use (flag support-code-search)
+ *   POST /sws/support/features                               — Copilot native support: the state of the product flags
+ *                                                              for the caller's account (flag support-user-features)
  *
  * Conversations and messages are persisted through a {@link SupportConversationStore}
  * ({@link DalSupportConversationStore}: OBDal) against the AD-registered entities
@@ -240,6 +246,21 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
 
     if ("/diagnostics".equals(pathInfo)) {
       SupportDiagnosticsEndpoint.handle(store, request, response, ctx);
+      return;
+    }
+
+    if ("/roadmap".equals(pathInfo)) {
+      SupportRoadmapEndpoint.handle(store, request, response, ctx);
+      return;
+    }
+
+    if ("/code-search".equals(pathInfo)) {
+      SupportCodeSearchEndpoint.handle(store, request, response, ctx);
+      return;
+    }
+
+    if ("/features".equals(pathInfo)) {
+      SupportFeaturesEndpoint.handle(store, request, response, ctx);
       return;
     }
 
@@ -877,6 +898,18 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
           SupportFeatureFlags.unifiedSupportCopilot(accountEmail, ctx.clientId));
       result.put(SupportFeatureFlags.CAPABILITY_COPILOT_NATIVE_SUPPORT,
           SupportFeatureFlags.copilotNativeSupport(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_ROADMAP_TOOL,
+          SupportFeatureFlags.supportRoadmapTool(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_ANSWER_QUALITY,
+          SupportFeatureFlags.supportAnswerQuality(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_TURN_LOGGING,
+          SupportFeatureFlags.supportTurnLogging(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_STRONG_MODEL,
+          SupportFeatureFlags.supportStrongModel(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_CODE_SEARCH,
+          SupportFeatureFlags.supportCodeSearch(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_USER_FEATURES,
+          SupportFeatureFlags.supportUserFeatures(accountEmail, ctx.clientId));
       writeJson(store, response, HttpServletResponse.SC_OK, result);
     } catch (Exception e) {
       log.error("Error resolving support capabilities", e);

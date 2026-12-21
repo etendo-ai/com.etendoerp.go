@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.schemaforge;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.mockito.ArgumentMatchers.any;
@@ -27,16 +28,18 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
+import java.util.Map;
 
 import org.junit.Test;
 import org.mockito.InOrder;
 
 /**
  * How the CDI-discovered list contributors are combined: the first non-null page wins, every contributor enriches
- * the response in discovery order.
+ * the response in discovery order, a list through {@code enrichList} and a read by id through {@code enrichRead}.
  *
  * @covers com.etendoerp.go.schemaforge.NeoListContributors
  * @covers com.etendoerp.go.schemaforge.NeoListContributor
+ * @covers com.etendoerp.go.schemaforge.NeoListNarrowing
  */
 public class NeoListContributorsTest {
 
@@ -96,11 +99,99 @@ public class NeoListContributorsTest {
   }
 
   @Test
+  public void enrichReadCallsEveryContributorInOrderChainingTheResponse() {
+    NeoResponse original = NeoResponse.error(200, "original");
+    NeoResponse afterFirst = NeoResponse.error(200, "first");
+    NeoResponse afterSecond = NeoResponse.error(200, "second");
+    NeoListContributor first = mock(NeoListContributor.class);
+    NeoListContributor second = mock(NeoListContributor.class);
+    when(first.enrichRead(CONTEXT, original)).thenReturn(afterFirst);
+    when(second.enrichRead(CONTEXT, afterFirst)).thenReturn(afterSecond);
+
+    NeoResponse result = NeoListContributors.enrichRead(List.of(first, second), CONTEXT, original);
+
+    assertSame(afterSecond, result);
+    InOrder order = inOrder(first, second);
+    order.verify(first).enrichRead(CONTEXT, original);
+    order.verify(second).enrichRead(CONTEXT, afterFirst);
+    verify(first, never()).enrichList(any(), any());
+  }
+
+  @Test
+  public void enrichReadWithoutContributorsReturnsTheResponseUnchanged() {
+    NeoResponse original = NeoResponse.error(200, "original");
+
+    assertSame(original, NeoListContributors.enrichRead(List.of(), CONTEXT, original));
+  }
+
+  @Test
   public void theDefaultMethodsDeclineAndLeaveTheResponseUntouched() {
     NeoListContributor plain = new NeoListContributor() { };
     NeoResponse original = NeoResponse.error(200, "original");
 
     assertNull(plain.listPage(CONTEXT, null));
     assertSame(original, plain.enrichList(CONTEXT, original));
+    assertSame(original, plain.enrichRead(CONTEXT, original));
+  }
+
+  @Test
+  public void distinctNarrowingWithoutContributorsIsNone() {
+    NeoListNarrowing narrowing = NeoListContributors.distinctNarrowing(List.of(), CONTEXT);
+
+    assertSame(NeoListNarrowing.none(), narrowing);
+  }
+
+  @Test
+  public void distinctNarrowingOfOneContributorIsItsOwn() {
+    NeoListNarrowing own = NeoListNarrowing.of("e.a = :a", Map.of("a", 1));
+    NeoListContributor contributor = mock(NeoListContributor.class);
+    when(contributor.distinctNarrowing(CONTEXT)).thenReturn(own);
+
+    NeoListNarrowing narrowing = NeoListContributors.distinctNarrowing(List.of(contributor), CONTEXT);
+
+    assertSame(own, narrowing);
+  }
+
+  @Test
+  public void distinctNarrowingOfTwoContributorsIsTheirAnd() {
+    NeoListContributor first = mock(NeoListContributor.class);
+    NeoListContributor second = mock(NeoListContributor.class);
+    NeoListContributor declines = new NeoListContributor() { };
+    when(first.distinctNarrowing(CONTEXT)).thenReturn(NeoListNarrowing.of("e.a = :a", Map.of("a", 1)));
+    when(second.distinctNarrowing(CONTEXT)).thenReturn(NeoListNarrowing.of("e.b = :b", Map.of("b", 2)));
+
+    NeoListNarrowing narrowing = NeoListContributors.distinctNarrowing(List.of(first, declines, second), CONTEXT);
+
+    assertEquals("(e.a = :a) and (e.b = :b)", narrowing.getPredicate());
+    assertEquals(Map.of("a", 1, "b", 2), narrowing.getParams());
+  }
+
+  @Test
+  public void aContributorRefusalPropagatesFromDistinctNarrowing() {
+    NeoResponse refusal = NeoResponse.error(400, "no");
+    NeoListContributor refuses = mock(NeoListContributor.class);
+    when(refuses.distinctNarrowing(CONTEXT)).thenThrow(new NeoRefusalException(refusal, "KEY"));
+
+    NeoRefusalException thrown = thrown(NeoRefusalException.class,
+        () -> NeoListContributors.distinctNarrowing(List.of(refuses), CONTEXT));
+
+    assertSame(refusal, thrown.getResponse());
+  }
+
+  @Test
+  public void theDefaultDistinctNarrowingIsNone() {
+    assertSame(NeoListNarrowing.none(), new NeoListContributor() { }.distinctNarrowing(CONTEXT));
+  }
+
+  private static <T extends Throwable> T thrown(Class<T> type, Runnable action) {
+    try {
+      action.run();
+    } catch (Throwable t) {
+      if (type.isInstance(t)) {
+        return type.cast(t);
+      }
+      throw new AssertionError("Unexpected " + t, t);
+    }
+    throw new AssertionError("Expected " + type.getSimpleName());
   }
 }

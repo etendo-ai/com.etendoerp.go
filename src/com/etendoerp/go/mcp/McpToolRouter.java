@@ -58,6 +58,7 @@ import com.etendoerp.go.schemaforge.BatchService;
 import com.etendoerp.go.schemaforge.ClassicMessageRemap;
 import com.etendoerp.go.schemaforge.NeoActionRecordGuard;
 import com.etendoerp.go.schemaforge.NeoCommercialLinePolicy;
+import com.etendoerp.go.schemaforge.NeoQueryParamGuard;
 import com.etendoerp.go.schemaforge.handlers.ReactivationUnpost;
 import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
@@ -303,7 +304,7 @@ public class McpToolRouter {
         if (!McpConstants.batchToolEnabled()) {
           return wrapAsErrorContent(McpRouterErrorBodies.batchDisabled());
         }
-        return routeBatch(arguments, scopes);
+        return handleBatch(arguments);
       case McpConstants.TOOL_NEO_JOB_STATUS:
       case McpConstants.TOOL_NEO_JOB_CANCEL:
         if (!McpConstants.batchToolEnabled()) {
@@ -339,7 +340,7 @@ public class McpToolRouter {
       // ETP-6236: every step is a call of this same router, under the same role and scopes.
       case McpConstants.TOOL_NEO_ROUTINE:
         return McpRoutineTool.route(arguments,
-            (stepTool, stepArgs) -> route(stepTool, stepArgs, scopes));
+            (stepTool, stepArgs) -> route(stepTool, stepArgs, scopes), stepChecker(scopes));
       // ETP-6568: the consolidated report and upload tools. `purpose` picks the upload handler.
       case McpConstants.TOOL_NEO_REPORT:
         return handleReport(specName, arguments, true);
@@ -482,6 +483,11 @@ public class McpToolRouter {
     int limit = args.optInt("limit", 100);
     int offset = args.optInt("offset", 0);
     String orderBy = args.optString("orderBy", null);
+    // ETP-6712: orderBy reaches core as _sortBy, where a token written fn(path) puts fn in the
+    // order by verbatim. Only plain field names are accepted; the read provider gets the same.
+    if (!NeoQueryParamGuard.isPlainSortExpression(orderBy)) {
+      throw McpRequestRefusals.sortExpressionNotPlain();
+    }
     JSONObject filters = args.optJSONObject("filters");
     String parentId = McpArgumentUtils.optionalString(args, McpConstants.PARAM_PARENT_ID);
 
@@ -538,7 +544,10 @@ public class McpToolRouter {
     params.put(JsonConstants.NOCOUNT_PARAMETER, "false");
 
     if (StringUtils.isNotBlank(orderBy)) {
-      params.put(JsonConstants.SORTBY_PARAMETER, McpQuerySupport.withIdTieBreak(orderBy));
+      // ETP-6104: a field core cannot resolve was a 500 or a silently unsorted page; refuse it here.
+      params.put(JsonConstants.SORTBY_PARAMETER, McpSortResolver.sortByParameter(orderBy,
+          ModelProvider.getInstance().getEntityByTableName(adTab.getTable().getDBTableName()),
+          sfEntity, NeoPropertyPaths.of(fieldFilter), entityName));
     }
     // ETP-5611: same default as the REST list — a child tab without orderBy follows the AD tab's
     // order-by instead of the random id order.
@@ -1128,10 +1137,7 @@ public class McpToolRouter {
     String recordId = args.getString("id");
     JSONObject fields = args.getJSONObject(McpConstants.PARAM_FIELDS);
     String updated = args.getString(McpConstants.PARAM_UPDATED);
-    if (StringUtils.isBlank(updated) || "null".equals(updated)) {
-      throw McpRoutingException.missingArgument(
-          "Missing required argument: " + McpConstants.PARAM_UPDATED, McpConstants.PARAM_UPDATED);
-    }
+    McpUpdatedToken.require(updated);
 
     SFSpec spec = McpToolRouterSupport.findActiveSpecByName(specName);
     SFEntity sfEntity = McpToolRouterSupport.resolveIncludedEntityOrExplain(spec, entityName);
@@ -1923,33 +1929,23 @@ public class McpToolRouter {
   // ── etendo_batch ─────────────────────────────────────────────────────────
 
   /**
-   * The flag-gated dispatch of {@code etendo_batch} (ETP-6567): the 'steps' form when the flag is
-   * on, a refusal for keys only that form reads, otherwise the operations form.
+   * The static check of a step of {@code etendo_routine}, before
+   * anything runs: the scope of its tool and, when it names its spec literally, the role's access
+   * to it. Each step is checked again, for real, when it is routed.
    */
-  private JSONObject routeBatch(JSONObject arguments, Set<String> scopes) {
-    boolean stepsFlag = McpBatchStepsFlag.isEnabled();
-    if (stepsFlag && arguments != null && arguments.has(McpBatchSteps.PARAM_STEPS)) {
-      return McpBatchSteps.route(arguments,
-          (stepTool, stepArgs) -> route(stepTool, stepArgs, scopes),
-          (stepTool, stepArgs) -> {
-            // The static check of a step, before anything runs: the scope of its tool and, when
-            // it names its spec literally, the role's access to it. Each step is checked again,
-            // for real, when it is routed.
-            McpAuthorizationService.authorizeToolCall(stepTool, scopes);
-            Object spec = stepArgs == null ? null : stepArgs.opt("spec");
-            if (spec instanceof String && !((String) spec).startsWith("$")) {
-              OBContext.setAdminMode();
-              try {
-                authorizeSpecAccess((String) spec, resolveAccessMethod(stepTool));
-              } finally {
-                OBContext.restorePreviousMode();
-              }
-            }
-          });
-    }
-    JSONObject stepsOnlyKey = stepsFlag && arguments != null
-        ? McpBatchSteps.rejectStepsOnlyKeys(arguments) : null;
-    return stepsOnlyKey != null ? stepsOnlyKey : handleBatch(arguments);
+  private McpStepsPlan.StepChecker stepChecker(Set<String> scopes) {
+    return (stepTool, stepArgs) -> {
+      McpAuthorizationService.authorizeToolCall(stepTool, scopes);
+      Object spec = stepArgs == null ? null : stepArgs.opt("spec");
+      if (spec instanceof String && !((String) spec).startsWith("$")) {
+        OBContext.setAdminMode();
+        try {
+          authorizeSpecAccess((String) spec, resolveAccessMethod(stepTool));
+        } finally {
+          OBContext.restorePreviousMode();
+        }
+      }
+    };
   }
 
   /**

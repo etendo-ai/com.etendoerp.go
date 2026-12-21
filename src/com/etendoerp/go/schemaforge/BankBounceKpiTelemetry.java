@@ -53,6 +53,7 @@ import com.etendoerp.go.schemaforge.BankBounceDetector.Pair;
 import com.etendoerp.go.schemaforge.BankBounceDetector.StatementLine;
 import com.etendoerp.go.schemaforge.BankBouncePairService.Detection;
 import com.etendoerp.go.schemaforge.BankBouncePairService.Validated;
+import com.etendoerp.go.schemaforge.telemetry.NeoInternalTenant;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryEvents;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryIdentity;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
@@ -111,6 +112,7 @@ final class BankBounceKpiTelemetry {
   static final String PROP_ACCOUNT_ID = "account_id";
   static final String PROP_CHANNEL = "channel";
   static final String PROP_FLAG_ENABLED = "flag_enabled";
+  static final String PROP_INTERNAL = "internal";
   static final String PROP_DETECTION_SIGNAL = "detection_signal";
   static final String PROP_SIGNALS_COUNT = "signals_count";
   static final String PROP_CONFIDENCE = "confidence";
@@ -924,7 +926,8 @@ final class BankBounceKpiTelemetry {
   /**
    * Hands the event to the background sender; drops it when the queue is full. The service is
    * resolved on the calling thread, so an event always goes to the service current when it was
-   * decided.
+   * decided. Adds {@code internal} (the tenant is Etendo-internal) on the sender thread, for all
+   * three events.
    *
    * @param event      the event name
    * @param properties its properties
@@ -935,8 +938,11 @@ final class BankBounceKpiTelemetry {
       NeoTelemetryService service = telemetry();
       // ETP-6228: the sender thread has no session, so the identity is captured here.
       NeoTelemetryIdentity identity = service.captureIdentity(clientId, null);
-      SENDER.execute(() -> NeoTelemetryIdentity.runWith(identity,
-          () -> service.emit(event, properties, clientId)));
+      SENDER.execute(() -> {
+        // Read on the sender thread (own pool connection, cached): never in the request's transaction.
+        properties.put(PROP_INTERNAL, NeoInternalTenant.isInternal(clientId));
+        NeoTelemetryIdentity.runWith(identity, () -> service.emit(event, properties, clientId));
+      });
     } catch (RejectedExecutionException e) {
       log.debug("Bounce KPI telemetry queue full; dropping {}", event);
     }

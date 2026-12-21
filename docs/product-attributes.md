@@ -195,6 +195,13 @@ included, plus the read predicate), see "NEO contract".
   `invalid_value` with `messageKeys: [ETGO_CustomFieldInvalidDate]` or `[ETGO_CustomFieldInvalidNumber]` from the
   `attributeValue` pre-hook. It is refused here because the platform's JSON date parser is lenient and would roll an
   impossible date over (`2026-13-45` to `2027-02-14`).
+- **A text or list value holds at most 2000 characters** (ETP-6747): the field length of `textValue`
+  (`ETGO_ATTR_RECORD_VALUE.VALUE_TEXT`), read from the model by `ConfigurableAttributeRules.textValueMaxLength()`, so
+  widening the column needs no code change. A longer `textValue` answers 422 `invalid_value` with
+  `messageKeys: [ETGO_CustomFieldValueTooLong]`, a message that names the field and the limit ("Nota admite como
+  máximo 2.000 caracteres.") and `error.field: "textValue"`. It is checked before the DAL, whose own length check
+  answered a raw 500 `server_error` naming the column and echoing the value. Characters are counted as the DAL counts
+  them (UTF-16 units: an emoji counts as two).
 - **Clearing a value means deleting it.** An update that sends the typed field as `""`, blanks or `null` answers 422
   `business_rule` (`messageKeys: [ETGO_CustomFieldValueEmpty]`); send `DELETE .../attributeValue/<id>` instead. A
   value row always holds exactly one typed value.
@@ -265,9 +272,13 @@ included, plus the read predicate), see "NEO contract".
 - `_summary` with any custom-field parameter answers 400 `custom_fields_with_list_criteria`
   (`messageKeys: [ETGO_CustomFieldsWithListCriteria]`): the summary never reads them, so its totals would ignore the
   filter (accepted debt of the flag, `attr-filters-not-in-aggregates`).
-- `?_distinct=<field>` (the filter dropdown values) is served before the custom-field parameters are read, so it
-  ignores them: its values are never narrowed by a custom-field filter (accepted debt,
-  `attr-filters-not-in-distinct`).
+- `?_distinct=<field>` (the filter dropdown values) applies the custom-field filter (`attrFilters` or the
+  single-filter form) as the list does (ETP-6832): `CustomFieldsListContributor#distinctNarrowing` ANDs the same
+  `exists` predicate (`AttributeListQuery#distinctNarrowing`, built by `AttributeListHql`, values bound as parameters)
+  onto the values query, so a dropdown offers only values present in the filtered list. The attribute sort does not
+  apply (the values have their own order). The fetch skips the hook pipeline, so the contributor runs the toggle point
+  itself: flag off, a window outside the allowlist, a read by id, an orphan or a malformed parameter answer the same
+  refusal as on the list.
 - A dependent parameter sent without the one it qualifies is an orphan and answers 400
   `custom_fields_orphan_parameter` (`messageKeys: [ETGO_CustomFieldsOrphanParameter]`): `attrSortDir` without
   `attrSortDef`, `attrFilterMin/Max/Prefix/Eq` without `attrFilterDef`, or `attrFilters` mixed with the single-filter
@@ -295,7 +306,35 @@ included, plus the read predicate), see "NEO contract".
   | `ETGO_CustomFieldMandatoryMissing` | completing a record whose active mandatory fields have no value; the first missing id in `error.field` (ETP-6693, completion guard) |
 
   A row of another client stays a 404 `Record not found`, never a business rule, so it does not reveal the row.
-- The `attribute-definition` spec is hidden from MCP (`SHOWINMCP = N`). MCP/API exposure comes with ETP-6584.
+- **Who configures (ETP-6858).** A write (`POST`/`PUT`/`PATCH`/`DELETE`) to `attributeDefinition` or `enumOption` is
+  for the System Administrator (role `0`) or a client admin role (`AD_Role.IS_CLIENT_ADMIN = 'Y'`), the rule of
+  `NeoAccessHelper.isAdminOrClientAdmin` and of the SPA's `capabilities.isAdminOrClientAdmin`. Any other role, even one
+  granted the "Attribute Definition" window, gets 403 `access_denied` (`ETGO_CustomFieldsAdminOnly`: "Only an
+  administrator can create, change or delete custom fields." / "Solo un administrador puede crear, modificar o borrar
+  campos personalizados."). Checked by `CustomFieldsAdminGate` in the entities' `@NeoExtension` pre-hooks (after the
+  flag: with the flag off the answer is still `feature_disabled`), so REST single, batch and MCP all reach it. In
+  `/sws/neo/batch` (sync or async) a refused operation fails the batch and the whole batch rolls back. The gate keys
+  on the HTTP method only, so a non-admin `POST` to a selector, callout or defaults sub-endpoint of these entities is
+  refused too (intended: only the admin Settings page uses them). Reads and `attributeValue` writes are not gated.
+  Every other write path (Classic datasource, `/ws/dal`, any DAL write) gets the same rule from the DAL observers
+  (`AttributeDefinitionEventHandler`, `AttributeOptionEventHandler` → `CustomFieldsAdminGate.requireAdmin()`,
+  ETP-6865), refused with the same `ETGO_CustomFieldsAdminOnly` text (from `neo_hints_*`, in the session language;
+  no `AD_MESSAGE` row). Shape per channel: `/ws/dal` answers HTTP 500 with an `<ob:error>` body (on `POST`/`PUT` the
+  text is wrapped in exception class names, as `/ws/dal` does for every observer error; `DELETE` gives the plain
+  text); the Classic datasource answers `{"status":-1,"error":{"message":"<text>"}}`. The rule reads the session's
+  role, not the administrator mode: code writing in admin mode on behalf of a non-admin user is refused too
+  (intended). Order of checks: a row of another client still answers only the neutral `Record not found` (tenant
+  check first); for a definition in use a non-admin gets the admin refusal and an admin gets the in-use refusal. The
+  NEO pre-hook stays, so NEO callers keep the clean 403 before anything is persisted.
+- The `attribute-definition` spec is hidden from MCP (`SHOWINMCP = N`). The public API (ETP-6584) never calls it:
+  it reads definitions from the record's own window (`attrValues=true`, below), so access follows the resource.
+- **The code (`value`) of a definition** matches `^[A-Za-z0-9_]{1,60}$` on create (422 `business_rule`,
+  `ETGO_CustomFieldCodeInvalid`) and **never changes after creation**, with or without values (422 `business_rule`,
+  `ETGO_CustomFieldCodeLocked`): the public API keys values by it. Enforced by `AttributeDefinitionEventHandler` on
+  every write path. An existing code is never re-validated, only frozen. Settings generates `CF_<SLUG>_<base36>`
+  codes, which match.
+- Date filters (`D`) also accept `greaterOrEqual` and `lessOrEqual` (inclusive calendar days), which back the public
+  API's `gte` / `lte` (ETP-6584).
 
 ### One record's custom fields (ETP-6588)
 
@@ -343,6 +382,78 @@ organization, active, and inside the window's header-tab where clause. The recor
 `definitions` are the active definitions of the record's window only: a sales order and a purchase order share
 `C_Order` but not their fields. `_attributes` holds the active values of those definitions; `{}` when there are none.
 
+### Record and values in one write, and the `attrValues` payload (ETP-6584)
+
+Built for the public API (`/api/v1`, its gateway translates definition codes to ids and back), generic for any
+caller of the header entity of an allowed window:
+
+**Read** — `attrValues=true` on a list (also an empty page: `_startRow=0&_endRow=-1`, which reads no row; `_endRow` is inclusive, so `_endRow=0` reads one), on a read by id
+(`GET /<spec>/<entity>/<id>`), and on a write (the echoed record):
+
+- `response.customFields = { "spec": "<spec>", "definitions": [...] }` with **every** definition of the window the
+  session can read, active or not: `id`, `value` (the code), `name`, `dataType`, `mandatory`, `active`,
+  `sequenceNumber`, and `options` (`value`, `label`, active options) for a list.
+- On each row `_customFields` (`{"<definitionId>": value}`, active values of active definitions: a number as a JSON
+  number, a date as `yyyy-MM-dd`, text and list option keys as strings) and `_customFieldsVersion`.
+- `_customFieldsVersion` is an opaque digest of the window's active definition ids and the id and `updated` of each of
+  the record's active values (`CustomFieldValuesPayload#version`): it changes when a value is created, changed or
+  deleted and when a definition is activated or deactivated, never otherwise. The public API puts it in the ETag.
+- On each row `_customFieldsEditable` (ETP-6747): whether the window's lock rule lets the record's values change now
+  (`AttributeTargetResolver#isEditable` with `CustomFieldTargets#lock`: always `true` for `NONE`; for `DOCUMENT` /
+  `PROCESSED` the record is read through the session and judged on its `DocStatus` / `Processed` columns). It is the
+  `editable` of "One record's custom fields" below, per row. The app's record tab (`CustomFieldsTab`) reads it; the
+  public API gateway does not expose it (not part of the `/api/v1` contract): the gateway builds a resource's
+  attributes only from the fields of its public manifest (`filterOutboundRecord` in `@etendo-ai/api-gateway-core`,
+  called by `toJsonApiResource` in `schema_forge/gateway/src/public-api/public-api.controller.ts`), and no manifest
+  maps `_customFieldsEditable`; `_customFieldsVersion` reaches the client only inside the ETag. Exact semantics:
+  - `DOCUMENT` (the default for a window without an explicit lock): `true` only when `DocStatus` is `DR` and, **if the
+    table has a `Processed` column**, it is not `Y`. A table without `Processed` is judged on `DocStatus` alone.
+  - `PROCESSED`: `true` only when `Processed` is not `Y`.
+  - It fails closed: a column the rule requires and the table lacks (`DocStatus` for `DOCUMENT`, `Processed` for
+    `PROCESSED`), or a record the session cannot read, gives `false`.
+  - **It reflects only the lock rule, never the role's window access.** A role with read-only access to the window
+    still gets `true` on a draft (or on any record of a `NONE` window); its write is refused by the record write
+    itself, which needs read-write access. A client must combine the flag with the window's access level to decide
+    whether to offer editing (the app's tab does: it is read-only without a locked hint when the window access is
+    read-only).
+- It never refuses, unlike `attrGrid`: with the flag off, on another entity or window, or on an error response it adds
+  nothing (no `customFields` member). Its access is the record's window: the role needs no access to the Settings
+  window. That is why the app's record tab reads and writes custom fields this way (ETP-6747): a manual role
+  without the Settings window (the `attribute-definition` spec) still fills the values of the windows it opens. It is served by `CustomFieldsListContributor` (`enrichList` / `enrichRead`) and on writes by the contributor
+  below. It is not one of the attribute list parameters, so it is never refused on a read by id.
+
+**Write** — a REST `POST` / `PUT` / `PATCH` of that header entity (single, or a create inside `POST /sws/neo/batch`)
+may carry next to the record's fields:
+
+```json
+{ "name": "...", "updated": "<as read>",
+  "_customFields": { "<definitionId>": "text | number | yyyy-MM-dd | option key", "<definitionId>": null },
+  "_customFieldsVersion": "<as read>" }
+```
+
+- `CustomFieldsWriteContributor` (`NeoWriteContributor`, `neo-headless.md` §5.3.9) removes both members before the
+  record write. After the record write succeeds it compares `_customFieldsVersion` with the record's current one
+  (a difference answers 409 `stale_record`, the record write's own conflict) and writes `_customFields` with
+  `AttributeRecordValues.write`: the merge, types, lock rule and mandatory rules of "One record's custom fields"
+  below, with the same refusals and `error.field`. A refusal rolls the record write back too: nothing is half written.
+- The version is compared after the record write on purpose: the record write already refused a missing or
+  unreadable record with 404 and a stale `updated` with 409, so a stale version never reveals another tenant's record.
+- A write without `_customFields` on a window with no active definition skips the version check when its
+  `_customFieldsVersion` is the one such a window carries (`CustomFieldValuesPayload#matchesWindowWithoutDefinitions`):
+  there is no value it could overwrite, so it runs in core's own transaction, exactly like a write without custom
+  fields. The public API sends the version on every write of a window that opts in, so this keeps those writes on
+  the plain path. A version read while a definition was active still answers 409, and a write with values, or on
+  a window with an active definition, always runs the check in one transaction with the record.
+- A write that changes only custom fields sends `updated` and `_customFields`; the record's `updated` does **not**
+  change (no column changed), only `_customFieldsVersion` does.
+- Refused before anything is written: the flag off (403 `feature_disabled`), another entity or a window outside the
+  allowlist (422 `custom_fields_window_not_allowed`), `_customFields` that is not an object (400
+  `custom_fields_invalid_request`). The members are never dropped in silence.
+- A `POST` without `_customFields` is not gated by mandatory fields (a record may exist without them, as in the app);
+  a `POST` with them runs the mandatory check of the record write.
+- Not on MCP `etendo_create` / `etendo_update`; MCP `etendo_batch` creates do accept them, since they run through
+  `BatchService.createRecord` (declared divergence, `neo-headless.md` §4.12.9).
+
 **When a record's custom fields lock** is declared per window, next to the window itself in the allowlist
 (`CustomFieldTargets`, `CustomFieldLock`), not inferred from whatever columns the table has (decision 2026-12-10):
 assets and service projects carry a `Processed` flag that is no lifecycle the user sees as closed, so a column-based
@@ -373,6 +484,7 @@ update and delete of a value through every path, the single-value endpoint and b
 | a key that is not a definition of the window (or another client's) | 422 `custom_field_unknown` (`ETGO_CustomFieldUnknown`) |
 | an inactive definition | 422 `business_rule` (`ETGO_CustomFieldDefinitionInactive`) |
 | malformed number or date | 422 `invalid_value` (`ETGO_CustomFieldInvalidNumber` / `ETGO_CustomFieldInvalidDate`) |
+| a text or list value longer than the text column, 2000 characters (ETP-6747) | 422 `invalid_value` (`ETGO_CustomFieldValueTooLong`, the message names the field and the limit) |
 | blank text, a non-string for `T`/`L` | 422 `business_rule` (`ETGO_CustomFieldValueEmpty` / `ETGO_CustomFieldValueTypeMismatch`) |
 | a list key that is not an active option | 422 `business_rule` (`ETGO_CustomFieldEnumValueNotOption`) |
 | `null` for an active mandatory field, or a write that leaves one without a value (ETP-6693) | 422 `business_rule` (`ETGO_CustomFieldMandatory`) |
@@ -392,7 +504,9 @@ custom-field operation n. The rollback is still the whole batch; only the operat
 `id`, `client` and `organization` properties; HQL entity names are obtained from `ModelProvider`, never from request
 text. Shared NEO code reaches the feature only through the generic, CDI-discovered `NeoListContributor` hook:
 `CustomFieldsListContributor` answers the list page when attribute filter/sort parameters are present (an entity's own
-`NeoHandler#listPage` wins) and enriches the list response only for an explicit `attrGrid=true` request. Only the
+`NeoHandler#listPage` wins), narrows a `_distinct` value fetch by the same attribute filter
+(`NeoListContributor#distinctNarrowing`, ETP-6832) and enriches the list response only for an explicit `attrGrid=true`
+request. Only the
 REST list `GET` reaches it: the batch endpoint carries writes and deletes, never a list, so there is no batch path to
 diverge. The completion check reaches shared code the same way, through the CDI-discovered `NeoRecordProcessGuard`
 (`CustomFieldsCompletionGuard`, see "Completion guard").

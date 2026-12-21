@@ -495,13 +495,15 @@ Optional query params (all but `export` are optional):
 |-------|---------|
 | `export=csv` \| `export=xlsx` | Opt into file streaming, and pick the format. Case-insensitive. |
 | `ids=a,b,c` | Keep only rows whose `id` is in the set. The client sends the already-filtered ids so a server-side export honors the on-screen (client-side) filters without re-implementing them. |
-| `columns=key:Label:type\|key2:Label2` | Ordered column spec. `key` may be a dotted path into nested values (e.g. `txns.0.documentNo`). `type=date` reformats an ISO date to `dd-MM-yyyy`. Omitted → every key of the first row is used. |
+| `columns=key:Label:type\|key2:Label2` | Ordered column spec. `key` may be a dotted path into nested values (e.g. `txns.0.documentNo`). `type=date` reformats an ISO date to `dd-MM-yyyy`; `type=amount\|decimal\|price\|quantity` makes a plain number a number cell (ETP-6719, see below). Omitted → every key of the first row is used. |
 | `filename=Name` | Download filename. The extension always follows the **format**, not the request: `filename=contacts-export.csv` with `export=xlsx` streams `contacts-export.xlsx`. The client deliberately sends one name for both formats, since the format is chosen at click time. |
 | `valueMaps={"col":{"raw":"Label"}}` | Per-column value translation, applied after the value is read and formatted. Lets a caller export an AD-coded column as the word a human reads — and re-types on an import round trip — instead of its stored code (`etgoIsperson` `false` → `Empresa`, `oBTIKTaxIDKey` `6` → `Otro documento probatorio`). A value with no entry is written unchanged; a **blank cell is never translated** (empty means "this row says nothing about the field", which is how the import reads it back); malformed JSON degrades to raw codes rather than failing the export. |
 
+**Separator and number cells (ETP-6719).** The CSV always writes `;` between columns and `,` as the decimal, whatever the UI language (QA: the CSV must not depend on the language; `Accept-Language` is no longer read); the file starts with the UTF-8 BOM. A cell in an `amount`/`decimal`/`price`/`quantity` column whose value is a plain number (`-?\d+(\.\d+)?`, after `BigDecimal.toPlainString`) is written unquoted and **not** formula-neutralized, so `-57,27` stays a number; the type alone never skips the neutralization (`NeoExportTable.isNumberCell`), since it comes from the query string.
+
 **xlsx specifics (ETP-4997).** `export=xlsx` is served by `NeoXlsxExportWriter` (`SXSSFWorkbook`, sliding row window, so a 5000-row export never materializes in the JVM). Three properties a caller can rely on, and a maintainer must not break:
 
-- **Every cell is a string cell.** Measured against the reader the import uses: a text cell round-trips byte-exactly (`08018` keeps its leading zero, `1.234,56` its separators, a date the exact `dd-MM-yyyy` the CSV writes), while a typed cell does not — written as a number, `08018` comes back as `8018`, unrecoverably. The export exists to feed a re-import, so typed cells would trade that guarantee for nicer sorting in Excel.
+- **Every cell is a string cell, except a plain number in a numeric column** (ETP-6719: a number cell with the locale-agnostic format `#,##0.00##`, one shared style; the import reads it back as its digits). Measured against the reader the import uses: a text cell round-trips byte-exactly (`08018` keeps its leading zero, `1.234,56` its separators, a date the exact `dd-MM-yyyy` the CSV writes), while a typed cell does not — written as a number, `08018` comes back as `8018`, unrecoverably. The export exists to feed a re-import, so typed cells would trade that guarantee for nicer sorting in Excel.
 - **The CSV formula-injection apostrophe is NOT applied.** A workbook string cell is inert — a formula is a different cell type — so `=SUM(A1)` stored as a string is just text, and the prefix would be a literal character in the user's spreadsheet. Escaping is per-format and stays with each writer.
 - **Both formats share one cell projection** (`NeoExportTable`: column spec, dotted paths, `type=date` reformatting, `valueMaps`, the `ids` filter). Two writers resolving cells independently would be two chances to disagree, and a disagreement surfaces as a re-import that maps a column differently depending on which format the user picked.
 
@@ -791,6 +793,7 @@ that nobody else saved the record in between.
 |---|---|---|---|
 | No request body at all (blank) — also a blank `POST` create (ETP-5475) | `400` | `{"error":{"message":"Request body is required"}}` (standard NEO error) | Nothing to write was sent; logged at WARN without a stack trace. Send the JSON body. |
 | `updated` absent, blank, or the literal string `"null"` | `400` | `missing_updated` | The caller never read the record, or dropped the field before writing. Re-`GET` the same URL (or `etendo_get`) and send its `updated` back verbatim alongside the changed fields. |
+| `updated` present but not a timestamp (e.g. a literal an agent invented, or a bare date) (ETP-6561) | `400` | `invalid_updated` | The caller did not echo the token it read. Refused before the concurrency check, through the same parse that check uses (`NeoRecordVersion.isWellFormedToken`), so a token the check accepts is never refused here. Before ETP-6561 the value ran the check unparsed (two misleading `NeoRecordVersion` ERRORs) and failed in core: 500, then 422 `invalid_value` after ETP-6278. MCP `etendo_update` answers the same refusal as a 422 `validation_error` with `field: updated` (`McpRoutingException.invalidUpdated`). Re-read the record and send its `updated` verbatim. |
 | `updated` present but no longer matches the stored row | `409` | `stale_record` | Someone else saved the record after the caller's read and before this write. Re-read, reapply the intended changes on top of the fresh state, retry. |
 
 Both use the flat `status`/`error`/`detail`/`hint`/`seeAlso` error envelope (same shape as the
@@ -807,7 +810,7 @@ is compared to the millisecond, so two writes inside the same second still confl
 API's `ETag` is that same token. A token without them (a list row, an older client) keeps core's
 own tolerance (`JsonToDataConverter#areDatesEqual`, millisecond-insensitive). Core's reader cannot
 parse fractional seconds, so after NEO's check every write path hands core the token without them
-(`NeoRecordVersion.forCore`); core's own check then runs to the second, as before. Core's check exists already but is silently skipped whenever the request omits the
+(`NeoRecordVersion.forCore`), with a trailing `Z` rewritten as `+00:00` (ETP-6561: core's repair cannot parse `...Z`, so an MCP update with a `Z` token failed as 422 `invalid_value`); core's own check then runs to the second, as before. Core's check exists already but is silently skipped whenever the request omits the
 `updated` key entirely — which every write used to do, because `NeoFieldFilter#filterWriteRequest`
 stripped `updated` from every outgoing write before this existed. It answers `false` ("not stale")
 for anything it cannot evaluate (blank token, non-`Traceable` entity, unparseable value), which lets
@@ -967,6 +970,35 @@ GET/list request can carry a client-requested `_extraProperties` key, and `inclu
 way would be a write permission grant, not a response projection, so the two are kept strictly
 separate. `queryParams` is `null` for every existing 2-arg call site (write paths, tests), which is
 a no-op for `includeRequestedExtraProperties`.
+
+#### 4.3.5b A field whose `AD_COLUMN` row is missing is skipped, not the whole entity's filter (ETP-6703)
+
+**Symptom:** `Error building field filter for entity header: No row with the given identifier exists`
+logged repeatedly, and the entity served with no field filtering at all (no hiding, no API-key
+renaming, no read-only protection, no IMP-28 clause-2 rejection).
+
+**Cause:** an `ETGO_SF_FIELD` row whose `AD_COLUMN_ID` points to an `AD_COLUMN` row that does not
+exist in that database (a partial `update.database`, a push against an outdated module, the FK
+not applied). Reading the lazy column proxy threw Hibernate's `ObjectNotFoundException`, and the
+catch-all in `NeoFieldFilter.forEntity` answered with an inactive filter for the entity.
+
+**Behaviour now:** `NeoFieldFilter.resolveProperty` catches only `ObjectNotFoundException`, logs
+`WARN Skipping ETGO_SF_FIELD <id> of entity <dal entity>: its AD_COLUMN row does not exist (...)`
+and skips that one field; every other field keeps the filter active. Any other failure still logs
+the ERROR and disables the filter. Side effect: in an affected environment the entity goes from
+"unfiltered" to "filtered" (fewer keys, renamed keys, read-only protection), and the skipped field
+stays absent until the environment is repaired (`update.database` / import of the module).
+
+Find orphans with:
+
+```sql
+SELECT f.etgo_sf_field_id, f.ad_column_id
+FROM etgo_sf_field f LEFT JOIN ad_column c ON c.ad_column_id = f.ad_column_id
+WHERE f.ad_column_id IS NOT NULL AND c.ad_column_id IS NULL;
+```
+
+Other readers of `SFField.getADColumn()` (MCP schema building, defaults, selectors) are not
+guarded yet: follow-up: Harden other ETGO_SF_FIELD AD_COLUMN readers against orphan rows.
 
 #### 4.3.6 An `@SQL=` foreign-key default never resolves to another tenant's row (ETP-5682)
 
@@ -1226,7 +1258,7 @@ rethrew (`WHEN OTHERS … RAISE EXCEPTION '%', SQLERRM` loses the original `40P0
 | FK violation (`23503`) on a `DELETE` | `409` | `record_in_use` | translated constraint or `ForeignKeyViolation` AD message, generic if unavailable |
 | FK violation on any other verb, Hibernate `TransientObjectException`, an unknown id in the body (core's import-set error keyed `id`, recognised by its fixed `New object … refered to but not present in the import set` template — core's body has no category, and `id` alone also carries invalid property paths) | `400` | `unknown_reference` | generic, **byte-identical for a missing and a foreign id** |
 | check violation (`23514`), data exception (class `22`) | `422` | `invalid_value` | translated constraint or AD message, generic if unavailable |
-| a `java.text.ParseException` anywhere in the chain — a value the caller sent could not be parsed, e.g. an `updated` token core cannot read (core wraps it in a plain `OBException("Exception when updating …")`; ETP-6278, it was a `500`) | `422` | `invalid_value` | generic |
+| a `java.text.ParseException` anywhere in the chain — a value the caller sent could not be parsed, e.g. an `updated` token core cannot read (core wraps it in a plain `OBException("Exception when updating …")`; ETP-6278, it was a `500`). A malformed `updated` on the generic update path no longer reaches here: since ETP-6561 it is refused up front as 400 `invalid_updated` (§4.3.3) | `422` | `invalid_value` | generic |
 | `OBSecurityException` / `SecurityException` | `403` | `forbidden` | generic |
 | deadlock (`40P01`), serialization failure (`40001`), or a `P0001` whose primary line is PostgreSQL's deadlock / serialization text (a PL/pgSQL function rethrew it) | `409` | `retryable_conflict` | generic — retry. follow-up: Investigate the C_OrderLine insert deadlock on concurrent sales order line creation |
 | statement timeout (`57014`), connection (class `08`), resources (class `53`), shutdown (`57P0x`) | `503` | `service_unavailable` | generic — retry later |
@@ -1352,6 +1384,14 @@ otherwise the write is refused with the same `404 Record not found`, before anyt
 it never falls back to the session organization in silence. On a read (`GET`, and the overlay on
 a write response) a param that is not a readable organization of the caller's client is ignored
 and the session organization is used, as when the param is absent.
+
+**E7/E8 only under IGIC (ETP-6727).** `TaxSifOverrideHandler` also refuses a `PUT`/`PATCH` whose
+body sets `etvfacExemptionCause` to `E7` or `E8` when the active VERI*FACTU config of the write
+organization's legal entity has a tax type other than `03` (IGIC), i.e. IVA or IPSI (AEAT
+*Validaciones* v1.2.2 §15.5): `400` with `ETGO_TaxExemptionCauseOnlyIgic`, before anything is
+written (neither the override nor `c_tax`). It applies on every channel (UI, REST, MCP). With no
+VERI*FACTU config, or if that lookup fails, the save is allowed; a `POST` is not checked (taxes
+are System rows), and the send-time validation still rejects E7/E8 outside IGIC.
 
 The rules below concern references supplied by the caller, separately from the target record.
 
@@ -1893,6 +1933,8 @@ The service resolves `@param@` placeholders in OBUISEL HQL where clauses: `@AD_O
 
 **A rule variable compared with a Yes/No column is bound as a Boolean (ETP-6541).** Since ETP-6021 the HQL route binds rule variables as `:valParamN`. Hibernate types a parameter from the property it is compared with, so `M_PriceList.issopricelist = @isSOTrx@` bound as the String `"Y"` failed with `ClassCastException`: every `/defaults` of an order or invoice lost its price-list fallback, and so did the MCP lookups by name, which call the selector without a source entity (that is what keeps them off core `ComboTableData`). `SelectorValidationResolver.coerceBooleanParams` now binds `"Y"`/`"N"`/`"true"`/`"false"` as `Boolean` when every use of the parameter is a plain comparison with a boolean property of the target entity; any other value or property stays a bound String, so ETP-6021 still holds. Joined paths and `IN` lists are not coerced. Covered by `SelectorValidationResolverTest` › `BooleanParameterBinding` and `NeoSelectorServiceValuePagingIntegrationTest`. The selector error log now carries the exception text on its first line, because Datadog only receives that line.
 
+**The document-type reference override is plain HQL (ETP-6262).** `ReferenceOverrideSelectorPolicy` adds, for reference `22F546D49D3A48E1B2B4F50446A8DE58` (C_DocType_Trx: `C_DocTypeTarget_ID` of orders and invoices, `C_DocType_ID` of shipments/receipts), the filter `(e.documentCategory NOT IN ('ARI','API') OR e.return = false)`, which hides the auto-generated "Reversed Sales/Purchase Invoice" types (ETP-4299). It was written ``e.`return` ``, and backticks are not HQL: every query on that reference, from the MCP lookups by name and `/defaults` (the callers without a source entity), failed with `QueryException: unexpected char: '`'` and answered 500 (`Error querying selector by column ...` in Datadog). `return` is an ordinary property name in HQL. The override applies to the HQL route only; whether the core `ComboTableData` route should hide those types too is a separate decision (follow-up: Document type selector offers reversed invoice types on the core combo route). Covered by `ReferenceOverrideSelectorPolicyTest` and `NeoSelectorServiceValuePagingIntegrationTest` (document type cases).
+
 **Internal package split:**
 
 | Layer | Package / classes | Notes |
@@ -2357,6 +2399,18 @@ tab resolution (useful when a table has multiple tabs).
 | File extension against `allowedExtensions` | `File type not allowed: .txt. Allowed types: pdf, doc, ...` |
 | Leading bytes against the signature the extension implies | `File content does not match its .pdf extension` |
 
+**Refused by the container before validation (ETP-6757).** `NeoServlet`'s `@MultipartConfig` reads the body
+first, so these never reach the policy above. They are client errors, logged at `WARN` (never `ERROR`):
+
+| Cause | Response |
+|---|---|
+| Part above `maxFileSize` or request above `maxRequestSize` (`IllegalStateException` from `getPart`) | `413 File exceeds the maximum allowed size of 10 MB` (also for the request limit) |
+| Body truncated, malformed or the client disconnected (`IOException` / `ServletException`) | `400 The uploaded file could not be read` |
+
+Because `maxFileSize` equals `maxSizeMB`, an oversized file sent through `NeoServlet` gets this `413`, not the
+policy's `400`. Only an unexpected failure after the part is read answers `500 Internal error uploading attachment`
+(logged at `ERROR`).
+
 The part's own `Content-Type` is deliberately **not** the check: the caller chooses it, so it
 proves nothing. Renaming `notes.txt` to `notes.pdf` and declaring `Content-Type: application/pdf`
 is still rejected by the magic-byte check. The published MIME list exists for the browser's file
@@ -2723,16 +2777,21 @@ is a warning, not an error.
   first. The backend does not encode any collapse: the SPA decides how to show the band (the candidate list
   is shown EXPANDED for `70 <= similarity <= 80`, 80 included, and COLLAPSED above 80). A manual choice (`selectVendor` / `newVendor`) drops `similarity`; a reprocess re-matches
   every vendor the matcher chose (also by similarity) and keeps the user's.
-- Products per line (ETP-6361, inbox only; the OCR review / MCP flows keep `OcrProductMatch`): the search
+- Products per line (ETP-6361; the decision is shared with the MCP review once the vendor is chosen and the
+  entity keeps the OCR memory, ETP-6364, see *Optional OCR product memory*): the search
   is asked for 10 candidates per line and re-ranked here by `text_similarity_percent` (the whole string,
   not `similarity_percent`, which scores a contained text as 100): similarity descending, then name, then
   id; below 50 dropped; 3 kept. A unique exact normalized name is `linked` / `matchedBy: exact`. The best
   `>= 70` is `linked` / `matchedBy: suggested` (best preselected, `similarity` on the line and on every
-  candidate, numeric). The best in `[50, 70)` is `ambiguous` (candidates listed, `id` null, nothing
-  preselected, the line `similarity` is the best). No candidate `>= 50` is `new`. There is no link by
-  similarity alone any more (`matchedBy: similarity` is never produced for a product). With supplier
-  memory: a single history product is still `linked` / `matchedBy: history`, conflicting history with no
-  catalog candidate stays `ambiguous` with the history alternatives. An `ambiguous` product is
+  candidate, numeric); with supplier memory (ETP-6364) it is preselected only when `InboxNumberGuard` finds
+  the same numbers/codes as the line, otherwise it is `ambiguous` like the next case. The best in `[50, 70)`
+  (50.0 included) is `ambiguous` (candidates listed, `id` null, nothing preselected, the line `similarity` is
+  the best). No candidate `>= 50` is `new`, or, with memory, a typo suggestion (see *Optional OCR product
+  memory*). There is no link by similarity alone any more (`matchedBy: similarity` is never produced for a
+  product). With supplier memory: a single history product is still `linked` / `matchedBy: history`, a
+  near-text history (`InboxHistoryProximity`) links the same way plus `historyMatch: "similar"` (only when
+  the identical history is empty), and several booked products with no catalog candidate stay `ambiguous`
+  with the history alternatives. An `ambiguous` product is
   `line[i].product` in `validation.missing`, so the document is `ERROR` / `MISSING_FIELDS` and confirm is
   refused until the reviewer chooses one (`selectProduct`) or declares it new.
 - Tax per line: `resolved` (vendor with address), `pending_vendor` (new vendor or no address; valid
@@ -2770,7 +2829,7 @@ document is untrusted data):
       "name": "...", "similarity": 78.5,
       "candidates": [{ "id": "", "name": "", "taxId": "", "similarity": 78.5, "probable": false }],
       "extracted": { "name": "", "taxId": "", "address": "", "postalCode": "", "city": "",
-        "country": "", "email": "", "phone": "", "countryName": "", "buildingNumber": "",
+        "country": "", "email": "", "phone": "", "countryName": "", "address2": "", "buildingNumber": "",
         "buildingName": "", "region": "c_region id", "regionName": "" },
       "addressState": "PRESENT|MISSING|UNKNOWN", "locationId": null },
     "documentNo": "", "invoiceDate": "yyyy-MM-dd|null", "invoiceDateRaw": "",
@@ -2793,6 +2852,36 @@ document is untrusted data):
   "notices": ["receiver_tax_id_absent", "org_tax_id_missing", "vendor_address_missing",
     "duplicate_check_unknown", "duplicate_in_inbox", "currency_symbol_ambiguous"] }
 ```
+
+**`vendor.extracted` address seed (ETP-6361).** The matcher (`InboxMatcher.extractedVendor`) builds
+`vendor.extracted` from the extraction, with the printed address line (`vendor_address`) in `address`.
+With the `structured-address-for-sepa` flag **OFF** for the account that owns the document, that is all:
+the whole line stays in `address` ("Primera línea") and `buildingNumber` / `buildingName` are not seeded.
+With the flag **ON**, the review form of a new vendor has separate Calle (`address`), Número
+(`buildingNumber`) and Nombre del edificio (`buildingName`), so the line is split **once, when the document
+is built** (`AddressLineSplitter`, the same code the confirm fallback uses): `address` keeps the street,
+`buildingNumber` is seeded when a number is found and `buildingName` only for a recognised floor/door
+fragment. The form therefore already shows what will be saved and the person can edit it (`newVendor`
+patch; nothing re-splits a stored number). Rules, in order:
+the printed `postalCode` / `city` that also end the line are stripped (a city only after a comma/dash or
+the postal code, so "Calle Madrid" is kept); "Street[,] Number" (`Calle Mayor 45`, `Paseo de la
+Castellana, 200`, `Carrer de Balmes 12-14` with a `-`/`/` range or one trailing letter); "Street Number[,]
+Floor" where the fragment starts with an ordinal (`2º`, `3ª`) or a word such as `piso`, `planta`,
+`puerta`, `bajo`, `izq`, `dcha`, `floor`, is at most 35 characters and goes to `buildingName`
+(`Calle Mayor 10, 2ºB` -> `Calle Mayor` / `10` / `2ºB`); "Number[,] Street" (`45 Main Street`), except
+when the street starts with a connector (`25 de Mayo`). Anything else is left whole in `address` with no
+number (a blank number with a street becomes `s/n` at confirm); nothing is guessed. The flag is read with
+the account of the user the worker runs as (`GoAccountResolver.currentAccountEmail()`), per account and
+without a request. A **reprocess** applies the split to a document read before the flag was on: the edit-preserving merge
+(`InvoiceInboxReprocessMerge`) builds the previous reading in BOTH layouts (`InboxMatcher.withStructuredAddress`,
+single line and split), and a stored new vendor whose `extracted` equals either one is the matcher's own, not an
+edit, so the new reading replaces it. The symmetric case (read with the flag ON, reprocessed with it OFF) is
+handled the same way. A vendor with any other value (a typed address, number or building name, `userCreated`,
+a manual choice) is still carried as the person's edit. A document read while the flag was OFF keeps the single
+line until it is reprocessed; at confirm, with the flag
+ON and `buildingNumber` blank, `InvoiceInboxConfirmSeeds.addressBody` applies the same split (an explicit
+number is never split again), so both paths give the same result. The `createPrefill` of the MCP vendor
+review and the single-document OCR flow are not affected.
 
 **Reusable pieces for the review panel (ETP-6050).** `InvoiceInboxValidator.validate(document)`
 is pure (no DB); `InvoiceInboxStatusPolicy.apply(row, result)` only moves `PENDING_REVIEW` <->
@@ -2930,7 +3019,7 @@ key, non-object, missing `index`/`id`: 400 `invalid_request`; no `updated`: 400 
 | `addLine` | none | `{index: max+1, manual: true, description:"", quantity:1, unitPrice:0, product:none}` (`manual` = ETP-6051 marker of a line the user added: written only here, never accepted from a request, absent on OCR and legacy lines); `taxRate` = the previous (last) line's, else the vendor address' default tax and its rate; `pending_vendor` without address; over 100 lines: 422 `too_many_lines` |
 | `removeLine` | `index` | 422 `line_not_found` when absent |
 | `selectVendor` | `id` | must resolve through `OcrLookups.vendorById` (else 422 `unknown_vendor`); `vendor = linked, matchedBy manual`, address state/location read again, taxes rebuilt |
-| `newVendor` | `fields?` (`name, taxId, address, postalCode, city, countryName, email, phone`, and from ETP-6361 `buildingNumber`, `buildingName`, `region`) | patch of `vendor.extracted`. **`buildingNumber`** (max 16) and **`buildingName`** (max 35) are honored only while `structured-address-for-sepa` is ON for the account (OFF: ignored silently, not stored, no mark); longer: 422 `invalid_value`. **`address`** (max 60), **`city`** (max 60) and **`postalCode`** (max 10), the `C_Location` columns, are bounded with and without the flag: longer is the same 422 `invalid_value` `{field}` at apply, not a failure at confirm. **`region`** is a `c_region` id, honored with and without the flag: it must exist, be active and tenant-readable (else 422 `unknown_region` `{field: region}`) and belong to the country the vendor's `countryName` resolves to (ISO code, name/label as before, or the explicit marker `id:<c_country_id>` with the exact id of an ACTIVE country, e.g. `id:105`, which the SPA stores for a country whose label maps to no ISO code; a bare id such as `106` is NOT a country, and there is no prefix or fuzzy matching, so an unknown id or other text resolves to none), in the same patch or stored (else 422 `region_country_mismatch` `{field: region}`); `""` / `null` clears it (and `regionName`) with no failure. It is stored with its display name `regionName` (written at patch time), and a change of `countryName` drops a stored region. All of them are read back from `vendor.extracted`. `vendor = new`, `vendor = new`, `addressState UNKNOWN`, every line tax `pending_vendor`. Nothing is created: the contact is created on confirm (ETP-6051), which must apply the single-invoice OCR flow's seed |
+| `newVendor` | `fields?` (`name, taxId, address, postalCode, city, countryName, email, phone`, and from ETP-6361 `address2`, `buildingNumber`, `buildingName`, `region`) | patch of `vendor.extracted`. **`buildingNumber`** (max 16) and **`buildingName`** (max 35) are honored only while `structured-address-for-sepa` is ON for the account (OFF: ignored silently, not stored, no mark); longer: 422 `invalid_value`. **`address2`** (optional second address line of the flat layout, max 60 = `C_Location.ADDRESS2`; longer: 422 `invalid_value`) is stored with and without the flag but, at confirm, sent to the new location as `addressLine2` only while the flag is OFF (ON: ignored silently, the composer builds Address2 from number and building name); it does not count as a usable address on its own. **`address`** (max 60), **`city`** (max 60) and **`postalCode`** (max 10), the `C_Location` columns, are bounded with and without the flag: longer is the same 422 `invalid_value` `{field}` at apply, not a failure at confirm. **`region`** is a `c_region` id, honored with and without the flag: it must exist, be active and tenant-readable (else 422 `unknown_region` `{field: region}`) and belong to the country the vendor's `countryName` resolves to (ISO code, name/label as before, or the explicit marker `id:<c_country_id>` with the exact id of an ACTIVE country, e.g. `id:105`, which the SPA stores for a country whose label maps to no ISO code; a bare id such as `106` is NOT a country, and there is no prefix or fuzzy matching, so an unknown id or other text resolves to none), in the same patch or stored (else 422 `region_country_mismatch` `{field: region}`); `""` / `null` clears it (and `regionName`) with no failure. It is stored with its display name `regionName` (written at patch time), and a change of `countryName` drops a stored region. All of them are read back from `vendor.extracted`. `vendor = new`, `vendor = new`, `addressState UNKNOWN`, every line tax `pending_vendor`. Nothing is created: the contact is created on confirm (ETP-6051), which must apply the single-invoice OCR flow's seed |
 | `selectProduct` | `index`, `id` | `OcrLookups.productById` (else 422 `unknown_product`); `product = linked, matchedBy manual`. **ETP-6051, manual lines only** (`line.manual === true`, see *Manual line pricing*): it ALWAYS takes the price list price, overwriting the current `unitPrice` (typed, or the previous product's), as the purchase-invoice window does; with no usable list price the current `unitPrice` is left as is. An OCR/legacy line is never touched |
 | `newProduct` | `index`, `name?`, `categoryId?`, `uomId?` | `product = new` with `new = {name, categoryId, uomId, categorySource, uomSource}`: ONLY ids (and their sources) are stored, validated by `OcrLookups.productCategoryById` / `uomById` (422 `unknown_category` / `unknown_uom`); `null` clears (and drops the source). A field the operation does not mention keeps its stored value and source; naming the id already stored keeps its source (`ocr`/`default`) and changes nothing; naming another id stores it with `categorySource`/`uomSource = manual`. From a line that was not `new` (ambiguous, none, linked) the base is what the worker would have pre-filled for it (printed unit, defaults: see *New product pre-fill*), so an unmodified "create" takes that data. `review` and `apply` answers add `new.category` and `new.uom` (names) at read time from those ids, in the request language (`NeoTrl`, active and tenant-visible rows; no name when the id no longer resolves); the sources travel as stored. A name stored by an earlier version is ignored and replaced |
 | `setCurrency` | `currencyId` | the user picks the document currency (ETP-6051). The id must be an active currency of the system or of the row's tenant, else 422 `invalid_currency`; a DIFFERENT id must also be the organization currency or one the invoice's own selector offers (`CurrencyOptionsHandler.selectableCurrencies`: a conversion range to or from the organization currency), else the same 422. The id already stored skips that check (it may be a vendor default with no conversion; the live verdict decides whether `exchangeRate` stays a blocker). Stores `header.currencyId` and `currencySource = manual` (so a later vendor change keeps it), drops `currencyUnavailable` and the `currency_symbol_ambiguous` notice. A different id marks `ADJUSTED` (`InvoiceInboxAdjustedPolicy.currencyChanged`); the same id as stored changes nothing and does not mark, but still persists when it was not yet the user's choice (source not `manual`, or `currencyUnavailable` set), which clears the blocker without an adjustment. No custom rate is accepted and line prices are never re-priced |
@@ -3036,10 +3125,11 @@ still guards agreement is each repo's own cases, the DB-backed engine-vs-model i
 one minimal unit per distinct tax). Cases carry optional `scale` per case and `tax.docTaxAmount`
 per line, and `docTaxAmount` on the expected tax rows of a line-based tax.
 
-**Product matching in the inbox.** Entities without OCR memory keep the ETP-6051 catalog
-policy through `OcrProductMatch` (OCR review, MCP). The invoice inbox no longer uses it (ETP-6361):
+**Product matching in the inbox.** The invoice inbox no longer uses `OcrProductMatch` (ETP-6361):
 see *Matching* above (exact name, `suggested` from 70 %, `ambiguous` from 50 % to under 70 %, `new`
-below).
+below). The single-document OCR review and the MCP tool keep the ETP-6051 catalog policy through
+`OcrProductMatch` UNLESS the vendor is chosen and the line entity keeps the OCR memory: then they take
+the inbox's decision (see the next paragraph).
 
 **Optional OCR product memory (ETP-6364).** The line entity may reference a writable internal
 text column through `ETGO_SF_ENTITY.OCR_MEMORY_COLUMN_ID`. The configuration comes from
@@ -3054,8 +3144,66 @@ the linked supplier in the current client and readable organizations. The same t
 automatically with `matchedBy: "history"` when it identifies one active product. Conflicting history
 allows the catalog policy to resolve a confident match, and otherwise the reviewer must choose.
 When the history does not resolve a line, the inbox ranks the catalog by whole-string similarity as
-described in *Matching* (ETP-6361: no typo or 85 % rule, no link by similarity alone). Standalone
-purchase invoice OCR keeps its existing catalog policy.
+described in *Matching* (ETP-6361: no typo or 85 % rule, no link by similarity alone). The
+standalone purchase invoice OCR flow keeps its existing catalog policy.
+
+**The MCP channel applies the memory too (ETP-6364).** `etendo_extract_invoice_document` runs the shared
+decision (`InboxProductDecision`) when the line entity has `ocrMemory` configured (`OcrLookups.productHistory`
+answers present) and the memory vendor is known:
+- **With a chosen `vendor_id`** the memory runs for that vendor, so the answer DOES differ from before this
+  work: identical history, history by proximity, accent-folded catalog search (opt-in of the OCR product search
+  only, see below), the typo suggestion, and the number guard on the 70 % preselection.
+- **Without `vendor_id`**, when the vendor review found exactly ONE vendor whose normalized name equals the
+  printed one (`suggestion.matchedBy: "exact"`; `OcrVendorReview.exactSuggestedVendor()`), the memory runs
+  PROVISIONALLY for that vendor. A `contains` suggestion, several candidates or no suggestion do not count. Every
+  product decision of the document (not only the history ones) carries `basedOnSuggestedVendor: true`, like the tax
+  decisions, and the `batchTemplate` never carries a literal product id for it: the placeholder
+  `{product of line N: call again with vendor_id once the user chose the vendor}` stands in, as
+  `{tax of line N: ...}` does for the taxes. The `supervision` block, the `afterChoosing` text and the tool
+  description say to call again with `vendor_id`, which recomputes the products for the vendor the user chose
+  (no flag, literal ids in the template as before).
+- **Accent folding is opt-in.** `SimSearch.handleSimSearch(..., foldAccents)` defaults to `false` (the plain
+  `upper(col)` comparison the existing trigram indexes serve; every other caller is unchanged). Only
+  `PurchaseInvoiceOcrProductSearch` (`search`, `searchForRanking`, hence `productCandidates`) passes `true` through
+  `NeoSimSearchEndpoint.searchTerm`, so "Cérveza" scores like "Cerveza". The folded form bypasses the `upper(col)`
+  indexes; a large product table would need an expression index on `upper(translate(col, ...))` (follow-up ticket).
+  The webhook parameter is `foldAccents` (default off) and the `etcotp_sim_search` fallback path never folds.
+- **Otherwise** (no chosen vendor and no exact single suggestion, or an entity without memory) the MCP keeps the
+  legacy `OcrProductMatch` catalog policy: a unique same-name product, else one candidate with a search score of
+  90 or more, now behind the number guard (a near name with other numbers stays `suggested`), else only a
+  suggestion. The 85 % plus gap rule and the edit-distance rule of the old three-argument `classify` no longer exist.
+
+The decision comes from the same code as the inbox's, `InboxProductDecision` (history first,
+then `InboxProductRanking` over 10 candidates), rendered in the MCP review's own states:
+
+| Inbox outcome | MCP `product` decision |
+|---|---|
+| `linked` / `matchedBy: history` (one booked product) | `auto_matched`, `match`, `matchedBy: "history"`, not blocking |
+| `linked` / `matchedBy: history` through a NEAR booked text (ETP-6364: only when no identical text was booked, after an exact catalog name; period noise masked, >= 90 % similar, same code tokens and numbers; `InboxHistoryProximity`) | `auto_matched`, `match`, `matchedBy: "history"`, additive `historyMatch: "similar"`, not blocking. The Inbox line stores the same `matchedBy: "history"` plus the same additive `historyMatch: "similar"` on its `product` (ETP-6364, only for this kind; an identical-text history link carries no `historyMatch`, its JSON is unchanged), so the review can label the origin |
+| `ambiguous` from several products booked for near texts | `none`, the booked products as `candidates`, `candidatesFrom: "history"`, `historyMatch: "similar"`, blocking |
+| `linked` / `matchedBy: exact` (unique same name) | `auto_matched`, `match`, `matchedBy: "exact"`, not blocking |
+| `linked` / `matchedBy: suggested` (best from 70 % whose numbers/codes match the line's, `InboxNumberGuard`; otherwise it is the next row) | `suggested`, `suggestion` (+ `similarityPercent`), `matchedBy: "suggested"`, blocking: the user confirms |
+| `ambiguous` (best from 50 % to under 70 %, or from 70 % with different numbers/codes than the line, ETP-6364) | `none`, candidates listed (each with `similarityPercent`), nothing proposed, blocking |
+| `ambiguous` from several booked products and no catalog candidate | `none`, the booked products as `candidates`, `candidatesFrom: "history"`, blocking |
+| `new` with exactly one product one edit away (typo: optimal string alignment distance 1, description of 5 characters or more, or 4 when the single edit is an adjacent transposition ("Agau" for "Agua"), same numbers / single-letter tokens / n-tildes, accents and case ignored) | `suggested`, `suggestion` without `similarityPercent`, `matchedBy: "typo"`, the product as the only candidate, blocking. The Inbox shows it as `linked` / `matchedBy: suggested` without `similarity` |
+| `new` | `none`, no candidates, blocking |
+
+Decision order (inbox and MCP with memory): identical history, catalog exact name, history by proximity,
+catalog >= 70 % (only if the candidate's numbers/codes equal the line's, else it falls to the 50-70 % case), 50 to < 70 %, several-product identical history, typo, new. The number guard (`InboxNumberGuard`: code tokens like `A4`/`500ml` as a multiset; digit-only tokens and single letters only when both sides have them) also stops the standalone `OcrProductMatch` 90 % auto-match from taking a near name with other numbers (it stays `suggested`). The proximity step
+(`OcrLookups.productHistoryNear`, `PurchaseInvoiceProductHistory.findSimilar`) reads, in one vendor-scoped query per
+document, the vendor's 2000 most recently invoiced distinct normalized texts (same population and filters as the
+identical history) and compares in Java: a number directly followed by `día(s)`, `mes(es)`, `semana(s)` or `año(s)` is
+masked as `#` on both sides, the pg_trgm similarity of the masked texts must be >= 90 (inclusive), and the multiset of
+code tokens (letters and digits mixed) and of the remaining numbers must be identical; qualifying lines are grouped by
+product. It is asked only for the lines whose identical-text history is empty.
+The typo step (`InboxProductTypo`) runs only when no candidate reaches 50 % and the history does not hold
+several products; it reads the search's unfiltered candidates. For that, `productCandidates(descriptions, limit)`
+(the form the inbox and this path use) asks the search for scores over 39 (`TYPO_FEED_MIN_SIMILARITY`, the search
+gate is strict and a transposition scores exactly 40); `InboxProductRanking` keeps its own 50 % floor, so nothing under
+50 % is listed, and `productCandidates(descriptions)` (the catalog policy without memory) keeps the score floor 50.
+The new fields (`matchedBy`, `similarityPercent`, `candidatesFrom`) are additive; the states and the rest
+of the shape are the existing ones. Supervision is unchanged: every product decision is still asked to the
+user and nothing is created.
 
 **`ADJUSTED`** is sticky (only ever set) and decided in ONE place, `InvoiceInboxAdjustedPolicy`. An
 operation marks when it changes what is stored (compared at the stored scale, `10` equals `10.0000`,
@@ -3278,8 +3426,8 @@ failure never touches its neighbours. Hidden from MCP like the other actions of 
   invoice and `alreadyConfirmed:true`, writes nothing and emits nothing (idempotent). `matching` (ETP-6520) is
   ALWAYS present on a success, also on `alreadyConfirmed` and on the degraded shape below: one entry per
   matchable invoice line, ordered by line number,
-  `{lineNo, product:{id,name}, invoicedQty, links:[{kind:"receipt"|"order", documentNo, lineNo, qty}], unlinkedQty}`
-  (JSON numbers; a line with no links has `links: []` and `unlinkedQty = invoicedQty`; a line linked to a receipt AND
+  `{lineNo, product:{id,name}, invoicedQty, links:[{kind:"receipt"|"order", documentId, documentNo, lineNo, qty}], unlinkedQty}`
+  (`documentId` is the header id: `M_InOut` for `receipt`, `C_Order` for `order`, so the SPA can open `/goods-receipt/<id>` and `/purchase-order/<id>`; JSON numbers; a line with no links has `links: []` and `unlinkedQty = invoicedQty`; a line linked to a receipt AND
   to its order line has one entry of each kind; an empty invoice answers `[]`; only lines the engine can match are
   listed: stocked items (`ProductType = I`), not charges, not the total-discount line, whoever linked them). It is read from the PERSISTED rows (`C_InvoiceLine`, `M_MatchInv`, `M_MatchPO`,
   `PurchaseInvoiceMatchingReport`), never from the engine's plan, so a replay answers the same; if the read itself
@@ -3625,9 +3773,12 @@ implements is `docs/plans/ETP-6361-api-contract.md`; the behaviour, in short:
 - **Duplicate warning on open.** `review` asks `InvoiceInboxDuplicates.refreshForOpen` for editable rows: one bounded query
   (50 rows, not `DISCARDED`, only organizations the role can read) replaces `document.header.duplicate.inbox` and the
   `duplicate_in_inbox` notice in the ANSWER. Nothing is written.
-- **Purge of discarded documents.** `InvoiceInboxPurgeConfigStartup` makes sure Log Clean Up (`OBULOG_CONFIG`) has
-  one row for `ETGO_INCOMING_DOCUMENT`: column `DISCARDED_AT`, 90 days, `status = 'DISCARDED'`, system level. It is
-  created only when the table has no row (to stop the purge, deactivate the row; do not delete it).
+- **Purge of discarded documents.** The Log Clean Up (`OBULOG_CONFIG`) row for `ETGO_INCOMING_DOCUMENT` (column `DISCARDED_AT`, 90 days,
+  `status = 'DISCARDED'`, system level) comes from the module's reference data (dataset "Invoice Inbox Discarded
+  Documents Purge", `defaultValues="true"`). Etendo applies a module's reference data only when the module is installed
+  or upgraded, not on a plain `update.database` of a source module. It never overwrites an administrator's change to
+  the days. To stop the purge, deactivate the row; if the row is deleted it comes back on the next install/upgrade of
+  the module.
   `InvoiceInboxCleanEntity` (`@Qualifier("ETGO_Incoming_Document")` over `CleanEntity`) deletes the attachments of
   the selected rows through `AttachImplementationManager` and then lets the default cleaner delete the WHOLE row
   (current and extracted data included, no audit kept). **The purge never runs by itself: an administrator must
@@ -7240,8 +7391,8 @@ reference.
 
 > **`etendo_batch` is live again** since ETP-5415, after being switched off by ETP-5335 — see §4.12.9
 > for what converged and what is still deliberately unequal. This envelope applies to it and to the
-> REST `/batch` endpoint it shares `BatchService` with. The `steps` form of the tool (ETP-6567, §4.12.47)
-> is a different engine, is not atomic, and does not use this envelope.
+> REST `/batch` endpoint it shares `BatchService` with. Its ETP-6567 `steps` form was removed by ETP-6694
+> (§4.12.47): flows of different verbs are `etendo_routine` `exec` (§4.12.44).
 
 `BatchService` serves both the REST `/batch` endpoint and `etendo_batch`, and its failure body forwards
 the offending sub-response verbatim under `error.detail`. For a REST caller that is useful; for an
@@ -8303,6 +8454,33 @@ this fix.
 
 #### 4.12.9 `etendo_batch` is on again, and what still differs (ETP-5335 → ETP-5415)
 
+> **Supplier product memory: MCP and inbox decide alike, with a different vocabulary (ETP-6364).** For a chosen
+> vendor on an entity with OCR memory, `etendo_extract_invoice_document` and the Invoice Inbox take the same
+> decision (`InboxProductDecision`). What still differs by design: the inbox LINKS a `suggested` product (best from
+> 70 %) and lists 50-70 % as `ambiguous`, while the MCP keeps a `suggested` product as a blocking `suggestion` and
+> reports 50-70 % as `none` with candidates, because the MCP supervision rule is that the user confirms every
+> product that is not certain; a vendor suggestion that is not a single exact-name match (similarity, several candidates), or an entity
+> without memory, keeps the older `OcrProductMatch` policy in the MCP. A single exact-name suggested vendor applies the
+> memory provisionally (`basedOnSuggestedVendor: true` on every product decision; the inbox has its own vendor flow and
+> is unaffected). See *Optional OCR product memory*.
+>
+
+> **Tax Report (`tax-report`): converted amounts are rounded ONCE per aggregate, not per line (ETP-6618 / ETP-6744 CP-7).**
+> This is a declared divergence from Etendo Classic's OBMTR30 Invoice Tax Report
+> (`org.openbravo.module.invoiceTaxReportEnhanced30`, `Utility.java`), which converts every line through
+> `C_CURRENCY_CONVERT_RATE` (`ROUND(amount * rate, precision)`) and sums the rounded rows, and it makes the report
+> agree with the Modelo 303 (one rounding per box). `TaxReportHandler` no longer calls that function: the SQL
+> returns the exact `amount * rate` (document rate `crd.rate`, else `C_CURRENCY_RATE(from, to, date, NULL, client,
+> '0')`; a zero / NULL amount or an invoice already in the target currency is returned untouched, so a missing
+> rate still fails the side with the 422 `business_rule` of ETP-6659) and Java rounds HALF_UP to the target
+> currency's standard precision (`NeoCurrencyPrecision.scaleOfCurrencyId`) exactly once: every group total (tax,
+> category, rate, contact, side, KPI) is the rounded sum of the exact amounts. A detail row (`docs` /
+> `invoices`) shows its own amounts rounded, so a displayed row total can differ by 1 cent from the shown
+> group total (accepted: FV1000059, USD at 1.0754, 21.03 + 36.14 USD = 19.5555 + 33.6061 = 53.16 EUR, was 53.17).
+> An amount with no more decimals than the currency precision is left exactly as it is; anything beyond is rounded once, converted or not (a stored 5.445 in the target currency shows 5.45, as in the 303). It is the same on every channel (REST single, SPA
+> and MCP `generate_tax_report`, and the PDF / Excel / CSV export, which render the handler's answer); there is
+> no channel on which the report still rounds per line. Under the flag-off classic answer the same rule applies.
+
 > **Purchase auto-matching: every channel runs the engine, only the Inbox returns the per-line result (ETP-6520).**
 > Completing a purchase invoice links its lines to vendor receipt / order lines in a
 > `ProcessInvoiceHook.preProcess` (`InvoiceCompletionMatchingHook`), so REST (single and batch), MCP and the classic
@@ -8329,10 +8507,6 @@ this fix.
 > `GenerateRF` / `AccountingAdjuster` `preProcess` writes were not inspected; the MCP route is not confirmed to
 > share the DAL filter.
 
-> **Declared divergence: the MCP `steps` form (ETP-6567).** `etendo_batch` with `steps` exists only on the
-> MCP, only behind the per-account flag `mcp-batch-steps`, and is **not atomic** (each step commits by itself);
-> REST `/sws/neo/batch` and the MCP `operations` form stay atomic and create-only. See §4.12.47.
-
 > **Declared field constraints: one check on every channel, two envelopes (ETP-4558).** REST
 > single and every batch create (REST `/batch`, MCP `etendo_batch`) run
 > `NeoDeclarativeValidation` in `NeoWritePreflight`; MCP `etendo_create` / `etendo_update`, which
@@ -8346,6 +8520,22 @@ this fix.
 > cap (16 MB) applies to both endpoints; an oversized MCP body is a JSON-RPC `-32600`.
 > Reference: [`neo-declarative-validation.md`](neo-declarative-validation.md).
 
+> **Custom field values in a record write: REST, and MCP only through `etendo_batch` (ETP-6584).** A REST `POST` /
+> `PUT` / `PATCH` of the header entity of a window that accepts custom fields, and each create of
+> `POST /sws/neo/batch`, accept the body members `_customFields` and `_customFieldsVersion` (`NeoWriteContributor`,
+> §5.3.9) and write the record and its values in one transaction. MCP `etendo_batch` (on since ETP-5415) delegates
+> each create to `BatchService.createRecord`, so it runs the contributor too and **accepts** the members on a
+> create. MCP `etendo_create` / `etendo_update` write through their own pipeline, which never reaches the
+> contributor, so they do not. Nothing on MCP offers custom fields (the `attribute-definition` spec is hidden from
+> MCP and no tool describes the members), so only an agent that already knows the definition ids can use the
+> `etendo_batch` path. The same rules apply wherever the members are accepted, because every path calls
+> `AttributeRecordValues.write`.
+> The REST read (`attrValues=true`, `CustomFieldValuesPayload`) also marks each row with
+> `_customFieldsEditable` (the window's lock rule only, not the role's window access: a read-only role still gets
+> `true` on a draft, ETP-6747), which the app's record tab uses instead of the
+> `attribute-definition` spec so that its access follows the record's window; MCP does not serve it, as it serves
+> no custom-field payload. Reference: [`product-attributes.md`](product-attributes.md).
+
 > **Accounting status: REST returns it, MCP does not (ETP-5684).** For a role without
 > `showAccountingFields`, every MCP tool result drops `posted`, `etblkpAccountingstatus` and
 > `etblkpBulkposting` (`McpResponseSanitizer`), and `etendo_schema` does not list those columns.
@@ -8355,6 +8545,19 @@ this fix.
 > a posted document from `posted` (`readOnlyLogic: record['posted'] === 'Y'` in 13 windows) and
 > hides the value itself. Stripping it from REST would make posted documents editable in the UI.
 > Posting and un-posting are refused on both channels alike (§ access control, 4b).
+
+> **A refused list parameter: same rule, two envelopes (ETP-6712).** REST refuses a `criteria`,
+> `_sortBy`, `_orderBy` or `_summary` that core would read as query text with HTTP `400`
+> `query_parameter_refused` (§7, *List parameters core reads as query text*). MCP `etendo_list`
+> applies the same sort rule to `orderBy`, and the full check to the maps `etendo_widget` and the
+> read providers forward, answering its `422 validation_error` as every MCP argument refusal does.
+> MCP has no `criteria` or `_summary` argument of its own; batch reads nothing.
+
+> **Cuentas list summary is whole-set on REST, page-based on MCP (ETP-6815).** On a REST list of
+> `financial-account/account`, `response.summary` is one grouped query over the whole filtered set
+> (§5.3.4, "Financial account list summary"); MCP `etendo_list` never goes through `handleDefault`,
+> so `NeoListAggregateQuery.of` is null there and `FinancialAccountHandler` aggregates the rows of
+> the returned page instead, active accounts only. Nothing in an MCP response says so.
 
 > **Product Movements sorted by the visible Type label is REST only (ETP-5908).** The REST list
 > of `product/transactions` honours `typeLabelOrder` (§5.3.4.a) when `_sortBy` starts with
@@ -8513,7 +8716,7 @@ not: `etendo_create` does not run it in shared code, so it is in the table below
 | error classification (ETP-5782) — a captured write failure classified `500` | REST `500 server_error`, sanitized | MCP keeps its existing write answer (`422`) | the MCP write path answered every DAL failure 422 before ETP-5782; only the classified 4xx/503 changed it. A 500-class failure keeps the old answer rather than turn a 422 into a 500 for agents. |
 | `buildInvalidDatesError` | yes | **no** | no explicit 422 for an unreadable or ambiguous date (ETP-4793 / IMP-24). Type coercion itself does run on the shared path (`executePostCreate` → `coerceTypes`), so the value is not silently mangled — the agent just gets a less precise failure |
 | the `warehouse` default | *Almacén Secundario* | *Almacén Principal* | observed with an identical body, 2026-09-28. Not yet diagnosed: it may be a genuine divergence in the defaults chain or a session dependency. Recorded here so it is not rediscovered as new |
-| target record ownership of PUT/PATCH/DELETE (ETP-5880) | `NeoWritePreflight` runs `NeoActionRecordGuard.updateRefusalFor`/`writeRefusalFor` before the customization: another tenant's id answers `404 Record not found`, same as an unknown id | same guard on REST `/batch` delete (`BatchService.deleteRecord`) and on MCP `etendo_update`/`etendo_delete` (`McpToolRouter`) | no divergence. Structural, no entity names; tab-less entities leave ownership to their customization. Tests: `NeoWritePreflightTest`, `McpToolRouterRouteTest`, `BatchServiceTest`. |
+| target record ownership of PUT/PATCH/DELETE (ETP-5880) | `NeoWritePreflight` runs `NeoActionRecordGuard.updateRefusalFor`/`writeRefusalFor` before the customization: another tenant's id answers `404 Record not found`, same as an unknown id. A `GET` by a foreign or unknown id is not guarded this way: the read is tenant-filtered, so it answers `200` with `response.data: []` (no row), while `PUT`/`PATCH`/`DELETE` answer `404`; a caller tells "not reachable" by the empty `data`, never by a 404 (the GET and the PATCH are asserted by the SF spec `custom-fields-negative.integration.spec.js`, ETP-6592) | same guard on REST `/batch` delete (`BatchService.deleteRecord`) and on MCP `etendo_update`/`etendo_delete` (`McpToolRouter`) | no divergence. Structural, no entity names; tab-less entities leave ownership to their customization. Tests: `NeoWritePreflightTest`, `McpToolRouterRouteTest`, `BatchServiceTest`. |
 | reference ownership (ETP-5785, §4.3.7) | checked before FK-name resolution (parent), defaults, the injectors and the customization | checked in `BatchService.createRecord`, after `preprocessBatchOperation` and before the customization | a foreign or missing reference is refused on both and nothing is written. In batch, the preprocessor's injectors (`McpLinePriceInjector`, `McpBillToInjector`) run first and may read the referenced parent or partner, because the preprocessor is also where FK names become ids, which the check needs. What they read never reaches the response, but a refusal the preprocessor raises on that read is answered instead of the unknown-reference body |
 | `user` create — invitation (ETP-4830, declared by ETP-5194) | invitation committed by the post-hook | same, but mid-batch | the invitation's `commitAndClose()` commits every earlier operation of the batch, so a later failure answers `atomic: false` (§4.12.4.1). Same behaviour on REST `/batch`; declared, not changed. The ETP-5194 email correction is an update, which batch does not perform |
 | line creation of receipts, shipments and invoices (ETP-5713, ETP-6002) | the lines CRUD, which is what most of the SPA's "Add from ..." modals post one line at a time (the SALES invoice "Añadir desde pedido" no longer does: since ETP-6002 it calls `importOrderLines`, like the MCP): **not capped** by the server (the modal limits the quantity client-side; the exception is a goods shipment line linked to a sales invoice line, capped on every channel since ETP-6002 CP-30, §4.12.34), invoice-line `salesOrderLine` / `goodsShipmentLine` and header `salesOrder` refused as `read_only_field` on MCP | `etendo_batch` reaches the same CRUD: same refusals, same lack of cap | the declared import actions (`importOrderLines`, `importReceiptLines`, `importShipmentLines`, §4.12.34) are the MCP way to create linked lines: capped by what is pending (drafts included), linked, one transaction. They are served by the same delegates on REST and MCP, so the two channels agree on them; what differs is the CRUD line create, which the actions deliberately do not reuse **REST-only behaviour (ETP-6002):** a REST CRUD create of a sales invoice line carrying `salesOrderLine` (and no `goodsShipmentLine` / `sourceInvoiceLineId`, not on a rectificative) has `goodsShipmentLine` bound by `SalesInvoiceShipmentLineResolver` (the first allocation of `OrderLineMovementAllocation`, no split); MCP and `etendo_batch` refuse `salesOrderLine` as `read_only_field`, so they never reach it and use `importOrderLines`, which applies the same rule and splits |
@@ -8615,19 +8818,21 @@ Other MCP-only refusals declared in §4.12.6:
 | response shape of `etendo_create` / `etendo_update` / `etendo_action` (ETP-5945, ETP-5852) | n/a (REST keeps core's `{response:{data:[…]}}`) | `etendo_create` and `etendo_update` answer one record as `{data:{…}}`, like `etendo_get`; `etendo_update` also carries the record `url`. Every `etendo_action` result carries `success` (boolean) and `message` (first of `message`/`processMessage`/`detail`/`title`, Etendo message keys translated) next to its own keys (`McpActionEnvelope`). `etendo_batch` (sync result and every `etendo_job_status` row) adds the same `url` to each committed op on a primary entity (`McpRecordUrls#addBatchUrls`), and answers a keyed refusal (`error.messageKeys`, e.g. `PeriodNotValid`) as `etendo_create` does: 422, `code`, `messageKeys` and the key's hint, instead of REST's 400 (`McpBatchEnvelope`). `PeriodNotValid` gets the open-the-period hint on every tool |
 | list of a child entity across every parent (ETP-5852, M-13 / M-46) | n/a (the SPA reads lines inside their document) | `etendo_list(allParents:true)`, on purpose and only where `MCP_CONFIG.parent.allParents` (with `reason`) allows it — today `sales-order/lines`, `purchase-order/lines`, `goods-movements/movementLine`, `sales-invoice/paymentPlan`, `purchase-invoice/paymentPlan`, `fiscal-calendar/year` (ETP-6036: its parent `calendar` is excluded from the spec, so there is no parent id to pass and the years are only reachable this way). The rows are scoped to the parent tab's own filter (`e.<parentField>.id in (select p.id from <Parent> p where …)`, `McpAllParents`), so sales lines never include purchase or quotation lines; the answer carries `allParents:true` and `allParentsNote` (which says "parent record" when the parent entity is not in the spec). Without the argument the parent stays required (`parent_required`, whose hint then names `allParents`); with `parentId` too, or on another entity, 422. `etendo_schema`/`etendo_discover` publish `allParentsAllowed` and `allParentsReason`. The scope keeps the parent tab's id and re-reads the tab in each request (ETP-6036): the cached `Tab` belongs to an earlier request's session, and reading its table lazily answered 500 (`LazyInitializationException`) on every `allParents` read after the first |
 | `etendo_selectors` on a field whose rule reads the payment direction (`@Isreceipt@`, e.g. `documentType` of `payment-in`/`payment-out`) (ETP-5852, M-57) | the form sends the direction | the direction is taken from `recordContext.receipt` (or `IsReceipt`) and otherwise from the window's sales flag (payments in = receipt), and passed under the rule's exact spelling `Isreceipt` too — ComboTableData looks a rule parameter up by exact name, so the selector used to answer empty |
-| aging report totals and column meaning (ETP-5852, M-36) | partner rows and `meta` only | also `response.totals` (each amount column summed over the partners, plus `partners`) and `meta.columns` (each column for the bucket limits of the call: buckets by due date against `currentDate`, `credits` = payments not yet applied, `net` = total − credits). MCP report runs carry `mcpOrigin` since this change; no other report handler branches on it |
+| aging report totals and column meaning (ETP-5852, M-36) | partner rows and `meta` only | also `response.totals` (each amount column summed over the partners, plus `partners`) and `meta.columns` (each column for the bucket limits of the call: buckets by due date against `currentDate`, `credits` = payments not yet applied, `net` = total − credits); with `overdueOnly` the `current` column is left out of `meta.columns` and `total`/`net` are described as overdue amounts. MCP report runs carry `mcpOrigin` since this change; no other report handler branches on it |
 | `etendo_widget` period and range (ETP-5852, M-38 / M-42 / M-24) | `GET /sws/neo/dashboard/{entity}?range=` unchanged: an unknown range falls back to the rolling 12 months | an unknown `params.range` is refused **422** with the accepted values (`WidgetPeriod.RANGES`); every answer carries `response.period` — the effective `range` (the widget's default when none was sent: `kpis` ytd, `revenue-trend` lastYear) with `from`/`to` computed by the same expression the query uses, or the widget's default `window`, and `asOf` (widgets are computed per call). The tool describes each figure's basis (net without VAT vs total/outstanding with VAT, period flow vs point in time) |
 | line price sent alone on `etendo_update` (ETP-5852, M-103) | the generic write keeps it as the net: order lines recompute the discount, invoice lines the list price | the price is the line's Precio (`listPrice`) and `unitPrice` = Precio × (1 − discount/100), with the discount sent or the line's stored one (`McpLinePriceInjector#applyAgentPriceOnUpdate`) — the same rule as create |
 | contact `searchKey` on create (ETP-5852, M-107) | the SPA never sends it (the form hides it); `handle()` puts the name as a placeholder and `afterHandle()` replaces it with the contact's number | the same, but the placeholder is put before the MCP mandatory pre-check (`resolveServerCreateFields`) and the field is declared server-resolved, so `etendo_create` no longer demands it; a value the agent sent is replaced too and reported in `searchKeyNote` |
 | AD list selector whose validation rule names its table, e.g. `AD_Ref_List.Value IN (…)` (ETP-5852, M-173) | 500 `could not extract ResultSet`: the criteria query aliases `ad_ref_list` as `this_` | the table name is rewritten to the query alias (`ListReferenceSelectorExecutor#qualifyListTable`), so `etsgSifTerritory` lists Araba, Bizkaia and Gipuzkoa |
 | `etendo_list(parentId)` on a child whose parent link the spec excludes, e.g. `open-close-period-control/documents` (ETP-5852, M-118) | n/a | the parent link stays filterable (`McpQuerySupport#buildWhereFromFilters` drops it from the excluded set), so `parentId` scopes the list instead of a 422 `unknown_filter_field` on `period` |
 | `etendo_list` filter on a list field (a column with a list reference: `documentStatus`, the invoice inbox `status`...) with a value outside its codes, e.g. `status:"pending"` (ETP-5850) | answers an empty list | 422 `validation_error` on the field, `available` = its codes, for equality and every `in` value (`McpHqlConditions#requireAllowedValue`, `Property#getAllowedValues`); it matched no row, so the empty answer read as "there is none". Case matters. Ranges (`gt`/`lt`) and `contains` are not checked |
+| `etendo_list` `orderBy` on a field the entity does not expose (ETP-6104) | n/a (the SPA sorts by its own columns; REST `_sortBy` keeps core's behaviour) | `422 validation_error` on `orderBy` with the sortable names (`McpSortResolver`); a column name is accepted and rewritten to its property |
 | `orderBy` on a value many rows share (ETP-5852, M-188) | the grid's own sort | `id` is appended as the last key (`McpQuerySupport#withIdTieBreak`), so tied rows keep one order across pages; an order that already names `id` is sent as is |
 | labels in a create refusal's `missingFields` (ETP-5852, M-245) | n/a | the form's label in the session language, the one `etendo_schema` shows (`McpSchemaResponseHints#localizeLabels`), instead of the `AD_Column` name |
 | contact address created without `name` (ETP-5852, M-168) | the SPA always sends one: city and address line, else region and country, else "Location" | the same rule on the server (`ContactsLocationAddressHandler#addressName`, MCP only; the "." MCP's defaults pass puts in the body does not count as sent), instead of the AD default "." Whatever the source (sent, MCP display name, default), the stored name is capped at the 60 characters of `C_BPartner_Location.Name`, trailing ", " or spaces trimmed (ETP-6206, `ContactAddressName`; on every channel, on create and on update) |
 | create / update a customization's pre-hook serves by itself, e.g. `contacts/locationAddress` (ETP-5852) | the handler's own body | shaped like a generic write: `{data:{…}}` plus `url` when the entity has a page (`McpHookExecutor#servedRecordResult`); a refusal is unchanged |
-| aging detail (`showDetails`) per document (ETP-5852, M-153) | invoice number and date, buckets | MCP only: `docs[].dueDates` = the open installments `{dueDate, outstanding}` oldest first, from `FIN_Payment_Schedule` (`AgingDueDates`), described in `meta.columns` |
-| `chart-of-accounts/elementValue` without `parentId` (ETP-5852, M-135) | the SPA reads the client's only chart without naming it | `MCP_CONFIG.parent.optionalFor:[list,get]` (the chart is a per-client singleton). MCP reads go through the generic list/get (`ChartOfAccountsHandler` declines its native SQL for MCP), so filters, sort and `accountingElement` (the create's `parentId`) apply; the hierarchy enrichment still runs |
+| aging detail (`showDetails`) per document (ETP-5852, M-153) | invoice number and date, buckets | MCP only: `docs[].dueDates` = the open installments `{dueDate, outstanding}` oldest first (only the overdue ones, due on or before `currentDate`, when `overdueOnly` is sent), from `FIN_Payment_Schedule` (`AgingDueDates`), described in `meta.columns` |
+| aging `overdueOnly` and contact selection (ETP-6741) | `overdueOnly: true` (aging-receivable and aging-payable): `current` is `0`; `total` is the sum of the overdue buckets (`days30`..`days150plus`) and `net` = overdue total − `credits` (can be negative); contacts with no overdue amount are dropped and, with `showDetails`, only documents with an overdue amount are listed. `meta.overdueOnly` echoes the flag when it was sent. REST-only selection params for exports: `visibleContactIds` (array: keeps only those contacts, in that order, duplicates and unauthorized ids ignored; `[]` returns no rows; `meta.hasContactSelection: true`) and `expandedContactIds` (array: only those contacts carry `docs`, which replaces `showDetails`); a non-array value answers **400** `Contact selections must be arrays`. `response.totals` is not returned. Contact rule: a contact is kept when its overdue amount is `> 0`, while documents are kept when overdue `!= 0`; a contact whose overdue nets to `<= 0` (e.g. only overdue credit notes) is dropped together with its documents (same rule as the earlier client-side filter). Deploy order: the GO backend must be deployed before (or with) the SPA; an older backend returns no `meta.overdueOnly`, so the SPA drops every overdue-only answer and the table stays empty (safe direction, no wrong figures) | the same `overdueOnly` rows and `meta.overdueOnly`; `meta.columns` omits `current`; `response.totals` sums the returned (overdue) rows; `docs[].dueDates` lists only installments due on or before `currentDate`. The selection params are not declared in the MCP tool schema (`reportParameters()`), so they are an SPA/export feature, not an agent one |
+| `chart-of-accounts/elementValue` without `parentId` (ETP-5852, M-135) | the SPA reads the client's only chart without naming it | `MCP_CONFIG.parent.optionalFor:[list,get]` (the chart is a per-client singleton). MCP reads go through the generic list/get (`ChartOfAccountsHandler` declines its native SQL for MCP), so filters, sort and `accountingElement` (the create's `parentId`) apply; the hierarchy enrichment still runs. The list holds **posting accounts only**, like the SPA's: the handler's `readPredicates` adds `e.summaryLevel = false` to the page and its count, so `totalRows` counts posting accounts; a `summaryLevel` (or `IsSummary`) filter lifts it to list the headings. Until ETP-6104 the post-hook dropped summary rows from a page core had already paged and counted, so a list sorted by `name` answered 0 rows and `totalRows` 0. `etendo_get` and writes by id are not scoped by it |
 | context of a read's pre-phase (ETP-5852) | n/a | `McpHookExecutor#runReadProvider` marks it `mcpOrigin`, like every other MCP hook context |
 | journal entries of a sales invoice (ETP-5852, M-81) | neither invoice window shows an accounting tab | `sales-invoice/accounting` is published read-only like `purchase-invoice/accounting` (`FactAcctHandler`, `parentId` = the invoice); `renderTab:false`, so the app is unchanged |
 | a user's roles (ETP-5852, M-201) | the Users window's role chips (`SFUserRoleAssignments`) | read-only declared action `user/user` → `roles`: `{userId, administrator, roles:[{id,name}]}` (applied template roles + client admin), administrators only (403 otherwise); assigning stays in the app (`UserRolesReadAction`) |
@@ -9562,10 +9767,18 @@ period close or the accounting entries these two actions created or dropped. The
 refused; a failing Classic close restores the periods it closed, but nothing restores them after
 a later batch failure.
 
+**Divide-up entry of the year close (ETP-6405).** When the accounting schema has a retained-earnings
+account (`C_AcctSchema_GL.RetainedEarning_Acct`; the GOClient onboarding sets account 120, existing
+tenants get it from data-fix `R64-retained-earning-acct`), Classic's `CreateRegFactAcct` also posts a
+divide-up entry (`FactAcctType = 'D'`, dated the year end) that moves the regularized result from the
+income-summary account (129) to it, and the next year's opening carries it on that account.
+`DropRegFactAcct` (undo) removes it with the rest. Undo does not reopen the periods the close closed,
+as in Classic.
+
 **Declared divergence: Stock report, SQL contract vs `InventoryStockReportHandler` / MCP (ETP-6417).**
 The interactive Stock report (`inventory-stock-report` on the dynamic report engine, `dynamic-reports`
 flag) is answered by the Node engine from the `sql` block of its contract, not by this module. The MCP
-report tool and the classic report viewer keep using `InventoryStockReportHandler`, unchanged. The two
+report tool and the classic report viewer keep using `InventoryStockReportHandler` (bound by `@NeoExtension` since ETP-6711). The two
 answer the same question differently, on purpose, and nothing in an MCP response says so:
 
 | Aspect | SQL contract (SPA, dynamic exports) | `InventoryStockReportHandler` (MCP, classic viewer) |
@@ -9574,7 +9787,8 @@ answer the same question differently, on purpose, and nothing in an MCP response
 | Cost | `ETGO_PRODUCT_COST_AT(product, date)`, computed once per product and date (§4.18, *Cost at a date*); the compared date uses the cost at that date | `ETGO_PRODUCT_COST` (latest cost) |
 | Valuation | quantity at the date x cost at the date | `m_storage_detail` quantity x `ETGO_PRODUCT_COST` |
 | Org scope | Natural tree of `orgId` (its descendants and its parents, org `0` included), warehouses limited to the role's orgs | Natural tree of the org (`getNaturalTree`) |
-| Zero stock | Counts a product with no stock in the KPIs ("without stock", "of N") even when the table leaves it out (`includeZeroStock` off); negative stock counts as stock | Lists zero-stock products only with `includeZeroStock` |
+| Zero stock | Counts a product with no stock in the KPIs ("without stock", "of N") even when the table leaves it out (`includeZeroStock` off); negative stock counts as stock | Lists zero-stock products only with `includeZeroStock` 
+| Never-moved products (ETP-6711) | Every active stockable product (`isstocked = 'Y'` and `producttype = 'I'`) of the scope counts, even with no `m_transaction` at all; with `includeZeroStock` they list in a "no stock history" group | With `includeZeroStock`, the same stockable products that never had a movement in any warehouse are listed too, in a second query: `warehouse` null, `qtyOnHand` 0, `unitCost` / `totalValuation` null, `noStockHistory: true` (every other row carries `noStockHistory: false`). The warehouse filter does not hide them (they belong to no warehouse). A requested one is still reported under `requested.products.noStock`. Without `includeZeroStock` the response is unchanged |
 
 For **today** the two agree to the cent (units and value): `ETGO_PRODUCT_COST_AT` with today's date reads
 the same cutoff as `ETGO_PRODUCT_COST`. For any other date only the SQL contract can answer, and an agent
@@ -10654,7 +10868,10 @@ never mixes languages. Both are set only once authentication succeeded: a `401` 
 neither do MCP answers.
 
 **Identity (`messageKeys`).** When a recognised text sits in an `error` object, or next to an
-existing `messageKeys` array, its `AD_MESSAGE` key is added there (once). On MCP the root of an
+existing `messageKeys` array, its `AD_MESSAGE` key is added there (once). ETP-6876: on REST, a
+response of status 400 or more that has no `error` object (the root-level `{status, title, message}`
+that `NeoProcessService#translateClassicResult` answers for a failed Classic process, e.g. an invoice
+completion) is treated like an MCP error root: the key goes in a root `messageKeys`. On MCP the root of an
 error tool result is that error object (`McpResponseSanitizer#renderError`, used by
 `McpToolRouter#wrapAsErrorContent(JSONObject)` and by `McpActionEnvelope` for an `isError`
 result), so the key lands at its root: `{status, title, message, error:"validation_error",
@@ -10685,9 +10902,10 @@ A client that needs its own wording keys on `messageKeys`, never on the prose.
 | Group | Keys |
 |---|---|
 | Names Classic-only UI | `ETVFAC_invoice_type_rectifying`, `ETVFAC_reversed_invoice`, `AEAT349_CINVREV_CHECK`, `AEATSII_EmptyCertificatePath`, `TBAI_CertificateNotValid`, `AEATSII_InvoiceManualSending`, `AEAT390_MARSHALLERROR`, `AEAT303_Periodicity_NotValid`, `AEAT349_Periodicity_NotValid`, `AEAT303_Period_NotDetected`, `AEAT349_Period_NotDetected`, `ETVFAC_Missing_DocType_Config`, `AEATSII_SII_ACCRUAL_DATE_EMPTY`, `TBAI_ConfigNotFound` |
-| Field named differently in GO | `ETVFAC_error_code_idtype`, `TBAI_EmptyNifCode`, `TBAI_EmptyPostalCode`, `TBAI_EmptyDir`, `AEATSII_NULL_FIELD_PUR` (names no field; ETP-6284) |
+| Field named differently in GO | `ETVFAC_error_code_idtype`, `TBAI_EmptyNifCode`, `TBAI_EmptyPostalCode`, `TBAI_EmptyDir`, `TBAI_EmptyExemptionCause` (ETP-6759: the cause is edited in the tax SIF data, not an organization SIF configuration; the tax name is kept), `TBAI_WithholdingWithoutBase` (ETP-6759: same, for a line whose tax is only a withholding), `TBAI_IncompatibleRegimeKeys` (ETP-6759: the keys are kept), `AEATSII_NULL_FIELD_PUR` (names no field; ETP-6284) |
 | Misleading in both products, corrected in GO only | `TBAI_SetKey`, `TBAI_NullCertificate` |
 | PSD2 bank sync lines of the refresh-first sync (ETP-6500) | `PSD2_ConnectionWentInactive`, `PSD2_ConnectionStaleReconnect`, `PSD2_ImportDateBeyondMaxInterval`, `PSD2_ErrorRetrievingRransactionsForTheAccount`, `PSD2_NoActiveConnectionForAccount` |
+| Gives no way out (ETP-6876) | `DifferentDocumentNo` (core `C_INVOICE_POST`: the document number is already used in the fiscal year; GO names the Document Sequence window and says to create the invoice again, since `documentNo` is read-only on the existing draft) |
 | Literal (no `AD_MESSAGE`) | `siiMissingInvoiceType`, `siiMissingDocumentNo`, `siiDuaRequiredImport`, `siiDuaRequiredCustomsSettlement`, `siiMultiDuaTaxLineDuaRequired`, `siiDuaDateAfterAccountingDate` (ETP-6284) |
 
 `ENTRIES` is the source of truth; keep this table in step with it.
@@ -10731,7 +10949,7 @@ condition here: the catalog is keyed by message only.
 searchable pickers of report parameters (`currency`, `bpartner`, `bpartner-customer` / `bpartner-vendor` (partners flagged customer / vendor PLUS any partner with an open receivable / payable invoice installment, i.e. a non-voided processed invoice of that side with `fin_payment_schedule.outstandingamt <> 0`, so a partner un-flagged after invoicing stays pickable; unapplied credits are not considered; `ids` resolves regardless of the flag), `product`, `warehouse`, `org`, `account`,
 `acctschema`, `year`, `tax`, `tax-category` (ETP-6618), `project`). It is a standalone servlet, not a NEO spec. The normal call is
 `?q=&limit=20&offset=0` and answers `{ items: [{ id, name, label }], totalCount, hasMore }`; the optional
-`selectedOrgId`, `selectedAcctSchemaId` and `warehouseIds` narrow some types (see the class Javadoc); `categoryIds` narrows the `product` / `product-all` pickers to those categories (ETP-6417).
+`selectedOrgId`, `selectedAcctSchemaId` and `warehouseIds` narrow some types (see the class Javadoc); `categoryIds` narrows the `product` / `product-all` / `product-stockable` pickers to those categories (ETP-6417).
 
 **`ids` - resolve exactly these records.** A report restored from a link (the SPA keeps its selections in
 the URL, `docs/dynamic-reports.md` in the functional repo) carries ids only. To label the chips it asks for
@@ -10744,7 +10962,7 @@ GET /sws/report-selectors/bpartner?ids=4028E6C72959682B01295A070DC80D06,B81EE5C5
 
 | Case | Answer |
 |------|--------|
-| Type other than `bpartner` / `bpartner-customer` / `bpartner-vendor` / `product` / `product-all` / `warehouse` / `product-category` / `tax` / `tax-category` (the last two since ETP-6618, for the dynamic Tax Report) | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
+| Type other than `bpartner` / `bpartner-customer` / `bpartner-vendor` / `product` / `product-all` / `product-stockable` / `warehouse` / `product-category` / `tax` / `tax-category` (the last two since ETP-6618, for the dynamic Tax Report) | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
 | `ids` present but blank, or with no valid id (`ids=`, `ids=,,`, `ids=not-an-id`) | `200` with no items. It never falls back to the whole selector |
 | A mix of valid and invalid ids | Each invalid one is dropped on its own (valid ids are hex and hyphens, at most 36 characters); the valid ones resolve |
 | More than 100 ids | The first 100 are kept, the rest silently dropped (`MAX_IDS`; the SPA caps a filter at the same number) |
@@ -10780,7 +10998,7 @@ other shows up only on one environment, so keep both in sync (the source-reading
   restored with warehouse and category ids can label its chips. An inactive warehouse or category still
   resolves (`ids` ignores `isactive`, as for the other types), instead of vanishing from a saved link. The
   product-category picker still excludes system categories (`em_etgo_issystemcategory`).
-- **`categoryIds` on `product` / `product-all`**: comma-separated category ids, bound as a list
+- **`categoryIds` on `product` / `product-all` / `product-stockable`**: comma-separated category ids, bound as a list
   (`m_product.m_product_category_id IN (:categoryIds)`), invalid ids dropped one by one. The Stock panel
   narrows its product picker to the categories chosen in Alcance.
 - **Natural-tree org scope for locators.** When `selectedOrgId` is sent, stock is scoped by the org's natural
@@ -10788,6 +11006,14 @@ other shows up only on one environment, so keep both in sync (the source-reading
   (`ad_isorgincluded(l.ad_org_id, :selectedOrgId, ...) <> -1 OR ad_isorgincluded(:selectedOrgId, l.ad_org_id, ...) <> -1`).
   Onboarding warehouses and their locators live in org `0`, so descendants alone matched nothing. This is the
   scope the report itself uses.
+- **`product-stockable` (ETP-6711).** The Stock report's product picker. It lists the active products of the
+  client outside system categories that are EITHER stockable (`isstocked = 'Y'` and `producttype = 'I'`,
+  scoped by the product's own org: `m_product.ad_org_id IN (role orgs)` and, with `selectedOrgId`, the natural
+  tree of that org) OR already offered by `product` (stock rows in scope: the same `EXISTS` over
+  `m_storage_detail`; with no scope filter at all, any stock row). The second branch keeps a product with
+  movements pickable whatever its type, so nothing `product` offers stops being offered. Answers `ids` and
+  `categoryIds` like its siblings. `product` and `product-all` are unchanged. The dev twin
+  (`vite-plugins/report-api.js`) must mirror it.
 - **Role orgs come from the session.** The organizations the role may see are read from the session
   (`AD_Role_OrgAccess`, expanded to their natural tree), never from a request parameter; a client-supplied
   `roleOrgIds` is ignored in the dev twin as well.
@@ -11157,6 +11383,15 @@ the class javadoc in `YearCloseHandler.java` for the complete rationale. Treat t
 last-resort pattern, not a default — only reach for it once you've confirmed (not assumed) that
 `CallProcess` genuinely has no path for the process in question.
 
+**Fiscal-year duplicate refusal (ETP-6112).** `YearCloseHandler` checks the `C_YEAR_NAME` unique
+constraint (calendar + year) before writing, so the INSERT never runs and Hibernate no longer
+logs the `23505` as ERROR. Same body on REST and MCP (MCP flattens it as usual), so no §4.12.9
+divergence.
+
+| Rule | When | Answer |
+|---|---|---|
+| no other year of the same calendar has this `fiscalYear` (trimmed, which is also what is persisted) | create; update only when the body carries `fiscalYear` (excludes its own record; the calendar comes from the stored year) | 409, `duplicate_key`, `messageKeys: ["ETGO_FiscalYearDuplicate"]`, `messageParams.fiscalYear`, message `Fiscal year <fy> already exists.`, and a mandatory `hint` (the MCP handler-error path adds no default hint for `duplicate_key`). No AD_MESSAGE row: the key is only an identity |
+
 **Advanced pattern — hand-writing into a table an engine owns (`ProductCostingHandler`, ETP-5245):**
 `M_Costing` is the costing engine's own table. Exposing its tab for manual entry (the Product
 window's Cost tab) is only safe because the handler forces every column whose value is not the
@@ -11306,7 +11541,7 @@ Core Etendo's accounting engine (`AcctServer`) doesn't always say *which* entity
 
 **The invoice `unpost` status gate is NOT in `DocumentPostingService` (ETP-5692):** for every table this service serves, unposting a document that is not posted is a handled `200` "0 entries removed" (ETP-5445, Internal Consumption — the `InternalConsumptionHeaderHandler` paragraph above), and that stays. An invoice is narrower, and the rule is invoice semantics, not structure: only a **Completed** (`CO`) **and posted** invoice may be unposted — the only case the SPA offers. Without a gate, `ResetAccounting.delete` ran on drafts (a no-op answered as success) and on **voided** invoices, where it flipped `Posted` from `'D'` to `'N'` and so made a voided document eligible for background posting again. The gate is `InvoicePostingGate.checkUnpost`, called from `InvoicePostingGate.checkHeaderRequest` by both invoice header customizations before they delegate to the service: **422** with the flat `{success:false, message, messageKeys}` body `handleAction` answers: "Only a completed invoice can be unposted. This invoice's status is <code>." (`messageKeys:["ETGO_InvoiceUnpostNotCompleted"]`, `messageParams.docStatus`) or "This invoice is not posted, so it has no accounting entries to remove." (`["ETGO_InvoiceUnpostNotPosted"]`). Plain English built in Java; the keys are identity strings, not `AD_MESSAGE` records (core's `NotCompletedInvoice`, "The invoice must be completed", cannot carry the status an agent needs). The same `D → N` hazard exists for any other window whose voided documents carry `Posted='D'`; it is not changed there (out of scope, flagged in the ETP-5692 report).
 
-**Real-world example — `ChartOfAccountsHandler` GL Item auto-management (ETP-5020):** `schemaforge/handlers/ChartOfAccountsHandler.java` (`@Named("chart-of-accounts")`, wired on the chart-of-accounts spec) keeps Etendo Classic's `C_Glitem` plumbing invisible behind the `C_ElementValue` subaccount UI.
+**Real-world example — `ChartOfAccountsHandler` GL Item auto-management (ETP-5020):** `schemaforge/handlers/ChartOfAccountsHandler.java` (`@NeoExtension(spec = "chart-of-accounts", entity = "elementValue")` since ETP-6104, `@Named("chart-of-accounts")` before) keeps Etendo Classic's `C_Glitem` plumbing invisible behind the `C_ElementValue` subaccount UI.
 
 On a successful live `POST` to the chart-of-accounts entity, its `afterHandle` hook reads the created subaccount id from the previous NEO create response, loads the saved `ElementValue`, resolves every active `AcctSchema` for the client, and delegates to `GlItemProvisioningSupport#ensureGlItemForSubaccount`. The support class creates one invisible `C_Glitem` and one `C_Glitem_Acct` row per active accounting schema, with debit and credit both pointing at the subaccount's natural `C_ValidCombination`. The GL Item's name is `"<subaccount code>-<subaccount name>"` (`composeGlItemName`, ETP-5101) — the code leads so two subaccounts that happen to share a name still produce distinguishable, sortable GL Items.
 
@@ -11645,7 +11880,9 @@ private static final List<String> LOCKED_DIMENSION_TYPES = Arrays.asList("BP", "
 
   **The stored `IsActive`/`IsMandatory` values are NOT retroactively corrected by this code change** — a client whose BP/PR rows were already `IsActive='N'`/`IsMandatory='N'` before ETP-4879 stays that way at the DB level; this handler only stops future edits through this one screen. The companion corrective data-fix `R37-acctdim-bp-pr-locked-active` (`cli/src/data-fixes/sql/20260917T120000Z__R37-acctdim-bp-pr-locked-active.sql` in `etendo_schema_forge`, gap K2) forces both flags to `'Y'` fleet-wide; the GOClient sampledata seed (`referencedata/sampledata/GOClient/C_ACCTSCHEMA_ELEMENT.xml`) was corrected in the same change so a newly onboarded tenant is born correct. See `etendo_schema_forge`'s `docs/etendo-ad/onboarding-gaps.md` §K2 for the full DB-state investigation and safety analysis.
 
-**Real-world example — `GeneralLedgerConfigurationHandler` tenant-scoped ids (ETP-5722):** the aggregate `General` `GET`/`POST` runs in admin mode, and it used to resolve request ids with a bare `OBDal.get`, which applies no tenant predicate. So a REST/MCP caller could write another tenant's `C_ValidCombination_ID` into `C_AcctSchema_GL` (`generalAccounts.*`) or `C_AcctSchema_Default` (`defaults.*`). Every request-supplied id now goes through `TenantOwnership.loadOwned`: the combinations, `general.currency`, and `selectedOrgId` (query on `GET`, body or query on `POST`). An id of another tenant answers the same 400 as a missing one (*Accounting combination / Currency / Organization not found: &lt;id&gt;*). Client-0 rows stay accepted. A foreign org used to fail later with a message that revealed the other tenant's ledger id; that no longer happens. Every 400/500 also calls `SessionHandler.rollback()`. Without it, a caught error still committed whatever the body had applied before the throw: a valid `general.name` plus a foreign combination answered 400 and still renamed the ledger. The handler is listed in `TenantIsolationPolicyTest.GUARDED_CLASSES`, so a new bare `OBDal.get` there fails the build.
+**Real-world example — `GeneralLedgerConfigurationHandler` tenant-scoped ids (ETP-5722):** the aggregate `General` list `GET`/`POST` runs in admin mode (a `GET` by id is not intercepted since ETP-6561, see below), and it used to resolve request ids with a bare `OBDal.get`, which applies no tenant predicate. So a REST/MCP caller could write another tenant's `C_ValidCombination_ID` into `C_AcctSchema_GL` (`generalAccounts.*`) or `C_AcctSchema_Default` (`defaults.*`). Every request-supplied id now goes through `TenantOwnership.loadOwned`: the combinations, `general.currency`, and `selectedOrgId` (query on `GET`, body or query on `POST`). An id of another tenant answers the same 400 as a missing one (*Accounting combination / Currency / Organization not found: &lt;id&gt;*). Client-0 rows stay accepted. A foreign org used to fail later with a message that revealed the other tenant's ledger id; that no longer happens. Every 400/500 also calls `SessionHandler.rollback()`. Without it, a caught error still committed whatever the body had applied before the throw: a valid `general.name` plus a foreign combination answered 400 and still renamed the ledger. The handler is listed in `TenantIsolationPolicyTest.GUARDED_CLASSES`, so a new bare `OBDal.get` there fails the build.
+
+**Real-world example — `GeneralLedgerConfigurationHandler` read/write symmetry for agents (ETP-6561):** the handler (bound by `@NeoExtension(spec = "general-ledger-configuration", entity = "General")` since ETP-6561; it was qualifier-bound) serves the aggregate only for the list `GET` and the `POST`. A `GET` by id falls through to the generic read, which returns the flat `C_AcctSchema` record with its `updated`: the shape the generic `PUT`/`PATCH` of `General` accepts. Before, every `GET` returned the aggregate (ignoring the id), which carried no `updated`, so an MCP agent that read the ledger to update it had no token, invented one (`'x'`, prod 2026-12-02) and could never save; the 409/`missing_updated` hints ("re-read with `etendo_get`") sent it back to the same tokenless aggregate. The aggregate's `general` and `generalAccounts` sections now also carry their row's `updated` (`NeoDateFormat.toAuditToken`). The write surface follows the app's (`entities.*.methods` in the window's `decisions.json`): `General` keeps `POST` (the app's aggregate save) but has no `DELETE` (a ledger delete cascades into `Fact_Acct`, `C_ValidCombination` and every `*_Acct` table), and `MCP_CONFIG.verbs` hides its create from MCP (a flat-field create would fall into the aggregate save and answer 200 without creating anything); `Valores por defecto` has no `POST`/`DELETE` (one row per ledger); `Dimensiones` is read-only (`GET` only): the app toggles a dimension only through the aggregate, which guards mandatory and locked rows, while a generic `PUT` would expose `C_Element_ID`/`IsMandatory`/… whose writes fire `c_acctschema_element_trg`. `gAAP` is `readOnly` on the generic `PUT`/`PATCH` of `General`, as in the app's General tab (the aggregate `POST` still applies `general.gAAP`; the app never sends it). The aggregate `POST` reads a JSON `null` text field (`name`, `gAAP`, `description`, `currency`) as null, not as the string `"null"`, so re-sending the aggregate as read is safe. Same rules on every NEO channel; nothing to declare in §4.12.9.
 
 **Real-world example — `GeneralLedgerBalancingRule` (a balancing switch requires its account, ETP-5724):** on `C_AcctSchema_GL`, `suspenseBalancingUse` → `suspenseBalancing` and `currencyBalancingUse` → `currencyBalancingAcct`: while a switch is on its account is required, because core posting (`AcctSchema`) silently treats "on, no account" as off. The rule is judged on the state the save would leave, so a row that is already broken refuses any save that touches it. Two NEO write paths reach that table and each stores the values differently, so each is checked the way it stores them: the aggregate `General` POST (`GeneralLedgerConfigurationHandler`, which reads switches with `optBoolean`, so `"Y"` is stored as off) checks the entity after its setters ran (`check(AcctSchemaGL)`), rolls the session back and returns the 400; a generic PUT/PATCH on `Cuentas generales` goes through the pre-hook of its `@NeoExtension` customization `handlers/GeneralLedgerAccountsHandler` (after its posting-account guard), which merges the body — unwrapping a `data` envelope, since REST hands the pre-hook the raw body — with the row loaded through `TenantOwnership.loadOwned`, reading the values as core's `JsonToDataConverter` stores them (`"Y"`/`"true"` on; `null`, blank or `{"id": ""}` absent) (`checkUpdate(NeoContext)`). A row the caller cannot read is left to the default path (404). Both answer the existing `MISSING_REQUIRED_FIELDS` 400 (`NeoCrudHandler.buildMissingRequiredFieldsResponse(List, String)`, made package-visible for this) with a descriptive English `message` (*suspenseBalancing is required while suspenseBalancingUse is true*) so an API caller can correct itself; the SPA shows its own translated text. MCP flattens it as usual (`error: validation_error`, `code`/`fields` at top level). POST and DELETE on `Cuentas generales` are refused before any hook by `ETGO_SF_ENTITY.ISPOST`/`ISDELETE = 'N'` (`entities.generalAccounts.methods` in the window's `decisions.json`), so MCP no longer advertises create/delete for it and `/batch` (create-only) answers 405 too: the window cannot load without its single row. Same rule on every NEO channel, so nothing to declare in §4.12.9; Classic is unchanged on purpose. The class is in `TenantIsolationPolicyTest.GUARDED_CLASSES`.
 
@@ -11900,6 +12137,7 @@ A list response carries one page, so a total drawn next to it covers the loaded 
   - `_distinctSearch=<text>`: case-insensitive contains match on the value (or on the FK target's identifier), ANDed with the filters.
   - `_startRow/_endRow`: page window, capped at 200 values per page; one extra row is read to compute `hasMore`.
   - `criteria`: same format as the list; passes through `isCriteriaWithinLimits`. An old client that sends none gets the unfiltered values as before.
+  - List contributor parameters (ETP-6832): every `NeoListContributor#distinctNarrowing` ANDs its predicate onto the same set, so a parameter that narrows the list page (`attrFilters` / `attrFilterDef`, custom fields) narrows the values too. The predicate is a server-side constant and every request value is a named bind (ETP-6712). The fetch skips the hook pipeline, so a contributor runs its own toggle point there: a parameter it refuses is answered as is (custom fields: the same 403/400 the list gives). REST single only: no other channel serves `_distinct`, so there is no divergence to declare.
   - `_distinct`, `_distinctSearch`, `_sortBy`, `_orderBy` and `id` are stripped before core builds the query (`_distinct` would flip core into FK sub-entity mode, sort adds joins, `id` makes core read one record). Because `id` turns the request into a read by id for `NeoReadPredicates.forRestListGet`, `buildDistinctFilterParams` resolves the `REST_SINGLE` read predicate explicitly in that case: sending `&id=` never widens the values offered. Results are ordered ascending and exclude null values.
 - **A page in the list's own order, narrowed further (ETP-6591).** `remember` keeps the list's `_sortBy` apart (in its own context attribute), so the aggregate's set never carries it; `NeoListAggregateQuery.sortedOf(context)` returns the query over the same params plus that `_sortBy`. Its `idsPage(extraJoin, extraPredicate, extraParams, leadingOrder, first, max)` reads one page of ids as `core's joins + extraJoin + core's where AND (extraPredicate) order by leadingOrder, <core's _sortBy order, which always ends in the id>`, and `count(extraPredicate, extraParams)` the total over the same where without the extra join (the caller guarantees the join never multiplies rows). Both run with `FlushMode.MANUAL`. The fragments are server-side constants on `e`; request values go in `extraParams`, whose names must not start with core's `alias_` nor be OBQuery's `_dal_*` names (either would overwrite a core value). Implementer: the custom-field list filter/sort (`AttributeListQuery`, see `product-attributes.md`), which adds attribute `exists` clauses and a left join on the sorted value row.
 - **Channels.** REST single and REST batch only. MCP lists never go through `handleDefault`, so `of(context)` is `null` there and their responses do not grow.
@@ -11921,6 +12159,19 @@ A list response carries one page, so a total drawn next to it covers the loaded 
 - `RPVOID` is excluded everywhere. *Deposited* (`total`, `byMethod`, `byCurrency`) = `RPR, RPPC, RDNC, PPM, PWNC`, mirroring `paymentStatuses.js` (`PPM` counts as deposited; `ETGOERR` is pending). `RPAE` («awaiting execution», CP-54) is NOT deposited: the money has not moved, so it is never collected / paid in any breakdown and counts as pending, like `REM_SENT`. *Pending* = every other non-void status; `draftCount` = `pending.count`; `rowCount` = `total.count + pending.count`.
 - `approximate` = a non-zero foreign-currency subtotal was converted. `byCurrency` shows original amounts (never approximate), organization currency first, then amount descending. `byMethod` is sorted by converted amount descending.
 - Cost: one grouped scan per page request over the whole filtered set.
+
+**Financial account list summary** (`FinancialAccountHandler`, `@NeoExtension(spec = "financial-account", entity = "account")`; ETP-6815). `response.summary`, a sibling of `data`, feeds the Cuentas sidebar and covers the WHOLE filtered set, not the loaded page. `FinancialAccountListSummary` runs one grouped query over the same filters as the list (`NeoListAggregateQuery.of(context)`: criteria on `active`/`type`, advanced-filter conditions, read predicates, readable orgs), `select e.currency.id, e.currency.iSOCode, sum(e.currentBalance), count(case when e.eTGOPendingCount > 0 then 1 end) ... group by e.currency.id, e.currency.iSOCode`, groups ordered by balance descending then ISO. `FinancialAccountsPageHandler#buildSummaryFromGroups` folds the groups into the organization currency with `NeoCurrencyTotals` (same rules as the Financial Accounts page: today's rate, a missing rate excludes the currency and is listed, a zero subtotal skips the rate lookup). The shape is unchanged:
+
+```json
+{ "totalBalance":54321.00, "totalBalanceCurrencyIso":"EUR", "totalBalanceApproximate":true,
+  "missingRateCurrencies":["GBP"],
+  "byCurrency":[{"currencyIso":"EUR","total":32000.00}],
+  "pending":{"accountsWithPending":3,"suggestionsReady":0,"byRule":0} }
+```
+
+- **Filter literally.** There is no "active only" guard: the SPA's default Estado = Activa criterion already leaves archived accounts out, and choosing Archivada makes the sidebar show the archived balances. `accountsWithPending` counts accounts whose stored `EM_ETGO_Pending_Count` is greater than zero.
+- **Fallback.** When `NeoListAggregateQuery.of` is `null` (MCP) the summary is built from the rows of the page, active accounts only (the former behaviour, `FinancialAccountsPageHandler#buildSummary`). The `financial-accounts-page` R spec keeps using that page-based builder.
+- **Failure.** The grouped query runs last; a failure is logged and the `summary` key is omitted, the list still answers.
 
 **Document list totals** (`sales-quotation`, `sales-order`, `purchase-order`, `sales-invoice`, `purchase-invoice`; ETP-5757). `response.listTotals`, a sibling of `data`, replaces the client-side footer sum that mixed currencies. `DocumentListTotals` runs one grouped query over the whole filtered set (same filters as the grid, so quotation/order and sales/purchase are separated by the tab where clause, not the page) and folds each column into the organization currency at TODAY's rate (`NeoCurrencyTotals`). Present on every page, also an empty one; a failure is logged and the key omitted; MCP lists do not get it (`NeoListAggregateQuery.of` is `null`).
 
@@ -12578,6 +12829,61 @@ runner, or be added to that list.
 **The one implementation today:** `CustomFieldsCompletionGuard` — see `docs/product-attributes.md` → "Completion
 guard" for its windows, the button each `PROCESSED` window completes with, and its limits.
 
+#### 5.3.9 Rows written together with a record — `NeoWriteContributor` (ETP-6584)
+
+Some features write rows of their own **together with** the record a REST write creates or updates, on every window
+they declare (custom fields: the values of the record, keyed by definition id). They are not one entity's
+customization and shared code must not name their entities, so `NeoWriteContributor` (`com.etendoerp.go.schemaforge`)
+is the generic, CDI-discovered extension point for that, built like `NeoListContributor` and `NeoRecordProcessGuard`.
+Shared code reaches the contributors only through the runner `NeoWriteContributors`.
+
+**Where it runs.** Around the whole write (preflight and customization pipeline included): in
+`NeoCrudHandler.dispatchCrudRequestInternal` for a single REST `POST` / `PUT` / `PATCH`, and in
+`BatchService.createRecord` for each create of `POST /sws/neo/batch`. A `GET`, a `DELETE` and a write without a body
+pass straight through. MCP `etendo_batch` reaches it through `BatchService.createRecord`; MCP `etendo_create` /
+`etendo_update` write through their own pipeline and do not (declared in §4.12.9).
+
+**The contract.**
+
+| Method | Called | Answer |
+|---|---|---|
+| `NeoWriteContribution claim(NeoContext)` | first, for every record write; must be cheap | `null` declines. Otherwise it removes the body members it owns (the record write never sees them) and returns what it will do |
+| `boolean needsTransaction()` | after every `beforeWrite` | `true` when the contribution writes rows or checks something that must roll back with the record: the runner then owns the transaction. `beforeWrite` may lower it (a check that cannot fail is dropped), so a write with nothing to protect keeps core's own commit |
+| `NeoResponse beforeWrite(NeoContext)` | before anything is written | a refusal answers instead of the write; `null` goes on |
+| `NeoResponse afterWrite(NeoContext, String recordId)` | after a successful record write, in its transaction | a refusal rolls the record back too; `null` goes on |
+| `NeoResponse enrich(NeoContext, NeoResponse)` | after every `afterWrite`, before the commit | the response to send |
+
+**Who ends the transaction.** When a contribution needs it and no batch owns the transaction, the runner claims it
+the way a batch does (`BatchService.beginCallerOwnedTransaction`): the record write defers its commit to it, and so
+does `NeoQuotaWriteGate`, which sees a caller-owned transaction and neither commits nor rolls back. A failed record
+write, a refusal of `afterWrite` or an exception rolls everything back; otherwise the runner commits once, and a
+failing commit is classified like any write failure (`NeoErrorResponses.fromException`). While the runner owns the
+transaction, core's classification skips its rollback and translates on the session a DB error aborted, so a
+trigger's AD message would read as the generic fallback: the runner rolls a refusal back first and then translates
+it again (`NeoErrorResponses.retranslateBatchFailure`, as `BatchService` does after its rollback, ETP-5782), so the
+same refusal reads the same with or without custom fields. `NeoBatchScope.runAfterCommit` actions of the write are
+queued (`NeoBatchScope.deferAfterCommit`, which does not make the write a batch: its channel and rules stay those of
+a single write) and run only after the commit; a write that a contribution rolls back runs none of them. Inside a batch the runner
+never ends the transaction: a refusal fails the operation and the batch rolls back the set. A customization that
+commits on its own (an Etendo process) escapes it, exactly as it escapes a batch.
+
+**Discovery.** `NeoContributorDiscovery.instances` is the one CDI lookup of `NeoListContributors` and
+`NeoWriteContributors`: none without a servlet context and without a bean manager set by a Weld test base (a plain
+unit test of a caller), where `WeldUtils.getStaticInstanceBeanManager()` would fail. Production always has a
+servlet context; `WeldBaseTest` suites keep finding the beans.
+
+**Rules for an implementation.** Live in the feature package, be `@Dependent`, implement the interface. Recognize the
+request by **structure** (body members you own, query parameters), never by naming a spec or a table. Refuse a body
+member you own on a write you cannot serve instead of leaving it to the record write, which would drop or reject it
+with a message about an unknown field.
+
+**The one implementation today:** `CustomFieldsWriteContributor` (`com.etendoerp.go.attributes`), see
+[`product-attributes.md`](product-attributes.md), "Record and values in one write".
+
+The read side of the same feature uses `NeoListContributor#enrichRead`, added with it: a REST read by id
+(`GET /<spec>/<entity>/<id>`) goes through `enrichRead` of every list contributor, as a list goes through
+`enrichList` (`NeoServletSupport`).
+
 ## 6. Parent-Child Tab Filtering
 
 When an entity maps to a child tab (`tabLevel > 0`), the servlet automatically filters records by the parent record. The caller provides the parent record ID via the `parentId` query parameter:
@@ -12844,6 +13150,89 @@ every action of every entity, before the customization and before the AD button:
 - **REST changes, by accepted exception:** only an action on another tenant's (or an unreadable
   organization's) record, or one whose ownership lookup fails, now answers 404 instead of running. Every action on the caller's own
   records is unchanged, and the SPA only ever sends ids it read through NEO.
+
+### List parameters core reads as query text (ETP-6712)
+
+Core's `AdvancedQueryBuilder` reads four list parameters partly as HQL text, not as data. NEO
+refuses those forms before any route runs, on every REST request (`NeoServlet#dispatch`, every value
+of a repeated parameter), and again on the map `NeoCrudHandler#buildDalParams` hands to core, for
+callers that reach it without an HTTP request. That second check runs for writes too (their query
+params reach core in the same map) and for the `_distinct` fetch; there a `NeoRefusalException`
+becomes the same `400`. A blank value is always accepted. The rules are about the parameter's shape only;
+they name no spec, entity or field. `NeoQueryParamGuard` holds them:
+
+| Parameter | Accepted | Refused |
+|---|---|---|
+| `criteria` | the grid clauses: a leaf names its `fieldName`; `and` / `or` / `not` composites (with or without `_constructor`), and any clause whose `criteria` is an array, nest further clauses, at any depth | a clause with `operator: "exists"` (any case) or an `existsQuery` key, at any depth; a leaf with no `fieldName`; a composite whose `criteria` is not an array; an array element that is not an object; the separator `__;__` anywhere, as received or in the text written back from the parsed value (so also when spelled with JSON `\u` escapes); core splits on it without regard to quoting; text that does not parse |
+| `_sortBy`, `_orderBy` | comma-separated property paths (`.` or `$`, so `x$_identifier` too), each optionally prefixed with `-` and/or followed by one space and `asc`/`desc` (any case); blank tokens are skipped | anything else: brackets, functions, operators, extra words; a value longer than 1024 characters |
+| `_summary` | `{"<property path>": "sum" \| "avg" \| "min" \| "max" \| "count"}` (lowercase) | any other function (or another case of these), a key that is not a property path or is longer than 1024 characters, a value that is not a string |
+
+**Long values.** The 1024-character cap on a sort value and a summary key is about ten times the
+longest real one. It bounds the work the gate does on input that fits in a GET query string; the
+path pattern itself uses possessive quantifiers, so matching is iterative and a long path cannot
+overflow the request thread's stack (`-Xss1m`) into a `StackOverflowError` instead of the `400`.
+
+**The answer** is `400` with `error.code: "query_parameter_refused"` and
+`error.messageKeys: ["ETGO_QueryParamRefused"]` (catalog key in `neo_hints_{en,es}.properties`, no
+`AD_MESSAGE` row); the message names the parameter and never echoes its value. The parameters the
+server builds itself (the default sort of `NeoTabDefaultSort`, the tab where clause, the read
+predicates) are added after the check and are not subject to it. The ETP-5568 silent strip of
+`whereAndFilterClause`, `_where` and `_neoWhere` is unchanged.
+
+**MCP.** `etendo_list` sends no `criteria` or `_summary`, but its `orderBy` becomes `_sortBy`:
+`McpToolRouter#handleList` applies the same sort rule (`NeoQueryParamGuard#isPlainSortExpression`)
+before the read provider and the query, answering the MCP `422 validation_error` on `orderBy`
+(§4.12.9). After that shape check, a list core serves (no read provider) resolves each sort field
+against the entity (`McpSortResolver`, ETP-6104): a property path (dotted or `$_identifier`) or a
+property-path alias is kept, a DB column name becomes its property, an address published name its
+column; a field the entity does not have, or one the agent surface excludes, is refused with the
+same `422` a read provider gives (`McpRequestRefusals#sortFieldNotAvailable`, with the sortable
+names). Core used to answer such a field with a `500` (`could not resolve property`) on some
+entities and an unsorted page on others. Two MCP paths hand a customization a query-param map without passing the servlet:
+`etendo_widget` copies its `params` (`McpWidgetHandler`) and a read provider gets the list's
+`filters` flattened (`McpHookExecutor#buildReadProviderParams`). Both run
+`NeoQueryParamGuard#findRefusedParameter` on that map and answer `422 validation_error` naming
+the parameter.
+
+**Public API gateway.** The gateway allow-lists its own parameters and builds `_sortBy` and
+`criteria` itself, so no sort or summary it sends is refused. A text filter value (`eq`, `ne`,
+`contains`, an `in` item) is copied into `criteria` as is, though: one holding the `__;__`
+separator is refused by this gate, and the gateway relays the `400` with
+`code: "query_parameter_refused"` (schema_forge `docs/public-api.md` §4.10).
+
+**The core allow-list (ETP-6748).** The root fix is in etendo_core: `AdvancedQueryBuilder` (plus
+`HQLDataSourceService` and `CustomQuerySelectorDatasource`) now refuses client query text that does
+not have an accepted shape, on every channel that reaches the JSON datasources. This gate stays as
+defence in depth and is still the stricter of the two for NEO traffic:
+
+| Input | Core accepts | NEO gate (above) |
+|---|---|---|
+| criterion `fieldName`, `*Field` operator values (`equalsField`, ...) | a property path only (identifiers joined by `.`) | same shape requirement on `fieldName` |
+| `exists` / `existsQuery` | only the product-characteristics template the Classic UI builds (`exists (from ProductCharacteristicValue v where <path> = v.product and v.characteristicValue.id in ($value))`); the `value` items are bound as typed parameters, never quoted into the query | refused outright |
+| `_summary` | `sum` / `avg` / `min` / `max` / `count` on a property path | same |
+| sort terms (`_sortBy`, `_orderBy`, each comma-separated term) | a path, `-path`, `upper(path)` / `lower(path)` (optionally with `-` inside or outside), each optionally followed by ` asc` / ` desc` | a path with optional `-` and `asc` / `desc`; **no** `upper()` / `lower()`, so the gate stays stricter |
+
+*Tab-clause exemption.* A tab's `AD_Tab.HqlOrderByClause` is Application Dictionary configuration
+and may hold functions; the Classic grid relays it as `_orderBy`. Core lets its terms skip the sort
+allow-list only when the request's `_orderBy` equals **exactly** the `HqlOrderByClause` of the tab
+named in the request. It is never exempt when sent as `_sortBy`, nor on a `_distinct` query
+(`HQLDataSourceService`), and any other term in the same request is still validated. NEO is not
+affected: it builds the tab's default sort itself after the gate (`NeoTabDefaultSort`).
+
+*Refusal.* Core throws `org.openbravo.service.json.RefusedQueryException` (an `OBException`) before
+any HQL is built. The datasource answers with its usual JSON error envelope: `response.status` `-1`
+(`RPCREQUEST_STATUS_FAILURE`) or `-4` (`RPCREQUEST_STATUS_VALIDATION_ERROR`) depending on the
+path, `totalRows: 0`, and a fixed `error.message` that never echoes the refused value
+(`Refused criterion: unsupported field name`, `Refused exists criterion: unsupported existsQuery`,
+`Refused summary: unsupported function or field`, `Refused sort: unsupported sort expression`).
+Through NEO, a request that would trip it is already answered by the gate's `400`.
+
+*What core leaves to this gate.* Core has no length cap, so the 1024-character limit above is only
+enforced here. `QueryListDataSource` is not covered by the core allow-list (ETP-6808).
+
+*Channel change: `com.smf.securewebservices`.* The secure web services channel has no tab-clause
+exemption, so a tab `HqlOrderByClause` that contains a function outside the sort allow-list (for
+example `coalesce(...)`), sent there as `_orderBy`, is now refused where it used to run.
 
 ### Client-supplied JSON (ETP-5475)
 
@@ -13295,9 +13684,14 @@ table already uses — adding a spec/entity row did not change that report's acc
 added a second, MCP-reachable way to run it. **Drift risk:** each is now a dual implementation
 (Node/SQL-placeholder for the SPA, Java/bind-parameter for MCP) of the same query.
 ETP-6065 (Classic year-close semantics): `generate_report_trial_balance` takes `includeClosingEntries`
-(default false: movements exclude O/R/C entries; true counts O/R/C inside the range, except R/C dated
-on or after `dateTo`), and `generate_balance_sheet` counts R/C entries only when dated before each end
-date in force; both mirror `report-contract.json`. `generate_report_general_ledger` lists every entry type.
+(default false: movements exclude O/R/C entries; true counts O/R/C inside the range, those dated
+`dateTo` included), and `generate_balance_sheet` counts R/C entries only when dated before each end
+date in force; both mirror `report-contract.json`. ETP-6405: `generate_balance_sheet` puts the
+not-yet-regularized result of earlier fiscal years on the schema's retained-earnings account
+(`C_AcctSchema_GL.RetainedEarning_Acct`, 120) and keeps only the year of `yearId` on the income-summary
+account (129); without that account both stay on 129. Divide-up entries (`FactAcctType = 'D'`) count
+like R/C. Amounts only: the contract's `result_scope` / `result_from` columns feed the SPA's explanation
+panel and are not returned by the tool. `generate_report_general_ledger` lists every entry type.
 `report-trial-balance` additionally ports `report-grouping.js`'s row-folding post-processing (as
 `TrialBalanceFolding`); `report-journal-entries` nests its own flat SQL result into one object per
 journal entry via `JournalEntriesGrouping` — a shape this handler defines for the MCP response
@@ -15336,6 +15730,7 @@ The module includes unit tests that run without a backend:
 | `SFListMenuTest` | -- | Tree building/pruning, flat search, role-based filtering (window/process/OBUIAPP-process nodes), no-role → empty menu, multi-level nesting, viewer-role identity fields (`viewerRoleId`/`viewerIsClientAdmin`) present when a role is resolved and absent when it isn't. |
 | `SFWindowAccessMapTest` | -- | Role-based windowAccess resolution (full/read-only/absent), no-role → both maps empty, admin/client-admin bypass → full access to every active Etendo GO window + every capability true, `showAccountingFields` true/false/unset/missing-role, `isAdminOrClientAdmin` true on bypass / false for a restricted role. |
 | `NeoAccountingAccessPolicyTest` | -- | Accounting-entity criterion (child tab + `C_AcctSchema_ID`; header and column-less tabs excluded), `canSeeAccounting` (null role, admin/client-admin bypass, flag Y/N/missing), the role flag read only for accounting entities, fail-closed case-insensitive name lookup (ETP-5648). Posting actions (ETP-5684): post/unpost, a button is posting by its process (explicit or `Posted` fallback), the 403 body, the flag read only for a posting action. Accounting field names in filters and sorts (ETP-6087): property and column names in any case, `$_identifier`, reference paths; look-alikes such as `postedBy` are not accounting. |
+| `NeoQueryParamGuardTest` (ETP-6712) | -- | The list-parameter gate (§7, *List parameters core reads as query text*): `exists` / `existsQuery` at any depth and in any case, a leaf without `fieldName`, the separator raw and unicode-escaped, malformed criteria and non-object elements; the grid criteria, sort forms and summaries the clients send are accepted; the 1024-character cap on sort values and summary keys answers the refusal (not a `StackOverflowError`); the `400` names the parameter and never echoes the value. Gate wiring is covered in `NeoServletProcessRequestTest`, `NeoCrudHandlerTest`, `McpToolRouterTest`, `McpWidgetRestrictedTest` and `McpHookExecutorTest`. |
 | `McpQuerySupportAccountingTest` | -- | ETP-6087: for a role without `showAccountingFields`, an `etendo_list` filter on an accounting field gets the excluded-field refusal and a sort on one the `orderBy` refusal; a role with the capability filters and sorts by `posted`; other fields never read the role flag. |
 | `WidgetAccessPolicyTest` | -- | ETP-5088 dashboard widget gate: financial-account reachable by Finance only (and not by Sales/Purchasing), product reachable by every template role, null role denied without consulting the access helper, the helper always asked with `GET`, per-slug sales/purchase split, unknown/blank/null slug denied (fail closed). |
 | `SFRolesOverviewTest` | -- | Admin/client-admin access gate (no role, restricted role, System Administrator, client-admin); tenant-relative role resolution via a client-scoped `Role` criteria (not hardcoded ids), admin-first-then-fixed-name sort order, a tenant with fewer than 5 matching roles; distinct-user-count aggregation; GO-window intersection (native-only windows excluded); tier resolution (full/read-only); exception handling. Two defense-in-depth regression cases confirm the gate is genuinely `isAdminOrClientAdmin`, not "is this one of the tenant's 5 fixed roles": a caller authenticated AS one of those roles (Finance) but not admin/client-admin is still denied (empty `roles`, zero `Role` lookups), and a role with zero active `AD_User_Roles` AND zero active `AD_Window_Access` rows degrades gracefully to `userCount: 0` + an empty `windows` array for all 5 roles rather than throwing or omitting the role. **ETP-4907 additions:** missing tenant roles fall back to the system-level templates with composition-based `userCount` (`UserRoleCompositionService` constructed lazily, once, via `mockConstruction`); an active tenant role is never overridden by its template counterpart, and the composition service is never even constructed when unneeded; the `matrix` covers every GO window (including one no role can reach, resolving to `"none"`) grouped by category, and a window with no resolvable category falls back to the `"Other"` bucket. QA (Sentinel) added 3 more targeting the fallback's early-return branch: a system-template role that doesn't resolve at all (`OBDal.get` returns `null`, e.g. deleted/never-seeded) is silently omitted rather than appearing as a 5th entry with null/empty fields; a system-template role that resolves but is `IsActive = 'N'` is treated identically (also omitted, not returned with stale data); and the full degradation case — every one of the 4 templates missing/inactive — still returns a valid minimal response (just the admin card, `roles.length() == 1`) without ever constructing `UserRoleCompositionService`, confirming the fallback's laziness holds even under total non-resolution, not only when every fixed name already has a tenant role. **ETP-5402 additions (7 cases, 43 tests total):** the Informes `reports`/`reportCount`/`reportsMatrix` contract — a role with no grants at all gets an empty `reports` array; an OBUIAPP grant on the Receivables Aging process surfaces `aging-receivable` with the correct tier; a classic `AD_Process_Access` grant on `tax-report` always resolves `"full"`, never `"read-only"`, even when the grant row itself has `IsEditableField = false` (binary semantics); a `FULL` grant on the "Informes financieros" pseudo-window surfaces all 5 financial-family rows without any separate per-row grant; `inventory-stock-report` resolves via its own pseudo-window grant independent of `goWindows` membership, and never leaks into the real `windows`/`windowCount`; `reportsMatrix` groups rows by their hardcoded category (`Finance`/`Inventory`/`Taxes`/`Treasury`) and marks every ungranted row `"none"`. |
@@ -15782,7 +16177,15 @@ holds anything there (0, the VAT rate alone, the net of both): reading it showed
 -15%R» (parent rate 21) and persisted the bare net on «21%-24%R» (parent rate 0), on REST, MCP and
 the UI alike. The gross is `net × (1 + Σ children / 100)` rounded once, so it can differ by a cent
 from the order's tax lines, where core rounds each child on its own. Lines saved before the fix keep
-their stored gross until edited.
+their stored gross until edited (known limitation, no data-fix).
+
+**Invoices generated from a document (ETP-6323, QA CP-13).** The same rate applies when an
+invoice is generated from a quote, order or shipment: `InvoiceFromOrderSupport#calculateLineGross`
+(which backs `ensureLineGrossAmounts` and the line-gross fill of the generation actions) uses
+`TaxAmountCalculator.lineRate` instead of the tax's own `Rate`, so 100,00 under «21% -15%R» gives
+106,00 (before: 121,00) and 3 × 50 − 10 % under «21%-24%R» gives 130,95 (before: 135,00). The
+helper is shared by `CreateDraftInvoiceHandler`, `CreatePurchaseInvoiceHandler`, `ImportOriginInvoiceLinesHandler`, `AbstractInvoiceLineImportHandler` and `ReturnInvoiceSupport`; plain
+taxes are unchanged. Lines generated or saved before the fix keep their stored gross until edited.
 
 ##### Changing the product of a line (ETP-6107)
 
@@ -16406,9 +16809,7 @@ spec defaults (`readOnlyHint=false`, **`destructiveHint=true`**, `idempotentHint
 `openWorldHint=true`) would otherwise report `etendo_create` as destructive. `openWorldHint` is `false`
 everywhere except the tools that reach parties outside the system (ETP-5715): `etendo_send_document_email`
 (delivers a message to third parties) and `etendo_extract_invoice_document` (sends the user's PDF to an
-external, paid AI model; it is read-only for the ERP but is neither free nor local), and, since ETP-6567,
-`etendo_batch`, because a step of its `steps` form may send an email (the hint is on the tool, whatever the
-flag says). The attachment tools
+external, paid AI model; it is read-only for the ERP but is neither free nor local). The attachment tools
 hand links to the user and reach nobody else, so they stay closed-world.
 
 | Tools | `readOnlyHint` | `destructiveHint` | `idempotentHint` |
@@ -18211,7 +18612,7 @@ Reactivating (`documentAction=RE`) a sales or purchase invoice whose payment-sch
 remittance is refused **before anything is touched** (before `ReactivationUnpost`): until now the SPA
 un-posted, then `RE` died on the `rem_remline_finpayschdet` foreign key (or Classic answered "La factura tiene
 pagos relacionados. <payment no>", the number of the payment, not of the remittance). The fiscal reason
-(ETP-5745) is evaluated first; the remittance one only when the fiscal one does not apply. Condition: an
+(ETP-5745) is evaluated first, then `tbaiSent` (ETP-6759, below); the remittance one only when neither applies. Condition: an
 **active** `REM_RemittanceLine` of a remittance whose `remittanceStatus` is not `AN` that points to the invoice
 by either path: `FIN_Payment_ScheduleDetail_ID` (draft remittance, `PE`) or `FIN_Payment_ID` (processed: the
 payment's details link back to the invoice's schedule details). It is a data fact, so it applies with or
@@ -18232,7 +18633,7 @@ without the `sepa-remittances` flag. It fails OPEN on a read error (`log.warn`).
   (`rl.paymentScheduleDetail.id in (...)`, `rl.payment.id in (...)`), so only the invoice side uses indexes. The line table is
   still scanned (an OR over two keys, and no index on `fin_payment_scheduledetail_id`; no DB change was made), which is cheap
   because it only holds remittance lines.
-- **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `remittance` | `voidedPayments`
+- **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `tbaiSent` | `remittance` | `voidedPayments`
   whenever `reactivationBlocked` is `true` (it stays `true` for any reason); for `remittance`,
   `reactivationBlockedRemittances` = `[{id, documentNo, status}]` ordered by documentNo, and the fiscal fields
   are absent. The fiscal reason keeps its fields unchanged. For `voidedPayments`,
@@ -18261,6 +18662,21 @@ invoices alike, REST and MCP (same guard). It fails OPEN on a read error (`log.w
 - **GET**: `reactivationBlocked=true`, `reactivationBlockedReason="voidedPayments"`, `reactivationBlockedPayments=[...]`.
 - **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with "This invoice cannot be
   reactivated: it has voided or returned payments (1000150)."
+
+**ETP-6759 — `tbaiSent`: the invoice was already sent to TicketBAI.** Evaluated right after the fiscal reason
+(ETP-5745), before the remittance one. Condition: `C_Invoice.EM_TBAI_ISSENT = 'Y'` (`Invoice#isTbaiIssent`) — exactly
+the condition of the TicketBAI module's `TBAI_REACTIVATE_INV` extension point, which raises `@TBAI_ReactivateInvoice@`
+inside `C_Invoice_Post`. Until now "Reactivar" was offered for a TicketBAI-accepted invoice, the reactivation un-posted
+it first (`ReactivationUnpost`) and the database then refused it. A rejected or failed TicketBAI send keeps the flag
+off, so that invoice stays reactivatable. Refused before `ReactivationUnpost`, on sales and purchase invoices alike,
+REST and MCP (same guard); fails OPEN on a read error. An invoice that is TicketBAI-accepted AND rectified keeps the
+`fiscal` reason (it names the rectificativas).
+- **422** (`checkReactivation`, same flat shape): `messageKeys=["ETGO_InvoiceReactivateTbaiSent"]` (a plain string
+  key, not an `AD_MESSAGE`; the SPA renders `backendError.invoiceReactivateTbaiSent`); no `messageParams`; English
+  `message` "This invoice cannot be reactivated because it has already been sent to TicketBAI."
+- **GET**: `reactivationBlocked=true`, `reactivationBlockedReason="tbaiSent"`, no other `reactivationBlocked*` field.
+- **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with "This invoice cannot be
+  reactivated: it has already been sent to TicketBAI."
 
 **MCP path only:** the hook is in `McpToolRouter.route` (`etendo_action` case), not in `handleAction` or `NeoButtonActionHelper`, so the REST action endpoint and the SPA (which
 un-posts on its own and then posts `documentAction RE` to `/sws/neo`) never reach it: a double un-post is impossible. A single call leaves the final commit of the
@@ -19660,23 +20076,34 @@ Usage telemetry records the call with verb `whoami`. Tests: `McpWhoamiToolTest`,
 A flow whose steps the agent already knows — create a customer, its address and an invoice for it, then
 complete the invoice — used to cost one call per step, each one paying the round trip and the context of the
 answer. `etendo_routine` runs those calls in **one** call, in order, each step able to use what an earlier step
-returned, and saves a flow as a **routine** the same user runs again with new values. Behind the
-per-account flag `mcp-routines` (off by default; `docs/feature-flags-and-tenant-upgrade.md`): with it
-off the tool is neither listed nor routed (`tool_disabled`). Design and decisions:
-`docs/proposals/mcp-routines.md` in schema_forge. `forEach`, `when`, `return` and a dry-run, which a routine
-does not have, exist in the `steps` form of `etendo_batch` (§4.12.47).
+returned, and saves a flow as a **routine** the same user runs again with new values. Offered to every
+session that can read since ETP-6794 retired its per-account flag `mcp-routines` (GA on 2026-12-16; it was
+off by default, and with it off the tool was neither listed nor routed). Design and decisions:
+`docs/proposals/mcp-routines.md` in schema_forge. Since ETP-6621 a step also takes `forEach` and `when`, `exec`
+and `run` take `return`, and a step with `etendo_action` is planned and confirmed on every call (see **Plan and
+confirm** below), with the rules of §4.12.47. They first shipped as the `steps` form of `etendo_batch`
+(ETP-6567), which ETP-6694 removed together with its flag `mcp-batch-steps`.
+
+**Not on the directory connector (ETP-6583).** The connector listed in the Claude and ChatGPT directories
+points at `/mcp?profile=directory` (`McpToolProfile`): only the tools those directories approved. Both refuse a
+single tool that runs reads and writes of any kind, so under that profile `etendo_routine` is not listed whatever
+its flag says, a call by name answers `tool_disabled` (`McpRouterErrorBodies.routinesNotOffered`),
+`etendo_how_to` carries neither the routines guide nor the routines in its description, and `etendo_batch` stops
+pointing at it. The profile is read from the query string on every request and cleared when the request ends;
+without it (or with any other value, the match is exact) the flag alone decides. Adding a tool to this profile
+changes the listed connector, which the directories must review again.
 
 | `mode` | Arguments | What it does |
 |---|---|---|
-| `exec` | `steps` | Runs the steps now; answers an `executionId`. |
+| `exec` | `steps`, `return`?, `confirm`?, `plan`? | Runs the steps now; answers an `executionId`. |
 | `save` | `name`, `description`, `params`?, `steps` **or** `fromExecution` | Stores a routine at version 1. |
-| `run` | `name`, `params`?, `version`? | Runs a saved routine (its current version by default). |
+| `run` | `name`, `params`?, `version`?, `return`?, `confirm`?, `plan`? | Runs a saved routine (its current version by default). |
 | `list` | — | The caller's routines: name, description, declared parameters, current version. |
 | `describe` | `name`, `version`? | One routine with its steps, parameters and version numbers. |
 | `update` | `name`, `steps`, `params`?, `description`? | Stores a complete new version and makes it current. |
 | `delete` | `name` | Deletes the routine and all its versions (executions stay). |
 | `execution` | `executionId` | A past `exec`/`run` with every step's full result or error. |
-| `help` | — | The full format with four complete examples (`McpRoutineHelp`): inline `exec`, `save` with `fromExecution`, `save` written directly, `run`. |
+| `help` | — | The full format with five complete examples (`McpRoutineHelp`): inline `exec`, `save` with `fromExecution`, `save` written directly, `run`, and an `exec` with `forEach`, `when` and `return`. |
 
 An argument the mode does not take is refused (`validation_error` naming it). Every refusal's `hint` points to `{mode:"help"}`.
 
@@ -19688,11 +20115,18 @@ run, and a direct save).
 
 **Steps** (`McpRoutineSteps`)
 
-- **It owns no business logic.** Each step is `{id, tool, args, returnResult?}` and runs through
+- **It owns no business logic.** Each step is `{id, tool, args, returnResult?, forEach?, when?}` and runs through
   `McpToolRouter.route` exactly as the separate call would: unknown-argument guard, scope check, spec access,
   handler, error envelope. A step may call `etendo_list`, `etendo_get`, `etendo_selectors`, `etendo_defaults`,
-  `etendo_create`, `etendo_update` or `etendo_action`; delete, email, uploads and another routine stay separate
-  calls.
+  `etendo_create`, `etendo_update`, `etendo_action`, `etendo_get_document_pdf` or `etendo_report` (and the
+  legacy `generate_<spec>` names); delete, email, uploads and another routine stay separate calls.
+- **forEach, when, `[*]`** (ETP-6621, the rules of §4.12.47): `forEach` runs a step once per item of a literal
+  array or a referenced one, `$item`/`$item.<path>` being the current item, and the step's result is
+  `{data:[…], count}`; `when` skips a step unless every condition holds; `[*]` in a path maps over every element.
+  At most 100 items per `forEach` and 100 tool calls per call; a call the caps are certain to stop is refused
+  before anything runs. A `$param` list cannot drive a `forEach` of a saved routine: parameter types are scalar.
+- **`return`** on `exec`/`run`: `{<name>: <reference>}`; the answer carries `result` with those values instead
+  of `results`. It is an argument of the call, not part of the stored routine.
 - **Read tier** for the routine itself: every step asks its own scope, so a create step of a read-only session is
   refused as that step's `forbidden` error. Annotated as modifying.
 - **References.** A string value `"$ref:<id>"` anywhere in `args` is replaced with the earlier step's record id
@@ -19705,7 +20139,25 @@ run, and a direct save).
 - **Refused before anything runs** (422 `validation_error`, `detail` ends with "Nothing was run."): empty
   `steps` or more than 20, a step without a valid unique `id`, a tool outside the list, `args` that is not an
   object, an unknown step key, a reference to a step that does not run earlier, a `$param.` that is not declared
-  (inline steps declare none), and on `run` a missing required, mistyped or unknown parameter.
+  (inline steps declare none), a malformed `forEach`/`when`/`return`, a step whose tool scope or literal spec
+  the caller lacks (the static check `McpToolRouter.stepChecker`), a call the caps are
+  certain to stop, and on `run` a missing required, mistyped or unknown parameter.
+
+**Plan and confirm** (`McpStepsPlan`)
+
+- A step with `etendo_action` cannot be undone: it may complete, post or void a document. When the steps of an
+  `exec`, or of the routine version a `run` uses, include one, the call runs nothing and answers the plan:
+  `{ok:true, ran:false, mode, steps:[{id, tool, write, irreversible, forEach?, when?, maxCalls}], writes,
+  maxCalls, irreversible:[ids], confirm, hint}` (`name` and `version` too on `run`). Sending the same call with
+  `confirm` set to that value runs it.
+- **Every call**, decided with the user on 2026-12-11: a saved routine is not confirmed once at save time, so a
+  routine that completes a document asks on each `run`. Routines saved before ETP-6621 that complete documents
+  now ask too.
+- `confirm` is the SHA-256 of the canonical steps (as sent on `exec`, as stored for the version on `run`), the
+  `params` sent and `return`: any change needs a new plan. It is stateless and proves the call repeats the plan
+  that was announced, not who asked for it.
+- `plan:true` returns the plan of any call without running it. `confirm` on a call with nothing irreversible, a
+  `confirm` that does not match, and `plan:true` together with `confirm` are refused.
 
 Success of `exec`/`run`:
 
@@ -19821,7 +20273,7 @@ them an overview of the tools. Two channels now carry it (`McpHowToTool`):
   `etendo_update` after `etendo_get`, `etendo_delete`, `etendo_action`, `etendo_batch` +
   `etendo_job_status`), documents and reports; rules (never invent ids, read the error, confirm an
   irreversible step the user did not ask for, `etendo_feedback`, `docs` topic `mcp`).
-- `ROUTINES`, only where `etendo_routine` is offered (`mcp-routines` flag, `McpRoutinesFlag`): run a saved
+- `ROUTINES`, only where `etendo_routine` is offered (every session with read scope): run a saved
   routine that fits, use `exec` for a known multi-step flow, and after a repeated flow OFFER to save it
   (`save` with `fromExecution`), never without the user's OK.
 
@@ -19841,13 +20293,13 @@ documentation describe Etendo Classic.
   "how/where do I … in Etendo" questions), the model looked up `etendo_how_to` first in 41 of 42 runs;
   `etendo_start_here` in 14, `etendo_help` in 27, and with no such tool it answered from memory in 39.
   - No arguments (any is refused), read scope, read-only/idempotent hints, first in `tools/list`.
-  - Returns `{product, usage, routines?, appUrl?}`. `routines` (flag on) is `{guide, yours, more?}`:
+  - Returns `{product, usage, routines?, appUrl?}`. `routines` is `{guide, yours, more?}`:
     `yours` lists the caller's saved routines by name and description, at most 20, `more` counts the
     rest; a failed lookup leaves `yours` out and keeps the guide. `appUrl` is the instance's app base
     URL when configured.
-  - Its description names routines only when the flag is on (`tools/list` is per caller).
-  - `usage` describes the `steps` form of `etendo_batch` only when the account has `mcp-batch-steps`
-    (ETP-6567, §4.12.47); otherwise it says `etendo_batch` creates many records as a job.
+  - Its description names saved routines.
+  - `usage` says `etendo_batch` creates many records as a job and that a flow of different calls is
+    `etendo_routine` `exec`.
   - Its `tools/list` entry carries `_meta: {"anthropic/alwaysLoad": true}`, so Claude Code loads it with
     the session instead of deferring it. claude.ai ignores the flag today (anthropics/claude-ai-mcp#1105).
   - Telemetry verb `how_to`.
@@ -19917,52 +20369,32 @@ the customization did not read the paging params; before, a list of at most `lim
 **REST is unchanged**: the SPA reads the customization's own body; the map, the filtering and the
 refusals exist only on `etendo_list` (declared in §4.12.9).
 
-#### 4.12.47 `etendo_batch` steps: every verb, references, forEach, when, return and a dry-run (ETP-6567, etendo-ai#51)
+#### 4.12.47 Flow step rules: references, forEach, when and the plan (`etendo_routine`; ETP-6567 → ETP-6694)
 
-Part A of etendo-ai#51 (part B is `etendo_routine`, §4.12.44). `etendo_batch` only created records
-(`operations`). With the per-account flag `mcp-batch-steps` (off by default;
-`docs/feature-flags-and-tenant-upgrade.md`) it also accepts **`steps`**: a flow of any MCP verb in one call.
-`operations` and `steps` are alternatives, never both (and `async`, `_onlyReturnIds`,
-`skipRedundantCallouts` belong to `operations` and are refused with `steps`). With the flag off the tool
-declares no `steps`, and a call carrying one is refused by the unknown-argument guard (`unknown_argument`,
-`steps`); `operations` behaves exactly as before.
-
-| Argument | Meaning |
-|---|---|
-| `steps` | At most 20 steps `{id, tool, args, forEach?, when?, returnResult?}`, run in order. |
-| `params` | `{<name>: value}` for `$param.<name>`; every one sent must be used, every one used must be sent. |
-| `return` | `{<name>: <reference>}`: the answer carries `result:{…}` and the step summaries, not the step bodies. Without it the answer is the summaries plus the last step's result (or the steps marked `returnResult`), as in a routine. |
-| `mode` | `plan` or `run` (see *Dry-run*). |
-| `confirm` | With `mode:"run"` on a flow that has an irreversible step: the value a plan answered. |
-
-**Steps.** `tool` is any of `etendo_list`, `etendo_get`, `etendo_create`, `etendo_update`, `etendo_delete`,
-`etendo_action`, `etendo_selectors`, `etendo_defaults`, `etendo_get_document_pdf`,
-`etendo_send_document_email` or a report: `etendo_report` (ETP-6568) or a legacy `generate_<spec>`. `etendo_batch`, `etendo_routine` and
-`etendo_action_batch` are not steps (no nesting). Every step runs through `McpToolRouter.route`, exactly as
-the separate call: the scope of its tool, access to its spec, the unknown-argument guard, hooks, `McpWriteUsage`,
-`McpPrintTrigger` and the error envelopes are the ones a direct call gets. The call itself needs the scope of `etendo_batch`
-(`etendo:process`) even when every step only reads: a flow of `etendo_list` and `etendo_get` steps is refused to
-a read-only token (accepted on review of ETP-6567; read-only flows use the separate calls). The engine is the one of routines
-(`McpRoutineSteps`) with `Profile.BATCH`; `Profile.ROUTINE` keeps routines exactly as in §4.12.44.
+These rules first shipped as the `steps` form of `etendo_batch` (ETP-6567, etendo-ai#51 part A, behind the
+per-account flag `mcp-batch-steps`). ETP-6621 gave them to `etendo_routine` (§4.12.44) and ETP-6694 removed the
+batch form and its flag (kill, decided 2026-12-11, owner sign-off on ETP-6694): `etendo_batch` is again the
+`operations` form only — atomic creates, sync or as a job — a call carrying `steps`, `params`, `return`, `mode`
+or `confirm` answers `unknown_argument`, and its description points flows of different calls to
+`etendo_routine` `exec`. The engine is `McpRoutineSteps`; what follows is what a step of a routine may say.
 
 **References** (a string value anywhere in `args`, `when` and `return`):
 
 - `$ref:<id>` — the record id (`data.id`) of an earlier step; `$ref:<id>.<path>` — a value of its result.
   Segments are keys, `[n]` or `.n`; `[*]` maps the rest of the path over an array and yields an array (elements
   that lack the path are left out, so a skipped iteration does not break it): `$ref:lines.data[*].id`.
-- `$param.<name>` — a value of `params`. An optional parameter that was not sent drops its key, as in routines.
+- `$param.<name>` — a parameter of a saved routine. An optional one that was not sent drops its key.
 - `$item` / `$item.<path>` — the current item of the step's `forEach` (only valid in a step that has one).
 - A reference to a step that was skipped fails the step that uses it, naming it.
 
-**forEach.** An array, or a `$ref:`/`$param.` that resolves to one. The step runs once per item, each call
-committing by itself; its result is `{data:[<each iteration's result>], count}` and its summary adds
-`iterations` and `recordIds`. A source that is not an array fails the step. Caps: 100 items per `forEach`,
-and 100 tool calls in the whole call. What the call alone says is checked **before anything runs**, and also
-refuses a plan (422, field `steps`): a literal or `$param` list longer than 100 items, or more than 100 calls
-counted from the steps without `when` (one call each) and every literal or `$param` `forEach` (its whole
-list, with or without `when`: the engine reserves it before the first iteration). A `$ref` list is only known
-when its step has run, so it is checked **before the first iteration** of its step: the earlier steps are
-done, nothing of that step is.
+**forEach.** An array, or a `$ref:` that resolves to one. The step runs once per item, each call committing by
+itself; its result is `{data:[<each iteration's result>], count}` and its summary adds `iterations` and
+`recordIds`. A source that is not an array fails the step. Caps: 100 items per `forEach`, and 100 tool calls in
+the whole call. What the call alone says is checked **before anything runs**, and also refuses a plan (422,
+field `steps`): a literal list longer than 100 items, or more than 100 calls counted from the steps without
+`when` (one call each) and every literal `forEach` (its whole list, with or without `when`: the engine reserves
+it before the first iteration). A `$ref` list is only known when its step has run, so it is checked **before
+the first iteration** of its step: the earlier steps are done, nothing of that step is.
 
 **when.** `{<reference>: <condition>}`; all keys must hold (AND) or the step is skipped (`skipped:true` in its
 summary). A condition is an `etendo_list` filter value and nothing else: an exact value (numbers compare
@@ -19973,61 +20405,39 @@ A path the result (or the item) does not have reads as `null` inside `when`, so 
 nothing" is `{"$ref:find.data[0].id": null}` on an empty list; a reference to a step that has not run or was
 skipped still fails the step.
 
-**Dry-run.** The irreversible tools are `etendo_delete`, `etendo_send_document_email` and `etendo_action` (an
-action runs a process that commits on its own and may post, void or close; no structural metadata says which
-can be undone). A call **without `mode`** whose flow has one of them runs nothing and answers a plan: each
-step with `write`/`irreversible`/`maxCalls`, `writes`, `maxCalls` (the sum of the steps: exact for literal
-and `$param` lists, 100 for each `$ref` list, never clipped, so it can exceed the 100-call cap when `$ref` lists
-are involved), `irreversible` (the step ids) and `confirm`. Sending the same `steps`, `params` and
-`return` with `mode:"run"` and that `confirm` runs it; a `mode:"run"` without a matching `confirm` is refused
-(422, field `confirm`). A flow with no irreversible step runs at once; `mode:"plan"` always only plans. The
-plan answer and the run both check, before anything runs, the scope of every step's tool and, for a literal
-`spec`, the role's access to it. `confirm` is a SHA-256 of the canonical (sorted keys) JSON of `steps`,
-`params` and `return`: stateless, no table. It proves the call repeats the announced plan, not who asked for it:
-a client able to compute it can skip the plan answer.
+**The plan.** `etendo_action` is irreversible: it runs a process that commits on its own and may post, void or
+close, and no structural metadata says which can be undone (`McpStepsPlan.IRREVERSIBLE` also lists
+`etendo_delete` and `etendo_send_document_email`, which a routine cannot run). The plan answer lists each step
+with `write`/`irreversible`/`maxCalls`, plus `writes`, `maxCalls` (the sum of the steps: exact for literal
+lists, 100 for each `$ref` list, never clipped, so it can exceed the 100-call cap when `$ref` lists are
+involved), `irreversible` (the step ids) and `confirm`. How a routine asks for and takes it: §4.12.44, **Plan
+and confirm**.
 
-**Not atomic, on purpose.** Like a routine: each step (each `forEach` iteration) commits when it succeeds; the
-first failure rolls back only itself and stops the call. The failure answer is `{ok:false, pipelineId, status,
-error, detail, failedAt:{id,index,tool,item?}, stepError, completed, pending, hint}`; when the failing step is a
-`forEach`, `completed` also lists it with `partial:true`, the iterations already committed and their
-`recordIds`, and `failedAt.item` is the index of the failing item. Use `operations` with `async:false` when pure
-creates must be all-or-nothing. The answer and the engine's summary and stop log lines of a call carry a generated `pipelineId`.
+**Not atomic, on purpose.** Each step (each `forEach` iteration) commits when it succeeds; the first failure
+rolls back only itself and stops the call. When the failing step is a `forEach`, `completed` also lists it with
+`partial:true`, the iterations already committed and their `recordIds`, and `failedAt.item` is the index of
+the failing item. Pure creates that must be all-or-nothing use `etendo_batch` `operations` with `async:false`.
 
-Example — an order with three lines, completed (two calls: the plan, then the run):
+Example — an order with three lines, completed (two calls: the plan, then the same call with its `confirm`):
 
 ```json
-{"steps":[
-  {"id":"so","tool":"etendo_create","args":{"spec":"sales-order","entity":"header","fields":{"businessPartner":"$param.bp"}}},
-  {"id":"lines","tool":"etendo_create","forEach":"$param.products",
+{"mode":"exec","steps":[
+  {"id":"so","tool":"etendo_create","args":{"spec":"sales-order","entity":"header","fields":{"businessPartner":"<id>"}}},
+  {"id":"lines","tool":"etendo_create","forEach":["P1","P2","P3"],
    "args":{"spec":"sales-order","entity":"lines","parentId":"$ref:so","fields":{"product":"$item"}}},
   {"id":"done","tool":"etendo_action","when":{"$ref:lines.count":{"gte":1}},
    "args":{"spec":"sales-order","entity":"header","id":"$ref:so","action":"documentAction",
            "parameters":{"docAction":"CO"}}}],
- "params":{"bp":"Acme","products":["P1","P2","P3"]},
  "return":{"orderId":"$ref:so","lineIds":"$ref:lines.data[*].data.id"}}
 ```
 
-The first call answers the plan (the flow has an `etendo_action`); the second repeats it with `mode:"run"` and
-the `confirm` of the plan.
+Code: `McpRoutineSteps` (engine), `McpStepsPlan` (plan, confirm, the up-front budget, the static step check),
+`McpStepConditions` (`when`), `McpStepReferences` (references). Tests: `McpRoutineToolTest`,
+`McpStepConditionsTest`, `McpToolRouterRouteTest`.
 
-**What the flag changes on the tool itself.** With `mcp-batch-steps` on, `etendo_batch`'s description opens with
-both forms, its title is "Run a batch of operations" (`title.etendo_batch_steps`) and it is `openWorldHint:true`
-(a step may send an email); `etendo_how_to` describes the steps form. With it off the tool is published exactly
-as before ("Create records in batch", closed-world).
-
-Code: `McpBatchSteps` (contract, plan, confirm, the up-front budget), `McpRoutineSteps` (engine),
-`McpStepConditions` (`when`), `McpStepReferences` (references), `McpBatchStepsFlag` (flag). Tests:
-`McpBatchStepsTest`, `McpStepConditionsTest`, `McpRoutineToolTest` (the routine profile is unchanged),
-`ToolRegistryTest`, `McpToolRouterRouteTest` (including a step re-authorized when it runs),
-`McpToolAnnotationsTest`, `McpHowToToolTest`.
-
-Limits and what is not here: no asynchronous mode for `steps` (volumes beyond the caps use `operations`;
-follow-up: Asynchronous mode for etendo_batch steps); every `etendo_action` forces the plan (follow-up:
-Per-action reversibility for the batch dry-run); `forEach`, `when`, `return` and the dry-run are not offered to
-saved routines (follow-up: forEach, when, return and dry-run in saved routines); the `pipelineId` is in the
-answer and the logs but not in the usage events of the writes (follow-up: pipelineId in MCP usage telemetry).
-Part C (ETP-6568, §4.12.48) added `etendo_report` to the allowed step tools (`McpRoutineSteps.BATCH_STEP_TOOLS`);
-the legacy `generate_<spec>` names stay accepted as steps.
+Limits: every `etendo_action` forces the plan (follow-up: Per-action reversibility for the etendo_routine
+plan-then-confirm); no `pipelineId` in the usage events of the writes (follow-up: pipelineId in MCP usage
+telemetry). Steps may call `etendo_report` (ETP-6568, §4.12.48) and the legacy `generate_<spec>` names.
 
 #### 4.12.48 One report tool and one upload tool pair (ETP-6568, etendo-ai#51 part C)
 

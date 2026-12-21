@@ -82,7 +82,7 @@ public class PurchaseInvoiceMatchingReportTest {
   }
 
   private static LinkRec link(String lineId, String documentNo, long lineNo, String qty) {
-    return new LinkRec(lineId, documentNo, lineNo, q(qty));
+    return new LinkRec(lineId, "ID-" + documentNo, documentNo, lineNo, q(qty));
   }
 
   // ── build ──────────────────────────────────────────────────────────────────────────────────
@@ -111,6 +111,7 @@ public class PurchaseInvoiceMatchingReportTest {
     assertEquals(1, links.length());
     assertEquals("receipt", links.getJSONObject(0).getString("kind"));
     assertEquals("ALB-1", links.getJSONObject(0).getString("documentNo"));
+    assertEquals("ID-ALB-1", links.getJSONObject(0).getString("documentId"));
     assertEquals(10, links.getJSONObject(0).getInt("lineNo"));
     assertEquals(60, links.getJSONObject(0).getInt("qty"));
   }
@@ -123,6 +124,7 @@ public class PurchaseInvoiceMatchingReportTest {
     JSONObject link = entry.getJSONArray("links").getJSONObject(0);
     assertEquals("order", link.getString("kind"));
     assertEquals("PED-9", link.getString("documentNo"));
+    assertEquals("ID-PED-9", link.getString("documentId"));
     assertEquals(30, link.getInt("lineNo"));
     assertEquals(0, entry.getInt("unlinkedQty"));
   }

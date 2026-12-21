@@ -35,7 +35,8 @@ import com.etendoerp.go.common.GoAccountResolver;
  * issues (known failures), the known-errors catalogue and the server log of the failed requests. Only
  * with {@link SupportFeatureFlags#copilotNativeSupport} on (else 404, as if the endpoint did not exist).
  * Body: {@code {question, context?}} ({@code question}: the user's last message; {@code context}: the
- * app context, validated like the escalation's). Answer: {@code 200 {roadmap:[{titulo, estado}],
+ * app context, validated like the escalation's; {@code skipRoadmap}: with the roadmap-tool flag on, the
+ * roadmap and the open issues are not looked up). Answer: {@code 200 {roadmap:[{titulo, estado}],
  * issues:[{titulo}], knownErrors:[{explicacion, queHacer?}], serverLog?: "text"}}, everything
  * already filtered and masked. Fail-soft: a part that fails or is slow comes back empty (the three run
  * in parallel inside {@link SupportDiagnostics#TOTAL_BUDGET}), so a healthy call is always a 200.
@@ -46,6 +47,7 @@ final class SupportDiagnosticsEndpoint {
   private static final Logger log = LogManager.getLogger(SupportDiagnosticsEndpoint.class);
 
   private static final String FIELD_QUESTION = "question";
+  private static final String FIELD_SKIP_ROADMAP = "skipRoadmap";
   /** Longest question looked at; a longer one is cut. */
   static final int MAX_DIAGNOSTICS_QUESTION = 1000;
 
@@ -58,6 +60,17 @@ final class SupportDiagnosticsEndpoint {
     OBContext previous = store.enterTenantAdminMode(ctx.userId, ctx.roleId, ctx.clientId, ctx.orgId);
     try {
       return SupportFeatureFlags.copilotNativeSupport(GoAccountResolver.currentAccountEmail(), ctx.clientId);
+    } finally {
+      store.restoreTenantContext(previous);
+    }
+  }
+
+  /** Whether the roadmap tool flag is on for the request's account and tenant. */
+  private static boolean roadmapToolEnabled(SupportConversationStore store,
+      SupportConversationsServlet.AuthContext ctx) {
+    OBContext previous = store.enterTenantAdminMode(ctx.userId, ctx.roleId, ctx.clientId, ctx.orgId);
+    try {
+      return SupportFeatureFlags.supportRoadmapTool(GoAccountResolver.currentAccountEmail(), ctx.clientId);
     } finally {
       store.restoreTenantContext(previous);
     }
@@ -91,9 +104,12 @@ final class SupportDiagnosticsEndpoint {
       String question = SupportAppContext.cleanStr(body.opt(FIELD_QUESTION), MAX_DIAGNOSTICS_QUESTION);
       JSONObject context = SupportAppContext.sanitize(body.optJSONObject(SupportAppContext.FIELD_CONTEXT));
       String environment = SupportIntegrationClient.resolveEnvironment(request.getServerName());
+      // The Copilot that has the check_roadmap tool (flag support-roadmap-tool) asks GitHub through it, and
+      // says so with skipRoadmap; honoured only then, so the old behaviour cannot be switched by a body field.
+      boolean skipRoadmap = body.optBoolean(FIELD_SKIP_ROADMAP, false) && roadmapToolEnabled(store, ctx);
       // Outside the tenant context on purpose: this waits on GitHub and Datadog, not on the database.
       SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_OK,
-          SupportDiagnostics.run(question == null ? "" : question, context, environment));
+          SupportDiagnostics.run(question == null ? "" : question, context, environment, !skipRoadmap));
     } catch (Exception e) {
       log.error("Error building the support diagnostics", e);
       SupportConversationsServlet.writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,

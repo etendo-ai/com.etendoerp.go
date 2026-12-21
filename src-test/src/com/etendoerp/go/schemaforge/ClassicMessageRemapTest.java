@@ -52,6 +52,8 @@ import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.erpCommon.utility.OBError;
+import org.openbravo.model.ad.ui.Process;
 
 import com.etendoerp.go.usage.IsolatedDalRead;
 
@@ -64,6 +66,7 @@ import com.etendoerp.go.usage.IsolatedDalRead;
  *
  * @covers com.etendoerp.go.schemaforge.ClassicMessageRemap
  * @covers com.etendoerp.go.schemaforge.RemapPunctuation
+ * @covers com.etendoerp.go.schemaforge.NeoProcessService
  */
 public class ClassicMessageRemapTest {
 
@@ -453,6 +456,67 @@ public class ClassicMessageRemapTest {
     assertEquals("The contact is not marked as Simplified Invoice, so the invoice Partner Address "
         + "must have its First line (the street) filled in. Complete it in Contacts, Location tab.",
         ClassicMessageRemap.remapText(classic, "en_US"));
+  }
+
+  /**
+   * ETP-6759: the TicketBAI exemption-cause check names the tax; the name survives the remap, in
+   * both languages, also when the send wraps the message in the sync error sentence.
+   */
+  @Test
+  public void theTicketBaiExemptionCauseCheckKeepsTheTaxName() {
+    String classic = "El impuesto exento %s no tiene causa de exención de TicketBAI. Indique la "
+        + "causa de exención en el impuesto o en su configuración SIF de la organización.";
+    ClassicMessageRemap.setTextsForTest(Map.of("TBAI_EmptyExemptionCause", List.of(classic)));
+    // As ticketbai raises it: TBAI_syncError drops its closing period after a closed sentence.
+    String raised = "Se ha producido un error durante la sincronización Gipuzkoa: "
+        + String.format(classic, "Exento 0% (E1)");
+
+    String en = ClassicMessageRemap.remapText(raised, "en_US");
+    String es = ClassicMessageRemap.remapText(raised, "es_ES");
+
+    assertEquals("Se ha producido un error durante la sincronización Gipuzkoa: The exempt tax "
+        + "Exento 0% (E1) has no TicketBAI exemption cause. Set it in the SIF data of the tax (in "
+        + "Taxes or from the invoice line) and try again.", en);
+    assertTrue(es, es.endsWith("El impuesto exento Exento 0% (E1) no tiene causa de exención de "
+        + "TicketBAI. Indícala en los datos SIF del impuesto (en Impuestos o desde la línea de la "
+        + "factura) y vuelve a intentarlo."));
+  }
+
+  /** ETP-6759: the check of a line with only a withholding also keeps the tax name. */
+  @Test
+  public void theTicketBaiWithholdingWithoutBaseCheckKeepsTheTaxName() {
+    String classic = "El impuesto %s solo tiene la retención y ningún impuesto que"
+        + " declare la base de la línea, por lo que TicketBAI rechazaría la factura. Use en"
+        + " la línea un impuesto que incluya el IVA, aunque sea exento, además de la retención.";
+    ClassicMessageRemap.setTextsForTest(Map.of("TBAI_WithholdingWithoutBase", List.of(classic)));
+    String raised = String.format(classic, "Arrendamientos 0% -20%R (cobros)");
+
+    assertEquals("The tax Arrendamientos 0% -20%R (cobros) only includes the withholding and has no "
+        + "VAT to declare the base, so TicketBAI would reject the invoice. Choose a tax for the "
+        + "line that includes both the VAT (even if exempt) and the withholding.",
+        ClassicMessageRemap.remapText(raised, "en_US"));
+    assertEquals("El impuesto Arrendamientos 0% -20%R (cobros) solo incluye la retención y le falta "
+        + "el IVA que declara la base, así que TicketBAI rechazaría la factura. Elige en la línea "
+        + "un impuesto que incluya el IVA (aunque sea exento) y la retención.",
+        ClassicMessageRemap.remapText(raised, "es_ES"));
+  }
+
+  /** ETP-6759: the check of incompatible IVA regime keys keeps the keys, commas included. */
+  @Test
+  public void theTicketBaiRegimeKeysCheckKeepsTheKeys() {
+    String classic = "Los impuestos de la factura usan las claves de régimen de IVA %s, que TicketBAI"
+        + " no admite juntas en una misma factura. Facture por separado las operaciones de cada"
+        + " régimen.";
+    ClassicMessageRemap.setTextsForTest(Map.of("TBAI_IncompatibleRegimeKeys", List.of(classic)));
+    String raised = String.format(classic, "11, 01");
+
+    assertEquals("The taxes of the invoice use the VAT regime keys 11, 01, which TicketBAI does not "
+        + "accept together. Issue a separate invoice for the operations of each regime, or check "
+        + "the key in the SIF data of each tax.", ClassicMessageRemap.remapText(raised, "en_US"));
+    assertEquals("Los impuestos de la factura usan las claves de régimen de IVA 11, 01, que "
+        + "TicketBAI no admite juntas. Haz una factura por separado para las operaciones de cada "
+        + "régimen, o revisa la clave en los datos SIF de cada impuesto.",
+        ClassicMessageRemap.remapText(raised, "es_ES"));
   }
 
   /**
@@ -1071,5 +1135,168 @@ public class ClassicMessageRemapTest {
     assertEquals("one. Two.", RemapPunctuation.collapseDoubledPeriod("one. Two.",
         new Object[] {"one."}));
     assertEquals("x", RemapPunctuation.collapseDoubledPeriod("x", new Object[0]));
+  }
+
+  // ── ETP-6876: DifferentDocumentNo and the root-level refusal ───────────────────────────────
+
+  private static final String DUPLICATE_NO_CLASSIC = "Two invoices cannot have the same document "
+      + "number in the same organization tree within the same fiscal year.";
+  private static final String DUPLICATE_NO_GO_ES = "Ya existe otra factura con este número en el "
+      + "mismo ejercicio fiscal. Revisa el próximo número en Secuencias de documentos y vuelve a "
+      + "crear esta factura.";
+  private static final String DUPLICATE_NO_GO_EN = "Another invoice already has this number in "
+      + "the same fiscal year. Check the next number in Document Sequence and create this invoice "
+      + "again.";
+
+  private static void injectDuplicateNumberText() {
+    ClassicMessageRemap.setTextsForTest(Map.of("DifferentDocumentNo",
+        List.of(DUPLICATE_NO_CLASSIC)));
+  }
+
+  /** The root-level body of NeoProcessService#translateClassicResult for a failed process. */
+  private static JSONObject rootRefusal(String message) throws Exception {
+    return new JSONObject().put("status", "error").put("title", "Error").put("message", message);
+  }
+
+  /** A root-level 400 (no error object) gets the GO text in the request language and the key. */
+  @Test
+  public void aRootLevelRefusalGetsTheGoTextAndARootMessageKey() throws Exception {
+    injectDuplicateNumberText();
+    String[][] cases = {{"es_ES", DUPLICATE_NO_GO_ES}, {"en_US", DUPLICATE_NO_GO_EN}};
+    for (String[] c : cases) {
+      NeoResponse response = new NeoResponse(400, rootRefusal(DUPLICATE_NO_CLASSIC));
+
+      assertSame(response, ClassicMessageRemap.apply(response, c[0]));
+
+      JSONObject body = response.getBody();
+      assertEquals(c[0], c[1], body.getString("message"));
+      assertEquals(c[0], 1, body.getJSONArray("messageKeys").length());
+      assertEquals(c[0], "DifferentDocumentNo", body.getJSONArray("messageKeys").getString(0));
+      assertEquals("error", body.getString("status"));
+      assertEquals("Error", body.getString("title"));
+      assertFalse(body.has("error"));
+    }
+  }
+
+  /** A refusal that already has an error object keeps the key inside it (existing behavior). */
+  @Test
+  public void aRefusalWithAnErrorObjectKeepsTheKeyInsideIt() throws Exception {
+    injectDuplicateNumberText();
+    NeoResponse response = NeoResponse.ensureTopLevelMessage(
+        NeoResponse.error(400, DUPLICATE_NO_CLASSIC));
+
+    ClassicMessageRemap.apply(response, "es_ES");
+
+    JSONObject body = response.getBody();
+    JSONObject error = body.getJSONObject("error");
+    assertEquals(DUPLICATE_NO_GO_ES, error.getString("message"));
+    assertEquals("DifferentDocumentNo", error.getJSONArray("messageKeys").getString(0));
+    assertEquals(DUPLICATE_NO_GO_ES, body.getString("message"));
+    assertFalse("the key is not duplicated at the root", body.has("messageKeys"));
+  }
+
+  /** Below 400 a root body is not a refusal: the text is reworded, no root key is added. */
+  @Test
+  public void aSuccessBodyWithTheSameTextGetsNoRootMessageKeys() throws Exception {
+    injectDuplicateNumberText();
+    NeoResponse response = new NeoResponse(200, rootRefusal(DUPLICATE_NO_CLASSIC));
+
+    ClassicMessageRemap.apply(response, "en_US");
+
+    assertFalse(response.getBody().has("messageKeys"));
+    assertEquals(DUPLICATE_NO_GO_EN, response.getBody().getString("message"));
+  }
+
+  /** A root-level 400 whose text is not catalogued is left exactly as it was. */
+  @Test
+  public void anUncataloguedRootLevelRefusalIsUntouched() throws Exception {
+    injectDuplicateNumberText();
+    JSONObject original = rootRefusal("The document could not be completed for another reason.");
+    NeoResponse response = new NeoResponse(400, new JSONObject(original.toString()));
+
+    ClassicMessageRemap.apply(response, "es_ES");
+
+    assertEquals(original.toString(), response.getBody().toString());
+  }
+
+  /** An existing root messageKeys is extended once; a second pass changes nothing. */
+  @Test
+  public void aRootKeyIsAppendedOnceAndApplyingTwiceChangesNothing() throws Exception {
+    injectDuplicateNumberText();
+    JSONObject body = rootRefusal(DUPLICATE_NO_CLASSIC)
+        .put("messageKeys", new JSONArray().put("Other"));
+    NeoResponse response = new NeoResponse(400, body);
+
+    ClassicMessageRemap.apply(response, "es_ES");
+    String once = response.getBody().toString();
+    ClassicMessageRemap.apply(response, "es_ES");
+
+    assertEquals(once, response.getBody().toString());
+    JSONArray keys = response.getBody().getJSONArray("messageKeys");
+    assertEquals(2, keys.length());
+    assertEquals("Other", keys.getString(0));
+    assertEquals("DifferentDocumentNo", keys.getString(1));
+    assertEquals(DUPLICATE_NO_GO_ES, response.getBody().getString("message"));
+  }
+
+  /** The key already at the root is not repeated. */
+  @Test
+  public void aRootKeyAlreadyPresentIsNotRepeated() throws Exception {
+    injectDuplicateNumberText();
+    NeoResponse response = new NeoResponse(400, rootRefusal(DUPLICATE_NO_CLASSIC)
+        .put("messageKeys", new JSONArray().put("DifferentDocumentNo")));
+
+    ClassicMessageRemap.apply(response, "en_US");
+
+    assertEquals(1, response.getBody().getJSONArray("messageKeys").length());
+  }
+
+  /** An {@code error} that is a string is not an error object: the root is the refusal. */
+  @Test
+  public void aStringErrorIsTreatedAsARootLevelRefusal() throws Exception {
+    injectDuplicateNumberText();
+    NeoResponse response = new NeoResponse(400,
+        rootRefusal(DUPLICATE_NO_CLASSIC).put("error", "process failed"));
+
+    ClassicMessageRemap.apply(response, "en_US");
+
+    JSONObject body = response.getBody();
+    assertEquals(DUPLICATE_NO_GO_EN, body.getString("message"));
+    assertEquals("DifferentDocumentNo", body.getJSONArray("messageKeys").getString(0));
+    assertEquals("process failed", body.getString("error"));
+  }
+
+  /** A null response, and a response without a body, are returned as they came. */
+  @Test
+  public void aNullResponseOrBodyIsReturnedUnchanged() {
+    injectDuplicateNumberText();
+    assertNull(ClassicMessageRemap.apply(null, "es_ES"));
+    NeoResponse noBody = new NeoResponse(400, null);
+
+    assertSame(noBody, ClassicMessageRemap.apply(noBody, "es_ES"));
+    assertNull(noBody.getBody());
+  }
+
+  /**
+   * The invoice completion path: what translateClassicResult answers for a failed completion
+   * (a 400 with the Classic text at the root, no error object) leaves the choke point with the
+   * GO text and the key the SPA keys its "go to Document Sequence" button on.
+   */
+  @Test
+  public void aFailedCompletionAnsweredByTranslateClassicResultEndsWithTheKey() throws Exception {
+    injectDuplicateNumberText();
+    OBError error = new OBError();
+    error.setType("Error");
+    error.setTitle("Error");
+    error.setMessage(DUPLICATE_NO_CLASSIC);
+
+    NeoResponse response = NeoProcessService.translateClassicResult(error, mock(Process.class));
+    ClassicMessageRemap.apply(response, "es_ES");
+
+    assertEquals(400, response.getHttpStatus());
+    JSONObject body = response.getBody();
+    assertEquals(DUPLICATE_NO_GO_ES, body.getString("message"));
+    JSONArray keys = body.getJSONArray("messageKeys");
+    assertEquals("DifferentDocumentNo", keys.getString(keys.length() - 1));
   }
 }

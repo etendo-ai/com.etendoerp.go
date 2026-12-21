@@ -679,6 +679,41 @@ class McpConfigSourcedataTest {
     assertResolvesCleanly(PERIOD_DOCUMENTS);
   }
 
+  private static final String GL_CONFIG_GENERAL = "C844133DB7C84AB69CC319889733C3DD";
+  private static final String GL_CONFIG_DEFAULTS = "96CFF0B7112346BB83C9FA9A5CB6E33B";
+  private static final String GL_CONFIG_DIMENSIONS = "76050C1AF3374963A36F0CDE8D3BB085";
+
+  /** The Y/N value of a verb column ({@code ISPOST}, {@code ISDELETE}…) on an ETGO_SF_ENTITY row. */
+  private static String entityFlag(String entityId, String column) throws IOException {
+    String xml = new String(Files.readAllBytes(sourcedataDir().resolve("ETGO_SF_ENTITY.xml")),
+        StandardCharsets.UTF_8);
+    Matcher matcher = Pattern.compile("<!--" + entityId + "-->\\s*<" + column
+        + "><!\\[CDATA\\[(.*?)]]></" + column + ">").matcher(xml);
+    assertTrue(matcher.find(), column + " not authored for ETGO_SF_ENTITY " + entityId);
+    return matcher.group(1);
+  }
+
+  /**
+   * ETP-6561: the General Ledger configuration is created by the initial setup and saved by the app
+   * as one aggregate (POST), so an agent cannot create it and nobody can delete a part of it. The
+   * agent's way in is etendo_update on the flat records the generic read returns.
+   */
+  @Test
+  @DisplayName("General ledger configuration: MCP create is refused pointing at etendo_update, and"
+      + " no part of it can be deleted")
+  void generalLedgerConfigurationHasNoMcpCreateAndNoDelete() throws IOException, JSONException {
+    JSONObject verbs = payloadOf(GL_CONFIG_GENERAL).getJSONObject("verbs");
+    assertFalse(verbs.getBoolean("create"));
+    assertFalse(verbs.getString("reason").isBlank(), verbs.toString());
+    assertTrue(verbs.getString("instead").contains("etendo_update"), verbs.toString());
+
+    assertEquals("N", entityFlag(GL_CONFIG_GENERAL, "ISDELETE"));
+    // The app's aggregate save is a POST: switching it off would break the UI's save.
+    assertEquals("Y", entityFlag(GL_CONFIG_GENERAL, "ISPOST"));
+    assertEquals("N", entityFlag(GL_CONFIG_DEFAULTS, "ISDELETE"));
+    assertEquals("N", entityFlag(GL_CONFIG_DIMENSIONS, "ISDELETE"));
+  }
+
   private static final String GOODS_RECEIPT_HEADER = "6102D47FD12A4162858D948885F80544";
   private static final String PURCHASE_ORDER_HEADER = "F1775FF66155444992AC0B1E38CFA3BB";
 
