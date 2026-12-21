@@ -1611,6 +1611,7 @@
           }
         ]
       },
+      "$deferredItemsClosedComment": "CLOSED 2026-12-21 by ETP-6832 — `attr-filters-not-in-distinct` (kind: precondition) is closed, not deleted quietly: the REST `?_distinct=<field>` value fetch now applies the custom-field filter. `NeoCrudHandler#handleDistinctFetch` ANDs every `NeoListContributor#distinctNarrowing`; `CustomFieldsListContributor#distinctNarrowing` runs the toggle point `CustomFieldsFlag#refusalForListParameters` and returns the same `exists` predicate and binds the list page uses (`AttributeListQuery#distinctNarrowing` → `AttributeListHql`, values bound as parameters, ETP-6712). `AttributeListRequest#refusal` refuses attribute params on `_summary` only. The SPA keeps `attrFilters` in `buildDistinctQuery` (useEntity.js, schema_forge `75fcee03b`). Code commit `b39f3d22d`; evidence: `ProductAttributeQueryIntegrationTest#theRestDistinctFetchAppliesAttributeFilters` (a filter that excludes the sample returns no value, one that includes it returns the sample) and `useEntity.filterComposition.vitest.jsx` (keeps attrFilters in buildDistinctQuery).",
       "deferredItems": [
         {
           "id": "mandatory-not-enforced-system-generated",
@@ -1631,16 +1632,6 @@
             "CustomFieldRecordCleanup",
             "docs/product-attributes.md — 'Data model and limitations'",
             "ProductAttributeValueRulesIntegrationTest#aDirectSqlDeleteDoesNotCascadeThroughPolymorphicRecordId"
-          ]
-        },
-        {
-          "id": "attr-filters-not-in-distinct",
-          "kind": "precondition",
-          "note": "ETP-6591 (decision D2, Román 2026-12-14): the attribute list page combines with criteria and _sortBy, but a _distinct value fetch never applies the attribute parameters: on REST, NeoCrudHandler#handleDistinctFetch answers before CustomFieldsFlag#refusalForListParameters, so they are silently ignored, and only other callers get 400 custom_fields_with_list_criteria. The SPA leaves attrFilters out of the column-filter dropdown queries. Therefore, with a custom-field filter active, the options of every other column's dropdown come from the list without that filter: the user can pick a value that yields an empty list. Fix before custom fields are opened to external users (ETP-6592): apply the attribute exists clauses on the _distinct path too, then drop the SPA's stripping.",
-          "refs": [
-            "AttributeListRequest#refusal",
-            "NeoCrudHandler#handleDistinctFetch",
-            "ETP-6591"
           ]
         },
         {

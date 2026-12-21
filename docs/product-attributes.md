@@ -272,9 +272,13 @@ included, plus the read predicate), see "NEO contract".
 - `_summary` with any custom-field parameter answers 400 `custom_fields_with_list_criteria`
   (`messageKeys: [ETGO_CustomFieldsWithListCriteria]`): the summary never reads them, so its totals would ignore the
   filter (accepted debt of the flag, `attr-filters-not-in-aggregates`).
-- `?_distinct=<field>` (the filter dropdown values) is served before the custom-field parameters are read, so it
-  ignores them: its values are never narrowed by a custom-field filter (accepted debt,
-  `attr-filters-not-in-distinct`).
+- `?_distinct=<field>` (the filter dropdown values) applies the custom-field filter (`attrFilters` or the
+  single-filter form) as the list does (ETP-6832): `CustomFieldsListContributor#distinctNarrowing` ANDs the same
+  `exists` predicate (`AttributeListQuery#distinctNarrowing`, built by `AttributeListHql`, values bound as parameters)
+  onto the values query, so a dropdown offers only values present in the filtered list. The attribute sort does not
+  apply (the values have their own order). The fetch skips the hook pipeline, so the contributor runs the toggle point
+  itself: flag off, a window outside the allowlist, a read by id, an orphan or a malformed parameter answer the same
+  refusal as on the list.
 - A dependent parameter sent without the one it qualifies is an orphan and answers 400
   `custom_fields_orphan_parameter` (`messageKeys: [ETGO_CustomFieldsOrphanParameter]`): `attrSortDir` without
   `attrSortDef`, `attrFilterMin/Max/Prefix/Eq` without `attrFilterDef`, or `attrFilters` mixed with the single-filter
@@ -500,7 +504,9 @@ custom-field operation n. The rollback is still the whole batch; only the operat
 `id`, `client` and `organization` properties; HQL entity names are obtained from `ModelProvider`, never from request
 text. Shared NEO code reaches the feature only through the generic, CDI-discovered `NeoListContributor` hook:
 `CustomFieldsListContributor` answers the list page when attribute filter/sort parameters are present (an entity's own
-`NeoHandler#listPage` wins) and enriches the list response only for an explicit `attrGrid=true` request. Only the
+`NeoHandler#listPage` wins), narrows a `_distinct` value fetch by the same attribute filter
+(`NeoListContributor#distinctNarrowing`, ETP-6832) and enriches the list response only for an explicit `attrGrid=true`
+request. Only the
 REST list `GET` reaches it: the batch endpoint carries writes and deletes, never a list, so there is no batch path to
 diverge. The completion check reaches shared code the same way, through the CDI-discovered `NeoRecordProcessGuard`
 (`CustomFieldsCompletionGuard`, see "Completion guard").

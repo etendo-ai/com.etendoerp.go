@@ -353,8 +353,10 @@ keeps the account's current value; country, currency, language and tax id are al
 ones.
 
 - **Only named channels.** `etendo.go.signup.replaceDemo.channels` (`ETGO_SIGNUP_REPLACE_DEMO_CHANNELS`)
-  lists the channels whose key may call it, comma-separated, e.g. `ci`. Empty, the default, means
-  none: `403 CHANNEL_NOT_ALLOWED`.
+  lists the channels whose key may call it, comma-separated, e.g. `ci`; any other channel gets
+  `403 CHANNEL_NOT_ALLOWED`. **Unset, it is `agent`** — temporary, so the KPI CI can use the
+  `agent` key until production has a `ci` key; setting the property overrides it, and the default
+  goes back to none (no channel) once `ci` exists.
 - **Only internal accounts created by this API.** The email must be in the internal domains
   (`etendo.go.access.grant.allowedDomains`, the extended-access list; `403 DOMAIN_NOT_ALLOWED`) and
   verified, i.e. a login link was used once (`409 EMAIL_NOT_VERIFIED`).

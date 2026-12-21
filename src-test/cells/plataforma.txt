@@ -5,6 +5,7 @@
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=plataforma [-Pkind=mock|integration|all]
 
 # --- con mocks (731)
+com.etendoerp.go.attributes.CustomFieldsListContributorTest
 com.etendoerp.go.mcp.McpListSortCallSiteTest
 com.etendoerp.go.mcp.McpSortResolverTest
 com.etendoerp.go.mcp.McpStepConditionsTest
@@ -460,6 +461,7 @@ com.etendoerp.go.schemaforge.NeoHintsTest
 com.etendoerp.go.schemaforge.NeoHookDispatcherTest
 com.etendoerp.go.schemaforge.NeoListAggregateQueryTest
 com.etendoerp.go.schemaforge.NeoListContributorsTest
+com.etendoerp.go.schemaforge.NeoListNarrowingTest
 com.etendoerp.go.schemaforge.NeoMessageTextTest
 com.etendoerp.go.schemaforge.NeoRecordProcessGuardsTest
 com.etendoerp.go.schemaforge.NeoOpenAPIEndpointTest

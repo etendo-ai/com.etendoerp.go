@@ -44,11 +44,17 @@ import com.etendoerp.go.rest.SignupAccountService;
 final class SignupDemoReplacement {
 
   /**
-   * The channels whose key may replace a demo, comma-separated. Empty (the default) means none:
-   * replacing discards an environment, so no key may do it unless named here.
+   * The channels whose key may replace a demo, comma-separated. Replacing discards an environment,
+   * so only the channels named here may do it; when unset, {@link #DEFAULT_CHANNELS} applies.
    */
   static final String CHANNELS_PROPERTY = "etendo.go.signup.replaceDemo.channels";
   static final String CHANNELS_ENV = "ETGO_SIGNUP_REPLACE_DEMO_CHANNELS";
+
+  /**
+   * TEMPORARY (ETP-6861): the KPI CI uses the {@code agent} channel's key until production has a
+   * {@code ci} key and sets {@link #CHANNELS_PROPERTY}; then this goes back to empty (no channel).
+   */
+  static final String DEFAULT_CHANNELS = "agent";
 
   static final String CODE_CHANNEL_NOT_ALLOWED = "CHANNEL_NOT_ALLOWED";
   static final String CODE_PROVISIONING_IN_PROGRESS = "PROVISIONING_IN_PROGRESS";
@@ -102,9 +108,10 @@ final class SignupDemoReplacement {
     return new JSONObject().put("accountId", accountId).put("status", "provisioning");
   }
 
-  /** The channels {@value #CHANNELS_PROPERTY} names; empty when none. */
+  /** The channels {@value #CHANNELS_PROPERTY} names, or {@link #DEFAULT_CHANNELS} when unset. */
   static Set<String> channels() {
-    String configured = GoRuntimeProperties.readValue(CHANNELS_PROPERTY, CHANNELS_ENV, "");
+    String configured = GoRuntimeProperties.readValue(CHANNELS_PROPERTY, CHANNELS_ENV,
+        DEFAULT_CHANNELS);
     Set<String> channels = new HashSet<>();
     for (String channel : StringUtils.split(StringUtils.defaultString(configured), ',')) {
       if (StringUtils.isNotBlank(channel)) {

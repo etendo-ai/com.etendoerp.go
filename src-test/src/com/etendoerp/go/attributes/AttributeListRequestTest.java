@@ -288,6 +288,18 @@ public class AttributeListRequestTest {
   }
 
   @Test
+  public void aDistinctFetchWithAttributeParametersIsNoLongerRefused() throws Exception {
+    try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
+      messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
+
+      assertNull(refusalCode("_distinct", "name", "attrFilters", "[]"));
+      assertNull(refusalCode("_distinct", "name", "attrFilterDef", NUM, "attrFilterMin", "1"));
+      assertNull(refusalCode("_distinct", "name", "attrSortDef", NUM));
+      assertEquals(List.of("_summary"), AttributeListRequest.VALUE_FETCH_PARAMETERS);
+    }
+  }
+
+  @Test
   public void theGridPayloadWithListCriteriaPasses() throws Exception {
     try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
       messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
