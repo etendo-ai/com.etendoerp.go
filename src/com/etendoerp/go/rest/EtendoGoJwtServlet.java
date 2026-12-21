@@ -3184,12 +3184,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     // blocked IP is refused even for the correct password and unknown emails behave like real ones.
     LoginAttemptLimiter.Attempt attempt =
         loginAttemptLimiter.tryAcquire(email, request.getRemoteAddr());
-    if (attempt.isIpCeilingReached()) {
-      log.warn("Login throttled: scope=ip key={} failures={} lockSeconds={}",
-          request.getRemoteAddr(), LoginAttemptLimiter.IP_MAX_FAILURES,
-          LoginAttemptLimiter.IP_WINDOW.getSeconds());
-    }
     if (!attempt.isAllowed()) {
+      logIpBlockStart(attempt, request);
       response.setHeader(HEADER_RETRY_AFTER, String.valueOf(attempt.getRetryAfterSeconds()));
       writeError(response, 429, CODE_LOGIN_RATE_LIMITED, LOGIN_RATE_LIMITED,
           LOGIN_RATE_LIMITED);
@@ -3205,10 +3201,10 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
           || !verifyPassword(password, account.getPasswordHash())) {
         settled = true;
         if (loginAttemptLimiter.recordFailure(attempt)) {
-          log.warn("Login throttled: scope=account key={} failures={} lockSeconds={}",
-              maskEmail(email), LoginAttemptLimiter.ACCOUNT_FREE_FAILURES,
+          log.warn("Login throttled: scope=account key={} lockSeconds={}", maskEmail(email),
               attempt.getLockSeconds());
         }
+        logIpBlockStart(attempt, request);
         writeError(response, HttpServletResponse.SC_UNAUTHORIZED, CODE_INVALID_CREDENTIALS,
             INVALID_CREDENTIALS, INVALID_CREDENTIALS);
         return;
@@ -3230,6 +3226,17 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         loginAttemptLimiter.release(attempt);
       }
       OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * ETP-6781 — logs the start of an IP block once: only when the attempt that took the IP to its
+   * ceiling is kept as a failure or a refusal (a success gives its slot back, so no block).
+   */
+  private void logIpBlockStart(LoginAttemptLimiter.Attempt attempt, HttpServletRequest request) {
+    if (attempt.isIpCeilingReached()) {
+      log.warn("Login throttled: scope=ip key={} lockSeconds={}", request.getRemoteAddr(),
+          LoginAttemptLimiter.IP_WINDOW.getSeconds());
     }
   }
 

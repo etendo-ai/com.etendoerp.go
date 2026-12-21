@@ -46,7 +46,12 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.servlet.http.Cookie;
 import javax.servlet.http.HttpServletRequest;
@@ -186,8 +191,8 @@ public class GoSessionEndpointsTest {
   public void createIsRefusedWith429AfterRepeatedWrongPasswordsEvenForTheCorrectOne()
       throws Exception {
     servlet.loginAttemptLimiter = new LoginAttemptLimiter(
-        java.time.Clock.fixed(java.time.Instant.parse("2026-12-21T10:00:00Z"),
-            java.time.ZoneOffset.UTC));
+        Clock.fixed(Instant.parse("2026-12-21T10:00:00Z"),
+            ZoneOffset.UTC));
     Account account = mock(Account.class);
     when(account.getId()).thenReturn("ACC1");
     when(account.getPasswordHash()).thenReturn(storedHash(PASSWORD));
@@ -224,22 +229,22 @@ public class GoSessionEndpointsTest {
 
   @Test
   public void createWithCorrectPasswordAfterTheLockExpiresReturns200() throws Exception {
-    java.util.concurrent.atomic.AtomicLong millis =
-        new java.util.concurrent.atomic.AtomicLong(1_000_000L);
-    servlet.loginAttemptLimiter = new LoginAttemptLimiter(new java.time.Clock() {
+    AtomicLong millis =
+        new AtomicLong(1_000_000L);
+    servlet.loginAttemptLimiter = new LoginAttemptLimiter(new Clock() {
       @Override
-      public java.time.ZoneId getZone() {
-        return java.time.ZoneOffset.UTC;
+      public ZoneId getZone() {
+        return ZoneOffset.UTC;
       }
 
       @Override
-      public java.time.Clock withZone(java.time.ZoneId zone) {
+      public Clock withZone(ZoneId zone) {
         return this;
       }
 
       @Override
-      public java.time.Instant instant() {
-        return java.time.Instant.ofEpochMilli(millis.get());
+      public Instant instant() {
+        return Instant.ofEpochMilli(millis.get());
       }
     });
     Account account = mock(Account.class);
@@ -288,6 +293,29 @@ public class GoSessionEndpointsTest {
       assertEquals(401, statuses[i]);
     }
     assertEquals(429, statuses[LoginAttemptLimiter.ACCOUNT_FREE_FAILURES]);
+  }
+
+  @Test
+  public void aBlockedIpRefusesAnAccountThatNeverFailed() throws Exception {
+    servlet.loginAttemptLimiter = new LoginAttemptLimiter();
+    int status;
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail(anyString())).thenReturn(null);
+      for (int i = 0; i < LoginAttemptLimiter.IP_MAX_FAILURES; i++) {
+        HttpServletRequest req = jsonPost("/session",
+            new JSONObject().put("email", "victim" + i + "@example.test").put("password", "bad"));
+        when(req.getRemoteAddr()).thenReturn("203.0.113.9");
+        servlet.doPost(req, new CapturedResponse().response);
+      }
+      HttpServletRequest fresh = jsonPost("/session",
+          new JSONObject().put("email", "fresh@example.test").put("password", "bad"));
+      when(fresh.getRemoteAddr()).thenReturn("203.0.113.9");
+      CapturedResponse resp = new CapturedResponse();
+      servlet.doPost(fresh, resp.response);
+      status = resp.status;
+    }
+    assertEquals(429, status);
   }
 
   @Test

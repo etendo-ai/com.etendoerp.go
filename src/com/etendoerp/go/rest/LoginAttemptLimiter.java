@@ -22,6 +22,7 @@ import java.time.Duration;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -77,6 +78,8 @@ final class LoginAttemptLimiter {
   static final Duration IP_WINDOW = Duration.ofMinutes(15);
   /** Keys tracked per map before expired ones are purged and new ones are left untracked. */
   static final int MAX_TRACKED_KEYS = 100_000;
+
+  private static final long PURGE_INTERVAL_MILLIS = 10_000L;
 
   static final String SCOPE_ACCOUNT = "account";
   static final String SCOPE_IP = "ip";
@@ -174,6 +177,8 @@ final class LoginAttemptLimiter {
   private final Map<String, IpEntry> ips = new ConcurrentHashMap<>();
   private final Map<String, AccountEntry> accounts = new ConcurrentHashMap<>();
   private final Clock clock;
+  private final AtomicLong lastIpPurge = new AtomicLong();
+  private final AtomicLong lastAccountPurge = new AtomicLong();
 
   LoginAttemptLimiter() {
     this(Clock.systemUTC());
@@ -182,6 +187,22 @@ final class LoginAttemptLimiter {
   /** @param clock time source, injectable so a test can cross lock and window boundaries */
   LoginAttemptLimiter(Clock clock) {
     this.clock = clock;
+  }
+
+  /** Result of the IP step of {@link #tryAcquire}. */
+  private static final class IpResult {
+    boolean refused;
+    boolean reached;
+    boolean held;
+    long windowStart;
+    long retryAfterMillis;
+  }
+
+  /** Result of the account step of {@link #tryAcquire}. */
+  private static final class AccountResult {
+    boolean refused;
+    boolean reserved;
+    long retryAfterMillis;
   }
 
   /**
@@ -197,10 +218,24 @@ final class LoginAttemptLimiter {
     String ip = normalize(ipKey);
     long now = clock.millis();
 
-    // 1. IP slot.
-    boolean[] ipFlags = new boolean[3]; // refused, reached, held
-    long[] ipInfo = new long[2]; // windowStart, retryAfterMillis
-    makeRoom(ips, now);
+    IpResult ipResult = reserveIpSlot(ip, now);
+    if (ipResult.refused) {
+      return new Attempt(false, SCOPE_IP, seconds(ipResult.retryAfterMillis), false, account, ip,
+          false, ipResult.windowStart, false);
+    }
+    AccountResult accountResult = reserveAccount(account, now);
+    if (accountResult.refused) {
+      // The IP slot stays counted: refusals count toward the IP ceiling.
+      return new Attempt(false, SCOPE_ACCOUNT, seconds(accountResult.retryAfterMillis),
+          ipResult.reached, account, ip, ipResult.held, ipResult.windowStart, false);
+    }
+    return new Attempt(true, null, 0, ipResult.reached, account, ip, ipResult.held,
+        ipResult.windowStart, accountResult.reserved);
+  }
+
+  private IpResult reserveIpSlot(String ip, long now) {
+    IpResult result = new IpResult();
+    makeRoom(ips, now, lastIpPurge);
     ips.compute(ip, (k, old) -> {
       if (old == null && ips.size() >= MAX_TRACKED_KEYS) {
         return null; // full: do not track a new key
@@ -209,56 +244,39 @@ final class LoginAttemptLimiter {
       if (cur == null || now - cur.windowStart >= IP_WINDOW.toMillis()) {
         cur = new IpEntry(now, 0);
       }
-      ipInfo[0] = cur.windowStart;
+      result.windowStart = cur.windowStart;
       if (cur.count >= IP_MAX_FAILURES) {
-        ipFlags[0] = true;
-        ipInfo[1] = cur.windowStart + IP_WINDOW.toMillis() - now;
+        result.refused = true;
+        result.retryAfterMillis = cur.windowStart + IP_WINDOW.toMillis() - now;
         return cur;
       }
-      ipFlags[2] = true;
-      IpEntry next = new IpEntry(cur.windowStart, cur.count + 1);
-      ipFlags[1] = next.count == IP_MAX_FAILURES;
-      return next;
+      result.held = true;
+      result.reached = cur.count + 1 == IP_MAX_FAILURES;
+      return new IpEntry(cur.windowStart, cur.count + 1);
     });
-    if (ipFlags[0]) {
-      return new Attempt(false, SCOPE_IP, seconds(ipInfo[1]), false, account, ip, false,
-          ipInfo[0], false);
-    }
-    boolean ipHeld = ipFlags[2];
-    boolean reached = ipFlags[1];
+    return result;
+  }
 
-    // 2. Account.
-    long[] refusal = new long[2]; // refused(0/1), retryAfterMillis
-    boolean[] reserved = new boolean[1];
-    makeRoom(accounts, now);
+  private AccountResult reserveAccount(String account, long now) {
+    AccountResult result = new AccountResult();
+    makeRoom(accounts, now, lastAccountPurge);
     accounts.compute(account, (k, old) -> {
       if (old == null && accounts.size() >= MAX_TRACKED_KEYS) {
         return null; // full: do not track; the IP limit still applies
       }
-      AccountEntry cur = old;
-      if (cur == null || cur.forgettable(now)) {
-        cur = new AccountEntry(0, 0, 0, 0, 0);
-      }
-      if (now < cur.lockUntil) {
-        refusal[0] = 1;
-        refusal[1] = cur.lockUntil - now;
+      AccountEntry cur = old == null || old.forgettable(now) ? new AccountEntry(0, 0, 0, 0, 0)
+          : old;
+      boolean locked = now < cur.lockUntil;
+      if (locked || cur.failures + cur.inFlight >= cur.threshold()) {
+        result.refused = true;
+        result.retryAfterMillis = locked ? cur.lockUntil - now : 1000;
         return cur;
       }
-      if (cur.failures + cur.inFlight >= cur.threshold()) {
-        refusal[0] = 1;
-        refusal[1] = 1000;
-        return cur;
-      }
-      reserved[0] = true;
+      result.reserved = true;
       return new AccountEntry(cur.failures, cur.inFlight + 1, cur.lockUntil, cur.lockLevel,
           cur.lastFailure);
     });
-    if (refusal[0] == 1) {
-      // The IP slot stays counted: refusals count toward the IP ceiling.
-      return new Attempt(false, SCOPE_ACCOUNT, seconds(refusal[1]), reached, account, ip, ipHeld,
-          ipInfo[0], false);
-    }
-    return new Attempt(true, null, 0, reached, account, ip, ipHeld, ipInfo[0], reserved[0]);
+    return result;
   }
 
   /**
@@ -323,9 +341,15 @@ final class LoginAttemptLimiter {
         ? cur : new IpEntry(cur.windowStart, Math.max(0, cur.count - 1)));
   }
 
-  /** When a map is at capacity, drops the entries that no longer carry any state. */
-  private void makeRoom(Map<String, ?> map, long now) {
-    if (map.size() < MAX_TRACKED_KEYS) {
+  /**
+   * When a map is at capacity, drops the entries that no longer carry any state. Throttled to one
+   * scan per {@link #PURGE_INTERVAL_MILLIS}, so a map full of live entries does not cost an O(n)
+   * scan on every sign-in.
+   */
+  private void makeRoom(Map<String, ?> map, long now, AtomicLong lastPurge) {
+    long last = lastPurge.get();
+    if (map.size() < MAX_TRACKED_KEYS || now - last < PURGE_INTERVAL_MILLIS
+        || !lastPurge.compareAndSet(last, now)) {
       return;
     }
     if (map == ips) {

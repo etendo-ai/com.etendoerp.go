@@ -148,9 +148,9 @@ public class LoginAttemptLimiterTest {
   @Test
   public void parallelAttemptsOnOneAccountOrOneIpStayWithinTheBounds() throws Exception {
     assertEquals(LoginAttemptLimiter.ACCOUNT_FREE_FAILURES,
-        burst(i -> ACCOUNT, i -> "10.0.0." + i, null));
+        burst(i -> ACCOUNT, i -> "10.0.0." + i));
     assertEquals(LoginAttemptLimiter.IP_MAX_FAILURES,
-        burst(i -> "acct" + i + "@example.test", i -> IP, null));
+        burst(i -> "acct" + i + "@example.test", i -> IP));
   }
 
   @Test
@@ -229,6 +229,22 @@ public class LoginAttemptLimiterTest {
   }
 
   @Test
+  public void anUntrackedNewKeyIsStillLimitedByItsIp() {
+    // Fill the account map with live (not forgettable) entries, 20 failures per IP.
+    for (int i = 0; i < LoginAttemptLimiter.MAX_TRACKED_KEYS; i++) {
+      fail("fill" + i + "@example.test", "ip-fill-" + i / LoginAttemptLimiter.IP_MAX_FAILURES);
+    }
+    for (int i = 0; i < LoginAttemptLimiter.IP_MAX_FAILURES; i++) {
+      Attempt attempt = limiter.tryAcquire("fresh" + i + "@example.test", IP);
+      assertTrue("untracked account, IP not yet at its ceiling", attempt.isAllowed());
+      limiter.recordFailure(attempt);
+    }
+    Attempt blocked = limiter.tryAcquire("fresh-again@example.test", IP);
+    assertFalse(blocked.isAllowed());
+    assertEquals(LoginAttemptLimiter.SCOPE_IP, blocked.getScope());
+  }
+
+  @Test
   public void blankAndNullKeysShareOneKeyWithoutFailing() {
     Attempt first = limiter.tryAcquire(null, null);
     assertTrue(first.isAllowed());
@@ -249,7 +265,7 @@ public class LoginAttemptLimiterTest {
 
   /** Fires 50 simultaneous attempts, all of which then fail; returns how many were allowed. */
   private int burst(java.util.function.IntFunction<String> account,
-      java.util.function.IntFunction<String> ip, Object unused) throws Exception {
+      java.util.function.IntFunction<String> ip) throws Exception {
     int threads = 50;
     ExecutorService pool = Executors.newFixedThreadPool(threads);
     CountDownLatch gate = new CountDownLatch(1);
