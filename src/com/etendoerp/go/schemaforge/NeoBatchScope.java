@@ -27,6 +27,8 @@ import java.util.function.Supplier;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.hibernate.Session;
+import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.featureflags.FeatureFlagContext;
@@ -443,7 +445,10 @@ public final class NeoBatchScope {
    *
    * <p>The whole memo is dropped when the DAL session changes. A process that commits inside the
    * batch closes the session ({@code BatchService.TransactionTracker} detects the same thing), and
-   * a DAL object loaded in the old one is detached: reusing it would fail on its first lazy read.</p>
+   * a DAL object loaded in the old one is detached: reusing it would fail on its first lazy read.
+   * A {@code session.clear()} (or {@code evict}) keeps the same session but detaches every object
+   * in it, so a remembered DAL object the current session no longer contains is dropped and
+   * reloaded on its next use; the reload counts as a miss.</p>
    *
    * @param key    the lookup's identity; namespace it by the owning class
    * @param loader the lookup itself
@@ -467,8 +472,13 @@ public final class NeoBatchScope {
     }
     long[] stats = scope.memoStats.computeIfAbsent(namespaceOf(key), k -> new long[3]);
     if (scope.memo.containsKey(key)) {
-      stats[0]++;
-      return (T) scope.memo.get(key);
+      Object remembered = scope.memo.get(key);
+      if (!isDetached(remembered)) {
+        stats[0]++;
+        return (T) remembered;
+      }
+      // a session.clear()/evict detached it while the session stayed the same: reload below
+      scope.memo.remove(key);
     }
     stats[1]++;
     long started = System.nanoTime();
@@ -519,6 +529,24 @@ public final class NeoBatchScope {
   static Map<String, long[]> currentMemoStats() {
     NeoBatchScope scope = CURRENT.get();
     return scope != null ? scope.memoStats : Map.of();
+  }
+
+  /** Whether {@code value} is a DAL object the current session no longer holds (cleared or evicted). */
+  private static boolean isDetached(Object value) {
+    if (!(value instanceof BaseOBObject)) {
+      return false;
+    }
+    Object session = currentSession();
+    if (!(session instanceof Session)) {
+      return false;
+    }
+    try {
+      return !((Session) session).contains(value);
+    } catch (RuntimeException e) {
+      log.debug("[BATCH] memo could not check whether {} is still attached: {}",
+          value.getClass().getName(), e.toString());
+      return false;
+    }
   }
 
   private static Object currentSession() {
