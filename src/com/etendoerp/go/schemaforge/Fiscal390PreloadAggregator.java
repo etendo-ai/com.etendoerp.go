@@ -315,7 +315,7 @@ final class Fiscal390PreloadAggregator {
    *   71 = 69 − 70 + 109 − 112
    * </pre>
    * [112] is dropped for an exercise before 2026 and for a period that cannot carry it (a quarter
-   * or a monthly January, {@link Fiscal303SubmissionSupport#isFuelAdvancePaymentPeriod}), as the
+   * or, before 2027, a monthly January, {@link Fiscal303SubmissionSupport#isFuelAdvancePaymentPeriod(String, int)}), as the
    * frontend ({@code isBox112Unavailable303}) and the file generation do, so a value stored before
    * that rule is not subtracted here either.
    *
@@ -332,7 +332,7 @@ final class Fiscal390PreloadAggregator {
       b.putAll(overrides);
     }
     if (year < Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT_FIRST_YEAR
-        || !Fiscal303SubmissionSupport.isFuelAdvancePaymentPeriod(period)) {
+        || !Fiscal303SubmissionSupport.isFuelAdvancePaymentPeriod(period, year)) {
       b.remove(FUEL_ADVANCE_PAYMENT_303_BOX);
     }
     for (Integer box : NON_NEGATIVE_303_BOXES) {

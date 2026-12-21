@@ -2480,6 +2480,85 @@ public class Fiscal303SubmitHandlerTest {
     }
   }
 
+  /**
+   * DR303e27 page 1 position 130 Nota 8 no longer lists "01": from 2027 a monthly January keeps
+   * [112], while a quarter still rejects an amount.
+   */
+  @Test
+  public void testNormalizeFuelAdvancePayment_from2027JanuaryKeepsTheAmountAndQuartersStillReject() {
+    Map<String, String> january = new HashMap<>();
+    january.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "12,30");
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(january, 2027, "01");
+    assertEquals("12.30", january.get(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+
+    Map<String, String> quarter = new HashMap<>();
+    quarter.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "12.30");
+    try {
+      Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(quarter, 2027, "T1");
+      fail("expected a rejection for a 2027 quarter");
+    } catch (Fiscal303SubmissionSupport.InvalidBoxInputException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("[112]"));
+    }
+  }
+
+  /** Boxes (A)/(B) are dropped before 2027 and, from 2027, without the debit-cancel mark. */
+  @Test
+  public void testNormalizeRectifyingDebitAmounts_dropsOutsideTheDesignOrWithoutTheMark() {
+    Map<String, String> before = rectifyingDebitParams("Y", "100", "40");
+    Fiscal303SubmissionSupport.normalizeRectifyingDebitAmounts(before, 2026);
+    assertFalse(before.containsKey(Fiscal303SubmissionSupport.PREVIOUS_PERIOD_RESULT));
+    assertFalse(before.containsKey(Fiscal303SubmissionSupport.PREVIOUS_DIRECT_DEBITS_AMOUNT));
+
+    Map<String, String> noMark = rectifyingDebitParams(null, "100", "40");
+    Fiscal303SubmissionSupport.normalizeRectifyingDebitAmounts(noMark, 2027);
+    assertFalse(noMark.containsKey(Fiscal303SubmissionSupport.PREVIOUS_PERIOD_RESULT));
+    assertFalse(noMark.containsKey(Fiscal303SubmissionSupport.PREVIOUS_DIRECT_DEBITS_AMOUNT));
+
+    Map<String, String> blank = rectifyingDebitParams("Y", " ", null);
+    Fiscal303SubmissionSupport.normalizeRectifyingDebitAmounts(blank, 2027);
+    assertFalse(blank.containsKey(Fiscal303SubmissionSupport.PREVIOUS_PERIOD_RESULT));
+    assertFalse(blank.containsKey(Fiscal303SubmissionSupport.PREVIOUS_DIRECT_DEBITS_AMOUNT));
+  }
+
+  /** (A)/(B) are signed N 17 amounts: a negative passes, every value is normalised to cents. */
+  @Test
+  public void testNormalizeRectifyingDebitAmounts_keepsSignedAmountsInCents() {
+    Map<String, String> in = rectifyingDebitParams("Y", " -12,345 ", "999999999999999.99");
+    Fiscal303SubmissionSupport.normalizeRectifyingDebitAmounts(in, 2027);
+    assertEquals("-12.35", in.get(Fiscal303SubmissionSupport.PREVIOUS_PERIOD_RESULT));
+    assertEquals("999999999999999.99",
+        in.get(Fiscal303SubmissionSupport.PREVIOUS_DIRECT_DEBITS_AMOUNT));
+  }
+
+  /** A non-number, 16 integer digits, or a negative with 15 integer digits is a clean 400. */
+  @Test
+  public void testNormalizeRectifyingDebitAmounts_rejectsNonNumericAndOutOfRange() {
+    for (String bad : new String[] { "abc", "1000000000000000", "-100000000000000" }) {
+      Map<String, String> in = rectifyingDebitParams("Y", bad, "0");
+      try {
+        Fiscal303SubmissionSupport.normalizeRectifyingDebitAmounts(in, 2027);
+        fail("expected a rejection for " + bad);
+      } catch (Fiscal303SubmissionSupport.InvalidBoxInputException e) {
+        assertTrue(e.getMessage(),
+            e.getMessage().contains(Fiscal303SubmissionSupport.PREVIOUS_PERIOD_RESULT));
+      }
+    }
+  }
+
+  private static Map<String, String> rectifyingDebitParams(String mark, String a, String b) {
+    Map<String, String> in = new HashMap<>();
+    if (mark != null) {
+      in.put(Fiscal303SubmissionSupport.CANCEL_MODIFY_DEBIT, mark);
+    }
+    if (a != null) {
+      in.put(Fiscal303SubmissionSupport.PREVIOUS_PERIOD_RESULT, a);
+    }
+    if (b != null) {
+      in.put(Fiscal303SubmissionSupport.PREVIOUS_DIRECT_DEBITS_AMOUNT, b);
+    }
+    return in;
+  }
+
   @SuppressWarnings("unchecked")
   @Test
   public void testHandleSubmit_omitsAeatParamsAbsentFromRequest() throws Exception {

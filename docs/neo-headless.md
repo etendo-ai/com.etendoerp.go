@@ -2356,6 +2356,18 @@ tab resolution (useful when a table has multiple tabs).
 | File extension against `allowedExtensions` | `File type not allowed: .txt. Allowed types: pdf, doc, ...` |
 | Leading bytes against the signature the extension implies | `File content does not match its .pdf extension` |
 
+**Refused by the container before validation (ETP-6757).** `NeoServlet`'s `@MultipartConfig` reads the body
+first, so these never reach the policy above. They are client errors, logged at `WARN` (never `ERROR`):
+
+| Cause | Response |
+|---|---|
+| Part above `maxFileSize` or request above `maxRequestSize` (`IllegalStateException` from `getPart`) | `413 File exceeds the maximum allowed size of 10 MB` (also for the request limit) |
+| Body truncated, malformed or the client disconnected (`IOException` / `ServletException`) | `400 The uploaded file could not be read` |
+
+Because `maxFileSize` equals `maxSizeMB`, an oversized file sent through `NeoServlet` gets this `413`, not the
+policy's `400`. Only an unexpected failure after the part is read answers `500 Internal error uploading attachment`
+(logged at `ERROR`).
+
 The part's own `Content-Type` is deliberately **not** the check: the caller chooses it, so it
 proves nothing. Renaming `notes.txt` to `notes.pdf` and declaring `Content-Type: application/pdf`
 is still rejected by the magic-byte check. The published MIME list exists for the browser's file
@@ -10813,7 +10825,10 @@ never mixes languages. Both are set only once authentication succeeded: a `401` 
 neither do MCP answers.
 
 **Identity (`messageKeys`).** When a recognised text sits in an `error` object, or next to an
-existing `messageKeys` array, its `AD_MESSAGE` key is added there (once). On MCP the root of an
+existing `messageKeys` array, its `AD_MESSAGE` key is added there (once). ETP-6876: on REST, a
+response of status 400 or more that has no `error` object (the root-level `{status, title, message}`
+that `NeoProcessService#translateClassicResult` answers for a failed Classic process, e.g. an invoice
+completion) is treated like an MCP error root: the key goes in a root `messageKeys`. On MCP the root of an
 error tool result is that error object (`McpResponseSanitizer#renderError`, used by
 `McpToolRouter#wrapAsErrorContent(JSONObject)` and by `McpActionEnvelope` for an `isError`
 result), so the key lands at its root: `{status, title, message, error:"validation_error",
@@ -10847,6 +10862,7 @@ A client that needs its own wording keys on `messageKeys`, never on the prose.
 | Field named differently in GO | `ETVFAC_error_code_idtype`, `TBAI_EmptyNifCode`, `TBAI_EmptyPostalCode`, `TBAI_EmptyDir`, `TBAI_EmptyExemptionCause` (ETP-6759: the cause is edited in the tax SIF data, not an organization SIF configuration; the tax name is kept), `TBAI_WithholdingWithoutBase` (ETP-6759: same, for a line whose tax is only a withholding), `TBAI_IncompatibleRegimeKeys` (ETP-6759: the keys are kept), `AEATSII_NULL_FIELD_PUR` (names no field; ETP-6284) |
 | Misleading in both products, corrected in GO only | `TBAI_SetKey`, `TBAI_NullCertificate` |
 | PSD2 bank sync lines of the refresh-first sync (ETP-6500) | `PSD2_ConnectionWentInactive`, `PSD2_ConnectionStaleReconnect`, `PSD2_ImportDateBeyondMaxInterval`, `PSD2_ErrorRetrievingRransactionsForTheAccount`, `PSD2_NoActiveConnectionForAccount` |
+| Gives no way out (ETP-6876) | `DifferentDocumentNo` (core `C_INVOICE_POST`: the document number is already used in the fiscal year; GO names the Document Sequence window and says to create the invoice again, since `documentNo` is read-only on the existing draft) |
 | Literal (no `AD_MESSAGE`) | `siiMissingInvoiceType`, `siiMissingDocumentNo`, `siiDuaRequiredImport`, `siiDuaRequiredCustomsSettlement`, `siiMultiDuaTaxLineDuaRequired`, `siiDuaDateAfterAccountingDate` (ETP-6284) |
 
 `ENTRIES` is the source of truth; keep this table in step with it.
@@ -20017,9 +20033,9 @@ Usage telemetry records the call with verb `whoami`. Tests: `McpWhoamiToolTest`,
 A flow whose steps the agent already knows — create a customer, its address and an invoice for it, then
 complete the invoice — used to cost one call per step, each one paying the round trip and the context of the
 answer. `etendo_routine` runs those calls in **one** call, in order, each step able to use what an earlier step
-returned, and saves a flow as a **routine** the same user runs again with new values. Behind the
-per-account flag `mcp-routines` (off by default; `docs/feature-flags-and-tenant-upgrade.md`): with it
-off the tool is neither listed nor routed (`tool_disabled`). Design and decisions:
+returned, and saves a flow as a **routine** the same user runs again with new values. Offered to every
+session that can read since ETP-6794 retired its per-account flag `mcp-routines` (GA on 2026-12-16; it was
+off by default, and with it off the tool was neither listed nor routed). Design and decisions:
 `docs/proposals/mcp-routines.md` in schema_forge. Since ETP-6621 a step also takes `forEach` and `when`, `exec`
 and `run` take `return`, and a step with `etendo_action` is planned and confirmed on every call (see **Plan and
 confirm** below), with the rules of §4.12.47. They first shipped as the `steps` form of `etendo_batch`
@@ -20214,7 +20230,7 @@ them an overview of the tools. Two channels now carry it (`McpHowToTool`):
   `etendo_update` after `etendo_get`, `etendo_delete`, `etendo_action`, `etendo_batch` +
   `etendo_job_status`), documents and reports; rules (never invent ids, read the error, confirm an
   irreversible step the user did not ask for, `etendo_feedback`, `docs` topic `mcp`).
-- `ROUTINES`, only where `etendo_routine` is offered (`mcp-routines` flag, `McpRoutinesFlag`): run a saved
+- `ROUTINES`, only where `etendo_routine` is offered (every session with read scope): run a saved
   routine that fits, use `exec` for a known multi-step flow, and after a repeated flow OFFER to save it
   (`save` with `fromExecution`), never without the user's OK.
 
@@ -20234,11 +20250,11 @@ documentation describe Etendo Classic.
   "how/where do I … in Etendo" questions), the model looked up `etendo_how_to` first in 41 of 42 runs;
   `etendo_start_here` in 14, `etendo_help` in 27, and with no such tool it answered from memory in 39.
   - No arguments (any is refused), read scope, read-only/idempotent hints, first in `tools/list`.
-  - Returns `{product, usage, routines?, appUrl?}`. `routines` (flag on) is `{guide, yours, more?}`:
+  - Returns `{product, usage, routines?, appUrl?}`. `routines` is `{guide, yours, more?}`:
     `yours` lists the caller's saved routines by name and description, at most 20, `more` counts the
     rest; a failed lookup leaves `yours` out and keeps the guide. `appUrl` is the instance's app base
     URL when configured.
-  - Its description names routines only when the flag is on (`tools/list` is per caller).
+  - Its description names saved routines.
   - `usage` says `etendo_batch` creates many records as a job and that a flow of different calls is
     `etendo_routine` `exec`.
   - Its `tools/list` entry carries `_meta: {"anthropic/alwaysLoad": true}`, so Claude Code loads it with
