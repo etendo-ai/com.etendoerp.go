@@ -10813,7 +10813,10 @@ never mixes languages. Both are set only once authentication succeeded: a `401` 
 neither do MCP answers.
 
 **Identity (`messageKeys`).** When a recognised text sits in an `error` object, or next to an
-existing `messageKeys` array, its `AD_MESSAGE` key is added there (once). On MCP the root of an
+existing `messageKeys` array, its `AD_MESSAGE` key is added there (once). ETP-6876: on REST, a
+response of status 400 or more that has no `error` object (the root-level `{status, title, message}`
+that `NeoProcessService#translateClassicResult` answers for a failed Classic process, e.g. an invoice
+completion) is treated like an MCP error root: the key goes in a root `messageKeys`. On MCP the root of an
 error tool result is that error object (`McpResponseSanitizer#renderError`, used by
 `McpToolRouter#wrapAsErrorContent(JSONObject)` and by `McpActionEnvelope` for an `isError`
 result), so the key lands at its root: `{status, title, message, error:"validation_error",
@@ -10847,6 +10850,7 @@ A client that needs its own wording keys on `messageKeys`, never on the prose.
 | Field named differently in GO | `ETVFAC_error_code_idtype`, `TBAI_EmptyNifCode`, `TBAI_EmptyPostalCode`, `TBAI_EmptyDir`, `TBAI_EmptyExemptionCause` (ETP-6759: the cause is edited in the tax SIF data, not an organization SIF configuration; the tax name is kept), `TBAI_WithholdingWithoutBase` (ETP-6759: same, for a line whose tax is only a withholding), `TBAI_IncompatibleRegimeKeys` (ETP-6759: the keys are kept), `AEATSII_NULL_FIELD_PUR` (names no field; ETP-6284) |
 | Misleading in both products, corrected in GO only | `TBAI_SetKey`, `TBAI_NullCertificate` |
 | PSD2 bank sync lines of the refresh-first sync (ETP-6500) | `PSD2_ConnectionWentInactive`, `PSD2_ConnectionStaleReconnect`, `PSD2_ImportDateBeyondMaxInterval`, `PSD2_ErrorRetrievingRransactionsForTheAccount`, `PSD2_NoActiveConnectionForAccount` |
+| Gives no way out (ETP-6876) | `DifferentDocumentNo` (core `C_INVOICE_POST`: the document number is already used in the fiscal year; GO names the Document Sequence window and says to create the invoice again, since `documentNo` is read-only on the existing draft) |
 | Literal (no `AD_MESSAGE`) | `siiMissingInvoiceType`, `siiMissingDocumentNo`, `siiDuaRequiredImport`, `siiDuaRequiredCustomsSettlement`, `siiMultiDuaTaxLineDuaRequired`, `siiDuaDateAfterAccountingDate` (ETP-6284) |
 
 `ENTRIES` is the source of truth; keep this table in step with it.
