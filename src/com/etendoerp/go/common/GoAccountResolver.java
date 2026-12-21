@@ -29,6 +29,7 @@ import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.ad.access.User;
 
 import com.etendoerp.go.schemaforge.data.Account;
+import com.etendoerp.go.schemaforge.util.OwnerSupport;
 
 /**
  * Resolves the platform account ({@code ETGO_ACCOUNT}) that owns an environment user.
@@ -133,6 +134,51 @@ public final class GoAccountResolver {
           .map(Account::getEmail).orElse(null);
     } catch (RuntimeException e) {
       log.warn("Could not resolve the platform account of the current user: {}", e.getMessage(), e);
+      return null;
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * ETP-6831 — resolves the {@code ETGO_ACCOUNT} email of a tenant's owner: the one
+   * {@code AD_User} of the client flagged {@code EM_ETGO_IS_OWNER} ({@link
+   * OwnerSupport#findOwnerUserId(String)}), mapped to its account like
+   * {@link #currentAccountEmail()} maps the request user. It is the identity a per-account flag
+   * targets when the decision belongs to the tenant rather than to the person calling, such as a
+   * public API key, so that every key of the tenant gets the same answer whoever its user is.
+   *
+   * <p>Runs in admin mode: the owner is another user of the caller's tenant and
+   * {@code ETGO_ACCOUNT} is a platform table. A blank client, a tenant with no owner, an inactive
+   * owner user, an owner without an active account and any lookup failure all yield {@code null};
+   * the caller must then evaluate with no account, which no per-account rule matches. It never
+   * falls back to the request user.
+   *
+   * <p>{@link OwnerSupport#findOwnerUserId(String)} is a native {@code SELECT} on the request's
+   * default DAL session, and the account lookup shares it too. A database error in either read can
+   * mark the request transaction for rollback, as with {@link #currentAccountEmail()}.
+   *
+   * @param clientId the {@code AD_Client_ID} of the tenant
+   * @return the owner's account email, or {@code null} when none resolves
+   */
+  public static String tenantOwnerAccountEmail(String clientId) {
+    if (StringUtils.isBlank(clientId)) {
+      return null;
+    }
+    try {
+      OBContext.setAdminMode(true);
+      String ownerUserId = OwnerSupport.findOwnerUserId(clientId);
+      if (ownerUserId == null) {
+        return null;
+      }
+      User owner = OBDal.getInstance().get(User.class, ownerUserId);
+      if (owner == null || !Boolean.TRUE.equals(owner.isActive())) {
+        return null;
+      }
+      return findAccountByUsername(owner.getUsername(), OBDal::getInstance)
+          .map(Account::getEmail).orElse(null);
+    } catch (RuntimeException e) {
+      log.warn("Could not resolve the owner account of tenant {}: {}", clientId, e.getMessage(), e);
       return null;
     } finally {
       OBContext.restorePreviousMode();
