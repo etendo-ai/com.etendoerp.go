@@ -27,6 +27,7 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -372,7 +373,7 @@ class SignupApiServletTest {
   private static final String REPLACE = "/accounts/" + ACCOUNT_ID + "/demo/replace";
 
   @Test
-  void noKeyMayReplaceADemoUntilItsChannelIsNamed() throws Exception {
+  void aChannelThatIsNotNamedMayNotReplaceADemo() throws Exception {
     call("POST", REPLACE, "");
     assertEquals(403, status);
     assertEquals("CHANNEL_NOT_ALLOWED", error().getString("code"));
@@ -382,6 +383,24 @@ class SignupApiServletTest {
     call("POST", REPLACE, "");
     assertEquals(403, status);
     verify(signups, never()).replaceDemo(anyString(), any());
+  }
+
+  @Test
+  void unsetTheAgentChannelMayReplaceAndASetListOverridesIt() throws Exception {
+    String agentKey = "agent-key-0123456789abcdef0123456789abcdef";
+    System.setProperty(SignupApiKeys.PROPERTY, "web:" + SignupApiKeysTest.hashOf(KEY)
+        + ",agent:" + SignupApiKeysTest.hashOf(agentKey));
+    when(signups.replaceDemo(eq(ACCOUNT_ID), any())).thenReturn(ReplaceOutcome.STARTED);
+
+    call("POST", REPLACE, agentKey, "");
+    assertEquals(202, status);
+
+    resetBody();
+    System.setProperty(SignupDemoReplacement.CHANNELS_PROPERTY, "ci");
+    call("POST", REPLACE, agentKey, "");
+    assertEquals(403, status);
+    assertEquals("CHANNEL_NOT_ALLOWED", error().getString("code"));
+    verify(signups, times(1)).replaceDemo(anyString(), any());
   }
 
   @Test
