@@ -327,14 +327,13 @@ class Fiscal303SubmissionSupport {
         && "Y".equalsIgnoreCase(StringUtils.trimToEmpty(inputParams.get(CANCEL_MODIFY_DEBIT)));
     for (String key : List.of(PREVIOUS_PERIOD_RESULT, PREVIOUS_DIRECT_DEBITS_AMOUNT)) {
       String raw = inputParams.get(key);
-      if (raw == null) {
-        continue;
+      if (raw != null) {
+        if (!applies || StringUtils.isBlank(raw)) {
+          inputParams.remove(key);
+        } else {
+          inputParams.put(key, signedCents(key, raw).toPlainString());
+        }
       }
-      if (!applies || StringUtils.isBlank(raw)) {
-        inputParams.remove(key);
-        continue;
-      }
-      inputParams.put(key, signedCents(key, raw).toPlainString());
     }
   }
 
