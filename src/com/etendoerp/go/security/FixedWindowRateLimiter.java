@@ -36,6 +36,8 @@ public final class FixedWindowRateLimiter {
   private final Map<String, Window> windows = new ConcurrentHashMap<>();
 
   /**
+   * Creates a limiter that allows {@code limit} calls per key in each fixed window.
+   *
    * @param limit calls allowed per key and window
    * @param windowMs window length in milliseconds
    * @param maxKeys keys tracked before the table is evicted
