@@ -48,7 +48,12 @@ public final class FixedWindowRateLimiter {
     this.clock = clock;
   }
 
-  /** Registers one call for the key; true when it is within the limit. */
+  /**
+   * Registers one call for the key.
+   *
+   * @param key the bucket to charge
+   * @return true when the call is within the limit for the current window
+   */
   public boolean tryAcquire(String key) {
     long now = clock.getAsLong();
     if (windows.size() >= maxKeys && !windows.containsKey(key)) {
@@ -59,7 +64,11 @@ public final class FixedWindowRateLimiter {
     return window.count.incrementAndGet() <= limit;
   }
 
-  /** The window length in whole seconds (at least 1), for a {@code Retry-After} header. */
+  /**
+   * The window length, for a {@code Retry-After} header.
+   *
+   * @return the window length in whole seconds, at least 1
+   */
   public long windowSeconds() {
     return Math.max(1L, windowMs / 1000L);
   }
@@ -75,7 +84,11 @@ public final class FixedWindowRateLimiter {
     }
   }
 
-  /** Number of keys currently tracked. */
+  /**
+   * Number of keys currently tracked.
+   *
+   * @return the number of keys currently tracked
+   */
   public int size() {
     return windows.size();
   }

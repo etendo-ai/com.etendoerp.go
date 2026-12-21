@@ -8598,13 +8598,6 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         PROGRESS_ERROR);
   }
 
-  /**
-   * Write a stable, machine-readable register/login error envelope: {@code
-   * { "error": { "code": "...", "message": "...", "userMessage": "...", "status": N } } }.
-   *
-   * ETP-4664 — lets the frontend translate the error by {@code code} instead of
-   * showing the raw (English) {@code message}/{@code userMessage} text.
-   */
   /** ETP-6780: 429 {@code RATE_LIMITED} with a {@code Retry-After} of the refusing window. */
   private void writeRateLimited(HttpServletResponse response, long retryAfterSeconds)
       throws IOException {
@@ -8613,6 +8606,13 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         RATE_LIMITED_MESSAGE);
   }
 
+  /**
+   * Write a stable, machine-readable register/login error envelope: {@code
+   * { "error": { "code": "...", "message": "...", "userMessage": "...", "status": N } } }.
+   *
+   * ETP-4664 — lets the frontend translate the error by {@code code} instead of
+   * showing the raw (English) {@code message}/{@code userMessage} text.
+   */
   private void writeError(HttpServletResponse response, int status, String code, String message,
       String userMessage) throws IOException {
     try {
