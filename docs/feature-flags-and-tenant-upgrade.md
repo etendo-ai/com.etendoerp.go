@@ -194,7 +194,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `psd2-statement-import-settings` | `etendo.go.flags.psd2-statement-import-settings` | `ETGO_FLAG_PSD2_STATEMENT_IMPORT_SETTINGS` | absent ⇒ **`false`** (PSD2 import settings, `maxFetchInterval` on `accounts` and deleting statements of connected accounts all as before ETP-6151; per account on a hosted arm only; placeholder TTL 2026-12-31). Registered before any code reads it — see its section below |
 | `psd2-sync-refresh` | `etendo.go.flags.psd2-sync-refresh` | `ETGO_FLAG_PSD2_SYNC_REFRESH` | absent ⇒ **`false`** (manual bank sync reads what Salt Edge already holds, as before ETP-6500; on: it asks Salt Edge to refresh first; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `currency-conversion-v2` | `etendo.go.flags.currency-conversion-v2` | `ETGO_FLAG_CURRENCY_CONVERSION_V2` | absent ⇒ **`false`** (Currency Conversion as before ETP-6365: read-only; the manual rate writes, their preview and delete refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
-| `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled` — a write carrying a reference gets the preflight's 422 `REFERENCE_NOT_ALLOWED` first, see its section —, `capabilities.customFields` false; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
+| `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled` — a write carrying a reference gets the preflight's 422 `REFERENCE_NOT_ALLOWED` first, see its section —, `capabilities.customFields` false; per account on a hosted arm only, per tenant owner on the public API; TTL 2027-03-31, placeholder) — see its section below |
 | `dynamic-tax-report` | `etendo.go.flags.dynamic-tax-report` | `ETGO_FLAG_DYNAMIC_TAX_REPORT` | absent ⇒ **`false`** (Tax Report as before ETP-6618: no `data.view`, no view parameters, `bpNameType` declared; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
 | `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
@@ -852,7 +852,7 @@ the flag gate from `InvoiceInboxHeaderHandler` (the handler stays: it serves `di
 section and the configuration-table row, and delete the hosted setting. Keep the registry feature
 entry in `etendo_schema_forge`.
 
-### `custom-fields` (ETP-6587) — backend-only, per account, off by default
+### `custom-fields` (ETP-6587) — backend-only, per account (per tenant on the public API), off by default
 
 Gates the **behaviour** of custom fields (etendo-ai/etendo-ai#12, built on the ETP-5977
 configurable-attributes PoC), never its schema. Positive polarity: `true` = custom fields are
@@ -912,13 +912,25 @@ from the status of a write.
 
 **The one gate.** `CustomFieldsFlag` (`com.etendoerp.go.attributes`) is the only reader of
 `GoFeatureFlags.FLAG_CUSTOM_FIELDS`, with the same shape as `InvoiceInboxFlag`: `isEnabled()` (request
-account via `GoAccountResolver.currentAccountEmail()` plus the `OBContext` tenant), `isEnabled(email,
+account via `GoAccountResolver.currentAccountEmail()` plus the `OBContext` tenant; the tenant owner's
+account on a public API request, see *Public API* below), `isEnabled(email,
 clientId)` for callers that do not run as the account owner, and `isEnabledFor(email)` for
 `SFWindowAccessMap`. It caches nothing. Evaluate it at request entry only.
 
 **Targeting.** Per account on the hosted arms: `FeatureFlagContext.forAccount(<ETGO_ACCOUNT email>)`
 plus `clientId`. Write Datadog rules on the lowercase `email` attribute only, against lowercase
 values. With no resolvable account the context carries `clientId` only and the default stays off.
+
+**Public API: per tenant, not per key (ETP-6831).** When the request carries a public API caller
+(`PublicApiKeyAttribution`, read from the request the kernel filter binds to `RequestContext`),
+`isEnabled()` targets the email of the key's tenant **owner** (`GoAccountResolver.tenantOwnerAccountEmail`:
+the `AD_User` flagged `EM_ETGO_IS_OWNER`, then its active `ETGO_ACCOUNT`) plus the key's tenant, never
+the key's own user. Every key of a tenant therefore gets the same `custom_fields` contract. No owner,
+an inactive owner user or an owner without an active account evaluates with no account, which no
+ring matches (off); it never falls back to the key's user. To open custom fields to a tenant's
+integrations, the ring must hold the owner's account email (the `ETGO_ACCOUNT` email, without the
+`+suffix` a later environment's username carries), not the email of the key's user. The app and MCP stay per person. A request with no bound HTTP request (a
+background thread) is evaluated as before, for the `OBContext` user.
 
 **Turning it on locally:** `etendo.go.flags.custom-fields=true` in `Openbravo.properties` (or
 `-Detendo.go.flags.custom-fields=true`, or `ETGO_FLAG_CUSTOM_FIELDS=true` in Tomcat's environment),

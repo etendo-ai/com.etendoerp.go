@@ -384,7 +384,10 @@ public final class GoFeatureFlags {
    * unconditionally.
    *
    * <p><b>Targeted per account</b>, as {@link #FLAG_INVOICE_INBOX}: the context carries the account
-   * email and {@code clientId}. The local arm is {@code etendo.go.flags.custom-fields} /
+   * email and {@code clientId}. <b>On the public API it is per tenant</b> (ETP-6831): a request
+   * carrying a public API caller is targeted on the email of the tenant's owner account, never on
+   * the key's own user, so every key of a tenant sees the same contract (see
+   * {@code CustomFieldsFlag#isEnabled()}). The local arm is {@code etendo.go.flags.custom-fields} /
    * {@code ETGO_FLAG_CUSTOM_FIELDS}. Backend-only; TTL 2027-03-31, a placeholder until the alpha
    * rollout (ETP-6592) is planned with product.
    */
