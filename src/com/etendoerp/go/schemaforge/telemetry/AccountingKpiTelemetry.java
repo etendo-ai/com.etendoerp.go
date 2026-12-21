@@ -21,6 +21,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -35,6 +37,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -71,9 +74,14 @@ import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
  * successful write the sender asks whether any period-controlled document of the tenant is now
  * {@code Processed='Y' OR Posted='Y'}. The table list below is this KPI's definition of
  * "document"; no hook ever branches on the entity a request touched. Orders are excluded on
- * purpose (their completion has no period check). Known limitation: a completion that happens
- * outside a request (async batch worker, Etendo Classic, background posting) is seen on the
- * tenant's NEXT NEO write and carries that write's {@code source}/{@code operation}.</p>
+ * purpose (their completion has no period check). The event describes the document the probe
+ * found, not the write that triggered it: {@code entity} is its table, {@code operation} is
+ * {@code post} when it is posted, and the event is dated at its {@code updated} (also sent as
+ * {@code documentAt}), so a late probe does not move it in a funnel. {@code source} is the
+ * channel of the write that revealed it. A tenant probes at most once per
+ * {@link #PROBE_MIN_INTERVAL_MS}; a write inside that window is never dropped, it marks the tenant
+ * pending and the next cycle probes (ETP-6230 QA). A completion outside a request (async batch
+ * worker, Etendo Classic, background posting) is seen on the tenant's next NEO write.</p>
  *
  * <p><b>{@code internal}</b> is {@code true} when the tenant owner's e-mail domain is one of the
  * configured internal domains — the rule and its per-tenant cache live in
@@ -127,15 +135,24 @@ public final class AccountingKpiTelemetry {
    * The period-controlled document tables: every one has {@code Processed} and {@code Posted}
    * (verified on the AD). The KPI's own definition of "document" — see the class javadoc.
    */
-  /** One constant query per period-controlled table; each binds only the tenant id. */
-  static final List<String> PROBE_QUERIES = List.of(
-      "SELECT 1 FROM c_invoice WHERE ad_client_id = ? AND (processed = 'Y' OR posted = 'Y') LIMIT 1",
-      "SELECT 1 FROM m_inout WHERE ad_client_id = ? AND (processed = 'Y' OR posted = 'Y') LIMIT 1",
-      "SELECT 1 FROM fin_payment WHERE ad_client_id = ? AND (processed = 'Y' OR posted = 'Y') LIMIT 1",
-      "SELECT 1 FROM gl_journal WHERE ad_client_id = ? AND (processed = 'Y' OR posted = 'Y') LIMIT 1",
-      "SELECT 1 FROM m_movement WHERE ad_client_id = ? AND (processed = 'Y' OR posted = 'Y') LIMIT 1",
-      "SELECT 1 FROM m_inventory WHERE ad_client_id = ? AND (processed = 'Y' OR posted = 'Y') LIMIT 1",
-      "SELECT 1 FROM fin_bankstatement WHERE ad_client_id = ? AND (processed = 'Y' OR posted = 'Y') LIMIT 1");
+  static final List<String> PROBE_TABLES = List.of("c_invoice", "m_inout", "fin_payment",
+      "gl_journal", "m_movement", "m_inventory", "fin_bankstatement");
+
+  /**
+   * One constant query per period-controlled table; each binds only the tenant id and returns the
+   * tenant's least recently updated processed row (the scan reads the tenant's rows anyway: no
+   * client index).
+   */
+  static final List<String> PROBE_QUERIES = PROBE_TABLES.stream()
+      .map(table -> "SELECT updated, posted FROM " + table
+          + " WHERE ad_client_id = ? AND (processed = 'Y' OR posted = 'Y') ORDER BY updated LIMIT 1")
+      .collect(Collectors.toUnmodifiableList());
+
+  /**
+   * Mixpanel's {@code /track} refuses events older than 5 days; an older document is sent dated
+   * now (its {@code documentAt} still says when it happened). One hour of margin.
+   */
+  static final Duration TRACK_MAX_AGE = Duration.ofDays(5).minusHours(1);
 
   private static final int QUEUE_CAPACITY = 1000;
   private static final int MAX_DEPTH = 6;
@@ -147,8 +164,10 @@ public final class AccountingKpiTelemetry {
 
   /** Tenants whose first document was already reported (positive-only; the marker is permanent). */
   private static final Set<String> FIRST_DOC_DONE = ConcurrentHashMap.newKeySet();
-  /** Tenants with a probe already queued: a burst of writes costs one probe. */
+  /** When each tenant's last probe ran: at most one per {@link #PROBE_MIN_INTERVAL_MS}. */
   private static final Map<String, Long> PROBE_LAST = new ConcurrentHashMap<>();
+  /** Tenants with a probe already scheduled: a burst of writes costs one probe, none is lost. */
+  private static final Set<String> PROBE_PENDING = ConcurrentHashMap.newKeySet();
   /** Tenants found NOT review-required, until the stored expiry (the marker can be set later). */
   private static final Map<String, Long> NOT_REQUIRED_UNTIL = new ConcurrentHashMap<>();
   /** At most one probe per tenant per this long (the probe scans tables without a client index). */
@@ -233,9 +252,7 @@ public final class AccountingKpiTelemetry {
     if (request == null || httpStatus >= 400 || "get".equals(request.method)) {
       return;
     }
-    enqueueFirstDocumentProbe(currentClientId(), request.batch ? SOURCE_BATCH : SOURCE_SPA,
-        request.batch ? null : request.specName, request.batch ? null : request.entityName,
-        request.batch ? null : request.action);
+    enqueueFirstDocumentProbe(currentClientId(), request.batch ? SOURCE_BATCH : SOURCE_SPA);
   }
 
   /**
@@ -272,38 +289,36 @@ public final class AccountingKpiTelemetry {
   // ── Shared hooks (REST, MCP, async batch) ────────────────────────────────────────────────────
 
   /**
-   * Queues the first-document probe after a successful write. Never throws.
+   * Queues the first-document probe after a successful write. A write that finds a probe already
+   * scheduled for the tenant adds nothing: that probe runs after it and sees its result. The
+   * probe runs {@link #PROBE_DELAY_SECONDS} after the write, or at the end of the tenant's
+   * {@link #PROBE_MIN_INTERVAL_MS} window when the last probe was more recent. Never throws.
    *
    * @param clientId the tenant
-   * @param source {@link #SOURCE_SPA}, {@link #SOURCE_MCP} or {@link #SOURCE_BATCH}
-   * @param specName the request's spec, may be {@code null}
-   * @param entity the request's entity, may be {@code null}
-   * @param operationHint the request's ACTION name only (never an HTTP method or tool verb), or
-   *     {@code null}; {@code post} maps to {@link #OPERATION_POST}, anything else (including none)
-   *     to {@link #OPERATION_COMPLETE}
+   * @param source {@link #SOURCE_SPA}, {@link #SOURCE_MCP} or {@link #SOURCE_BATCH}: the channel
+   *     of the write; reported as the channel that revealed the document
    */
-  public static void enqueueFirstDocumentProbe(String clientId, String source, String specName,
-      String entity, String operationHint) {
+  public static void enqueueFirstDocumentProbe(String clientId, String source) {
     try {
       if (StringUtils.isBlank(clientId) || FIRST_DOC_DONE.contains(clientId)
           || System.currentTimeMillis() < NOT_REQUIRED_UNTIL.getOrDefault(clientId, 0L)
-          || !tryClaimProbeSlot(clientId)) {
+          || !PROBE_PENDING.add(clientId)) {
         return;
       }
-      String operation = "post".equalsIgnoreCase(operationHint) ? OPERATION_POST
-          : OPERATION_COMPLETE;
       // shortcut: the delay only makes the probe normally run after DalRequestFilter commits the
       // request; a commit slower than PROBE_DELAY_SECONDS is seen on the tenant's next probe.
+      long delay = Math.max(probeDelayMillis, PROBE_LAST.getOrDefault(clientId, 0L)
+          + PROBE_MIN_INTERVAL_MS - System.currentTimeMillis());
       // ETP-6228: the delayer and sender threads have no session, so the identity is captured here.
       NeoTelemetryIdentity identity = telemetry().captureIdentity(clientId, null);
       DELAYER.schedule(() -> {
-        if (!submit(() -> NeoTelemetryIdentity.runWith(identity,
-            () -> runProbe(clientId, source, specName, entity, operation)))) {
-          PROBE_LAST.remove(clientId);
-        }
-      }, probeDelayMillis, TimeUnit.MILLISECONDS);
+        // cleared before the probe looks, so a write landing while it runs schedules the next one
+        PROBE_PENDING.remove(clientId);
+        PROBE_LAST.put(clientId, System.currentTimeMillis());
+        submit(() -> NeoTelemetryIdentity.runWith(identity, () -> runProbe(clientId, source)));
+      }, delay, TimeUnit.MILLISECONDS);
     } catch (RuntimeException e) {
-      PROBE_LAST.remove(clientId);
+      PROBE_PENDING.remove(clientId);
       log.debug("Accounting KPI telemetry: could not queue the probe: {}", e.getMessage());
     }
   }
@@ -421,22 +436,7 @@ public final class AccountingKpiTelemetry {
     }
   }
 
-  /** @return {@code true} when this call won the tenant's slot for the next 60 s */
-  private static boolean tryClaimProbeSlot(String clientId) {
-    long now = System.currentTimeMillis();
-    boolean[] won = new boolean[1];
-    PROBE_LAST.compute(clientId, (id, last) -> {
-      if (last != null && now - last < PROBE_MIN_INTERVAL_MS) {
-        return last;
-      }
-      won[0] = true;
-      return now;
-    });
-    return won[0];
-  }
-
-  private static void runProbe(String clientId, String source, String specName, String entity,
-      String operation) {
+  private static void runProbe(String clientId, String source) {
     try (Connection conn = openConnection()) {
       if (conn == null || FIRST_DOC_DONE.contains(clientId)) {
         return;
@@ -449,15 +449,17 @@ public final class AccountingKpiTelemetry {
         NOT_REQUIRED_UNTIL.put(clientId, System.currentTimeMillis() + NOT_REQUIRED_TTL_MS);
         return;
       }
-      if (!hasProcessedDocument(conn, clientId)) {
+      FirstDocument document = findFirstDocument(conn, clientId);
+      if (document == null) {
         return;
       }
       Map<String, Object> props = new LinkedHashMap<>();
-      props.put("operation", operation);
+      props.put("operation", document.posted ? OPERATION_POST : OPERATION_COMPLETE);
       props.put(PROP_SOURCE, source);
-      putIfPresent(props, "specName", specName);
-      putIfPresent(props, "entity", entity);
-      emit(NeoTelemetryEvents.BACKEND_FIRST_DOCUMENT_PROCESSED, clientId, props, conn);
+      props.put("entity", document.table);
+      props.put("documentAt", document.at.toString());
+      Instant at = document.at.isBefore(Instant.now().minus(TRACK_MAX_AGE)) ? null : document.at;
+      emit(NeoTelemetryEvents.BACKEND_FIRST_DOCUMENT_PROCESSED, clientId, props, conn, at);
       setMarker(conn, MARKER_FIRST_DOC, clientId);
       FIRST_DOC_DONE.add(clientId);
     } catch (Exception e) {
@@ -481,24 +483,52 @@ public final class AccountingKpiTelemetry {
 
   private static void emit(String event, String clientId, Map<String, Object> props,
       Connection conn) {
-    props.put("account_id", clientId);
-    props.put("internal", NeoInternalTenant.isInternal(conn, clientId));
-    telemetry().emit(event, props, clientId);
+    emit(event, clientId, props, conn, null);
   }
 
-  private static boolean hasProcessedDocument(Connection conn, String clientId)
+  private static void emit(String event, String clientId, Map<String, Object> props,
+      Connection conn, Instant at) {
+    props.put("account_id", clientId);
+    props.put("internal", NeoInternalTenant.isInternal(conn, clientId));
+    telemetry().emit(event, props, clientId, at);
+  }
+
+  /** A processed or posted document the probe found: its table, posted flag and last update. */
+  private static final class FirstDocument {
+    final String table;
+    final boolean posted;
+    final Instant at;
+
+    FirstDocument(String table, boolean posted, Instant at) {
+      this.table = table;
+      this.posted = posted;
+      this.at = at;
+    }
+  }
+
+  /**
+   * The earliest-updated processed document across the probe tables, or {@code null}. Right after
+   * the first completion there is normally just that one, so its {@code updated} is the completion
+   * or posting moment; a document edited after completing reports its later edit.
+   */
+  private static FirstDocument findFirstDocument(Connection conn, String clientId)
       throws SQLException {
-    for (String sql : PROBE_QUERIES) {
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+    FirstDocument first = null;
+    for (int i = 0; i < PROBE_QUERIES.size(); i++) {
+      try (PreparedStatement ps = conn.prepareStatement(PROBE_QUERIES.get(i))) {
         ps.setString(1, clientId);
         try (ResultSet rs = ps.executeQuery()) {
           if (rs.next()) {
-            return true;
+            Timestamp updated = rs.getTimestamp(1);
+            Instant at = updated != null ? updated.toInstant() : Instant.now();
+            if (first == null || at.isBefore(first.at)) {
+              first = new FirstDocument(PROBE_TABLES.get(i), "Y".equals(rs.getString(2)), at);
+            }
           }
         }
       }
     }
-    return false;
+    return first;
   }
 
   private static boolean isReviewRequired(Connection conn, String clientId) throws SQLException {
@@ -631,6 +661,8 @@ public final class AccountingKpiTelemetry {
 
   /** Package-private seam for tests: clears the per-tenant state and restores the 5 s delay. */
   static void resetStateForTests() {
+    DELAYER.getQueue().clear();
+    PROBE_PENDING.clear();
     PROBE_LAST.clear();
     NOT_REQUIRED_UNTIL.clear();
     FIRST_DOC_DONE.clear();
