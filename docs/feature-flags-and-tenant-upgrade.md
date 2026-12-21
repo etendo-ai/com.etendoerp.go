@@ -927,9 +927,10 @@ values. With no resolvable account the context carries `clientId` only and the d
 `isEnabled()` targets the email of the key's tenant **owner** (`GoAccountResolver.tenantOwnerAccountEmail`:
 the `AD_User` flagged `EM_ETGO_IS_OWNER`, then its active `ETGO_ACCOUNT`) plus the key's tenant, never
 the key's own user. Every key of a tenant therefore gets the same `custom_fields` contract. No owner,
-an inactive owner user or an owner without an active account evaluates with no account (off); it
-never falls back to the key's user. To open custom fields to a tenant's integrations, the ring must
-hold the owner's email. The app and MCP stay per person. A request with no bound HTTP request (a
+an inactive owner user or an owner without an active account evaluates with no account, which no
+ring matches (off); it never falls back to the key's user. To open custom fields to a tenant's
+integrations, the ring must hold the owner's account email (the `ETGO_ACCOUNT` email, without the
+`+suffix` a later environment's username carries), not the email of the key's user. The app and MCP stay per person. A request with no bound HTTP request (a
 background thread) is evaluated as before, for the `OBContext` user.
 
 **Turning it on locally:** `etendo.go.flags.custom-fields=true` in `Openbravo.properties` (or
