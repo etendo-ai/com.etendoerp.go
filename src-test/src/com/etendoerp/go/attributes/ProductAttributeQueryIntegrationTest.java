@@ -797,7 +797,11 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   /** The count of the list's whole set for these query params, as {@code listTotals} asks it. */
   private static long groupedCount(Map<String, String> query) {
+    // A real list read always carries its page bounds; without them core's unpaged-fetch guard reads an injected
+    // preference that a plain instance does not have.
     Map<String, String> params = new HashMap<>(query);
+    params.put("_startRow", "0");
+    params.put("_endRow", "100");
     SFEntity header = CustomFieldTargets.header(CustomFieldTargets.spec("product"));
     NeoContext context = NeoContext.builder().specName("product").entityName(header.getName()).sfEntity(header)
         .adTab(header.getADTab()).queryParams(params).build();
