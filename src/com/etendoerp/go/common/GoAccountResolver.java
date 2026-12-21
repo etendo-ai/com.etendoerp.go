@@ -154,6 +154,10 @@ public final class GoAccountResolver {
    * the caller must then evaluate with no account, which no per-account rule matches. It never
    * falls back to the request user.
    *
+   * <p>{@link OwnerSupport#findOwnerUserId(String)} is a native {@code SELECT} on the request's
+   * default DAL session, and the account lookup shares it too. A database error in either read can
+   * mark the request transaction for rollback, as with {@link #currentAccountEmail()}.
+   *
    * @param clientId the {@code AD_Client_ID} of the tenant
    * @return the owner's account email, or {@code null} when none resolves
    */
