@@ -1,0 +1,229 @@
+/*
+ * *************************************************************************
+ * The contents of this file are subject to the Etendo License
+ * (the "License"), you may not use this file except in compliance with
+ * the License.
+ * You may obtain a copy of the License at
+ * https://github.com/etendosoftware/etendo_core/blob/main/legal/Etendo_license.txt
+ * Software distributed under the License is distributed on an
+ * "AS IS" basis, WITHOUT WARRANTY OF ANY KIND, either express or
+ * implied. See the License for the specific language governing rights
+ * and limitations under the License.
+ * All portions are Copyright (C) 2021-2026 FUTIT SERVICES, S.L
+ * All Rights Reserved.
+ * Contributor(s): Futit Services S.L.
+ * *************************************************************************
+ */
+
+package com.etendoerp.go.attributes;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
+
+import java.util.HashMap;
+import java.util.Map;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.mockito.MockedStatic;
+import org.openbravo.base.model.Entity;
+import org.openbravo.base.model.ModelProvider;
+import org.openbravo.base.model.Property;
+import org.openbravo.dal.core.OBContext;
+import org.openbravo.model.ad.datamodel.Table;
+import org.openbravo.model.ad.ui.Tab;
+
+import com.etendoerp.go.featureflags.GoFeatureFlags;
+import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoListNarrowing;
+import com.etendoerp.go.schemaforge.NeoMessageText;
+import com.etendoerp.go.schemaforge.NeoRefusalException;
+import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
+import com.etendoerp.go.schemaforge.data.SFEntity;
+import com.etendoerp.go.schemaforge.data.SFSpec;
+
+/**
+ * The {@code _distinct} value fetch of the custom-fields list contributor (ETP-6832): the toggle point runs first
+ * (flag, window, record id, orphan parameter), a refusal is thrown as a {@link NeoRefusalException} carrying the
+ * same answer as the list, and an attribute filter narrows the values. New class: {@code CustomFieldsFlagTest}
+ * tests the flag gate itself and {@code CustomFieldsWriteContributorTest} the write contributor, neither this one.
+ *
+ * @covers com.etendoerp.go.attributes.CustomFieldsListContributor
+ */
+public class CustomFieldsListContributorTest {
+
+  private static final String DEFINITION = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+  private MockedStatic<GoFeatureFlags> flags;
+  private MockedStatic<NeoMessageText> messages;
+  private boolean on = true;
+
+  private final CustomFieldsListContributor contributor = new CustomFieldsListContributor();
+
+  @Before
+  public void stubTheFlagAndTheMessages() {
+    flags = mockStatic(GoFeatureFlags.class);
+    flags.when(() -> GoFeatureFlags.isEnabled(any(), any())).thenAnswer(invocation -> on);
+    messages = mockStatic(NeoMessageText.class);
+    messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
+  }
+
+  @After
+  public void closeStatics() {
+    flags.close();
+    messages.close();
+  }
+
+  private static Map<String, String> params(String... kv) {
+    Map<String, String> m = new HashMap<>();
+    for (int i = 0; i < kv.length; i += 2) {
+      m.put(kv[i], kv[i + 1]);
+    }
+    return m;
+  }
+
+  private static NeoContext context(String spec, String entity, Map<String, String> params) {
+    return NeoContext.builder().specName(spec).entityName(entity).httpMethod("GET").queryParams(params).build();
+  }
+
+  private static String codeOf(NeoRefusalException refusal) throws Exception {
+    return refusal.getResponse().getBody().getJSONObject("error").getString("code");
+  }
+
+  @Test
+  public void aRequestWithoutAttributeParametersIsNoneAndNeverReadsTheFlag() {
+    on = false;
+
+    NeoListNarrowing narrowing = contributor.distinctNarrowing(
+        context("sales-order", "header", params("_distinct", "name")));
+
+    assertSame(NeoListNarrowing.none(), narrowing);
+    flags.verifyNoInteractions();
+  }
+
+  @Test
+  public void withTheFlagOffAnAttributeFilterIsRefusedWith403() throws Exception {
+    on = false;
+
+    NeoRefusalException refusal = thrown(NeoRefusalException.class, () -> contributor.distinctNarrowing(
+        context("sales-order", "header", params("attrFilters", "[]"))));
+
+    assertEquals(403, refusal.getResponse().getHttpStatus());
+    assertEquals("feature_disabled", codeOf(refusal));
+    assertEquals("ETGO_CustomFieldsDisabled", refusal.getMessageKey());
+  }
+
+  @Test
+  public void aWindowOutsideTheAllowlistIsRefused() throws Exception {
+    NeoRefusalException refusal = thrown(NeoRefusalException.class, () -> contributor.distinctNarrowing(
+        context("bank-statement", "header", params("attrFilters", "[]"))));
+
+    assertEquals(400, refusal.getResponse().getHttpStatus());
+    assertEquals("custom_fields_window_not_allowed", codeOf(refusal));
+  }
+
+  @Test
+  public void aRecordIdTogetherWithAttributeFiltersIsRefused() throws Exception {
+    NeoRefusalException refusal = thrown(NeoRefusalException.class, () -> contributor.distinctNarrowing(
+        context("sales-order", "header", params("attrFilters", "[]", "id", "REC1"))));
+
+    assertEquals(400, refusal.getResponse().getHttpStatus());
+    assertEquals("custom_fields_with_record_id", codeOf(refusal));
+  }
+
+  @Test
+  public void anOrphanSortDirectionIsRefused() throws Exception {
+    NeoRefusalException refusal = thrown(NeoRefusalException.class, () -> contributor.distinctNarrowing(
+        context("sales-order", "header", params("attrSortDir", "desc"))));
+
+    assertEquals(400, refusal.getResponse().getHttpStatus());
+    assertEquals("custom_fields_orphan_parameter", codeOf(refusal));
+  }
+
+  @Test
+  public void malformedAttributeFiltersAreRefusedWithTheInvalidParameterCode() throws Exception {
+    try (MockedStatic<ModelProvider> models = mockStatic(ModelProvider.class)) {
+      NeoContext context = distinctContextOnAResolvableTab(params("attrFilters", "not-json"), models);
+
+      NeoRefusalException refusal = thrown(NeoRefusalException.class,
+          () -> contributor.distinctNarrowing(context));
+
+      assertEquals(400, refusal.getResponse().getHttpStatus());
+      assertEquals("custom_fields_invalid_parameter", codeOf(refusal));
+      assertEquals("ETGO_CustomFieldsFiltersNotArray", refusal.getMessageKey());
+    }
+  }
+
+  @Test
+  public void anAttributeSortAloneNarrowsNothing() {
+    try (MockedStatic<ModelProvider> models = mockStatic(ModelProvider.class);
+        MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<org.openbravo.dal.service.OBDal> dal = mockStatic(org.openbravo.dal.service.OBDal.class)) {
+      NeoContext context = distinctContextOnAResolvableTab(params("attrSortDef", DEFINITION, "attrSortDir", "desc"),
+          models);
+      OBContext current = mock(OBContext.class);
+      when(current.getReadableOrganizations()).thenReturn(new String[] { "ORG" });
+      when(current.getReadableClients()).thenReturn(new String[] { "CLI" });
+      obContext.when(OBContext::getOBContext).thenReturn(current);
+      ETGOAttrDef definition = mock(ETGOAttrDef.class);
+      when(definition.isActive()).thenReturn(true);
+      when(definition.getId()).thenReturn(DEFINITION);
+      when(definition.getDataType()).thenReturn("N");
+      SFSpec spec = context.getSfEntity().getETGOSFSpec();
+      when(definition.getSpec()).thenReturn(spec);
+      org.openbravo.model.ad.system.Client client = mock(org.openbravo.model.ad.system.Client.class);
+      when(client.getId()).thenReturn("CLI");
+      when(definition.getClient()).thenReturn(client);
+      org.openbravo.dal.service.OBDal instance = mock(org.openbravo.dal.service.OBDal.class);
+      when(instance.get(ETGOAttrDef.class, DEFINITION)).thenReturn(definition);
+      dal.when(org.openbravo.dal.service.OBDal::getInstance).thenReturn(instance);
+
+      NeoListNarrowing narrowing = contributor.distinctNarrowing(context);
+
+      assertNull(narrowing.getPredicate());
+      assertTrue(narrowing.getParams().isEmpty());
+    }
+  }
+
+  /** A sales-order header {@code _distinct} context whose tab table maps to a DAL entity with ownership. */
+  private static NeoContext distinctContextOnAResolvableTab(Map<String, String> params,
+      MockedStatic<ModelProvider> models) {
+    Table table = mock(Table.class);
+    when(table.getDBTableName()).thenReturn("c_order");
+    when(table.getId()).thenReturn("TABLE");
+    Tab tab = mock(Tab.class);
+    when(tab.getTable()).thenReturn(table);
+    Entity entity = mock(Entity.class);
+    when(entity.getProperty("id")).thenReturn(mock(Property.class));
+    when(entity.getProperty("client")).thenReturn(mock(Property.class));
+    when(entity.getProperty("organization")).thenReturn(mock(Property.class));
+    ModelProvider provider = mock(ModelProvider.class);
+    when(provider.getEntityByTableId("TABLE")).thenReturn(entity);
+    models.when(ModelProvider::getInstance).thenReturn(provider);
+    SFSpec spec = mock(SFSpec.class);
+    when(spec.getId()).thenReturn("SPEC");
+    SFEntity sfEntity = mock(SFEntity.class);
+    when(sfEntity.getETGOSFSpec()).thenReturn(spec);
+    return NeoContext.builder().specName("sales-order").entityName("header").httpMethod("GET")
+        .queryParams(params).adTab(tab).sfEntity(sfEntity).build();
+  }
+
+  private static <T extends Throwable> T thrown(Class<T> type, Runnable action) {
+    try {
+      action.run();
+    } catch (Throwable t) {
+      if (type.isInstance(t)) {
+        return type.cast(t);
+      }
+      throw new AssertionError("Unexpected " + t, t);
+    }
+    throw new AssertionError("Expected " + type.getSimpleName());
+  }
+}
