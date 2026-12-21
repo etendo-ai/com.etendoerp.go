@@ -38,8 +38,8 @@ import com.etendoerp.go.mcp.McpRoutineStore.Routine;
  * ETP-6421: {@code etendo_how_to}, the overview of this MCP. Models answered "where do I do X in
  * Etendo" from what they learned about Etendo Classic (the SmartClient ERP), whose menus and windows
  * the web app does not have, and nothing told them how the tools fit together. It answers three
- * things: which Etendo this is ({@link #PRODUCT}), how the tools are used ({@link #USAGE}) and, behind
- * the {@code mcp-routines} flag, how to reuse work with routines ({@link #ROUTINES}).
+ * things: which Etendo this is ({@link #PRODUCT}), how the tools are used ({@link #USAGE}) and,
+ * where {@code etendo_routine} is offered, how to reuse work with routines ({@link #ROUTINES}).
  * <p>The server {@code instructions} ({@link #INSTRUCTIONS}) say the first part to the clients that
  * read them; this tool reaches the ones that do not (Claude desktop and claude.ai show the model only
  * tool names until it searches them, and {@code etendo_how_to} is the name models looked up most often
@@ -53,7 +53,7 @@ final class McpHowToTool {
   static final String KEY_PRODUCT = "product";
   /** Result key: how the tools fit together. */
   static final String KEY_USAGE = "usage";
-  /** Result key: the routines guide and the caller's routines; only with the flag on. */
+  /** Result key: the routines guide and the caller's routines; only where routines are offered. */
   static final String KEY_ROUTINES = "routines";
   /** Key, inside {@link #KEY_ROUTINES}, of the guide text. */
   static final String KEY_GUIDE = "guide";
@@ -164,16 +164,16 @@ final class McpHowToTool {
   /**
    * Builds the answer.
    *
-   * @param routinesEnabled whether the {@code mcp-routines} flag is on for this user
-   * @param savedRoutines   the user's saved routines; read only when the flag is on
+   * @param routinesOffered whether {@code etendo_routine} is offered to this session
+   * @param savedRoutines   the user's saved routines; read only when routines are offered
    * @return the MCP tool result
    */
-  static JSONObject handle(boolean routinesEnabled, Supplier<List<Routine>> savedRoutines) {
+  static JSONObject handle(boolean routinesOffered, Supplier<List<Routine>> savedRoutines) {
     try {
       JSONObject body = new JSONObject();
       body.put(KEY_PRODUCT, PRODUCT);
       body.put(KEY_USAGE, USAGE);
-      if (routinesEnabled) {
+      if (routinesOffered) {
         body.put(KEY_ROUTINES, routines(savedRoutines));
       }
       String appUrl = PublicUrlResolver.resolveConfiguredAppBaseUrl();

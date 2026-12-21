@@ -95,10 +95,10 @@ class McpHowToToolTest {
   }
 
   @Test
-  @DisplayName("Flag off: which Etendo, how the tools are used and the app link; nothing about routines")
-  void withoutTheFlagThereIsNoRoutinesPart() throws Exception {
+  @DisplayName("Routines not offered: which Etendo, how the tools are used and the app link only")
+  void withoutRoutinesThereIsNoRoutinesPart() throws Exception {
     JSONObject body = body(McpHowToTool.handle(false,
-        () -> fail("the routines must not be read with the flag off")));
+        () -> fail("the routines must not be read where they are not offered")));
     assertEquals(McpHowToTool.PRODUCT, body.getString(McpHowToTool.KEY_PRODUCT));
     assertEquals(McpHowToTool.USAGE, body.getString(McpHowToTool.KEY_USAGE));
     assertEquals("https://go.example.com", body.getString(McpHowToTool.KEY_APP_URL));
@@ -107,8 +107,8 @@ class McpHowToToolTest {
   }
 
   @Test
-  @DisplayName("Flag on: the routines guide and the user's routines by name and description")
-  void withTheFlagTheRoutinesGuideAndTheUsersRoutines() throws Exception {
+  @DisplayName("Routines offered: the guide and the user's routines by name and description")
+  void withRoutinesTheGuideAndTheUsersRoutines() throws Exception {
     JSONObject routines = body(McpHowToTool.handle(true, () -> routines(2)))
         .getJSONObject(McpHowToTool.KEY_ROUTINES);
     assertEquals(McpHowToTool.ROUTINES, routines.getString(McpHowToTool.KEY_GUIDE));

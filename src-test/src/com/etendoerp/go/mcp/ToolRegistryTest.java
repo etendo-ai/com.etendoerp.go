@@ -20,14 +20,12 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
-import static org.mockito.Mockito.mockStatic;
 
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
 import org.junit.Test;
-import org.mockito.MockedStatic;
 
 /**
  * Unit tests for {@link ToolRegistry} naming helpers and {@link McpToolDefinition}.
@@ -281,31 +279,28 @@ public class ToolRegistryTest {
   /**
    * {@code etendo_batch} only has its operations form: {@code operations} is required, no key of a
    * flow of steps is declared, and the description points flows to {@code etendo_routine} — only
-   * where the routine is offered (its flag on, and never on the directory connector, ETP-6583).
+   * where the routine is offered (never on the directory connector, ETP-6583).
    */
   @Test
   @SuppressWarnings("unchecked")
   public void testBatchToolHasOnlyTheOperationsForm() {
-    try (MockedStatic<McpRoutinesFlag> flag = mockStatic(McpRoutinesFlag.class)) {
-      flag.when(McpRoutinesFlag::isEnabled).thenReturn(true);
-      McpToolDefinition batch = new ToolRegistry().buildBatchTool();
-      Map<String, Object> schema = batch.getInputSchema();
-      Map<String, Object> props = (Map<String, Object>) schema.get("properties");
-      assertEquals(List.of("operations"), schema.get("required"));
-      for (String key : List.of("steps", "params", "return", "mode", "confirm")) {
-        assertFalse(key + " must not be declared", props.containsKey(key));
-      }
-      assertTrue(batch.getDescription().startsWith("Run a sequence of cross-spec create operations"));
-      assertTrue(batch.getDescription().contains("use etendo_routine with mode 'exec'"));
-      assertEquals("Create records in batch", McpToolTitles.resolve(batch, "en_US"));
+    McpToolDefinition batch = new ToolRegistry().buildBatchTool();
+    Map<String, Object> schema = batch.getInputSchema();
+    Map<String, Object> props = (Map<String, Object>) schema.get("properties");
+    assertEquals(List.of("operations"), schema.get("required"));
+    for (String key : List.of("steps", "params", "return", "mode", "confirm")) {
+      assertFalse(key + " must not be declared", props.containsKey(key));
+    }
+    assertTrue(batch.getDescription().startsWith("Run a sequence of cross-spec create operations"));
+    assertTrue(batch.getDescription().contains("use etendo_routine with mode 'exec'"));
+    assertEquals("Create records in batch", McpToolTitles.resolve(batch, "en_US"));
 
-      McpToolProfile.enter(McpToolProfile.DIRECTORY);
-      try {
-        assertFalse(new ToolRegistry().buildBatchTool().getDescription()
-            .contains("etendo_routine"));
-      } finally {
-        McpToolProfile.clear();
-      }
+    McpToolProfile.enter(McpToolProfile.DIRECTORY);
+    try {
+      assertFalse(new ToolRegistry().buildBatchTool().getDescription()
+          .contains("etendo_routine"));
+    } finally {
+      McpToolProfile.clear();
     }
   }
 

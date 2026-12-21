@@ -96,7 +96,7 @@ public class ToolRegistry {
     // Always add etendo_discover if user can read
     if (permissions.canRead) {
       // ETP-6236 / ETP-6583: evaluated once per listing; it decides etendo_routine and how_to's
-      // description (its flag, and never on the directory connector).
+      // description (never on the directory connector).
       boolean routines = McpToolProfile.routinesOffered();
       // ETP-6421: the overview of this MCP. First, and named to be found by clients that show the
       // model only tool names; see McpHowToTool.
@@ -110,8 +110,8 @@ public class ToolRegistry {
       tools.add(buildWidgetTool());
       tools.add(buildVectorSearchTool());
       tools.add(buildFeedbackTool());
-      // ETP-6236: offered to every session that can read, behind its flag; each step asks its own
-      // scope.
+      // ETP-6236: offered to every session that can read, except on the directory connector; each
+      // step asks its own scope.
       if (routines) {
         tools.add(McpRoutineTool.definition());
       }
