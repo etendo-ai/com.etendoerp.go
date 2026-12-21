@@ -24,6 +24,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -240,6 +241,12 @@ public class PortalLinkService {
   /** Renewal refused: no recipient of the link is the customer's email or a contact person's. */
   static final String ERROR_RECIPIENT_NOT_CONTACT = "RECIPIENT_NOT_CONTACT";
   private static final Duration ONE_DAY = Duration.ofDays(1);
+  /** The System role, whose context already bypasses DAL's client/organization write check. */
+  private static final String SYSTEM_ROLE_ID = "0";
+  /** {@link SystemContext} operation names, used only in its error logs. */
+  private static final String STAMP_USED_OPERATION = "the portal link usage stamp";
+  private static final String DEACTIVATE_RENEWALS_OPERATION =
+      "the deactivation of failed portal link renewals";
 
   private final PortalAccessChecks accessChecks;
   private final Function<PortalLink, String> renewalSender;
@@ -449,16 +456,44 @@ public class PortalLinkService {
         .isPresent()) {
       return new Validation(State.UNAVAILABLE, link);
     }
-    try {
-      BaseOBObject row = PortalLinkDal.findById(link.getId());
-      if (row != null) {
-        PortalLinkDal.touchUsed(row, Date.from(clock.instant()));
-      }
-    } catch (RuntimeException e) {
-      // A usage stamp is bookkeeping: it must never turn a valid link into an error page.
-      log.error("Could not stamp portal link {} as used", link.getId(), e);
-    }
+    stampUsed(link.getId());
     return new Validation(State.VALID, link);
+  }
+
+  /**
+   * Stamps {@code FIRST_USED} / {@code LAST_USED} of a link that has just validated.
+   *
+   * <p><b>Written as System</b> ({@link #writeAsSystem}), never as whatever context the request
+   * arrived with. A portal request normally has none, but a browser that also holds an Etendo
+   * session sends its cookie, and {@code DalRequestFilter} then installs that session's context:
+   * a role of another tenant, or of the same tenant without access to this table. Admin mode alone
+   * does not help — {@code setAdminMode(true)} keeps the client/organization write check, which
+   * then rejects the link's row (ETP-6732) and marks the request for rollback. System is the
+   * portal's own identity for every write it makes (see {@link PortalDecisionService}); the row's
+   * tenant is the validated link's, so nothing is widened.
+   *
+   * <p>A usage stamp is bookkeeping: a failure never turns a valid link into an error. It is
+   * discarded at once ({@link #discardFailedWrite}): otherwise the row stays dirty and the next
+   * commit of the request (the KPI session's) flushes it and fails again, and a database error
+   * would leave the transaction aborted for every read that follows. The rollback flag is put back
+   * as it was, so a failed stamp cannot doom the rest of the request either.
+   */
+  private void stampUsed(String linkId) {
+    SessionHandler handler = SessionHandler.getInstance();
+    boolean markedForRollback = handler.getDoRollback();
+    try {
+      writeAsSystem(STAMP_USED_OPERATION, () -> {
+        BaseOBObject row = PortalLinkDal.findById(linkId);
+        if (row != null) {
+          PortalLinkDal.touchUsed(row, Date.from(clock.instant()));
+        }
+        return null;
+      });
+    } catch (RuntimeException e) {
+      log.error("Could not stamp portal link {} as used", linkId, e);
+      discardFailedWrite();
+      handler.setDoRollback(markedForRollback);
+    }
   }
 
   /**
@@ -633,8 +668,12 @@ public class PortalLinkService {
     if (TransactionalEmailService.STATUS_SENT.equals(status)) {
       return RenewalOutcome.sent(partial);
     }
-    // The email did not leave: its pending row must not count against the cool-down.
-    PortalLinkDal.deactivatePendingRenewalsOf(expired.getId());
+    // The email did not leave: its pending row must not count against the cool-down. Written as
+    // System, like the usage stamp (see stampUsed): this runs back in the request's own context.
+    writeAsSystem(DEACTIVATE_RENEWALS_OPERATION, () -> {
+      PortalLinkDal.deactivatePendingRenewalsOf(expired.getId());
+      return null;
+    });
     if (TransactionalEmailService.STATUS_DUPLICATE.equals(status)
         || TransactionalEmailService.STATUS_THROTTLED.equals(status)) {
       PortalUsageEvents.renewalRefused(expired, status);
@@ -669,15 +708,45 @@ public class PortalLinkService {
   }
 
   /**
-   * Rolls back the failed confirmation and closes the session; the next DAL call opens a fresh
-   * session and transaction. A database-level failure has aborted the PostgreSQL transaction, so
-   * clearing the session alone would leave every later statement failing.
+   * Runs a DAL write of a portal request as System — the one rule for every such write (ETP-6732,
+   * see {@link #stampUsed}). When the current context already bypasses the client/organization
+   * write check (the shared admin context of a session-less request, or the System role) the
+   * write runs as it is, sparing the build of a System context. Any other context — a real
+   * session's, or none at all, which DAL could not write with — is switched, through
+   * {@link SystemContext}.
    *
-   * <p><b>Only safe because both portal contracts ({@code *-send} documents and
+   * @param operation a short description of the write, used only in error logs
+   * @param write the write
+   * @param <T> its result type
+   * @return whatever the write returned
+   */
+  static <T> T writeAsSystem(String operation, Supplier<T> write) {
+    return bypassesWriteCheck(OBContext.getOBContext()) ? write.get()
+        : SystemContext.call(operation, write);
+  }
+
+  private static boolean bypassesWriteCheck(OBContext context) {
+    return context != null && (context.isAdminContext()
+        || (context.getRole() != null && SYSTEM_ROLE_ID.equals(context.getRole().getId())));
+  }
+
+  /**
+   * Rolls back a failed link write — a confirmation or a usage stamp — and closes the session; the
+   * next DAL call opens a fresh session and transaction. A database-level failure has aborted the
+   * PostgreSQL transaction, so clearing the session alone would leave every later statement
+   * failing.
+   *
+   * <p><b>A confirmation: only safe because both portal contracts ({@code *-send} documents and
    * {@code portal-link-renewal}) carry an idempotency key:</b> the DAL safety store has therefore
    * already committed the send's history and audit rows before {@code onDelivered} — and so this
    * method — runs, and the rollback reaches nothing of the send's own. The caller holds no DAL
    * entity it reads afterwards: the email service only writes its response.
+   *
+   * <p><b>A usage stamp: safe because {@link #validate} is the first DAL work of every portal
+   * request that calls it</b> ({@code /me}, the data reads, the decision request, the etendo.ai
+   * click; only a rate-limit check comes first): before it the request has only read, so the
+   * rollback discards nothing but the stamp. The validated link is a plain {@link PortalLink}, not
+   * a DAL entity, so nothing the caller holds is detached.
    */
   private static void discardFailedWrite() {
     try {

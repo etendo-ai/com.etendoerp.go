@@ -52,6 +52,7 @@ import org.hibernate.Session;
 import org.hibernate.jdbc.ReturningWork;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.stubbing.Answer;
@@ -70,6 +71,7 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.Address;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.AddressState;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicate;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicates;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Party;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Tax;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
@@ -83,6 +85,40 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxApply
  */
 class InvoiceInboxApplyTest {
+
+  @Test
+  void changingKnownSupplierReevaluatesItsHistoryAndKeepsManualChoices() throws Exception {
+    OcrLookups products = mock(OcrLookups.class);
+    List<String> descriptions = List.of("Original supplier text");
+    when(products.productHistory("V2", descriptions))
+        .thenReturn(Optional.of(List.of(List.of(new HistoryProduct("P2", "Second vendor", 1)))));
+    when(products.productCandidates(eq(descriptions), anyInt())).thenReturn(List.of(List.of()));
+    JSONArray lines = new JSONArray("[{index:0,description:'Edited',product:{state:'linked',"
+        + "id:'P1',matchedBy:'history'}},{index:1,product:{state:'linked',id:'MANUAL',"
+        + "matchedBy:'manual'}}]");
+
+    InvoiceInboxApplyRecompute.refreshSupplierProducts(products, "V2", lines,
+        "{line_items:[{description:'Original supplier text'}]}");
+
+    assertEquals("P2", lines.getJSONObject(0).getJSONObject("product").getString("id"));
+    assertEquals("MANUAL", lines.getJSONObject(1).getJSONObject("product").getString("id"));
+  }
+
+  @Test
+  void choosingAnUnlinkedSupplierClearsAStaleHistoryLinkWithoutOtherEvidence() throws Exception {
+    OcrLookups products = mock(OcrLookups.class);
+    List<String> descriptions = List.of("Original supplier text");
+    when(products.productHistory(null, descriptions)).thenReturn(Optional.of(List.of(List.of())));
+    when(products.productCandidates(eq(descriptions), anyInt())).thenReturn(List.of(List.of()));
+    JSONArray lines = new JSONArray("[{index:0,product:{state:'linked',id:'P1',matchedBy:'history'}}]");
+
+    InvoiceInboxApplyRecompute.refreshSupplierProducts(products, null, lines,
+        "{line_items:[{description:'Original supplier text'}]}");
+
+    JSONObject product = lines.getJSONObject(0).getJSONObject("product");
+    assertEquals("ambiguous", product.getString("state"));
+    assertTrue(product.isNull("id"));
+  }
 
   /** What the row of the mocked inbox document holds, readable after the action ran. */
   private static final class RowState {
@@ -684,6 +720,78 @@ class InvoiceInboxApplyTest {
     assertTrue(state.adjusted);
   }
 
+  // ------------------------------------------------------------------ the global discount (ETP-6361)
+
+  @Test
+  void setHeaderStoresAGlobalDiscountAndMarksTheDocumentAdjusted() throws Exception {
+    assertSaved(apply("{op:'setHeader',discount:10}"));
+
+    assertEquals(10.0, header().getDouble("discount"), 0.0);
+    assertTrue(state.adjusted);
+    assertWritten();
+  }
+
+  @Test
+  void theTotalFollowsTheGlobalDiscount() throws Exception {
+    // two lines: 10 x 10 and 2 x 20 = 140 net at 21 %; 10 % off: 126 + 26.46
+    apply("{op:'setHeader',discount:10}");
+
+    assertEquals(152.46, header().getDouble("totalAmount"), 0.0001);
+  }
+
+  @Test
+  void aZeroOrNullDiscountRemovesTheKey() throws Exception {
+    apply("{op:'setHeader',discount:10}");
+    apply("{op:'setHeader',discount:0}");
+    assertFalse(header().has("discount"));
+
+    apply("{op:'setHeader',discount:10}");
+    apply("{op:'setHeader',discount:null}");
+    assertFalse(header().has("discount"));
+  }
+
+  @Test
+  void theLimitsOfTheDiscountAreZeroAndOneHundredInclusive() throws Exception {
+    assertSaved(apply("{op:'setHeader',discount:100}"));
+    assertEquals(100.0, header().getDouble("discount"), 0.0);
+    assertSaved(apply("{op:'setHeader',discount:0.0001}"));
+  }
+
+  @Test
+  void aDiscountOutOfRangeOrNotANumberIsRefusedAndNothingIsWritten() throws Exception {
+    String before = commit();
+    for (String value : new String[] { "-1", "-0.0001", "100.0001", "150", "'ten'", "true" }) {
+      NeoResponse response = apply("{op:'setHeader',discount:" + value + "}");
+
+      assertRefusal(response, 422, "invalid_discount");
+      JSONObject error = response.getBody().getJSONObject("error");
+      assertEquals("discount", error.getString("field"));
+      assertEquals(0, error.getInt("min"));
+      assertEquals(100, error.getInt("max"));
+    }
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void anInvalidDiscountNextToAValidEditPersistsNeither() throws Exception {
+    String before = commit();
+
+    NeoResponse response = apply("{op:'setHeader',documentNo:'FC-9',discount:101}");
+
+    assertRefusal(response, 422, "invalid_discount");
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void theSameDiscountAgainWritesNothingAndDoesNotMark() throws Exception {
+    use(doc()).getJSONObject("header").put("discount", 10);
+    String before = commit();
+
+    assertSaved(apply("{op:'setHeader',discount:10}"));
+
+    assertNothingWritten(before);
+  }
+
   @Test
   void anInvalidDateIsInvalidValue() throws Exception {
     String before = commit();
@@ -1177,7 +1285,7 @@ class InvoiceInboxApplyTest {
     assertEquals(200, description.length());
     assertEquals("linked", lineAt(0).getJSONObject("product").getString("state"));
     assertEquals("P1", lineAt(0).getJSONObject("product").getString("id"));
-    verify(lookups, never()).productCandidates(any());
+    verify(lookups, never()).productCandidates(any(), anyInt());
     assertTrue(state.adjusted);
   }
 
@@ -1920,6 +2028,241 @@ class InvoiceInboxApplyTest {
     assertEquals(0, header().getJSONObject("vendor").getJSONArray("candidates").length());
   }
 
+  // ------------------------------------------------------------------ newVendor address (ETP-6361)
+
+  private static final String SPAIN_VENDOR = "{state:'new',candidates:[],extracted:{name:'ACME SL',"
+      + "taxId:'B1',countryName:'Spain'},addressState:'UNKNOWN',locationId:null}";
+
+  private MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> structuredFlag(boolean on,
+      MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts) {
+    accounts.when(com.etendoerp.go.common.GoAccountResolver::currentAccountEmail)
+        .thenReturn("acme@example.com");
+    MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags =
+        mockStatic(com.etendoerp.go.featureflags.GoFeatureFlags.class);
+    flags.when(() -> com.etendoerp.go.featureflags.GoFeatureFlags.isEnabled(
+        eq(com.etendoerp.go.featureflags.GoFeatureFlags.FLAG_STRUCTURED_ADDRESS_FOR_SEPA), any()))
+        .thenReturn(on);
+    return flags;
+  }
+
+  private void knowRegion(String id, String name, String countryId) {
+    when(lookups.regionById(id)).thenReturn(Optional.of(new OcrLookups.RegionRef(id, name, countryId)));
+  }
+
+  @Test
+  void theStructuredKeysAreStoredWhenTheFlagIsOn() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    try (MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts =
+        mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+        MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags = structuredFlag(true, accounts)) {
+      assertSaved(apply("{op:'newVendor',fields:{buildingNumber:' 7B ',buildingName:'Torre Norte'}}"));
+    }
+
+    JSONObject extracted = header().getJSONObject("vendor").getJSONObject("extracted");
+    assertEquals("7B", extracted.getString("buildingNumber"));
+    assertEquals("Torre Norte", extracted.getString("buildingName"));
+    assertTrue(state.adjusted);
+  }
+
+  @Test
+  void theStructuredKeysAreIgnoredSilentlyWhenTheFlagIsOff() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    try (MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts =
+        mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+        MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags = structuredFlag(false, accounts)) {
+      assertSaved(apply("{op:'newVendor',fields:{buildingNumber:'7B',buildingName:'Torre Norte'}}"));
+    }
+
+    JSONObject extracted = header().getJSONObject("vendor").getJSONObject("extracted");
+    assertFalse(extracted.has("buildingNumber"));
+    assertFalse(extracted.has("buildingName"));
+    assertFalse(state.adjusted, "nothing was stored, so nothing was adjusted");
+  }
+
+  @Test
+  void aStructuredValueLongerThanTheColumnIsRefused() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    try (MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts =
+        mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+        MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags = structuredFlag(true, accounts)) {
+      assertRefusal(apply("{op:'newVendor',fields:{buildingNumber:'" + "1".repeat(17) + "'}}"), 422,
+          "invalid_value");
+      assertRefusal(apply("{op:'newVendor',fields:{buildingName:'" + "N".repeat(36) + "'}}"), 422,
+          "invalid_value");
+      assertSaved(apply("{op:'newVendor',fields:{buildingNumber:'" + "1".repeat(16)
+          + "',buildingName:'" + "N".repeat(35) + "'}}"));
+    }
+  }
+
+  @Test
+  void aFlatAddressValueLongerThanItsColumnIsRefusedWithOrWithoutTheFlag() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    assertRefusal(apply("{op:'newVendor',fields:{address:'" + "C".repeat(61) + "'}}"), 422,
+        "invalid_value");
+    assertRefusal(apply("{op:'newVendor',fields:{city:'" + "M".repeat(61) + "'}}"), 422,
+        "invalid_value");
+    assertRefusal(apply("{op:'newVendor',fields:{postalCode:'" + "1".repeat(11) + "'}}"), 422,
+        "invalid_value");
+    assertSaved(apply("{op:'newVendor',fields:{address:'" + "C".repeat(60) + "',city:'"
+        + "M".repeat(60) + "',postalCode:'" + "1".repeat(10) + "'}}"));
+  }
+
+  @Test
+  void address2IsStoredTrimmedWithOrWithoutTheFlag() throws Exception {
+    for (boolean on : new boolean[] {false, true}) {
+      useVendor(SPAIN_VENDOR);
+      try (MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts =
+          mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+          MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags = structuredFlag(on, accounts)) {
+        assertSaved(apply("{op:'newVendor',fields:{address2:' Piso 2 '}}"));
+      }
+
+      assertEquals("Piso 2",
+          header().getJSONObject("vendor").getJSONObject("extracted").getString("address2"), "flag " + on);
+      assertTrue(state.adjusted);
+    }
+  }
+
+  @Test
+  void address2IsBoundedBySixtyCharacters() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    assertRefusal(apply("{op:'newVendor',fields:{address2:'" + "B".repeat(61) + "'}}"), 422,
+        "invalid_value");
+    assertSaved(apply("{op:'newVendor',fields:{address2:'" + "B".repeat(60) + "'}}"));
+    assertEquals(60,
+        header().getJSONObject("vendor").getJSONObject("extracted").getString("address2").length());
+  }
+
+  @Test
+  void aBlankAddress2ClearsIt() throws Exception {
+    useVendor("{state:'new',candidates:[],extracted:{name:'ACME SL',taxId:'B1',countryName:'Spain',"
+        + "address2:'Piso 2'},addressState:'UNKNOWN',locationId:null}");
+
+    assertSaved(apply("{op:'newVendor',fields:{address2:'  '}}"));
+
+    assertEquals("", header().getJSONObject("vendor").getJSONObject("extracted").optString("address2", ""));
+    assertTrue(state.adjusted);
+  }
+
+  @Test
+  void anUnknownVendorKeyIsStillRefusedNextToAddress2() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    assertRefusal(apply("{op:'newVendor',fields:{address2:'Piso 2',address3:'x'}}"), 400, "invalid_request");
+  }
+
+  @Test
+  void resendingAnUntouchedLongOcrAddressIsANoOpButNewLongInputIsRefused() throws Exception {
+    String longAddress = "C".repeat(70);
+    useVendor("{state:'new',candidates:[],extracted:{name:'ACME SL',taxId:'B1',address:'"
+        + longAddress + "'},addressState:'UNKNOWN',locationId:null}");
+    String before = commit();
+
+    apply("{op:'newVendor',fields:{address:'" + longAddress + "'}}");
+
+    assertNothingWritten(before);
+    assertRefusal(apply("{op:'newVendor',fields:{address:'" + longAddress + "X'}}"), 422,
+        "invalid_value");
+  }
+
+  @Test
+  void aRegionOfTheCountryIsStoredWithItsNameWithoutTheFlag() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    knowRegion("R_MD", "Madrid", "C_ES");
+    when(lookups.countryIdByPrinted("Spain")).thenReturn(Optional.of("C_ES"));
+
+    assertSaved(apply("{op:'newVendor',fields:{region:'R_MD'}}"));
+
+    JSONObject extracted = header().getJSONObject("vendor").getJSONObject("extracted");
+    assertEquals("R_MD", extracted.getString("region"));
+    assertEquals("Madrid", extracted.getString("regionName"));
+    assertTrue(state.adjusted);
+  }
+
+  @Test
+  void anUnknownRegionIsRefusedWithItsOwnCode() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    String before = commit();
+    when(lookups.regionById("R_NO")).thenReturn(Optional.empty());
+
+    NeoResponse response = apply("{op:'newVendor',fields:{region:'R_NO'}}");
+
+    assertRefusal(response, 422, "unknown_region");
+    assertEquals("region", response.getBody().getJSONObject("error").getString("field"));
+    assertEquals(before, state.currentData);
+  }
+
+  @Test
+  void aRegionOfAnotherCountryIsRefused() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    knowRegion("R_PAR", "Paris", "C_FR");
+    when(lookups.countryIdByPrinted("Spain")).thenReturn(Optional.of("C_ES"));
+
+    assertRefusal(apply("{op:'newVendor',fields:{region:'R_PAR'}}"), 422, "region_country_mismatch");
+  }
+
+  @Test
+  void aRegionWithACountryThatDoesNotResolveIsRefused() throws Exception {
+    useVendor("{state:'new',candidates:[],extracted:{name:'ACME SL'},addressState:'UNKNOWN',"
+        + "locationId:null}");
+    knowRegion("R_MD", "Madrid", "C_ES");
+
+    assertRefusal(apply("{op:'newVendor',fields:{region:'R_MD'}}"), 422, "region_country_mismatch");
+  }
+
+  @Test
+  void theRegionIsValidatedAgainstTheCountryOfTheSamePatch() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    knowRegion("R_PAR", "Paris", "C_FR");
+    when(lookups.countryIdByPrinted("France")).thenReturn(Optional.of("C_FR"));
+
+    assertSaved(apply("{op:'newVendor',fields:{countryName:'France',region:'R_PAR'}}"));
+
+    JSONObject extracted = header().getJSONObject("vendor").getJSONObject("extracted");
+    assertEquals("R_PAR", extracted.getString("region"));
+    assertEquals("France", extracted.getString("countryName"));
+  }
+
+  @Test
+  void anEmptyRegionClearsItAndIsNeverAValidationFailure() throws Exception {
+    useVendor("{state:'new',candidates:[],extracted:{name:'ACME SL',countryName:'Spain',"
+        + "region:'R_MD',regionName:'Madrid'},addressState:'UNKNOWN',locationId:null}");
+
+    for (String cleared : new String[] { "''", "null", "'  '" }) {
+      useVendor("{state:'new',candidates:[],extracted:{name:'ACME SL',countryName:'Spain',"
+          + "region:'R_MD',regionName:'Madrid'},addressState:'UNKNOWN',locationId:null}");
+      assertSaved(apply("{op:'newVendor',fields:{region:" + cleared + "}}"));
+
+      JSONObject extracted = header().getJSONObject("vendor").getJSONObject("extracted");
+      assertFalse(extracted.has("region"), cleared);
+      assertFalse(extracted.has("regionName"), cleared);
+      assertTrue(state.adjusted, cleared);
+    }
+    verify(lookups, never()).regionById(anyString());
+  }
+
+  @Test
+  void clearingARegionThatWasNeverSetIsANoOp() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    String before = commit();
+
+    assertSaved(apply("{op:'newVendor',fields:{region:''}}"));
+
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void changingTheCountryDropsAStoredRegionOfAnotherCountry() throws Exception {
+    useVendor("{state:'new',candidates:[],extracted:{name:'ACME SL',countryName:'Spain',"
+        + "region:'R_MD',regionName:'Madrid'},addressState:'UNKNOWN',locationId:null}");
+
+    assertSaved(apply("{op:'newVendor',fields:{countryName:'France'}}"));
+
+    JSONObject extracted = header().getJSONObject("vendor").getJSONObject("extracted");
+    assertEquals("France", extracted.getString("countryName"));
+    assertFalse(extracted.has("region"));
+    assertFalse(extracted.has("regionName"));
+  }
+
   // ------------------------------------------------------------------ selectProduct
 
   private void useProduct(int position, String productJson) throws Exception {
@@ -1940,6 +2283,95 @@ class InvoiceInboxApplyTest {
     assertFalse(product.has("new"));
     assertEquals("P3", product.getJSONArray("candidates").getJSONObject(0).getString("id"));
     assertTrue(state.adjusted);
+  }
+
+  private static final String SIMILAR_HISTORY_PRODUCT = "{state:'linked',id:'P1',name:'Alquiler',"
+      + "matchedBy:'history',historyMatch:'similar',candidates:[{id:'P3',name:'Prod3'}]}";
+
+  @Test
+  @DisplayName("ETP-6364: picking a product on a near-history link drops historyMatch: manual, no stale key, candidates kept")
+  void selectProductOnASimilarHistoryLinkDropsHistoryMatch() throws Exception {
+    useProduct(0, SIMILAR_HISTORY_PRODUCT);
+
+    assertSaved(apply("{op:'selectProduct',index:0,id:'P2'}"));
+
+    JSONObject product = lineAt(0).getJSONObject("product");
+    assertEquals("linked", product.getString("state"));
+    assertEquals("manual", product.getString("matchedBy"));
+    assertEquals("P2", product.getString("id"));
+    assertFalse(product.has("historyMatch"));
+    assertEquals("P3", product.getJSONArray("candidates").getJSONObject(0).getString("id"));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: re-selecting the near-history product itself is the no-op it always was: the stored product is untouched")
+  void reselectingASimilarHistoryProductChangesNothing() throws Exception {
+    useProduct(0, SIMILAR_HISTORY_PRODUCT);
+    String before = commit();
+
+    assertSaved(apply("{op:'selectProduct',index:0,id:'P1'}"));
+
+    assertEquals("similar", lineAt(0).getJSONObject("product").getString("historyMatch"));
+    assertEquals("history", lineAt(0).getJSONObject("product").getString("matchedBy"));
+    assertEquals(before, commit());
+  }
+
+  @Test
+  @DisplayName("ETP-6364: asking for a new product on a near-history link replaces it: state new, userCreated, no historyMatch, no matchedBy")
+  void newProductOnASimilarHistoryLinkDropsHistoryMatch() throws Exception {
+    useProduct(0, SIMILAR_HISTORY_PRODUCT);
+
+    assertSaved(apply("{op:'newProduct',index:0,name:'Mine'}"));
+
+    JSONObject product = lineAt(0).getJSONObject("product");
+    assertEquals("new", product.getString("state"));
+    assertTrue(product.isNull("id"));
+    assertFalse(product.has("historyMatch"));
+    assertFalse(product.has("matchedBy"));
+    assertTrue(product.getBoolean("userCreated"));
+    assertEquals("Mine", product.getJSONObject("new").getString("name"));
+  }
+
+  private JSONArray refreshedFromMemory() throws Exception {
+    OcrLookups memory = mock(OcrLookups.class);
+    List<String> descriptions = List.of("d0", "d1", "d2", "d3");
+    when(memory.productHistory("V2", descriptions)).thenReturn(Optional.of(List.of(
+        List.of(new HistoryProduct("H0", "Identical", 4)), List.of(), List.of(), List.of())));
+    when(memory.productHistoryNear("V2", List.of("d1", "d2", "d3"))).thenReturn(Optional.of(List.of(
+        List.of(new HistoryProduct("N1", "Near", 2)), List.of(), List.of())));
+    when(memory.productCandidates(eq(descriptions), anyInt())).thenReturn(List.of(List.of(),
+        List.of(), List.of(new OcrLookups.Candidate("C2", "d2", "100", "100", "exact")),
+        List.of()));
+    String stale = "{state:'linked',id:'OLD',matchedBy:'history',historyMatch:'similar'}";
+    JSONArray lines = new JSONArray("[{index:0,product:" + stale + "},{index:1,product:" + stale
+        + "},{index:2,product:" + stale + "},{index:3,product:" + stale + "}]");
+
+    InvoiceInboxApplyRecompute.refreshSupplierProducts(memory, "V2", lines,
+        "{line_items:[{description:'d0'},{description:'d1'},{description:'d2'},{description:'d3'}]}");
+    return lines;
+  }
+
+  @Test
+  @DisplayName("ETP-6364: a supplier change replaces the whole stale product: identical history, catalog exact and nothing carry no historyMatch; a near history carries similar")
+  void aSupplierChangeNeverKeepsAStaleHistoryMatch() throws Exception {
+    JSONArray lines = refreshedFromMemory();
+
+    JSONObject identical = lines.getJSONObject(0).getJSONObject("product");
+    assertEquals("H0", identical.getString("id"));
+    assertEquals("history", identical.getString("matchedBy"));
+    assertFalse(identical.has("historyMatch"));
+    JSONObject near = lines.getJSONObject(1).getJSONObject("product");
+    assertEquals("N1", near.getString("id"));
+    assertEquals("history", near.getString("matchedBy"));
+    assertEquals("similar", near.getString("historyMatch"));
+    JSONObject exact = lines.getJSONObject(2).getJSONObject("product");
+    assertEquals("C2", exact.getString("id"));
+    assertEquals("exact", exact.getString("matchedBy"));
+    assertFalse(exact.has("historyMatch"));
+    JSONObject none = lines.getJSONObject(3).getJSONObject("product");
+    assertEquals("ambiguous", none.getString("state"));
+    assertFalse(none.has("historyMatch"));
+    assertFalse(none.has("matchedBy"));
   }
 
   @Test
@@ -2358,7 +2790,13 @@ class InvoiceInboxApplyTest {
     use(doc()).getJSONObject("header").put("vendor", op("{state:'new',extracted:{name:'Acme',"
         + "taxId:'B1'},candidates:[]}"));
 
-    apply("{op:'setHeader',documentNo:'F-9'}");
+    // Pinned to the flat layout: the live verdict reads the real flag, which a local environment
+    // may have on (then the countries are read from the database).
+    try (MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts =
+        mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+        MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags = structuredFlag(false, accounts)) {
+      apply("{op:'setHeader',documentNo:'F-9'}");
+    }
 
     JSONObject validation = saved().getJSONObject("validation");
     assertFalse(validation.getBoolean("valid"));

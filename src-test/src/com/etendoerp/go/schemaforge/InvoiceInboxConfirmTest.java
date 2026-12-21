@@ -33,13 +33,19 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.openbravo.dal.service.OBDal;
@@ -71,6 +77,7 @@ class InvoiceInboxConfirmTest {
   private MockedStatic<InvoiceInboxConfirmWork> work;
   private MockedStatic<InvoiceInboxConfirmFailure> failure;
   private MockedStatic<InvoiceInboxTelemetry> telemetry;
+  private MockedStatic<InvoiceInboxTiming> timing;
   private MockedStatic<InvoiceInboxSummary> summary;
   private MockedStatic<InvoiceInboxLiveChecks> liveChecks;
   private OBDal dal;
@@ -92,6 +99,10 @@ class InvoiceInboxConfirmTest {
     work = mockStatic(InvoiceInboxConfirmWork.class);
     failure = mockStatic(InvoiceInboxConfirmFailure.class);
     telemetry = mockStatic(InvoiceInboxTelemetry.class);
+    // The real arithmetic, but not the freeze: it is a native write in a transaction of its own.
+    timing = mockStatic(InvoiceInboxTiming.class, invocation -> "freezeAtConfirm".equals(
+        invocation.getMethod().getName()) ? InvoiceInboxTiming.Times.NONE
+        : invocation.callRealMethod());
     summary = mockStatic(InvoiceInboxSummary.class);
     liveChecks = mockStatic(InvoiceInboxLiveChecks.class);
     summary.when(() -> InvoiceInboxSummary.totalMismatch(any(), any())).thenAnswer(i -> mismatch);
@@ -118,6 +129,7 @@ class InvoiceInboxConfirmTest {
   void tearDown() {
     liveChecks.close();
     summary.close();
+    timing.close();
     telemetry.close();
     failure.close();
     work.close();
@@ -222,7 +234,7 @@ class InvoiceInboxConfirmTest {
     assertEquals(2, body.getInt("createdProducts"));
     assertFalse(body.getBoolean("alreadyConfirmed"));
     assertTrue(body.getBoolean("totalMismatch"));
-    telemetry.verify(() -> InvoiceInboxTelemetry.documentConfirmed(true, "C1"), times(1));
+    telemetry.verify(() -> InvoiceInboxTelemetry.documentConfirmed(eq(true), eq("C1"), any()), times(1));
     failure.verifyNoInteractions();
   }
 
@@ -241,7 +253,7 @@ class InvoiceInboxConfirmTest {
     work.verify(() -> InvoiceInboxConfirmWork.run(eq(row), document.capture(), found.capture()));
     assertEquals(1, document.getValue().getInt("version"));
     assertSame(lookups, found.getValue().get());
-    telemetry.verify(() -> InvoiceInboxTelemetry.documentConfirmed(false, "C1"));
+    telemetry.verify(() -> InvoiceInboxTelemetry.documentConfirmed(eq(false), eq("C1"), any()));
   }
 
   @Test
@@ -465,7 +477,7 @@ class InvoiceInboxConfirmTest {
     assertTrue(body.getBoolean("totalMismatch"), "the fallback shape carries the warning too");
     failure.verifyNoInteractions();
     verify(dal, never()).rollbackAndClose();
-    telemetry.verify(() -> InvoiceInboxTelemetry.documentConfirmed(true, "C1"), times(1));
+    telemetry.verify(() -> InvoiceInboxTelemetry.documentConfirmed(eq(true), eq("C1"), any()), times(1));
   }
 
   @Test
@@ -478,8 +490,456 @@ class InvoiceInboxConfirmTest {
 
     assertNotNull(InvoiceInboxConfirm.confirm(ROW_ID, null));
 
-    telemetry.verify(() -> InvoiceInboxTelemetry.documentConfirmed(eq(false), eq("C1")));
+    telemetry.verify(() -> InvoiceInboxTelemetry.documentConfirmed(eq(false), eq("C1"), any()));
     work.verify(() -> InvoiceInboxConfirmWork.run(any(), any(), any()), times(1));
     verify(dal, never()).rollbackAndClose();
+  }
+
+  // ------------------------------------------------------------------ processing time (ETP-6615)
+
+  /** The seconds the freeze was asked to add, for the one call this test expects. */
+  private BigDecimal frozenShare() {
+    ArgumentCaptor<BigDecimal> share = ArgumentCaptor.forClass(BigDecimal.class);
+    timing.verify(() -> InvoiceInboxTiming.freezeAtConfirm(eq(ROW_ID), share.capture()), times(1));
+    return share.getValue();
+  }
+
+  private void aFreshConfirmation() {
+    claimOpens(false);
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any()))
+        .thenReturn(done(false, false, 0, false));
+  }
+
+  @Test
+  @DisplayName("a timing body is accepted: the freeze adds the dialog share plus the server's own time")
+  void aTimingBodyIsAccepted() throws Exception {
+    aFreshConfirmation();
+
+    NeoResponse response = InvoiceInboxConfirm.confirm(ROW_ID,
+        new JSONObject().put("updated", "T-1").put("timing", new JSONObject().put("shareMs", 1830)));
+
+    assertEquals(200, response.getHttpStatus());
+    claim.verify(() -> InvoiceInboxConfirmClaim.open(ROW_ID, "T-1"));
+    BigDecimal share = frozenShare();
+    assertTrue(share.compareTo(new BigDecimal("1.830")) >= 0, "at least the dialog share: " + share);
+    assertTrue(share.compareTo(new BigDecimal("31.830")) < 0,
+        "the server's own time is tiny in a unit test: " + share);
+  }
+
+  @Test
+  @DisplayName("timing alone (no updated) is a valid body: the token is the empty one")
+  void timingWithoutATokenIsValid() throws Exception {
+    aFreshConfirmation();
+
+    NeoResponse response = InvoiceInboxConfirm.confirm(ROW_ID,
+        new JSONObject().put("timing", new JSONObject().put("shareMs", 500)));
+
+    assertEquals(200, response.getHttpStatus());
+    claim.verify(() -> InvoiceInboxConfirmClaim.open(ROW_ID, ""));
+    assertTrue(frozenShare().compareTo(new BigDecimal("0.500")) >= 0);
+  }
+
+  @Test
+  @DisplayName("an unknown key is still 400 invalid_request, even next to a valid timing; nothing is frozen")
+  void anUnknownKeyIsStillRefusedNextToTiming() throws Exception {
+    assertRefusal(InvoiceInboxConfirm.confirm(ROW_ID, new JSONObject().put("updated", "T")
+        .put("timing", new JSONObject().put("shareMs", 5)).put("extra", 1)), 400,
+        "invalid_request");
+    assertRefusal(InvoiceInboxConfirm.confirm(ROW_ID, new JSONObject()
+        .put("timings", new JSONObject().put("shareMs", 5))), 400, "invalid_request");
+
+    claim.verifyNoInteractions();
+    timing.verify(() -> InvoiceInboxTiming.freezeAtConfirm(any(), any()), never());
+  }
+
+  @Test
+  @DisplayName("a malformed timing is IGNORED, never a 400: the confirmation proceeds and only the server time is added")
+  void aMalformedTimingIsIgnored() throws Exception {
+    Object[] malformed = { "oops", 7, true, new org.codehaus.jettison.json.JSONArray().put(1),
+        JSONObject.NULL, new JSONObject(), new JSONObject().put("shareMs", "1830"),
+        new JSONObject().put("shareMs", -5), new JSONObject().put("shareMs", JSONObject.NULL),
+        new JSONObject().put("shareMs", true), new JSONObject().put("other", 100) };
+    for (Object value : malformed) {
+      aFreshConfirmation();
+
+      NeoResponse response = InvoiceInboxConfirm.confirm(ROW_ID,
+          new JSONObject().put("updated", "T").put("timing", value));
+
+      assertEquals(200, response.getHttpStatus(), String.valueOf(value));
+      assertTrue(frozenShare().compareTo(new BigDecimal("30")) < 0,
+          "no dialog share was credited for " + value);
+      timing.clearInvocations();
+      work.clearInvocations();
+    }
+  }
+
+  @Test
+  @DisplayName("shareMs is clamped to 600000 ms: a huge value credits ten minutes, not more")
+  void theShareIsClamped() throws Exception {
+    aFreshConfirmation();
+
+    InvoiceInboxConfirm.confirm(ROW_ID,
+        new JSONObject().put("timing", new JSONObject().put("shareMs", 9_000_000_000L)));
+
+    BigDecimal share = frozenShare();
+    assertTrue(share.compareTo(new BigDecimal("600.000")) >= 0, share.toPlainString());
+    assertTrue(share.compareTo(new BigDecimal("630.000")) < 0, share.toPlainString());
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = { 0L, 1L, 599_999L, 600_000L })
+  @DisplayName("shareMs inside the limit is credited as it is, to the millisecond")
+  void aShareInsideTheLimitIsCreditedAsIs(long shareMs) throws Exception {
+    aFreshConfirmation();
+
+    InvoiceInboxConfirm.confirm(ROW_ID,
+        new JSONObject().put("timing", new JSONObject().put("shareMs", shareMs)));
+
+    BigDecimal credited = InvoiceInboxTiming.secondsOfMillis(shareMs);
+    BigDecimal share = frozenShare();
+    assertTrue(share.compareTo(credited) >= 0, share + " < " + credited);
+    assertTrue(share.compareTo(credited.add(new BigDecimal("30"))) < 0, share.toPlainString());
+  }
+
+  @Test
+  @DisplayName("the freeze runs once, after the unit of work committed and before the event, which receives its times")
+  void theFreezeRunsAfterTheCommitAndFeedsTheEvent() throws Exception {
+    List<String> order = new ArrayList<>();
+    InvoiceInboxTiming.Times frozen = new InvoiceInboxTiming.Times(new BigDecimal("12.0"),
+        new BigDecimal("30.0"), new BigDecimal("42.0"));
+    claimOpens(false);
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any())).thenAnswer(invocation -> {
+      order.add("work");
+      return done(true, false, 0, false);
+    });
+    timing.when(() -> InvoiceInboxTiming.freezeAtConfirm(anyString(), any()))
+        .thenAnswer(invocation -> {
+          order.add("freeze");
+          return frozen;
+        });
+    telemetry.when(() -> InvoiceInboxTelemetry.documentConfirmed(
+        org.mockito.ArgumentMatchers.anyBoolean(), any(), any())).thenAnswer(invocation -> {
+          order.add("event");
+          return null;
+        });
+
+    InvoiceInboxConfirm.confirm(ROW_ID, new JSONObject().put("timing",
+        new JSONObject().put("shareMs", 1000)));
+
+    assertEquals(List.of("work", "freeze", "event"), order);
+    telemetry.verify(() -> InvoiceInboxTelemetry.documentConfirmed(eq(true), eq("C1"),
+        org.mockito.ArgumentMatchers.same(frozen)), times(1));
+    timing.verify(() -> InvoiceInboxTiming.freezeAtConfirm(anyString(), any()), times(1));
+  }
+
+  @Test
+  @DisplayName("no freeze on an alreadyConfirmed answer: a retry or double click changes no time")
+  void noFreezeWhenAlreadyConfirmed() throws Exception {
+    claimOpens(true);
+    when(row.getInvoice()).thenReturn(invoice);
+
+    NeoResponse response = InvoiceInboxConfirm.confirm(ROW_ID, new JSONObject()
+        .put("timing", new JSONObject().put("shareMs", 5000)));
+
+    assertTrue(response.getBody().getBoolean("alreadyConfirmed"));
+    timing.verify(() -> InvoiceInboxTiming.freezeAtConfirm(any(), any()), never());
+    telemetry.verifyNoInteractions();
+  }
+
+  @Test
+  @DisplayName("no freeze when the claim or the preflight refuses, or the unit of work fails or is refused")
+  void noFreezeOnAnyRefusalOrFailure() throws Exception {
+    // the claim refuses
+    InvoiceInboxConfirmClaim.Opened refused = opened(NeoResponse.error(409, "x"), null, false);
+    claim.when(() -> InvoiceInboxConfirmClaim.open(anyString(), anyString())).thenReturn(refused);
+    InvoiceInboxConfirm.confirm(ROW_ID, new JSONObject().put("timing",
+        new JSONObject().put("shareMs", 1000)));
+
+    // the preflight refuses
+    claimOpens(false);
+    checks.when(() -> InvoiceInboxConfirmChecks.preflight(any(), any(), any()))
+        .thenReturn(NeoResponse.error(422, "invalid"));
+    InvoiceInboxConfirm.confirm(ROW_ID, new JSONObject().put("timing",
+        new JSONObject().put("shareMs", 1000)));
+
+    // the unit of work stops
+    checks.when(() -> InvoiceInboxConfirmChecks.preflight(any(), any(), any())).thenReturn(null);
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any()))
+        .thenThrow(new InvoiceInboxConfirmWork.Stop(InvoiceInboxFailureDetail.of(
+            InvoiceInboxFailureDetail.STEP_FAILED, "step", "line", "n", 1, "reason", "x")));
+    InvoiceInboxConfirm.confirm(ROW_ID, new JSONObject().put("timing",
+        new JSONObject().put("shareMs", 1000)));
+
+    // an unexpected failure
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any()))
+        .thenThrow(new IllegalStateException("boom"));
+    InvoiceInboxConfirm.confirm(ROW_ID, new JSONObject().put("timing",
+        new JSONObject().put("shareMs", 1000)));
+
+    timing.verify(() -> InvoiceInboxTiming.freezeAtConfirm(any(), any()), never());
+    telemetry.verifyNoInteractions();
+  }
+
+  @Test
+  @DisplayName("a confirmation with no body at all still freezes: only the server's own time is added")
+  void noBodyStillFreezesTheServerTime() throws Exception {
+    aFreshConfirmation();
+
+    InvoiceInboxConfirm.confirm(ROW_ID, null);
+
+    assertTrue(frozenShare().compareTo(new BigDecimal("30")) < 0);
+  }
+
+  // ------------------------------------------------------------------ the purchase matching result
+
+  private static JSONArray report(int lineNo) throws Exception {
+    return new JSONArray().put(new JSONObject().put("lineNo", lineNo).put("links", new JSONArray())
+        .put("unlinkedQty", 3));
+  }
+
+  @Test
+  @DisplayName("a first confirmation carries the matching the unit read, and does not read it again")
+  void aFirstConfirmationCarriesTheMatchingOfTheUnit() throws Exception {
+    claimOpens(false);
+    JSONArray carried = report(10);
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any()))
+        .thenReturn(new InvoiceInboxConfirmWork.Done("INV-1", false, false, 0, false, carried));
+
+    try (MockedStatic<PurchaseInvoiceMatchingReport> matching =
+        mockStatic(PurchaseInvoiceMatchingReport.class)) {
+      JSONObject body = InvoiceInboxConfirm.confirm(ROW_ID, null).getBody();
+
+      assertTrue(body.has("matching"));
+      assertEquals(10, body.getJSONArray("matching").getJSONObject(0).getInt("lineNo"));
+      assertEquals(3, body.getJSONArray("matching").getJSONObject(0).getInt("unlinkedQty"));
+      matching.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  @DisplayName("a unit that did not read the matching has it read now, once, for the committed invoice")
+  void aDoneWithoutMatchingIsReadOnDemand() throws Exception {
+    claimOpens(false);
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any()))
+        .thenReturn(done(false, false, 0, false));
+
+    try (MockedStatic<PurchaseInvoiceMatchingReport> matching =
+        mockStatic(PurchaseInvoiceMatchingReport.class)) {
+      matching.when(() -> PurchaseInvoiceMatchingReport.forInvoiceOrEmpty("INV-1"))
+          .thenReturn(report(20));
+
+      JSONObject body = InvoiceInboxConfirm.confirm(ROW_ID, null).getBody();
+
+      assertEquals(20, body.getJSONArray("matching").getJSONObject(0).getInt("lineNo"));
+      matching.verify(() -> PurchaseInvoiceMatchingReport.forInvoiceOrEmpty("INV-1"), times(1));
+    }
+  }
+
+  @Test
+  @DisplayName("an invoice with nothing matched still answers matching as an empty array, never absent or null")
+  void theMatchingIsAlwaysPresent() throws Exception {
+    claimOpens(false);
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any()))
+        .thenReturn(new InvoiceInboxConfirmWork.Done("INV-1", false, false, 0, false,
+            new JSONArray()));
+
+    JSONObject body = InvoiceInboxConfirm.confirm(ROW_ID, null).getBody();
+
+    assertTrue(body.has("matching"));
+    assertFalse(body.isNull("matching"));
+    assertEquals(0, body.getJSONArray("matching").length());
+  }
+
+  @Test
+  @DisplayName("the degraded answer (the answer failed after the commit) still freezes the time and emits once")
+  void theDegradedAnswerFreezesAndEmitsOnce() throws Exception {
+    claimOpens(false);
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any()))
+        .thenReturn(new InvoiceInboxConfirmWork.Done("INV-1", false, false, 0, false, report(40)));
+    when(dal.get(Invoice.class, "INV-1")).thenThrow(new IllegalStateException("session closed"));
+
+    JSONObject body = InvoiceInboxConfirm.confirm(ROW_ID, null).getBody();
+
+    assertTrue(body.getBoolean("alreadyConfirmed"), "the idempotent shape");
+    assertEquals(1, body.getJSONArray("matching").length());
+    timing.verify(() -> InvoiceInboxTiming.freezeAtConfirm(eq(ROW_ID), any()), times(1));
+    telemetry.verify(() -> InvoiceInboxTelemetry.documentConfirmed(eq(false), eq("C1"), any()),
+        times(1));
+  }
+
+  @Test
+  @DisplayName("a refusal carries no matching and freezes and emits nothing")
+  void aRefusalCarriesNoMatching() throws Exception {
+    claimOpens(false);
+    checks.when(() -> InvoiceInboxConfirmChecks.preflight(any(), any(), any()))
+        .thenReturn(NeoResponse.error(422, "invalid"));
+
+    NeoResponse response = InvoiceInboxConfirm.confirm(ROW_ID, null);
+
+    assertEquals(422, response.getHttpStatus());
+    assertFalse(response.getBody().has("matching"));
+    timing.verify(() -> InvoiceInboxTiming.freezeAtConfirm(any(), any()), never());
+    telemetry.verifyNoInteractions();
+  }
+
+  @Test
+  @DisplayName("a second confirm replays the matching of the invoice from what is persisted")
+  void theReplayCarriesTheMatchingOfTheInvoice() throws Exception {
+    claimOpens(true);
+    when(row.getInvoice()).thenReturn(invoice);
+
+    try (MockedStatic<PurchaseInvoiceMatchingReport> matching =
+        mockStatic(PurchaseInvoiceMatchingReport.class)) {
+      matching.when(() -> PurchaseInvoiceMatchingReport.forInvoiceOrEmpty("INV-1"))
+          .thenReturn(report(30));
+
+      JSONObject body = InvoiceInboxConfirm.confirm(ROW_ID, null).getBody();
+
+      assertTrue(body.getBoolean("alreadyConfirmed"));
+      assertEquals(30, body.getJSONArray("matching").getJSONObject(0).getInt("lineNo"));
+    }
+    work.verifyNoInteractions();
+  }
+
+  @Test
+  @DisplayName("a replay whose row has no invoice answers an empty matching and reads nothing")
+  void theReplayWithoutAnInvoiceHasAnEmptyMatching() throws Exception {
+    claimOpens(true);
+    when(row.getInvoice()).thenReturn(null);
+
+    try (MockedStatic<PurchaseInvoiceMatchingReport> matching =
+        mockStatic(PurchaseInvoiceMatchingReport.class)) {
+      JSONObject body = InvoiceInboxConfirm.confirm(ROW_ID, null).getBody();
+
+      assertEquals(0, body.getJSONArray("matching").length());
+      matching.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  @DisplayName("the degraded answer after a failed answer build carries the matching too")
+  void theDegradedAnswerCarriesTheMatching() throws Exception {
+    claimOpens(false);
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any()))
+        .thenReturn(new InvoiceInboxConfirmWork.Done("INV-1", true, false, 1, false, report(40)));
+    when(dal.get(Invoice.class, "INV-1")).thenThrow(new IllegalStateException("session closed"));
+
+    JSONObject body = InvoiceInboxConfirm.confirm(ROW_ID, null).getBody();
+
+    assertTrue(body.getBoolean("alreadyConfirmed"));
+    assertEquals(40, body.getJSONArray("matching").getJSONObject(0).getInt("lineNo"));
+  }
+
+  @Test
+  @DisplayName("the degraded answer reads the matching on demand when the unit carried none")
+  void theDegradedAnswerReadsTheMatchingOnDemand() throws Exception {
+    claimOpens(false);
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any()))
+        .thenReturn(done(false, false, 0, false));
+    when(dal.get(Invoice.class, "INV-1")).thenThrow(new IllegalStateException("session closed"));
+
+    try (MockedStatic<PurchaseInvoiceMatchingReport> matching =
+        mockStatic(PurchaseInvoiceMatchingReport.class)) {
+      matching.when(() -> PurchaseInvoiceMatchingReport.forInvoiceOrEmpty("INV-1"))
+          .thenReturn(report(50));
+
+      JSONObject body = InvoiceInboxConfirm.confirm(ROW_ID, null).getBody();
+
+      assertEquals(50, body.getJSONArray("matching").getJSONObject(0).getInt("lineNo"));
+    }
+  }
+
+  @Test
+  @DisplayName("a failed confirmation answers no matching: there is no invoice")
+  void aFailedConfirmationHasNoMatching() throws Exception {
+    claimOpens(false);
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any()))
+        .thenThrow(new InvoiceInboxConfirmWork.Stop(InvoiceInboxFailureDetail.of(
+            InvoiceInboxFailureDetail.STEP_FAILED, "step", "line", "n", 2, "reason", "x")));
+
+    NeoResponse response = InvoiceInboxConfirm.confirm(ROW_ID, null);
+
+    assertRefusal(response, 422, "confirm_failed");
+    assertFalse(response.getBody().has("matching"));
+  }
+
+  // ------------------------------------------------------------------ the matching flag is off
+
+  /**
+   * The real {@link PurchaseInvoiceMatchingReport} behind a flag that reads off: the answer must
+   * carry an empty {@code matching} and the report must not touch the database.
+   */
+  private MockedStatic<PurchaseInvoiceAutoMatchingFlag> flagOff() {
+    MockedStatic<PurchaseInvoiceAutoMatchingFlag> flag =
+        mockStatic(PurchaseInvoiceAutoMatchingFlag.class);
+    flag.when(PurchaseInvoiceAutoMatchingFlag::isEnabled).thenReturn(false);
+    return flag;
+  }
+
+  @Test
+  @DisplayName("flag off: a first confirmation answers matching as an empty array and reads nothing")
+  void withTheFlagOffAFirstConfirmationAnswersAnEmptyMatching() throws Exception {
+    claimOpens(false);
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any()))
+        .thenReturn(done(false, false, 0, false));
+
+    try (MockedStatic<PurchaseInvoiceAutoMatchingFlag> flag = flagOff()) {
+      JSONObject body = InvoiceInboxConfirm.confirm(ROW_ID, null).getBody();
+
+      assertTrue(body.has("matching"));
+      assertEquals(0, body.getJSONArray("matching").length());
+      verify(dal, never()).getConnection(org.mockito.ArgumentMatchers.anyBoolean());
+    }
+  }
+
+  @Test
+  @DisplayName("flag off: the replay of a confirmed row answers an empty matching")
+  void withTheFlagOffTheReplayAnswersAnEmptyMatching() throws Exception {
+    claimOpens(true);
+    when(row.getInvoice()).thenReturn(invoice);
+
+    try (MockedStatic<PurchaseInvoiceAutoMatchingFlag> flag = flagOff()) {
+      JSONObject body = InvoiceInboxConfirm.confirm(ROW_ID, null).getBody();
+
+      assertTrue(body.getBoolean("alreadyConfirmed"));
+      assertEquals(0, body.getJSONArray("matching").length());
+      verify(dal, never()).getConnection(org.mockito.ArgumentMatchers.anyBoolean());
+    }
+  }
+
+  @Test
+  @DisplayName("flag off: the degraded answer carries an empty matching too")
+  void withTheFlagOffTheDegradedAnswerAnswersAnEmptyMatching() throws Exception {
+    claimOpens(false);
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any()))
+        .thenReturn(done(false, false, 0, false));
+    when(dal.get(Invoice.class, "INV-1")).thenThrow(new IllegalStateException("session closed"));
+
+    try (MockedStatic<PurchaseInvoiceAutoMatchingFlag> flag = flagOff()) {
+      JSONObject body = InvoiceInboxConfirm.confirm(ROW_ID, null).getBody();
+
+      assertTrue(body.getBoolean("alreadyConfirmed"));
+      assertEquals(0, body.getJSONArray("matching").length());
+    }
+  }
+
+  @Test
+  @DisplayName("flag on: a unit that did not read the matching has it read, through the flag, once")
+  void withTheFlagOnTheOnDemandReadReachesTheDatabase() throws Exception {
+    claimOpens(false);
+    work.when(() -> InvoiceInboxConfirmWork.run(any(), any(), any()))
+        .thenReturn(done(false, false, 0, false));
+
+    try (MockedStatic<PurchaseInvoiceAutoMatchingFlag> flag =
+        mockStatic(PurchaseInvoiceAutoMatchingFlag.class)) {
+      flag.when(PurchaseInvoiceAutoMatchingFlag::isEnabled).thenReturn(true);
+
+      JSONObject body = InvoiceInboxConfirm.confirm(ROW_ID, null).getBody();
+
+      // The mocked DAL has no connection, so the real report is empty; what matters is that the
+      // flag allowed the read to be attempted.
+      assertEquals(0, body.getJSONArray("matching").length());
+      verify(dal, times(1)).getConnection(false);
+    }
   }
 }

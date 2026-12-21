@@ -222,6 +222,7 @@ public class FinancialAccountsPageHandler implements NeoHandler {
    * this account either as its regular or its PO financial account (two separate FK columns on the
    * same table). Bind order: (clientId, orgs) repeated once per branch, in source order.
    */
+  // follow-up: Align the financial account list delete flags with the DELETE checks
   private static final String DELETE_BLOCKERS_BY_ACCOUNT_SQL =
       "SELECT ft.fin_financial_account_id, 'TRANSACTIONS' AS reason "
           + "  FROM fin_finacc_transaction ft "
@@ -546,8 +547,6 @@ public class FinancialAccountsPageHandler implements NeoHandler {
    * @throws JSONException if the JSON assembly fails
    */
   JSONObject buildSummary(List<AccountRow> accounts, OrgCurrency orgCurrency) throws JSONException {
-    JSONObject summary = new JSONObject();
-
     Map<String, CurrencyTotal> byCurrency = new LinkedHashMap<>();
     int accountsWithPending = 0;
 
@@ -564,10 +563,46 @@ public class FinancialAccountsPageHandler implements NeoHandler {
       }
     }
 
-    putTotalBalance(summary, byCurrency.values(), orgCurrency);
+    return assembleSummary(byCurrency.values(), accountsWithPending, orgCurrency);
+  }
+
+  /**
+   * Builds the sidebar summary from the whole-set grouped query of the list
+   * ({@link FinancialAccountListSummary#load}), so it covers every account of the filtered set and
+   * not only the loaded page. Same output shape as {@link #buildSummary(List, OrgCurrency)}, but
+   * it follows the list's filter literally: archived accounts are counted when the filter includes
+   * them (the page-based summary always skips them).
+   *
+   * @param groups one group per currency of the filtered set, in the order the sidebar lists them
+   * @param orgCurrency the organization's functional currency, or {@code null} when unresolvable
+   * @return the summary JSON
+   * @throws JSONException if the JSON assembly fails
+   */
+  JSONObject buildSummaryFromGroups(Collection<FinancialAccountListSummary.Group> groups,
+      OrgCurrency orgCurrency) throws JSONException {
+    Map<String, CurrencyTotal> byCurrency = new LinkedHashMap<>();
+    int accountsWithPending = 0;
+    for (FinancialAccountListSummary.Group group : groups) {
+      byCurrency.computeIfAbsent(group.currencyIso,
+          k -> new CurrencyTotal(new Currency(group.currencyId, group.currencyIso)))
+          .add(group.balance);
+      accountsWithPending += group.pendingAccounts;
+    }
+    return assembleSummary(byCurrency.values(), accountsWithPending, orgCurrency);
+  }
+
+  /**
+   * The one place that writes the summary shape the sidebar reads: converted total, per-currency
+   * subtotals and the pending-accounts counter. Shared by the page-based and the whole-set paths so
+   * they cannot drift apart.
+   */
+  private JSONObject assembleSummary(Collection<CurrencyTotal> totals, int accountsWithPending,
+      OrgCurrency orgCurrency) throws JSONException {
+    JSONObject summary = new JSONObject();
+    putTotalBalance(summary, totals, orgCurrency);
 
     JSONArray currencyArr = new JSONArray();
-    for (CurrencyTotal entry : byCurrency.values()) {
+    for (CurrencyTotal entry : totals) {
       JSONObject c = new JSONObject();
       c.put("currencyIso", entry.currency.iso);
       c.put("total", entry.total);

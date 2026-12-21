@@ -151,6 +151,17 @@ git add src-db/database/sourcedata/
 git commit -m "Fix XML sourcedata order"
 ```
 
+## Copilot support: environment of the BFF-only endpoints
+
+The Copilot's support tools read internal knowledge through two endpoints that only the AI BFF may call
+(`POST /sws/support/roadmap`, flag `support-roadmap-tool`, and `POST /sws/support/code-search`, flag
+`support-code-search`). Besides the user's own credential they require a shared secret:
+
+| Variable (or property) | Purpose |
+|---|---|
+| `ETGO_SUPPORT_BFF_SECRET` (`support.bff.secret`) | Secret the BFF sends in the `X-Support-Bff-Secret` header (the same value is `ETGO_SUPPORT_BFF_SECRET` in the BFF). Not set: both endpoints answer 404. Missing or wrong header: 403. The browser never has it. |
+| `ETGO_SUPPORT_GITHUB_TOKEN` (`support.github.token`) | GitHub token of those lookups; the code search also needs `contents:read` on the organization. |
+
 ## Project Structure
 
 ```

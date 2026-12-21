@@ -16,6 +16,7 @@ com.etendoerp.go.schemaforge.BankBounceKpiTelemetryIdentityTest
 com.etendoerp.go.schemaforge.BankBounceLineTextTest
 com.etendoerp.go.schemaforge.BankBouncePairServiceTest
 com.etendoerp.go.schemaforge.BankBouncePaymentGuardTest
+com.etendoerp.go.schemaforge.BankConnectionStateTest
 com.etendoerp.go.schemaforge.BankStatementAgentActionsContractTest
 com.etendoerp.go.schemaforge.BankStatementAgentActionsTest
 com.etendoerp.go.schemaforge.BankStatementAgentValidationTest
@@ -55,6 +56,7 @@ com.etendoerp.go.schemaforge.FinancialAccountHandlerEndpointTypeTest
 com.etendoerp.go.schemaforge.FinancialAccountHandlerProviderLogoTest
 com.etendoerp.go.schemaforge.FinancialAccountHandlerProviderTest
 com.etendoerp.go.schemaforge.FinancialAccountHandlerTest
+com.etendoerp.go.schemaforge.FinancialAccountListSummaryTest
 com.etendoerp.go.schemaforge.FinancialAccountMovementActionsTest
 com.etendoerp.go.schemaforge.FinancialAccountSupportTest
 com.etendoerp.go.schemaforge.FinancialAccountTransactionsEndpointTest

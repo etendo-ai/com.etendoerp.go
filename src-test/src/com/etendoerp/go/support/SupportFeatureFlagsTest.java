@@ -83,4 +83,63 @@ class SupportFeatureFlagsTest {
       assertFalse(SupportFeatureFlags.copilotNativeSupport("a@b.c", "C1"), "unified on, native off");
     }
   }
+  @Test
+  @DisplayName("The roadmap tool needs native support (and so unified) on as well: the flag alone reads off, all three read on")
+  void roadmapToolRequiresNative() {
+    try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+      assertFalse(SupportFeatureFlags.supportRoadmapTool("a@b.c", "C1"), "everything off is the default");
+      flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_SUPPORT_ROADMAP_TOOL),
+          any(FeatureFlagContext.class))).thenReturn(true);
+      assertFalse(SupportFeatureFlags.supportRoadmapTool("a@b.c", "C1"), "roadmap on, native off");
+      flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_UNIFIED_SUPPORT_COPILOT),
+          any(FeatureFlagContext.class))).thenReturn(true);
+      assertFalse(SupportFeatureFlags.supportRoadmapTool("a@b.c", "C1"), "roadmap and unified on, native off");
+      flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_COPILOT_NATIVE_SUPPORT),
+          any(FeatureFlagContext.class))).thenReturn(true);
+      assertTrue(SupportFeatureFlags.supportRoadmapTool("a@b.c", "C1"), "all three on");
+    }
+    try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+      flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_UNIFIED_SUPPORT_COPILOT),
+          any(FeatureFlagContext.class))).thenReturn(true);
+      flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_COPILOT_NATIVE_SUPPORT),
+          any(FeatureFlagContext.class))).thenReturn(true);
+      assertFalse(SupportFeatureFlags.supportRoadmapTool("a@b.c", "C1"), "native on, roadmap off");
+    }
+  }
+
+  @Test
+  @DisplayName("Answer quality, turn logging, strong model, code search and user features each need native support on and their own flag; "
+      + "everything off is the default")
+  void newSupportFlagsRequireNativeAndTheirOwnFlag() {
+    String[] keys = { GoFeatureFlags.FLAG_SUPPORT_ANSWER_QUALITY, GoFeatureFlags.FLAG_SUPPORT_TURN_LOGGING,
+        GoFeatureFlags.FLAG_SUPPORT_STRONG_MODEL, GoFeatureFlags.FLAG_SUPPORT_CODE_SEARCH,
+        GoFeatureFlags.FLAG_SUPPORT_JIRA_CREATE_VERIFY, GoFeatureFlags.FLAG_SUPPORT_USER_FEATURES };
+    java.util.function.BiPredicate<String, String>[] reads = new java.util.function.BiPredicate[] {
+        (java.util.function.BiPredicate<String, String>) SupportFeatureFlags::supportAnswerQuality,
+        (java.util.function.BiPredicate<String, String>) SupportFeatureFlags::supportTurnLogging,
+        (java.util.function.BiPredicate<String, String>) SupportFeatureFlags::supportStrongModel,
+        (java.util.function.BiPredicate<String, String>) SupportFeatureFlags::supportCodeSearch,
+        (java.util.function.BiPredicate<String, String>) SupportFeatureFlags::supportJiraCreateVerify,
+        (java.util.function.BiPredicate<String, String>) SupportFeatureFlags::supportUserFeatures };
+    for (int i = 0; i < keys.length; i++) {
+      final String key = keys[i];
+      try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+        assertFalse(reads[i].test("a@b.c", "C1"), key + ": everything off is the default");
+        flags.when(() -> GoFeatureFlags.isEnabled(eq(key), any(FeatureFlagContext.class))).thenReturn(true);
+        assertFalse(reads[i].test("a@b.c", "C1"), key + ": own flag on, native off");
+        flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_UNIFIED_SUPPORT_COPILOT),
+            any(FeatureFlagContext.class))).thenReturn(true);
+        flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_COPILOT_NATIVE_SUPPORT),
+            any(FeatureFlagContext.class))).thenReturn(true);
+        assertTrue(reads[i].test("a@b.c", "C1"), key + ": all three on");
+      }
+      try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+        flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_UNIFIED_SUPPORT_COPILOT),
+            any(FeatureFlagContext.class))).thenReturn(true);
+        flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_COPILOT_NATIVE_SUPPORT),
+            any(FeatureFlagContext.class))).thenReturn(true);
+        assertFalse(reads[i].test("a@b.c", "C1"), key + ": native on, own flag off");
+      }
+    }
+  }
 }

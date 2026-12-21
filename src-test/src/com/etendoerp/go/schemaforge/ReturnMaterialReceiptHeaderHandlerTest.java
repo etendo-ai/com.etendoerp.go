@@ -1093,7 +1093,9 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
             .fieldName("createReturnInvoice").recordId("rec-1").build());
 
         assertEquals(500, result.getHttpStatus());
-        Mockito.verify(dal, Mockito.times(1)).rollbackAndClose();
+        // ETP-6520: the completion service now rolls back on a refused completion too; the handler's own
+        // rollback is the harmless defensive second one, so what is pinned is that it rolls back.
+        Mockito.verify(dal, Mockito.atLeastOnce()).rollbackAndClose();
         Mockito.verify(dal, Mockito.never()).commitAndClose();
       }
     }

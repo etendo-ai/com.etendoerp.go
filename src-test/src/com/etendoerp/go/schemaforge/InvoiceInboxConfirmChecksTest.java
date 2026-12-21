@@ -274,6 +274,22 @@ class InvoiceInboxConfirmChecksTest {
   // ------------------------------------------------------------------ the references
 
   @Test
+  @DisplayName("ETP-6361: a new vendor's address gap is vendor_address_incomplete with the fields to fill")
+  void incompleteNewVendorAddress() throws Exception {
+    JSONObject gap = new JSONObject(
+        "{structured:true,require:'all',fields:['address','city']}");
+    verdict(new InvoiceInboxValidator.Result(List.of("vendorAddress"), "MISSING_FIELDS",
+        new JSONObject().put("vendorAddress", gap)));
+
+    NeoResponse response = preflight(document(NEW_VENDOR, "[]"));
+
+    assertRefusal(response, 422, "vendor_address_incomplete");
+    JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals("[\"address\",\"city\"]", error.getJSONArray("fields").toString());
+    assertEquals("all", error.getString("require"));
+  }
+
+  @Test
   @DisplayName("a linked vendor that no longer resolves for the tenant is vendor_address_missing")
   void aStaleVendor() throws Exception {
     when(lookups.vendorById("V1")).thenReturn(Optional.empty());
@@ -300,6 +316,27 @@ class InvoiceInboxConfirmChecksTest {
         response.getBody().getJSONObject("error").getJSONArray("missing").toString());
     markReviewed.verifyNoInteractions();
     verify(dal, never()).save(any());
+  }
+
+  @Test
+  @DisplayName("ETP-6364: the confirm preflight reads only state, id and new: a product with historyMatch is judged exactly like one without")
+  void historyMatchChangesNoConfirmOutcome() throws Exception {
+    when(lookups.productById("P-OLD")).thenReturn(Optional.empty());
+    String plain = "[{index:0,product:{state:'linked',id:'P-OLD'},tax:{id:'T21'}},"
+        + "{index:1,product:{state:'linked',id:'P1'},tax:{id:'T21'}}]";
+    String similar = "[{index:0,product:{state:'linked',id:'P-OLD',matchedBy:'history',"
+        + "historyMatch:'similar'},tax:{id:'T21'}},{index:1,product:{state:'linked',id:'P1',"
+        + "matchedBy:'history',historyMatch:'similar'},tax:{id:'T21'}}]";
+
+    NeoResponse without = preflight(document(NEW_VENDOR, plain));
+    NeoResponse with = preflight(document(NEW_VENDOR, similar));
+
+    assertRefusal(with, 422, "not_valid");
+    assertEquals(without.getHttpStatus(), with.getHttpStatus());
+    assertEquals(without.getBody().getJSONObject("error").getJSONArray("missing").toString(),
+        with.getBody().getJSONObject("error").getJSONArray("missing").toString());
+    assertEquals("[\"line[0].product\"]",
+        with.getBody().getJSONObject("error").getJSONArray("missing").toString());
   }
 
   @Test

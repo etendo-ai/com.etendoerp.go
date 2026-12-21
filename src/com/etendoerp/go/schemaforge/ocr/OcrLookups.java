@@ -33,7 +33,7 @@ import java.util.Optional;
  * {@link AddressState#UNKNOWN} / unknown flags, never an exception, because the review must still
  * answer. Nothing here creates or changes anything.</p>
  */
-public interface OcrLookups {
+public interface OcrLookups extends OcrSupplierMemory {
 
   /** A business partner as the selector lists it. */
   final class Party {
@@ -68,6 +68,25 @@ public interface OcrLookups {
     public String name() {
       return name;
     }
+  }
+
+  /**
+   * A partner with its whole-name similarity to a printed name (ETP-6361).
+   *
+   * @param party      the partner
+   * @param similarity the whole-name similarity, 0 to 100 (scale 2)
+   */
+  record ScoredParty(Party party, BigDecimal similarity) {
+  }
+
+  /**
+   * A region of a country (ETP-6361), to validate the region of a vendor to create.
+   *
+   * @param id        the region id
+   * @param name      the region name
+   * @param countryId the id of the country it belongs to
+   */
+  record RegionRef(String id, String name, String countryId) {
   }
 
   /** What the review panel shows of a vendor next to its name (ETP-6050). */
@@ -343,23 +362,91 @@ public interface OcrLookups {
     }
   }
 
+  /**
+   * A product the vendor's completed purchase invoice lines with the same description were booked
+   * to (ETP-6364), with how many lines.
+   */
+  final class HistoryProduct {
+    private final String id;
+    private final String name;
+    private final int count;
+
+    /**
+     * Describes a product of the vendor's history.
+     *
+     * @param id    the product id
+     * @param name  the product name
+     * @param count the number of lines booked to it
+     */
+    public HistoryProduct(String id, String name, int count) {
+      this.id = id;
+      this.name = name;
+      this.count = count;
+    }
+
+    /**
+     * Returns the product id.
+     *
+     * @return the product id
+     */
+    public String id() {
+      return id;
+    }
+
+    /**
+     * Returns the product name.
+     *
+     * @return the product name
+     */
+    public String name() {
+      return name;
+    }
+
+    /**
+     * Returns how many lines were booked to the product.
+     *
+     * @return the number of lines
+     */
+    public int count() {
+      return count;
+    }
+  }
+
   /** A product the similarity search proposes for a line. */
   final class Candidate {
     private final String id;
     private final String name;
     private final String similarity;
+    private final String textSimilarity;
+    private final String matchType;
 
     /**
-     * Describes a candidate.
+     * Describes a candidate from a search that reports only the score.
      *
      * @param id         the product id
      * @param name       the product name
      * @param similarity the similarity as the search reports it, may be {@code null}
      */
     public Candidate(String id, String name, String similarity) {
+      this(id, name, similarity, null, null);
+    }
+
+    /**
+     * Describes a candidate.
+     *
+     * @param id             the product id
+     * @param name           the product name
+     * @param similarity     the score as the search reports it, may be {@code null}
+     * @param textSimilarity the whole-string similarity, may be {@code null}
+     * @param matchType      "exact", "normalized" or "fuzzy" (ETP-5895), may be {@code null}
+     */
+    public Candidate(String id, String name, String similarity, String textSimilarity,
+        String matchType) {
       this.id = id;
       this.name = name;
       this.similarity = similarity;
+      this.textSimilarity = textSimilarity;
+      this.matchType = matchType;
     }
 
     /**
@@ -387,6 +474,24 @@ public interface OcrLookups {
      */
     public String similarity() {
       return similarity;
+    }
+
+    /**
+     * Returns the whole-string similarity.
+     *
+     * @return the whole-string similarity, {@code null} when the search did not report it
+     */
+    public String textSimilarity() {
+      return textSimilarity;
+    }
+
+    /**
+     * Returns how the product's identifier relates to the description.
+     *
+     * @return "exact", "normalized" or "fuzzy", {@code null} when the search did not report it
+     */
+    public String matchType() {
+      return matchType;
     }
   }
 
@@ -503,6 +608,23 @@ public interface OcrLookups {
    * @return the vendors, empty when none or the search failed
    */
   default List<Party> vendorsByTaxId(String cleanTaxId, int limit) {
+    return List.of();
+  }
+
+  /**
+   * Vendors whose whole name is similar to the printed one (ETP-6361): both names normalized (lower
+   * case, no accents, no punctuation, no legal suffix such as SL or SA) and compared as a whole, so
+   * a short text inside a longer name never scores near 100. Only the session's readable active
+   * vendors, from the similarity floor of {@code minPercent}, best first, ties by name.
+   *
+   * <p>Default: no similarity search, so an implementation that does not support it never matches.</p>
+   *
+   * @param name       the vendor name as read
+   * @param minPercent the lowest similarity worth returning, 0 to 100
+   * @param limit      the most rows to return
+   * @return the vendors with their similarity, empty when none or the search failed
+   */
+  default List<ScoredParty> similarVendors(String name, int minPercent, int limit) {
     return List.of();
   }
 
@@ -802,6 +924,32 @@ public interface OcrLookups {
   }
 
   /**
+   * A region the session can use, by id (ETP-6361).
+   *
+   * <p>Default: nothing is found, so an implementation that does not support it never resolves.</p>
+   *
+   * @param id the region id
+   * @return the region, empty when it does not exist, is inactive or is not readable
+   */
+  default Optional<RegionRef> regionById(String id) {
+    return Optional.empty();
+  }
+
+  /**
+   * The country a printed country name stands for (ETP-6361), as a new vendor's address is created
+   * with: a blank name is the default country (Spain), a printed one is matched by ISO code, by name or label, or by the
+   * explicit {@code id:<c_country_id>} marker of an active country (a bare id is not matched).
+   *
+   * <p>Default: unknown.</p>
+   *
+   * @param printed the country as printed or typed, may be blank
+   * @return the country id, empty when nothing matches (never a guess)
+   */
+  default Optional<String> countryIdByPrinted(String printed) {
+    return Optional.empty();
+  }
+
+  /**
    * A vendor the session can use, by id.
    *
    * @param id the partner id
@@ -833,6 +981,25 @@ public interface OcrLookups {
    * @return one list per description (empty when nothing is similar), same order
    */
   List<List<Candidate>> productCandidates(List<String> descriptions);
+
+  /**
+   * As {@link #productCandidates(List)}, asking the search for up to {@code limit} candidates per
+   * description instead of its usual three (ETP-6361): the invoice inbox re-ranks them by
+   * whole-string similarity, which the search itself does not order by.
+   *
+   * <p>This form also reaches lower search scores than the one-argument form (ETP-6364: the feed of
+   * the typo rule, see {@link InboxProductTypo}); the caller applies its own similarity floor, so the
+   * extra candidates are never listed as such.</p>
+   *
+   * <p>Default: the usual answer, whatever the limit.</p>
+   *
+   * @param descriptions one per line, blank allowed
+   * @param limit        the most candidates per description
+   * @return one list per description, same order
+   */
+  default List<List<Candidate>> productCandidates(List<String> descriptions, int limit) {
+    return productCandidates(descriptions);
+  }
 
   /**
    * The tax a line should default to for a printed rate.

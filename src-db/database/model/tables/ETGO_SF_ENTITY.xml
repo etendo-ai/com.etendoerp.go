@@ -101,11 +101,18 @@
         <default/>
         <onCreateDefault/>
       </column>
+      <column name="OCR_MEMORY_COLUMN_ID" primaryKey="false" required="false" type="VARCHAR" size="32" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
       <foreign-key foreignTable="AD_CLIENT" name="ETGO_SF_ENT_CLI_FK">
         <reference local="AD_CLIENT_ID" foreign="AD_CLIENT_ID"/>
       </foreign-key>
       <foreign-key foreignTable="AD_MODULE" name="ETGO_SF_ENT_MOD_FK">
         <reference local="AD_MODULE_ID" foreign="AD_MODULE_ID"/>
+      </foreign-key>
+      <foreign-key foreignTable="AD_COLUMN" name="ETGO_SF_ENT_OCR_MEMORY_FK">
+        <reference local="OCR_MEMORY_COLUMN_ID" foreign="AD_COLUMN_ID"/>
       </foreign-key>
       <foreign-key foreignTable="AD_ORG" name="ETGO_SF_ENT_ORG_FK">
         <reference local="AD_ORG_ID" foreign="AD_ORG_ID"/>

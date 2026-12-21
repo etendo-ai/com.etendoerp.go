@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -103,6 +104,7 @@ class InvoiceInboxConfirmWorkTest {
   private MockedStatic<InvoiceSifPreset> sif;
   private MockedStatic<InvoiceCompletionService> completion;
   private MockedStatic<InvoiceInboxSummary> summary;
+  private MockedStatic<PurchaseInvoiceAutoMatchingFlag> matchingFlag;
   private MockedStatic<Utility> utility;
   private MockedConstruction<DalConnectionProvider> connectionProvider;
 
@@ -174,6 +176,10 @@ class InvoiceInboxConfirmWorkTest {
     completion = mockStatic(InvoiceCompletionService.class);
     summary = mockStatic(InvoiceInboxSummary.class);
     summary.when(() -> InvoiceInboxSummary.totalMismatch(any(), any())).thenReturn(false);
+    // The purchase auto-matching flag reads off unless a test turns it on: reading it resolves the
+    // account of the user (an admin-mode round trip) that the unit's own assertions must not see.
+    matchingFlag = mockStatic(PurchaseInvoiceAutoMatchingFlag.class);
+    matchingFlag.when(PurchaseInvoiceAutoMatchingFlag::isEnabled).thenReturn(false);
     live.when(() -> InvoiceInboxLiveChecks.documentCurrency(any(), any())).thenReturn(null);
     utility = mockStatic(Utility.class);
     utility.when(() -> Utility.getDocumentNoConnection(any(), any(), anyString(), anyString(),
@@ -198,6 +204,7 @@ class InvoiceInboxConfirmWorkTest {
   void tearDown() {
     connectionProvider.close();
     utility.close();
+    matchingFlag.close();
     summary.close();
     completion.close();
     sif.close();
@@ -317,6 +324,41 @@ class InvoiceInboxConfirmWorkTest {
   }
 
   @Test
+  @DisplayName("the supplier of the invoice is persisted on the row when the vendor is matched (ETP-6361)")
+  void aMatchedSupplierIsPersistedOnTheRow() throws Exception {
+    BusinessPartner supplier = mock(BusinessPartner.class);
+    when(invoice.getBusinessPartner()).thenReturn(supplier);
+
+    run(document(LINKED, EXISTING_LINE));
+
+    verify(row).setBusinessPartner(supplier);
+  }
+
+  @Test
+  @DisplayName("the supplier CREATED by the confirmation is persisted on the row, so the supplier filter finds it (ETP-6361)")
+  void aCreatedSupplierIsPersistedOnTheRow() throws Exception {
+    when(invoice.getBusinessPartner()).thenReturn(createdSupplier);
+
+    InvoiceInboxConfirmWork.Done done = run(document(NEW_VENDOR, EXISTING_LINE));
+
+    assertTrue(done.createdVendor);
+    InOrder order = inOrder(row);
+    order.verify(row).setInvoice(invoice);
+    order.verify(row).setBusinessPartner(createdSupplier);
+    order.verify(row).setStatus("CONFIRMED");
+  }
+
+  @Test
+  @DisplayName("an invoice that reports no supplier never blanks the one the row already had")
+  void aMissingSupplierLeavesTheRowAsItWas() throws Exception {
+    when(invoice.getBusinessPartner()).thenReturn(null);
+
+    run(document(LINKED, EXISTING_LINE));
+
+    verify(row, never()).setBusinessPartner(any());
+  }
+
+  @Test
   @DisplayName("everything is written before the completion: file attached, row linked CONFIRMED, then completed once")
   void theOrderOfTheUnit() throws Exception {
     run(document(LINKED, EXISTING_LINE));
@@ -362,6 +404,36 @@ class InvoiceInboxConfirmWorkTest {
   }
 
   // ------------------------------------------------------------------ master data
+
+  private static final String VENDOR_WITH_REGION = "{state:'new',extracted:{name:'Acme',taxId:'B1',"
+      + "address:'Calle 1',city:'Madrid',countryName:'Spain',region:'R_MD',regionName:'Madrid'}}";
+
+  @Test
+  @DisplayName("ETP-6361: the typed countryName and a region of that country are seeded on the address")
+  void theCheckedRegionIsSeeded() throws Exception {
+    when(lookups.regionById("R_MD")).thenReturn(
+        Optional.of(new OcrLookups.RegionRef("R_MD", "Madrid", "C_ES")));
+
+    run(document(VENDOR_WITH_REGION, EXISTING_LINE));
+
+    JSONObject body = opAt(0, 1).getJSONObject("body");
+    assertEquals("C_ES", body.getString("country"));
+    assertEquals("R_MD", body.getString("region"));
+  }
+
+  @Test
+  @DisplayName("ETP-6361: a stale region (gone, or of another country) is left out so the confirm cannot fail on it")
+  void aStaleRegionIsLeftOut() throws Exception {
+    when(lookups.regionById("R_MD")).thenReturn(
+        Optional.of(new OcrLookups.RegionRef("R_MD", "Madrid", "C_FR")));
+    run(document(VENDOR_WITH_REGION, EXISTING_LINE));
+    assertFalse(opAt(0, 1).getJSONObject("body").has("region"), "another country");
+
+    batches.clear();
+    when(lookups.regionById("R_MD")).thenReturn(Optional.empty());
+    run(document(VENDOR_WITH_REGION, EXISTING_LINE));
+    assertFalse(opAt(0, 1).getJSONObject("body").has("region"), "gone");
+  }
 
   @Test
   @DisplayName("a new vendor and a new product: the vendor and its address, then the product, in one batch; the invoice uses the created ids")
@@ -468,12 +540,34 @@ class InvoiceInboxConfirmWorkTest {
     String noAddress = "{state:'new',extracted:{name:'Acme'}}";
     String notNew = "{state:'none',extracted:{name:'Acme',city:'Madrid'}}";
 
-    for (String vendor : new String[] { oslo, noAddress, notNew }) {
+    // Pinned to the flat layout: the real flag comes from the local environment's properties.
+    try (MockedStatic<InvoiceInboxApplyVendorAddress> address =
+        mockStatic(InvoiceInboxApplyVendorAddress.class)) {
+      address.when(InvoiceInboxApplyVendorAddress::structuredEnabled).thenReturn(false);
+      for (String vendor : new String[] { oslo, noAddress, notNew }) {
+        InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+            () -> run(document(vendor, EXISTING_LINE)), vendor);
+        assertNotNull(stop.refusal(), vendor);
+        assertEquals("vendor_address_missing",
+            stop.refusal().getBody().getJSONObject("error").getString("code"));
+      }
+    }
+    assertTrue(batches.isEmpty());
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag ON, a new vendor without a street is a vendor_address_incomplete failure with its fields, nothing created")
+  void aNewVendorWithoutAStreetUnderTheStructuredFlag() throws Exception {
+    try (MockedStatic<InvoiceInboxApplyVendorAddress> address =
+        mockStatic(InvoiceInboxApplyVendorAddress.class)) {
+      address.when(InvoiceInboxApplyVendorAddress::structuredEnabled).thenReturn(true);
+
       InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
-          () -> run(document(vendor, EXISTING_LINE)), vendor);
-      assertNotNull(stop.refusal(), vendor);
-      assertEquals("vendor_address_missing",
-          stop.refusal().getBody().getJSONObject("error").getString("code"));
+          () -> run(document("{state:'new',extracted:{name:'Acme',city:'Madrid',postalCode:'28001'}}",
+              EXISTING_LINE)));
+
+      assertEquals("vendor_address_incomplete", stop.detail().code());
+      assertEquals(java.util.List.of("address"), stop.detail().params().get("fields"));
     }
     assertTrue(batches.isEmpty());
   }
@@ -550,6 +644,31 @@ class InvoiceInboxConfirmWorkTest {
       assertEquals(c[2], stop.detail().params().get("step"));
       assertEquals("Name is required", stop.detail().params().get("reason"));
       assertNull(stop.refusal());
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: the address handler's required-field refusal is vendor_address_incomplete only under the structured flag")
+  void addressHandlerRefusalMappingFollowsTheFlag() throws Exception {
+    for (boolean structured : new boolean[] { true, false }) {
+      try (MockedStatic<InvoiceInboxApplyVendorAddress> address =
+          mockStatic(InvoiceInboxApplyVendorAddress.class)) {
+        address.when(InvoiceInboxApplyVendorAddress::structuredEnabled).thenReturn(structured);
+        batches.clear();
+        batchFailures.clear();
+        batchFailures.add(failureOf("loc", "Missing required field(s): streetName", null));
+
+        InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+            () -> run(document(NEW_VENDOR, EXISTING_LINE)));
+
+        if (structured) {
+          assertEquals("vendor_address_incomplete", stop.detail().code());
+          assertEquals(java.util.List.of("address"), stop.detail().params().get("fields"));
+        } else {
+          assertEquals("step_failed", stop.detail().code());
+          assertEquals("Missing required field(s): streetName", stop.detail().params().get("reason"));
+        }
+      }
     }
   }
 
@@ -739,6 +858,38 @@ class InvoiceInboxConfirmWorkTest {
     assertEquals("refused", stop.detail().code());
     assertEquals("Period is closed", stop.detail().params().get("message"));
     scope.verify(NeoBatchScope::runAfterCommitActions, never());
+  }
+
+  @Test
+  @DisplayName("a completion refusal that names AD message keys (closed period) stores them as the identity (ETP-6361)")
+  void aRefusalOfTheCompletionCarriesItsMessageKeys() throws Exception {
+    completion.when(() -> InvoiceCompletionService.completeInvoiceOrThrow(anyString(), any()))
+        .thenThrow(new InvoiceCompletionService.CompletionRefusal(
+            "The Period does not exist or it is not opened", java.util.List.of("PeriodNotAvailable")));
+
+    InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+        () -> run(document(LINKED, EXISTING_LINE)));
+
+    assertEquals("refused", stop.detail().code());
+    assertEquals("The Period does not exist or it is not opened", stop.detail().params().get("message"));
+    assertEquals(java.util.List.of("PeriodNotAvailable"), stop.detail().params().get("messageKeys"));
+  }
+
+  @Test
+  @DisplayName("a refused creation step that names AD message keys stores them next to its reason (ETP-6361)")
+  void aRefusedStepCarriesItsMessageKeys() throws Exception {
+    JSONObject nested = new JSONObject().put("message", "The Period does not exist or it is not opened")
+        .put("messageKeys", new JSONArray("[\"PeriodNotAvailable\"]"));
+    batchFailures.add(new JSONObject().put("committed", false)
+        .put("failedAt", new JSONObject().put("id", "inv"))
+        .put("error", new JSONObject().put("message", "Batch failed")
+            .put("detail", new JSONObject().put("error", nested))));
+
+    InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+        () -> run(document(LINKED, EXISTING_LINE)));
+
+    assertEquals("step_failed", stop.detail().code());
+    assertEquals(java.util.List.of("PeriodNotAvailable"), stop.detail().params().get("messageKeys"));
   }
 
   @Test
@@ -961,5 +1112,144 @@ class InvoiceInboxConfirmWorkTest {
   private static void displayDatesAs(MockedStatic<NeoDateFormat> format, String pattern) {
     format.when(() -> NeoDateFormat.formatUiDate(any())).thenAnswer(
         call -> java.time.format.DateTimeFormatter.ofPattern(pattern).format(call.getArgument(0)));
+  }
+
+  // ------------------------------------------------------------------ the purchase matching result
+
+  @Test
+  @DisplayName("the matching of the committed invoice is read once, after the completion, and carried in the result")
+  void theMatchingIsReadAfterTheCompletionAndCarried() throws Exception {
+    JSONArray report = new JSONArray("[{\"lineNo\":10,\"links\":[],\"unlinkedQty\":2}]");
+    List<String> order = new ArrayList<>();
+    completion.when(() -> InvoiceCompletionService.completeInvoiceOrThrow(anyString(), any()))
+        .thenAnswer(inv -> {
+          order.add("complete");
+          return null;
+        });
+    try (MockedStatic<PurchaseInvoiceMatchingReport> matching =
+        mockStatic(PurchaseInvoiceMatchingReport.class)) {
+      matching.when(() -> PurchaseInvoiceMatchingReport.forInvoiceOrEmpty("REC-inv"))
+          .thenAnswer(inv -> {
+            order.add("report");
+            return report;
+          });
+
+      InvoiceInboxConfirmWork.Done done = run(document(LINKED, EXISTING_LINE));
+
+      assertEquals(List.of("complete", "report"), order);
+      assertSame(report, done.matching);
+      assertSame(report, done.matchingOrRead());
+      matching.verify(() -> PurchaseInvoiceMatchingReport.forInvoiceOrEmpty("REC-inv"), times(1));
+    }
+  }
+
+  @Test
+  @DisplayName("a failing after-commit action still leaves the matching in the result")
+  void theMatchingSurvivesAFailingAfterCommitAction() throws Exception {
+    scope.when(NeoBatchScope::runAfterCommitActions).thenThrow(new IllegalStateException("mail down"));
+    JSONArray report = new JSONArray("[{\"lineNo\":10}]");
+    try (MockedStatic<PurchaseInvoiceMatchingReport> matching =
+        mockStatic(PurchaseInvoiceMatchingReport.class)) {
+      matching.when(() -> PurchaseInvoiceMatchingReport.forInvoiceOrEmpty("REC-inv")).thenReturn(report);
+
+      InvoiceInboxConfirmWork.Done done = run(document(LINKED, EXISTING_LINE));
+
+      assertSame(report, done.matching);
+    }
+  }
+
+  @Test
+  @DisplayName("a refused completion reads no matching: nothing was committed")
+  void aRefusedCompletionReadsNoMatching() throws Exception {
+    completion.when(() -> InvoiceCompletionService.completeInvoiceOrThrow(anyString(), any()))
+        .thenThrow(new OBException("Period is closed"));
+    try (MockedStatic<PurchaseInvoiceMatchingReport> matching =
+        mockStatic(PurchaseInvoiceMatchingReport.class)) {
+
+      assertThrows(InvoiceInboxConfirmWork.Stop.class, () -> run(document(LINKED, EXISTING_LINE)));
+
+      matching.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  @DisplayName("Done keeps its old five-argument constructor: the matching is then read on demand, never null")
+  void theOldDoneConstructorReadsTheMatchingOnDemand() throws Exception {
+    JSONArray report = new JSONArray("[{\"lineNo\":20}]");
+    try (MockedStatic<PurchaseInvoiceMatchingReport> matching =
+        mockStatic(PurchaseInvoiceMatchingReport.class)) {
+      matching.when(() -> PurchaseInvoiceMatchingReport.forInvoiceOrEmpty("INV-9")).thenReturn(report);
+
+      InvoiceInboxConfirmWork.Done old = new InvoiceInboxConfirmWork.Done("INV-9", true, false, 3,
+          true);
+
+      assertNull(old.matching);
+      assertTrue(old.adjusted);
+      assertEquals(3, old.createdProducts);
+      assertTrue(old.totalMismatch);
+      assertSame(report, old.matchingOrRead());
+    }
+  }
+
+  @Test
+  @DisplayName("a Done built with its matching never reads it again")
+  void aDoneWithItsMatchingDoesNotReadAgain() throws Exception {
+    JSONArray carried = new JSONArray();
+    try (MockedStatic<PurchaseInvoiceMatchingReport> matching =
+        mockStatic(PurchaseInvoiceMatchingReport.class)) {
+      InvoiceInboxConfirmWork.Done done = new InvoiceInboxConfirmWork.Done("INV-9", false, false, 0,
+          false, carried);
+
+      assertSame(carried, done.matchingOrRead());
+      matching.verifyNoInteractions();
+    }
+  }
+
+  // ------------------------------------------------------------------ the matching flag
+
+  @Test
+  @DisplayName("flag off: the unit carries an empty matching and never reads the database for it")
+  void withTheFlagOffTheUnitCarriesAnEmptyMatching() throws Exception {
+    try (MockedStatic<PurchaseInvoiceMatchingReport> matching =
+        mockStatic(PurchaseInvoiceMatchingReport.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+
+      InvoiceInboxConfirmWork.Done done = run(document(LINKED, EXISTING_LINE));
+
+      assertNotNull(done.matching);
+      assertEquals(0, done.matching.length());
+      matching.verify(() -> PurchaseInvoiceMatchingReport.forInvoice(anyString()), never());
+      verify(dal, never()).getConnection(org.mockito.ArgumentMatchers.anyBoolean());
+    }
+  }
+
+  @Test
+  @DisplayName("flag on: the unit reads the report of the committed invoice, once, through the flag")
+  void withTheFlagOnTheUnitReadsTheReport() throws Exception {
+    matchingFlag.when(PurchaseInvoiceAutoMatchingFlag::isEnabled).thenReturn(true);
+    try (MockedStatic<PurchaseInvoiceMatchingReport> matching =
+        mockStatic(PurchaseInvoiceMatchingReport.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+      JSONArray report = new JSONArray("[{\"lineNo\":10}]");
+      matching.when(() -> PurchaseInvoiceMatchingReport.forInvoice("REC-inv")).thenAnswer(inv -> {
+        reads.incrementAndGet();
+        return report;
+      });
+
+      InvoiceInboxConfirmWork.Done done = run(document(LINKED, EXISTING_LINE));
+
+      assertSame(report, done.matching);
+      assertEquals(1, reads.get(), "read once, through the flag");
+      matchingFlag.verify(PurchaseInvoiceAutoMatchingFlag::isEnabled, times(1));
+    }
+  }
+
+  @Test
+  @DisplayName("flag off: a Done built without its matching reads an empty one on demand")
+  void withTheFlagOffTheOnDemandReadIsEmpty() throws Exception {
+    InvoiceInboxConfirmWork.Done old = new InvoiceInboxConfirmWork.Done("INV-9", false, false, 0,
+        false);
+
+    assertEquals(0, old.matchingOrRead().length());
+    verify(dal, never()).getConnection(org.mockito.ArgumentMatchers.anyBoolean());
   }
 }

@@ -40,6 +40,7 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.AddressState;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Candidate;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicate;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicates;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Party;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Tax;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
@@ -54,6 +55,7 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
  * @covers com.etendoerp.go.schemaforge.ocr.OcrVendorReview
  * @covers com.etendoerp.go.schemaforge.ocr.OcrLineReview
  * @covers com.etendoerp.go.schemaforge.ocr.OcrProductMatch
+ * @covers com.etendoerp.go.schemaforge.ocr.InboxProductDecision
  * @covers com.etendoerp.go.schemaforge.ocr.OcrBatchTemplate
  * @covers com.etendoerp.go.schemaforge.ocr.OcrSupervision
  * @covers com.etendoerp.go.schemaforge.ocr.OcrJson
@@ -79,6 +81,33 @@ class OcrReviewAssemblerTest {
     private final List<String> taxAsks = new ArrayList<>();
     private int orgTaxAsks;
     private int productAsks;
+    /** The supplier memory (ETP-6364): empty means the entity keeps none. */
+    private Optional<List<List<HistoryProduct>>> history = Optional.empty();
+    private final List<String> historyVendors = new ArrayList<>();
+    /** The history by proximity (ETP-6364), one list per asked description. */
+    private Optional<List<List<HistoryProduct>>> near = Optional.empty();
+    private final List<String> nearAsks = new ArrayList<>();
+    private final List<Integer> productLimits = new ArrayList<>();
+
+    @Override
+    public Optional<List<List<HistoryProduct>>> productHistory(String vendorId,
+        List<String> descriptions) {
+      historyVendors.add(vendorId);
+      return history;
+    }
+
+    @Override
+    public Optional<List<List<HistoryProduct>>> productHistoryNear(String vendorId,
+        List<String> descriptions) {
+      nearAsks.add(vendorId + "|" + descriptions);
+      return near;
+    }
+
+    @Override
+    public List<List<Candidate>> productCandidates(List<String> descriptions, int limit) {
+      productLimits.add(limit);
+      return productCandidates(descriptions);
+    }
 
     @Override
     public List<Party> searchVendors(String name, int limit) {
@@ -207,6 +236,11 @@ class OcrReviewAssemblerTest {
 
   private static Candidate candidate(String id, String name, String similarity) {
     return new Candidate(id, name, similarity);
+  }
+
+  private static Candidate candidate(String id, String name, String similarity,
+      String textSimilarity, String matchType) {
+    return new Candidate(id, name, similarity, textSimilarity, matchType);
   }
 
   // ── vendor ─────────────────────────────────────────────────────────────────
@@ -496,8 +530,8 @@ class OcrReviewAssemblerTest {
     @Test
     @DisplayName("a single candidate at 96.7% similarity is auto-matched (ETP-5654)")
     void autoMatchedBySimilarity() throws JSONException {
-      lookups.products = List.of(List.of(candidate("P1", "Tornillo M9", "96.7")));
-      JSONObject product = decision(run(extraction(line("Tornillo M8", 1, 1, 21))), "line_0_product");
+      lookups.products = List.of(List.of(candidate("P1", "Tornillo Mb", "96.7")));
+      JSONObject product = decision(run(extraction(line("Tornillo Ma", 1, 1, 21))), "line_0_product");
       assertEquals("auto_matched", product.getString("state"));
       assertEquals("P1", product.getJSONObject("match").getString("id"));
       assertFalse(product.getBoolean("blocking"));
@@ -506,9 +540,10 @@ class OcrReviewAssemblerTest {
     @Test
     @DisplayName("90 is the inclusive threshold: 90 is auto-matched, 89.9 is only suggested")
     void similarityThreshold() throws JSONException {
-      lookups.products = List.of(List.of(candidate("P1", "Widget B", "90")),
-          List.of(candidate("P2", "Widget C", "89.9")));
-      JSONObject decisions = run(extraction(line("Widget A", 1, 1, 21), line("Widget A", 1, 1, 21)));
+      lookups.products = List.of(List.of(candidate("P1", "Widget Beta", "90")),
+          List.of(candidate("P2", "Widget Gamma", "89.9")));
+      JSONObject decisions = run(extraction(line("Widget Alfa", 1, 1, 21),
+          line("Widget Alfa", 1, 1, 21)));
       assertEquals("auto_matched", decision(decisions, "line_0_product").getString("state"));
       assertEquals("suggested", decision(decisions, "line_1_product").getString("state"));
     }
@@ -702,6 +737,529 @@ class OcrReviewAssemblerTest {
       assertEquals(3.5, first.getJSONObject("body").getDouble("listPrice"), 0.0);
       assertTrue(operations.getJSONObject(2).getJSONObject("body").getString("product")
           .contains("line_1_product"));
+    }
+  }
+
+  // ── supplier memory (ETP-6364) ─────────────────────────────────────────────
+
+  @Nested
+  @DisplayName("product per line with the vendor's memory: the decision of the invoice inbox")
+  class SupplierMemory {
+
+    /** Matches the printed vendor name only by "contains": a suggestion, never an exact one. */
+    private static final String CONTAINS_VENDOR = "Blanquiceleste SA (Madrid)";
+
+    private JSONObject chosen(JSONObject... lines) throws JSONException {
+      return assembler.assemble("STAGED1", extraction(lines), party("V7", "Elegido"));
+    }
+
+    private HistoryProduct booked(String id, String name) {
+      return new HistoryProduct(id, name, 2);
+    }
+
+    @Test
+    @DisplayName("one product booked for the text is auto-matched, matchedBy history, with no catalog candidate")
+    void historyOne() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of(booked("P9", "Cerveza"))));
+      lookups.products = List.of(List.of());
+      JSONObject answer = chosen(line("Bebida lote RELEASE J629", 3, 2, 21));
+      JSONObject product = decision(answer, "line_0_product");
+      assertEquals("auto_matched", product.getString("state"));
+      assertEquals("P9", product.getJSONObject("match").getString("id"));
+      assertEquals("history", product.getString("matchedBy"));
+      assertFalse(product.getBoolean("blocking"));
+      assertEquals(List.of("V7"), lookups.historyVendors);
+      assertEquals("P9", answer.getJSONObject("batchTemplate").getJSONArray("operations")
+          .getJSONObject(1).getJSONObject("body").getString("product"));
+    }
+
+    @Test
+    @DisplayName("the history decides before a catalog candidate: the same product, even with another candidate")
+    void historyBeforeCatalog() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of(booked("P9", "Cerveza"))));
+      lookups.products = List.of(List.of(candidate("P1", "Bebida lote RELEASE J629")));
+      JSONObject product = decision(chosen(line("Bebida lote RELEASE J629", 1, 1, 21)),
+          "line_0_product");
+      assertEquals("P9", product.getJSONObject("match").getString("id"));
+      assertEquals("history", product.getString("matchedBy"));
+    }
+
+    @Test
+    @DisplayName("several booked products and nothing in the catalog: none, the booked ones listed from history")
+    void historyAmbiguous() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of(booked("P9", "Cerveza"), booked("P8", "Agua"))));
+      lookups.products = List.of(List.of());
+      JSONObject product = decision(chosen(line("Bebida", 1, 1, 21)), "line_0_product");
+      assertEquals("none", product.getString("state"));
+      assertTrue(product.getBoolean("blocking"));
+      assertEquals("history", product.getString("candidatesFrom"));
+      assertEquals(2, product.getJSONArray("candidates").length());
+      assertFalse(product.has("match"));
+      assertFalse(product.has("suggestion"));
+    }
+
+    @Test
+    @DisplayName("no history: a unique same-name product is auto-matched, matchedBy exact")
+    void exactWithoutHistory() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of()));
+      lookups.products = List.of(List.of(candidate("P1", "Tornillo M8", "100", "100", "exact")));
+      JSONObject product = decision(chosen(line("tornillo m8", 1, 1, 21)), "line_0_product");
+      assertEquals("auto_matched", product.getString("state"));
+      assertEquals("exact", product.getString("matchedBy"));
+    }
+
+    @Test
+    @DisplayName("no history: from 70 % of whole-string similarity the best is only a suggestion the user confirms")
+    void suggestedFromSeventy() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of()));
+      lookups.products = List.of(List.of(candidate("P1", "Cerveza rubia", "100", "72.5", null),
+          candidate("P2", "Cerveza", "100", "55", null)));
+      JSONObject product = decision(chosen(line("Cerveza rubia 33", 1, 1, 21)), "line_0_product");
+      assertEquals("suggested", product.getString("state"));
+      assertEquals("P1", product.getJSONObject("suggestion").getString("id"));
+      assertEquals("suggested", product.getString("matchedBy"));
+      assertEquals(72.5, product.getJSONObject("suggestion").getDouble("similarityPercent"), 0.0);
+      assertTrue(product.getBoolean("blocking"));
+      assertFalse(product.has("match"));
+      assertTrue(product.getJSONArray("options").toString().contains("use_suggestion"));
+    }
+
+    @Test
+    @DisplayName("no history: candidates from 50 % to under 70 % are listed with nothing chosen (none)")
+    void doubtfulIsNoneWithCandidates() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of()));
+      lookups.products = List.of(List.of(candidate("P1", "Cerveza", "100", "60", null)));
+      JSONObject product = decision(chosen(line("Cerveza rubia 33 cl", 1, 1, 21)), "line_0_product");
+      assertEquals("none", product.getString("state"));
+      assertTrue(product.getBoolean("blocking"));
+      assertEquals(1, product.getJSONArray("candidates").length());
+      assertFalse(product.has("suggestion"));
+      assertFalse(product.getJSONArray("options").toString().contains("use_"));
+    }
+
+    @Test
+    @DisplayName("an entity with no memory keeps the catalog policy: 90 % of score is auto-matched, no matchedBy")
+    void entityWithoutMemory() throws JSONException {
+      lookups.history = Optional.empty();
+      lookups.products = List.of(List.of(candidate("P1", "Tornillo Mb", "96.7")));
+      JSONObject product = decision(chosen(line("Tornillo Ma", 1, 1, 21)), "line_0_product");
+      assertEquals("auto_matched", product.getString("state"));
+      assertFalse(product.has("matchedBy"));
+      assertTrue(lookups.productLimits.isEmpty(), "the inbox's 10-candidate search is not used");
+    }
+
+    @Test
+    @DisplayName("while the vendor is only a non-exact (contains) suggestion the memory is not consulted: today's policy applies")
+    void vendorNotChosen() throws JSONException {
+      lookups.vendors = List.of(party("V1", CONTAINS_VENDOR));
+      lookups.history = Optional.of(List.of(List.of(booked("P9", "Cerveza"))));
+      lookups.products = List.of(List.of());
+      JSONObject product = decision(run(extraction(line("Bebida", 1, 1, 21))), "line_0_product");
+      assertEquals("none", product.getString("state"));
+      assertTrue(lookups.historyVendors.isEmpty());
+    }
+
+    @Test
+    @DisplayName("every line of a chosen vendor is decided with one search of the inbox's candidate count")
+    void sharedSearchLimit() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of(), List.of()));
+      lookups.products = List.of(List.of(), List.of());
+      chosen(line("A", 1, 1, 21), line("B", 1, 1, 21));
+      assertEquals(List.of(InboxProductRanking.SEARCH_CANDIDATES), lookups.productLimits);
+    }
+
+    @Test
+    @DisplayName("ETP-6364: nothing ranks and one candidate is one edit away: suggested, matchedBy typo, no similarity, blocking")
+    void typoIsASuggestionWithoutSimilarity() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of()));
+      lookups.products = List.of(List.of(candidate("P1", "Cerveza", "40.0", "40.0", "fuzzy")));
+      JSONObject answer = chosen(line("Cervzea", 1, 1, 21));
+      JSONObject product = decision(answer, "line_0_product");
+      assertEquals("suggested", product.getString("state"));
+      assertEquals("typo", product.getString("matchedBy"));
+      assertEquals("P1", product.getJSONObject("suggestion").getString("id"));
+      assertFalse(product.getJSONObject("suggestion").has("similarityPercent"));
+      assertTrue(product.getBoolean("blocking"));
+      assertFalse(product.has("match"));
+      assertEquals(1, product.getJSONArray("candidates").length());
+      assertFalse(product.getJSONArray("candidates").getJSONObject(0).has("similarityPercent"));
+      assertTrue(product.getJSONArray("options").toString().contains("use_suggestion"));
+      assertTrue(answer.getJSONObject("batchTemplate").getJSONArray("operations")
+          .getJSONObject(1).getJSONObject("body").getString("product").contains("line_0_product"),
+          "a typo is never carried into the template");
+    }
+
+    @Test
+    @DisplayName("ETP-6364: one product booked for a NEAR text is auto-matched, matchedBy history, with the additive historyMatch similar")
+    void nearHistoryOne() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of()));
+      lookups.near = Optional.of(List.of(List.of(booked("P9", "Alquiler"))));
+      lookups.products = List.of(List.of());
+      JSONObject answer = chosen(line("Alquiler equipo (30 días)", 1, 1, 21));
+      JSONObject product = decision(answer, "line_0_product");
+      assertEquals("auto_matched", product.getString("state"));
+      assertEquals("P9", product.getJSONObject("match").getString("id"));
+      assertEquals("history", product.getString("matchedBy"));
+      assertEquals("similar", product.getString("historyMatch"));
+      assertFalse(product.getBoolean("blocking"));
+      assertEquals(List.of("V7|[Alquiler equipo (30 días)]"), lookups.nearAsks);
+      assertEquals("P9", answer.getJSONObject("batchTemplate").getJSONArray("operations")
+          .getJSONObject(1).getJSONObject("body").getString("product"));
+    }
+
+    @Test
+    @DisplayName("ETP-6364: an identical history match carries no historyMatch and proximity is not asked")
+    void identicalHistoryHasNoHistoryMatch() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of(booked("P9", "Cerveza"))));
+      lookups.near = Optional.of(List.of(List.of(booked("N1", "Otro"))));
+      lookups.products = List.of(List.of());
+      JSONObject product = decision(chosen(line("Bebida", 1, 1, 21)), "line_0_product");
+      assertEquals("P9", product.getJSONObject("match").getString("id"));
+      assertFalse(product.has("historyMatch"));
+      assertTrue(lookups.nearAsks.isEmpty());
+    }
+
+    @Test
+    @DisplayName("ETP-6364: several products booked for near texts: none, candidatesFrom history, historyMatch similar, blocking")
+    void nearHistoryAmbiguous() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of()));
+      lookups.near = Optional.of(List.of(List.of(booked("P1", "Fernet"), booked("P2", "Cerveza"))));
+      lookups.products = List.of(List.of());
+      JSONObject product = decision(chosen(line("Servicio reparto (30 días)", 1, 1, 21)),
+          "line_0_product");
+      assertEquals("none", product.getString("state"));
+      assertTrue(product.getBoolean("blocking"));
+      assertEquals("history", product.getString("candidatesFrom"));
+      assertEquals("similar", product.getString("historyMatch"));
+      assertEquals(2, product.getJSONArray("candidates").length());
+      assertEquals("P1", product.getJSONArray("candidates").getJSONObject(0).getString("id"));
+      assertFalse(product.has("match"));
+      assertFalse(product.has("suggestion"));
+    }
+
+    @Test
+    @DisplayName("ETP-6364: a catalog exact name beats a near history; a near history beats a 70 % suggestion")
+    void nearHistoryOrderAgainstTheCatalog() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of(), List.of()));
+      lookups.near = Optional.of(List.of(List.of(booked("N1", "Booked")), List.of(booked("N2", "Booked"))));
+      lookups.products = List.of(List.of(candidate("P1", "Tornillo M8", "100", "100", "exact")),
+          List.of(candidate("P2", "Cerveza rubia", "100", "72.5", null)));
+      JSONObject answer = chosen(line("tornillo m8", 1, 1, 21), line("Cerveza rubia 33", 1, 1, 21));
+      JSONObject exact = decision(answer, "line_0_product");
+      assertEquals("exact", exact.getString("matchedBy"));
+      assertFalse(exact.has("historyMatch"));
+      JSONObject near = decision(answer, "line_1_product");
+      assertEquals("auto_matched", near.getString("state"));
+      assertEquals("N2", near.getJSONObject("match").getString("id"));
+      assertEquals("similar", near.getString("historyMatch"));
+    }
+
+    @Test
+    @DisplayName("ETP-6364: without a chosen vendor, or without memory, proximity does not exist: no historyMatch, nothing asked")
+    void legacyPathNeverProducesAProximityMatch() throws JSONException {
+      lookups.vendors = List.of(party("V1", CONTAINS_VENDOR));
+      lookups.history = Optional.of(List.of(List.of()));
+      lookups.near = Optional.of(List.of(List.of(booked("N1", "Booked"))));
+      lookups.products = List.of(List.of());
+      JSONObject suggestedVendor = decision(run(extraction(line("Alquiler (30 días)", 1, 1, 21))),
+          "line_0_product");
+      assertFalse(suggestedVendor.has("historyMatch"));
+      assertEquals("none", suggestedVendor.getString("state"));
+      lookups.history = Optional.empty();
+      JSONObject noMemory = decision(chosen(line("Alquiler (30 días)", 1, 1, 21)), "line_0_product");
+      assertFalse(noMemory.has("historyMatch"));
+      assertTrue(lookups.nearAsks.isEmpty());
+    }
+
+    @Test
+    @DisplayName("ETP-6364: the MCP and the inbox agree on a near history: one product links, several are a choice")
+    void nearParityWithInbox() throws Exception {
+      lookups.history = Optional.of(List.of(List.of(), List.of()));
+      lookups.near = Optional.of(List.of(List.of(booked("N1", "One")),
+          List.of(booked("N2", "Two"), booked("N3", "Three"))));
+      lookups.products = List.of(List.of(), List.of());
+      List<String> texts = List.of("Alquiler (30 días)", "Servicio (30 días)");
+      JSONObject answer = chosen(line(texts.get(0), 1, 1, 21), line(texts.get(1), 1, 1, 21));
+      List<JSONObject> inbox = InboxLineMatcher.resolveProducts(lookups, "V7", texts);
+      assertEquals("linked", inbox.get(0).getString("state"));
+      assertEquals("history", inbox.get(0).getString("matchedBy"));
+      assertEquals(inbox.get(0).getString("id"),
+          decision(answer, "line_0_product").getJSONObject("match").getString("id"));
+      assertEquals("ambiguous", inbox.get(1).getString("state"));
+      assertEquals("none", decision(answer, "line_1_product").getString("state"));
+      assertEquals(inbox.get(1).getJSONArray("candidates").length(),
+          decision(answer, "line_1_product").getJSONArray("candidates").length());
+    }
+
+    @Test
+    @DisplayName("ETP-6364: without a chosen vendor the typo rule does not exist: the catalog policy, never matchedBy typo")
+    void legacyPathNeverProducesATypo() throws JSONException {
+      lookups.vendors = List.of(party("V1", CONTAINS_VENDOR));
+      lookups.history = Optional.of(List.of(List.of()));
+      lookups.products = List.of(List.of());
+      JSONObject product = decision(run(extraction(line("Cervzea", 1, 1, 21))), "line_0_product");
+      assertEquals("none", product.getString("state"));
+      assertFalse(product.has("matchedBy"));
+      assertTrue(lookups.productLimits.isEmpty(), "the usual three-candidate search only");
+    }
+
+    @Test
+    @DisplayName("ETP-6364: the MCP and the inbox agree on a typo, a two-edit name and a duplicate typo")
+    void typoParityWithInbox() throws Exception {
+      Candidate typo = candidate("P1", "Cerveza", "40.0", "40.0", "fuzzy");
+      Candidate longer = candidate("P2", "Zumo de Piña 0,5L", "64", "63.6", "fuzzy");
+      Candidate firstOf2 = candidate("P3", "Cerveza", "45", "45", "fuzzy");
+      Candidate secondOf2 = candidate("P4", "Cervera", "45", "45", "fuzzy");
+      lookups.history = Optional.of(List.of(List.of(), List.of(), List.of()));
+      lookups.products = List.of(List.of(typo), List.of(longer), List.of(firstOf2, secondOf2));
+      List<String> texts = List.of("Cervzea", "Zumo de Pera 0,5L", "Cervexa");
+      JSONObject answer = chosen(line(texts.get(0), 1, 1, 21), line(texts.get(1), 1, 1, 21),
+          line(texts.get(2), 1, 1, 21));
+      List<JSONObject> inbox = InboxLineMatcher.resolveProducts(lookups, "V7", texts);
+      // typo: linked/suggested on the inbox, suggested/typo on the MCP
+      assertEquals("linked", inbox.get(0).getString("state"));
+      assertEquals("typo", decision(answer, "line_0_product").getString("matchedBy"));
+      assertEquals("suggested", decision(answer, "line_0_product").getString("state"));
+      // 63.6 %: ambiguous on the inbox, none on the MCP
+      assertEquals("ambiguous", inbox.get(1).getString("state"));
+      assertEquals("none", decision(answer, "line_1_product").getString("state"));
+      // two typos: new on the inbox, none on the MCP
+      assertEquals("new", inbox.get(2).getString("state"));
+      assertEquals("none", decision(answer, "line_2_product").getString("state"));
+    }
+
+    private static final String FLAG = "basedOnSuggestedVendor";
+
+    @Test
+    @DisplayName("ETP-6364 CP-13: no vendor_id and one exact-name suggestion: the memory is applied, every product decision says basedOnSuggestedVendor")
+    void exactSuggestedVendorAppliesTheMemory() throws JSONException {
+      lookups.vendors = List.of(party("V1", "Blanquiceleste S.A."));
+      lookups.history = Optional.of(List.of(List.of(booked("P9", "Cerveza")), List.of(), List.of()));
+      lookups.products = List.of(List.of(), List.of(candidate("P1", "Cerveza rubia", "100", "72.5", null)),
+          List.of());
+      JSONObject answer = run(extraction(line("Bebida", 1, 1, 21), line("Cerveza rubia 33", 1, 1, 21),
+          line("Zzz", 1, 1, 21)));
+      assertEquals(List.of("V1"), lookups.historyVendors);
+      JSONObject history = decision(answer, "line_0_product");
+      assertEquals("history", history.getString("matchedBy"));
+      assertEquals("P9", history.getJSONObject("match").getString("id"));
+      assertEquals("suggested", decision(answer, "line_1_product").getString("state"));
+      assertEquals("none", decision(answer, "line_2_product").getString("state"));
+      for (int i = 0; i < 3; i++) {
+        assertTrue(decision(answer, "line_" + i + "_product").getBoolean(FLAG), "line " + i);
+      }
+      // the vendor itself is still only a suggestion the user must accept
+      assertEquals("suggested", decision(answer, "vendor").getString("status"));
+    }
+
+    @Test
+    @DisplayName("ETP-6364 CP-13: a contains suggestion, several vendors or none keep the legacy path: memory not consulted, no flag")
+    void nonExactSuggestionsKeepTheLegacyPath() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of(booked("P9", "Cerveza"))));
+      lookups.products = List.of(List.of());
+      List<List<Party>> cases = List.of(List.of(party("V9", "Blanquiceleste SA (Madrid)")),
+          List.of(party("V1", "Blanquiceleste S.A."), party("V2", "Blanquiceleste S.A.")),
+          List.of());
+      for (List<Party> vendors : cases) {
+        lookups.vendors = vendors;
+        JSONObject product = decision(run(extraction(line("Bebida", 1, 1, 21))), "line_0_product");
+        assertEquals("none", product.getString("state"), vendors.toString());
+        assertFalse(product.has(FLAG), vendors.toString());
+        assertFalse(product.has("matchedBy"), vendors.toString());
+      }
+      assertTrue(lookups.historyVendors.isEmpty());
+    }
+
+    @Test
+    @DisplayName("ETP-6364 CP-13: an exact suggestion on an entity with no memory keeps the legacy catalog policy, no flag")
+    void exactSuggestionWithoutMemoryHasNoFlag() throws JSONException {
+      lookups.vendors = List.of(party("V1", "Blanquiceleste S.A."));
+      lookups.history = Optional.empty();
+      lookups.products = List.of(List.of(candidate("P1", "Mantenimiento", "100")));
+      JSONObject product = decision(run(extraction(line("Mantenimiento", 1, 1, 21))),
+          "line_0_product");
+      assertEquals("auto_matched", product.getString("state"));
+      assertFalse(product.has(FLAG));
+      assertFalse(product.has("matchedBy"));
+      assertTrue(lookups.productLimits.isEmpty());
+    }
+
+    @Test
+    @DisplayName("ETP-6364 CP-13: with a chosen vendor the products carry no basedOnSuggestedVendor, as before")
+    void chosenVendorProductsHaveNoFlag() throws JSONException {
+      lookups.vendors = List.of(party("V1", "Blanquiceleste S.A."));
+      lookups.history = Optional.of(List.of(List.of(booked("P9", "Cerveza")), List.of()));
+      lookups.products = List.of(List.of(), List.of());
+      JSONObject answer = chosen(line("Bebida", 1, 1, 21), line("Zzz", 1, 1, 21));
+      assertFalse(decision(answer, "line_0_product").has(FLAG));
+      assertFalse(decision(answer, "line_1_product").has(FLAG));
+      assertEquals(List.of("V7"), lookups.historyVendors);
+    }
+
+    private static final String PLACEHOLDER_END = ": call again with vendor_id once the user chose the vendor}";
+
+    private static String templateProduct(JSONObject answer, int line) throws JSONException {
+      return answer.getJSONObject("batchTemplate").getJSONArray("operations")
+          .getJSONObject(line + 1).getJSONObject("body").getString("product");
+    }
+
+    private void sixKindsOfProduct() {
+      lookups.history = Optional.of(List.of(List.of(booked("P9", "Cerveza")), List.of(), List.of(),
+          List.of(), List.of(), List.of()));
+      lookups.near = Optional.of(List.of(List.of(booked("N1", "Alquiler")), List.of(), List.of(),
+          List.of(), List.of()));
+      lookups.products = List.of(List.of(), List.of(),
+          List.of(candidate("P1", "Tornillo M8", "100", "100", "exact")), List.of(),
+          List.of(candidate("P2", "Cerveza rubia", "100", "72.5", null)),
+          List.of(candidate("P3", "Cerveza", "40.0", "40.0", "fuzzy")));
+    }
+
+    private JSONObject[] sixLines() throws JSONException {
+      return new JSONObject[] { line("Bebida", 1, 1, 21), line("Alquiler (30 días)", 1, 1, 21),
+          line("tornillo m8", 1, 1, 21), line("Zzz", 1, 1, 21), line("Cerveza rubia 33", 1, 1, 21),
+          line("Cervzea", 1, 1, 21) };
+    }
+
+    @Test
+    @DisplayName("ETP-6364 W2: in the provisional case every product of the template is a placeholder, whatever the decision (history, near history, exact, none, suggested, typo)")
+    void provisionalTemplateProductsAreAllPlaceholders() throws JSONException {
+      lookups.vendors = List.of(party("V1", "Blanquiceleste S.A."));
+      sixKindsOfProduct();
+      JSONObject answer = run(extraction(sixLines()));
+      assertEquals("auto_matched", decision(answer, "line_0_product").getString("state"));
+      assertEquals("similar", decision(answer, "line_1_product").getString("historyMatch"));
+      assertEquals("exact", decision(answer, "line_2_product").getString("matchedBy"));
+      assertEquals("none", decision(answer, "line_3_product").getString("state"));
+      assertEquals("suggested", decision(answer, "line_4_product").getString("matchedBy"));
+      assertEquals("typo", decision(answer, "line_5_product").getString("matchedBy"));
+      for (int i = 0; i < 6; i++) {
+        String product = templateProduct(answer, i);
+        assertEquals("{product of line " + i + PLACEHOLDER_END, product, "line " + i);
+        assertFalse(product.matches("P\\d|N1"), "no literal id: " + product);
+      }
+    }
+
+    @Test
+    @DisplayName("ETP-6364 W2: with a chosen vendor_id the template keeps the literal ids of the auto-matched products and no placeholder")
+    void chosenVendorTemplateKeepsLiteralIds() throws JSONException {
+      sixKindsOfProduct();
+      JSONObject answer = chosen(sixLines());
+      assertEquals("P9", templateProduct(answer, 0));
+      assertEquals("N1", templateProduct(answer, 1));
+      assertEquals("P1", templateProduct(answer, 2));
+      for (int i = 3; i < 6; i++) {
+        assertEquals("{decision line_" + i + "_product}", templateProduct(answer, i), "line " + i);
+      }
+      assertFalse(answer.getJSONObject("batchTemplate").toString().contains("product of line"));
+    }
+
+    @Test
+    @DisplayName("ETP-6364 W2: a non-exact suggestion, several vendors or no memory keep the legacy template: literal id of an auto-match, decision placeholder otherwise")
+    void legacyTemplateIsUnchanged() throws JSONException {
+      lookups.history = Optional.of(List.of(List.of(booked("P9", "Cerveza"))));
+      lookups.products = List.of(List.of(candidate("P1", "Mantenimiento", "100")));
+      List<List<Party>> cases = List.of(List.of(party("V9", "Blanquiceleste SA (Madrid)")),
+          List.of(party("V1", "Blanquiceleste S.A."), party("V2", "Blanquiceleste S.A.")), List.of());
+      for (List<Party> vendors : cases) {
+        lookups.vendors = vendors;
+        JSONObject answer = run(extraction(line("Mantenimiento", 1, 1, 21)));
+        assertEquals("P1", templateProduct(answer, 0), vendors.toString());
+      }
+      // an exact suggestion on an entity with no memory is the legacy path as well
+      lookups.vendors = List.of(party("V1", "Blanquiceleste S.A."));
+      lookups.history = Optional.empty();
+      assertEquals("P1", templateProduct(run(extraction(line("Mantenimiento", 1, 1, 21))), 0));
+      lookups.products = List.of(List.of(candidate("P1", "Servicio de desarrollo y mantenimiento web", "80")));
+      assertEquals("{decision line_0_product}",
+          templateProduct(run(extraction(line("Mantenimiento Web", 1, 1, 21))), 0));
+    }
+
+    private static java.util.Set<String> keysOf(JSONObject object) {
+      java.util.Set<String> keys = new java.util.TreeSet<>();
+      object.keys().forEachRemaining(key -> keys.add((String) key));
+      return keys;
+    }
+
+    @Test
+    @DisplayName("ETP-6364 regression: an entity with no memory and no exact vendor suggestion answers the exact legacy shape: same keys, literal ids in the template, no new keys")
+    void legacyResponseShapeIsUnchanged() throws JSONException {
+      lookups.vendors = List.of(party("V9", "Blanquiceleste SA (Madrid)"));
+      lookups.history = Optional.empty();
+      lookups.products = List.of(List.of(candidate("P1", "Mantenimiento", "100")),
+          List.of(candidate("P2", "Servicio de desarrollo y mantenimiento web", "80")), List.of());
+      JSONObject answer = run(extraction(line("Mantenimiento", 1, 1, 21),
+          line("Mantenimiento Web", 1, 1, 21), line("Zzz", 1, 1, 21)));
+
+      JSONObject auto = decision(answer, "line_0_product");
+      assertEquals(new java.util.TreeSet<>(List.of("id", "type", "lineIndex", "state", "blocking",
+          "match", "candidates", "options")), keysOf(auto));
+      assertEquals("auto_matched", auto.getString("state"));
+      assertEquals("[\"use_match\",\"pick\",\"create\",\"skip\"]", auto.getJSONArray("options").toString());
+      JSONObject suggested = decision(answer, "line_1_product");
+      assertEquals(new java.util.TreeSet<>(List.of("id", "type", "lineIndex", "state", "blocking",
+          "suggestion", "candidates", "options")), keysOf(suggested));
+      assertEquals("suggested", suggested.getString("state"));
+      JSONObject none = decision(answer, "line_2_product");
+      assertEquals(new java.util.TreeSet<>(List.of("id", "type", "lineIndex", "state", "blocking",
+          "candidates", "options")), keysOf(none));
+      assertEquals("none", none.getString("state"));
+      for (String id : List.of("line_0_product", "line_1_product", "line_2_product")) {
+        assertFalse(decision(answer, id).has("basedOnSuggestedVendor"), id);
+        assertFalse(decision(answer, id).has("historyMatch"), id);
+        assertFalse(decision(answer, id).has("matchedBy"), id);
+        assertFalse(decision(answer, id).has("candidatesFrom"), id);
+      }
+      assertEquals("P1", templateProduct(answer, 0));
+      assertEquals("{decision line_1_product}", templateProduct(answer, 1));
+      assertEquals("{decision line_2_product}", templateProduct(answer, 2));
+      assertFalse(answer.getJSONObject("batchTemplate").toString().contains("product of line"));
+    }
+
+    @Test
+    @DisplayName("ETP-6364 CP-9/CP-10: the legacy 90 % auto-match falls to suggested when the numbers differ (A5 / A4), not when they agree")
+    void legacyAutoMatchIsGuardedByNumbers() throws JSONException {
+      lookups.products = List.of(List.of(candidate("P1", "Etiquetas A4", "90.5")),
+          List.of(candidate("P2", "Etiquetas A4 blancas", "90.5")),
+          List.of(candidate("P3", "Etiquetas 500ml", "90.5")));
+      JSONObject answer = run(extraction(line("Etiquetas A5", 1, 1, 21),
+          line("Etiquetas A4", 1, 1, 21), line("Etiquetas", 1, 1, 21)));
+      JSONObject incompatible = decision(answer, "line_0_product");
+      assertEquals("suggested", incompatible.getString("state"));
+      assertEquals("P1", incompatible.getJSONObject("suggestion").getString("id"));
+      assertTrue(incompatible.getBoolean("blocking"));
+      assertFalse(incompatible.has("match"));
+      assertEquals("auto_matched", decision(answer, "line_1_product").getString("state"));
+      assertEquals("suggested", decision(answer, "line_2_product").getString("state"));
+    }
+
+    @Test
+    @DisplayName("the MCP and the inbox take the same decision for the same line (no divergence)")
+    void sameAsInbox() throws Exception {
+      Candidate suggested = candidate("P1", "Cerveza rubia", "100", "72.5", null);
+      Candidate exact = candidate("P2", "Agua", "100", "100", "exact");
+      Candidate doubtful = candidate("P3", "Vino", "100", "60", null);
+      lookups.history = Optional.of(List.of(List.of(booked("P9", "Cerveza")), List.of(), List.of(),
+          List.of(), List.of(booked("P7", "A"), booked("P6", "B"))));
+      lookups.products = List.of(List.of(), List.of(exact), List.of(suggested), List.of(doubtful),
+          List.of());
+      JSONObject answer = chosen(line("d0", 1, 1, 21), line("agua", 1, 1, 21),
+          line("d2", 1, 1, 21), line("d3", 1, 1, 21), line("d4", 1, 1, 21));
+      List<JSONObject> inbox = InboxLineMatcher.resolveProducts(lookups, "V7",
+          List.of("d0", "agua", "d2", "d3", "d4"));
+      for (int i = 0; i < inbox.size(); i++) {
+        JSONObject mcp = decision(answer, "line_" + i + "_product");
+        String linkedBy = inbox.get(i).optString("matchedBy");
+        switch (inbox.get(i).getString("state")) {
+          case "linked" -> {
+            String key = "suggested".equals(linkedBy) ? "suggestion" : "match";
+            assertEquals(inbox.get(i).getString("id"), mcp.getJSONObject(key).getString("id"), "line " + i);
+            assertEquals(linkedBy, mcp.getString("matchedBy"), "line " + i);
+            assertEquals("suggested".equals(linkedBy) ? "suggested" : "auto_matched",
+                mcp.getString("state"), "line " + i);
+          }
+          default -> assertEquals("none", mcp.getString("state"), "line " + i);
+        }
+      }
     }
   }
 

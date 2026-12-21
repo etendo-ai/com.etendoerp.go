@@ -29,6 +29,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -43,6 +44,7 @@ import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import javax.servlet.ReadListener;
 import javax.servlet.ServletInputStream;
@@ -77,6 +79,8 @@ import org.openbravo.model.common.enterprise.Organization;
 
 import com.etendoerp.go.common.BoundedJsonParserTest;
 import com.etendoerp.go.schemaforge.email.TransactionalEmailService;
+import com.etendoerp.go.schemaforge.util.GoFeature;
+import com.etendoerp.go.schemaforge.util.GoFeatureAccess;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.NeoImageHelper;
 import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
@@ -923,6 +927,43 @@ public class NeoBuiltInEndpointHandlerTest {
       assertTrue(handled);
       verify(servlet).sendError(eq(response), eq(HttpServletResponse.SC_FORBIDDEN), eq("Access denied"));
       catalogMock.verifyNoInteractions();
+    }
+  }
+
+  /**
+   * A read-only GO Access row for the fiscal models feature lets the catalog be read and refuses
+   * to change it, whatever the classic Tax Report grant says; a read-write row lets both through.
+   */
+  @Test
+  public void handleFiscalModelsCatalogFollowsTheGoAccessRowTier() throws Exception {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    HttpServletResponse response = mock(HttpServletResponse.class);
+    Role role = mock(Role.class);
+    NeoResponse payload = NeoResponse.ok(new JSONObject());
+
+    try (MockedStatic<NeoFiscalModelsCatalogService> catalogMock =
+             Mockito.mockStatic(NeoFiscalModelsCatalogService.class);
+         MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<GoFeatureAccess> goAccess =
+             mockStatic(GoFeatureAccess.class, CALLS_REAL_METHODS)) {
+      accessMock.when(NeoAccessHelper::resolveCurrentRole).thenReturn(role);
+      accessMock.when(() -> NeoAccessHelper.isWriteMethod(anyString())).thenCallRealMethod();
+      catalogMock.when(NeoFiscalModelsCatalogService::getActiveModels).thenReturn(payload);
+      goAccess.when(() -> GoFeatureAccess.grantedTiers(role))
+          .thenReturn(Map.of(GoFeature.FISCAL_MODELS.id, RoleAccessMatrix.READ_ONLY));
+
+      handler.handle(new NeoServlet.NeoPathInfo("fiscal-models-catalog", null, null), "GET",
+          request, response);
+      verify(servlet).writeResponse(response, payload);
+      verify(servlet, never()).sendError(eq(response), eq(HttpServletResponse.SC_FORBIDDEN),
+          eq("Access denied"));
+
+      handler.handle(new NeoServlet.NeoPathInfo("fiscal-models-catalog", null, null), "PUT",
+          request, response);
+      verify(servlet).sendError(eq(response), eq(HttpServletResponse.SC_FORBIDDEN),
+          eq("Access denied"));
+      catalogMock.verify(() -> NeoFiscalModelsCatalogService.saveActiveModels(anyString()),
+          never());
     }
   }
 
@@ -1897,6 +1938,88 @@ public class NeoBuiltInEndpointHandlerTest {
 
       endpoint.verify(() -> InvoiceInboxUploadEndpoint.handle(any()), never());
       verify(servlet, never()).writeResponse(any(), any());
+    }
+  }
+
+  /**
+   * ETP-6615 — {@code POST /invoice-inbox/review-time} delegates to the review-time endpoint and
+   * writes the answer it returns; the branch itself decides nothing (flag, access and body are the
+   * endpoint's).
+   */
+  @Test
+  public void handleInvoiceInboxReviewTimePostDelegatesToTheEndpointAndWritesItsResponse()
+      throws Exception {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    HttpServletResponse response = mock(HttpServletResponse.class);
+    NeoResponse answer = NeoResponse.ok(new JSONObject());
+
+    try (MockedStatic<InvoiceInboxReviewTime> endpoint =
+        mockStatic(InvoiceInboxReviewTime.class)) {
+      endpoint.when(() -> InvoiceInboxReviewTime.serves(any(), any(), any())).thenCallRealMethod();
+      endpoint.when(() -> InvoiceInboxReviewTime.handle(request)).thenReturn(answer);
+
+      boolean handled = handler.handle(
+          new NeoServlet.NeoPathInfo("invoice-inbox", "review-time", null), "POST", request,
+          response);
+
+      assertTrue(handled);
+      verify(servlet).writeResponse(response, answer);
+      endpoint.verify(() -> InvoiceInboxReviewTime.handle(request));
+    }
+  }
+
+  /**
+   * ETP-6615 — the branch is exact: another verb on the path, another entity of the invoice-inbox
+   * spec or another spec is not the review-time endpoint's. The upload and reprocess routes keep
+   * their own answers.
+   */
+  @Test
+  public void handleInvoiceInboxOtherVerbOrEntityDoesNotTakeTheReviewTimeBranch() throws Exception {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    HttpServletResponse response = mock(HttpServletResponse.class);
+
+    try (MockedStatic<InvoiceInboxReviewTime> endpoint =
+        mockStatic(InvoiceInboxReviewTime.class)) {
+      endpoint.when(() -> InvoiceInboxReviewTime.serves(any(), any(), any())).thenCallRealMethod();
+
+      assertFalse(handler.handle(new NeoServlet.NeoPathInfo("invoice-inbox", "review-time", null),
+          "GET", request, response));
+      assertFalse(handler.handle(new NeoServlet.NeoPathInfo("invoice-inbox", "header", null),
+          "POST", request, response));
+      assertFalse(handler.handle(new NeoServlet.NeoPathInfo("purchase-invoice", "review-time", null),
+          "POST", request, response));
+
+      endpoint.verify(() -> InvoiceInboxReviewTime.handle(any()), never());
+      verify(servlet, never()).writeResponse(any(), any());
+    }
+  }
+
+  /**
+   * ETP-6615 — the new branch does not capture the neighbours: {@code upload} still goes to the
+   * upload endpoint and never to the review-time one.
+   */
+  @Test
+  public void handleInvoiceInboxUploadStillGoesToTheUploadEndpointNotToReviewTime()
+      throws Exception {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    HttpServletResponse response = mock(HttpServletResponse.class);
+    NeoResponse answer = NeoResponse.ok(new JSONObject());
+
+    try (MockedStatic<InvoiceInboxUploadEndpoint> upload =
+        mockStatic(InvoiceInboxUploadEndpoint.class);
+        MockedStatic<InvoiceInboxReviewTime> reviewTime =
+            mockStatic(InvoiceInboxReviewTime.class)) {
+      upload.when(() -> InvoiceInboxUploadEndpoint.serves(any(), any(), any()))
+          .thenCallRealMethod();
+      upload.when(() -> InvoiceInboxUploadEndpoint.handle(request)).thenReturn(answer);
+      reviewTime.when(() -> InvoiceInboxReviewTime.serves(any(), any(), any()))
+          .thenCallRealMethod();
+
+      assertTrue(handler.handle(new NeoServlet.NeoPathInfo("invoice-inbox", "upload", null),
+          "POST", request, response));
+
+      verify(servlet).writeResponse(response, answer);
+      reviewTime.verify(() -> InvoiceInboxReviewTime.handle(any()), never());
     }
   }
 

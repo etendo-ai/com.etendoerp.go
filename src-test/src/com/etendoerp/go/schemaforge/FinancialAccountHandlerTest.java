@@ -82,6 +82,8 @@ import com.etendoerp.psd2.bank.integration.data.PSD2FinaccLog;
 /**
  * Mockito-driven unit tests for {@link FinancialAccountHandler} (ETP-4239).
  *
+ * @covers com.etendoerp.go.schemaforge.FinancialAccountDeleteSupport
+ *
  * <p>The handler is a W-spec pre/post hook: on POST/PUT/PATCH it validates and
  * <b>mutates the request body</b> (normalized {@code type}, {@code iBAN} and
  * {@code country}, default {@code matchingAlgorithm}) and returns
@@ -1434,6 +1436,108 @@ public class FinancialAccountHandlerTest {
     }
   }
 
+  /** A FK violation like PostgreSQL's, nested in a batch exception the way Hibernate reports it. */
+  private static RuntimeException foreignKeyViolation() {
+    java.sql.SQLException fk = new java.sql.SQLException(
+        "update or delete on table \"fin_financial_account\" violates foreign key constraint", "23503");
+    java.sql.BatchUpdateException batch =
+        new java.sql.BatchUpdateException("Batch entry 0 was aborted", new int[0]);
+    batch.setNextException(fk);
+    return new RuntimeException("could not execute batch", batch);
+  }
+
+  /** Runs {@code deleteAccount} with no blockers and a {@code flush()} that throws. */
+  private NeoResponse deleteWithFlushFailure(RuntimeException failure) {
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    doReturn(account).when(handler).loadAccount(ACC_ID);
+    try (MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+        MockedStatic<FinancialAccountDeleteSupport> deleteSupport =
+            mockStatic(FinancialAccountDeleteSupport.class, Mockito.CALLS_REAL_METHODS)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      stubNoBlockers(deleteSupport, account);
+      deleteSupport.when(() -> FinancialAccountDeleteSupport.sweepOwnConfig(account))
+          .thenAnswer(invocation -> null);
+      doThrow(failure).when(dal).flush();
+      return handler.deleteAccount(ACC_ID);
+    }
+  }
+
+  /** ETP-6660: a FK the checks do not name still answers 409 (generic) and rolls back, not 500. */
+  @Test
+  public void testDeleteAccountFkViolationOnFlushReturns409AndRollsBack() throws Exception {
+    NeoResponse response = deleteWithFlushFailure(foreignKeyViolation());
+
+    assertEquals(409, response.getHttpStatus());
+    assertEquals("Cannot delete this account. Other records still reference it.",
+        errorMessage(response));
+    assertEquals("record_in_use",
+        response.getBody().getJSONObject("error").getString("code"));
+    verify(handler, times(1)).doRollbackAndClose();
+  }
+
+  /** ETP-6660: through handle(), the FK violation is a 409, not the generic hook-error 500. */
+  @Test
+  public void testHandleDeleteFkViolationReturns409NotHookError() {
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    doReturn(account).when(handler).loadAccount(ACC_ID);
+    try (MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+        MockedStatic<FinancialAccountDeleteSupport> deleteSupport =
+            mockStatic(FinancialAccountDeleteSupport.class, Mockito.CALLS_REAL_METHODS)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      stubNoBlockers(deleteSupport, account);
+      deleteSupport.when(() -> FinancialAccountDeleteSupport.sweepOwnConfig(account))
+          .thenAnswer(invocation -> null);
+      doThrow(foreignKeyViolation()).when(dal).flush();
+
+      NeoResponse response = handler.handle(contextFor("DELETE", null, ACC_ID));
+
+      assertEquals(409, response.getHttpStatus());
+      verify(handler, times(1)).doRollbackAndClose();
+    }
+  }
+
+  /** ETP-6660 guard: only a FK violation is turned into a 409; any other failure stays a 500. */
+  @Test
+  public void testDeleteAccountNonFkFailureOnFlushIsRethrown() {
+    java.sql.SQLException unique = new java.sql.SQLException("duplicate key", "23505");
+    RuntimeException[] failures = {new RuntimeException("wrapped", unique),
+        new IllegalStateException("boom")};
+    for (RuntimeException failure : failures) {
+      try {
+        deleteWithFlushFailure(failure);
+        org.junit.Assert.fail("a non-FK failure must not be swallowed");
+      } catch (RuntimeException e) {
+        assertSame(failure, e);
+      }
+    }
+    verify(handler, never()).doRollbackAndClose();
+  }
+
+  /** {@code remittanceDocumentNos} real body: sees inactive rows and non-readable orgs too. */
+  @Test
+  public void testRemittanceDocumentNosIgnoresActiveAndReadableOrgFilters() {
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDal.when(OBDal::getInstance).thenReturn(dal);
+      @SuppressWarnings("unchecked")
+      OBCriteria<org.openbravo.module.remittance.Remittance> criteria = mock(OBCriteria.class);
+      when(dal.createCriteria(org.openbravo.module.remittance.Remittance.class)).thenReturn(criteria);
+      org.openbravo.module.remittance.Remittance r =
+          mock(org.openbravo.module.remittance.Remittance.class);
+      when(r.getDocumentNo()).thenReturn("R-1");
+      when(criteria.list()).thenReturn(Arrays.asList(r));
+
+      assertEquals(Arrays.asList("R-1"), FinancialAccountDeleteSupport.remittanceDocumentNos(account));
+      verify(criteria).setFilterOnActive(false);
+      verify(criteria).setFilterOnReadableOrganization(false);
+      verify(criteria).setFilterOnReadableClients(false);
+      verify(criteria, times(2)).add(any());
+    }
+  }
+
   /** Multiple simultaneous blockers are all named in the same 409 message. */
   @Test
   public void testDeleteAccountWithMultipleBlockersListsAllReasonsIn409() throws Exception {
@@ -1499,6 +1603,11 @@ public class FinancialAccountHandlerTest {
       verify(dal).remove(pmRow);
       verify(dal).remove(matchRuleRow);
       verify(dal).remove(logRow);
+      for (OBCriteria<?> c : Arrays.asList(acctCriteria, pmCriteria, matchRuleCriteria, logCriteria)) {
+        verify(c).setFilterOnActive(false);
+        verify(c).setFilterOnReadableOrganization(false);
+        verify(c).setFilterOnReadableClients(false);
+      }
     }
   }
 
@@ -1551,7 +1660,11 @@ public class FinancialAccountHandlerTest {
 
       assertTrue("an inactive/closed reconciliation still blocks the hard delete",
           FinancialAccountDeleteSupport.hasAnyReconciliation(account));
-      verify(criteria, times(1)).add(any());
+      // FK match plus the account's client; every default filter is switched off.
+      verify(criteria, times(2)).add(any());
+      verify(criteria).setFilterOnActive(false);
+      verify(criteria).setFilterOnReadableOrganization(false);
+      verify(criteria).setFilterOnReadableClients(false);
       verify(criteria).setMaxResults(1);
     }
   }
@@ -1576,7 +1689,11 @@ public class FinancialAccountHandlerTest {
 
       assertTrue("a soft-disconnected bank connection still blocks the hard delete",
           FinancialAccountDeleteSupport.hasBankConnection(account));
-      verify(criteria, times(1)).add(any());
+      // FK match plus the account's client; every default filter is switched off.
+      verify(criteria, times(2)).add(any());
+      verify(criteria).setFilterOnActive(false);
+      verify(criteria).setFilterOnReadableOrganization(false);
+      verify(criteria).setFilterOnReadableClients(false);
       verify(criteria).setMaxResults(1);
     }
   }
@@ -2649,6 +2766,128 @@ public class FinancialAccountHandlerTest {
       assertEquals(1, missing.length());
       assertEquals("USD", missing.getString(0));
       assertEquals(2, summary.getJSONArray("byCurrency").length());
+    }
+  }
+
+  /** Builds one whole-set summary group (a currency of the filtered set). */
+  private static FinancialAccountListSummary.Group group(String currencyId, String iso,
+      String balance, long pendingAccounts) {
+    return new FinancialAccountListSummary.Group(currencyId, iso, new BigDecimal(balance),
+        pendingAccounts);
+  }
+
+  /**
+   * With the grouped whole-set query available, the {@code summary} covers every account of the
+   * filtered set even though the page carries a single row: the total is converted, {@code
+   * byCurrency} keeps the raw per-currency sums and {@code accountsWithPending} adds up the
+   * groups' pending-account counts.
+   */
+  @Test
+  public void testAfterHandleGetCrudSummaryCoversWholeFilteredSetNotThePage() throws Exception {
+    NeoContext ctx = getCrudContext(new JSONArray().put(new JSONObject().put("id", ACC_ID)));
+    FinancialAccountsPageHandler.AccountRow onPage =
+        accountRow(ACC_ID, "10.00", EUR_ID, "EUR", true);
+
+    try (MockedStatic<OBContext> obContext = mockSessionContext()) {
+      FinancialAccountsPageHandler loaders =
+          stubLoaders(Arrays.asList(onPage), Collections.emptyMap(), Collections.emptySet());
+      doReturn(new BigDecimal("0.9")).when(loaders).lookupRate(USD_ID, EUR_ID);
+      doReturn(Arrays.asList(group(EUR_ID, "EUR", "1000.00", 2), group(USD_ID, "USD", "250.00", 1)))
+          .when(handler).loadSummaryGroups(ctx);
+
+      NeoResponse out = handler.afterHandle(ctx);
+
+      assertEquals(200, out.getHttpStatus());
+      JSONObject summary = out.getBody().getJSONObject("response").getJSONObject("summary");
+      // 1000 EUR + 250 USD * 0.9 = 1225.00, not the page's 10.00.
+      assertEquals(0, new BigDecimal("1225.00")
+          .compareTo(new BigDecimal(summary.getString("totalBalance"))));
+      assertTrue(summary.getBoolean("totalBalanceApproximate"));
+      JSONArray byCurrency = summary.getJSONArray("byCurrency");
+      assertEquals(2, byCurrency.length());
+      assertEquals("EUR", byCurrency.getJSONObject(0).getString("currencyIso"));
+      assertEquals(0, new BigDecimal("1000.00")
+          .compareTo(new BigDecimal(byCurrency.getJSONObject(0).getString("total"))));
+      assertEquals("USD", byCurrency.getJSONObject(1).getString("currencyIso"));
+      assertEquals(0, new BigDecimal("250.00")
+          .compareTo(new BigDecimal(byCurrency.getJSONObject(1).getString("total"))));
+      assertEquals(3, summary.getJSONObject("pending").getInt("accountsWithPending"));
+    }
+  }
+
+  /**
+   * The whole-set path follows the list's filter literally: a group made only of archived
+   * balances (the user picked Estado = Archivada) is part of the summary, it is not filtered
+   * by an active-only guard as the page-based fallback does.
+   */
+  @Test
+  public void testAfterHandleGetCrudSummaryIncludesGroupOfArchivedBalances() throws Exception {
+    NeoContext ctx = getCrudContext(new JSONArray().put(new JSONObject().put("id", "acc-archived")));
+    FinancialAccountsPageHandler.AccountRow archived =
+        accountRow("acc-archived", "999.00", EUR_ID, "EUR", false);
+    archived.active = false;
+
+    try (MockedStatic<OBContext> obContext = mockSessionContext()) {
+      stubLoaders(Arrays.asList(archived), Collections.emptyMap(), Collections.emptySet());
+      doReturn(Arrays.asList(group(EUR_ID, "EUR", "999.00", 0))).when(handler)
+          .loadSummaryGroups(ctx);
+
+      NeoResponse out = handler.afterHandle(ctx);
+
+      JSONObject summary = out.getBody().getJSONObject("response").getJSONObject("summary");
+      assertEquals(0, new BigDecimal("999.00")
+          .compareTo(new BigDecimal(summary.getString("totalBalance"))));
+      assertEquals(1, summary.getJSONArray("byCurrency").length());
+    }
+  }
+
+  /**
+   * When the request did not go through the default list path (the seam answers {@code null},
+   * MCP), the summary falls back to the rows of the page and archived rows are skipped.
+   */
+  @Test
+  public void testAfterHandleGetCrudSummaryFallsBackToPageRowsWhenNoGroups() throws Exception {
+    NeoContext ctx = getCrudContext(new JSONArray()
+        .put(new JSONObject().put("id", ACC_ID))
+        .put(new JSONObject().put("id", "acc-archived")));
+    FinancialAccountsPageHandler.AccountRow active = accountRow(ACC_ID, "100.00", EUR_ID, "EUR", true);
+    FinancialAccountsPageHandler.AccountRow archived =
+        accountRow("acc-archived", "999.00", EUR_ID, "EUR", false);
+    archived.active = false;
+
+    try (MockedStatic<OBContext> obContext = mockSessionContext()) {
+      stubLoaders(Arrays.asList(active, archived), Collections.emptyMap(), Collections.emptySet());
+      doReturn(null).when(handler).loadSummaryGroups(ctx);
+
+      NeoResponse out = handler.afterHandle(ctx);
+
+      JSONObject summary = out.getBody().getJSONObject("response").getJSONObject("summary");
+      assertEquals(0, new BigDecimal("100.00")
+          .compareTo(new BigDecimal(summary.getString("totalBalance"))));
+    }
+  }
+
+  /**
+   * A failing grouped query must not fail the list: the rows are still enriched, the response is
+   * a 200 and the {@code summary} key is simply absent.
+   */
+  @Test
+  public void testAfterHandleGetCrudGroupedQueryFailureKeepsRowsAndOmitsSummary() throws Exception {
+    NeoContext ctx = getCrudContext(new JSONArray().put(new JSONObject().put("id", ACC_ID)));
+    FinancialAccountsPageHandler.AccountRow row = accountRow(ACC_ID, "100.00", EUR_ID, "EUR", true);
+
+    try (MockedStatic<OBContext> obContext = mockSessionContext()) {
+      stubLoaders(Arrays.asList(row), Collections.emptyMap(), Collections.singleton(ACC_ID));
+      doThrow(new IllegalStateException("boom")).when(handler).loadSummaryGroups(ctx);
+
+      NeoResponse out = handler.afterHandle(ctx);
+
+      assertEquals(200, out.getHttpStatus());
+      JSONObject envelope = out.getBody().getJSONObject("response");
+      assertFalse("no summary when the grouped query fails", envelope.has("summary"));
+      JSONObject first = envelope.getJSONArray("data").getJSONObject(0);
+      assertTrue("rows are still enriched", first.getBoolean("hasTransactions"));
+      assertEquals("EUR", first.getString("currencyIso"));
     }
   }
 

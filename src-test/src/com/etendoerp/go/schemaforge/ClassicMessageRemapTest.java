@@ -456,6 +456,67 @@ public class ClassicMessageRemapTest {
   }
 
   /**
+   * ETP-6759: the TicketBAI exemption-cause check names the tax; the name survives the remap, in
+   * both languages, also when the send wraps the message in the sync error sentence.
+   */
+  @Test
+  public void theTicketBaiExemptionCauseCheckKeepsTheTaxName() {
+    String classic = "El impuesto exento %s no tiene causa de exención de TicketBAI. Indique la "
+        + "causa de exención en el impuesto o en su configuración SIF de la organización.";
+    ClassicMessageRemap.setTextsForTest(Map.of("TBAI_EmptyExemptionCause", List.of(classic)));
+    // As ticketbai raises it: TBAI_syncError drops its closing period after a closed sentence.
+    String raised = "Se ha producido un error durante la sincronización Gipuzkoa: "
+        + String.format(classic, "Exento 0% (E1)");
+
+    String en = ClassicMessageRemap.remapText(raised, "en_US");
+    String es = ClassicMessageRemap.remapText(raised, "es_ES");
+
+    assertEquals("Se ha producido un error durante la sincronización Gipuzkoa: The exempt tax "
+        + "Exento 0% (E1) has no TicketBAI exemption cause. Set it in the SIF data of the tax (in "
+        + "Taxes or from the invoice line) and try again.", en);
+    assertTrue(es, es.endsWith("El impuesto exento Exento 0% (E1) no tiene causa de exención de "
+        + "TicketBAI. Indícala en los datos SIF del impuesto (en Impuestos o desde la línea de la "
+        + "factura) y vuelve a intentarlo."));
+  }
+
+  /** ETP-6759: the check of a line with only a withholding also keeps the tax name. */
+  @Test
+  public void theTicketBaiWithholdingWithoutBaseCheckKeepsTheTaxName() {
+    String classic = "El impuesto %s solo tiene la retención y ningún impuesto que"
+        + " declare la base de la línea, por lo que TicketBAI rechazaría la factura. Use en"
+        + " la línea un impuesto que incluya el IVA, aunque sea exento, además de la retención.";
+    ClassicMessageRemap.setTextsForTest(Map.of("TBAI_WithholdingWithoutBase", List.of(classic)));
+    String raised = String.format(classic, "Arrendamientos 0% -20%R (cobros)");
+
+    assertEquals("The tax Arrendamientos 0% -20%R (cobros) only includes the withholding and has no "
+        + "VAT to declare the base, so TicketBAI would reject the invoice. Choose a tax for the "
+        + "line that includes both the VAT (even if exempt) and the withholding.",
+        ClassicMessageRemap.remapText(raised, "en_US"));
+    assertEquals("El impuesto Arrendamientos 0% -20%R (cobros) solo incluye la retención y le falta "
+        + "el IVA que declara la base, así que TicketBAI rechazaría la factura. Elige en la línea "
+        + "un impuesto que incluya el IVA (aunque sea exento) y la retención.",
+        ClassicMessageRemap.remapText(raised, "es_ES"));
+  }
+
+  /** ETP-6759: the check of incompatible IVA regime keys keeps the keys, commas included. */
+  @Test
+  public void theTicketBaiRegimeKeysCheckKeepsTheKeys() {
+    String classic = "Los impuestos de la factura usan las claves de régimen de IVA %s, que TicketBAI"
+        + " no admite juntas en una misma factura. Facture por separado las operaciones de cada"
+        + " régimen.";
+    ClassicMessageRemap.setTextsForTest(Map.of("TBAI_IncompatibleRegimeKeys", List.of(classic)));
+    String raised = String.format(classic, "11, 01");
+
+    assertEquals("The taxes of the invoice use the VAT regime keys 11, 01, which TicketBAI does not "
+        + "accept together. Issue a separate invoice for the operations of each regime, or check "
+        + "the key in the SIF data of each tax.", ClassicMessageRemap.remapText(raised, "en_US"));
+    assertEquals("Los impuestos de la factura usan las claves de régimen de IVA 11, 01, que "
+        + "TicketBAI no admite juntas. Haz una factura por separado para las operaciones de cada "
+        + "régimen, o revisa la clave en los datos SIF de cada impuesto.",
+        ClassicMessageRemap.remapText(raised, "es_ES"));
+  }
+
+  /**
    * ETP-6284 (QA CP-21b): the SII completion check of a purchase invoice
    * ({@code AEATSII_NULL_FIELD_PUR}, raised by {@code AEATSII_C_INVOICE_POST_EP}) names no field
    * in Classic; GO answers its own text, from {@code neo_hints_es} and {@code neo_hints_en}, naming
@@ -968,6 +1029,24 @@ public class ClassicMessageRemapTest {
       assertEquals(sample[1] + " " + sample[0], sample[2],
           ClassicMessageRemap.remapText(sample[0], sample[1]));
     }
+  }
+
+  /**
+   * The module's message can carry its argument as {@code %0}: the account name is captured and
+   * kept in both languages, whichever placeholder style the catalog text uses.
+   */
+  @Test
+  public void theNoActiveConnectionMessageWithAZeroPlaceholderCapturesTheAccountName() {
+    ClassicMessageRemap.setTextsForTest(Map.of("PSD2_NoActiveConnectionForAccount", List.of(
+        "No active bank connection found for financial account %0. Connect the account first.")));
+    String classic =
+        "No active bank connection found for financial account Cuenta Principal. Connect the "
+            + "account first.";
+
+    assertEquals("No hay ninguna conexión bancaria activa para la cuenta financiera Cuenta "
+        + "Principal. Conecta primero la cuenta.", ClassicMessageRemap.remapText(classic, "es_ES"));
+    assertEquals("There is no active bank connection for financial account Cuenta Principal. "
+        + "Connect the account first.", ClassicMessageRemap.remapText(classic, "en_US"));
   }
 
   /**

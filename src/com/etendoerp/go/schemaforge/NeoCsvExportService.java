@@ -15,6 +15,7 @@ import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 
+
 /**
  * Generic file export for any NEO list GET. When a list request carries {@code export=csv} or
  * {@code export=xlsx}, the servlet delegates here instead of writing JSON: the rows the handler
@@ -60,6 +61,8 @@ final class NeoCsvExportService {
   private static final String PARAM_FILENAME = "filename";
   private static final String DEFAULT_FILENAME = "export";
   private static final String UTF8_BOM = "\uFEFF";
+  /** Always ';', whatever the UI language (ETP-6719 QA). */
+  private static final char CSV_SEPARATOR = ';';
   private static final String CRLF = "\r\n";
   /**
    * Characters that make a spreadsheet interpret a cell as a formula. Beyond the classic
@@ -81,6 +84,9 @@ final class NeoCsvExportService {
    *
    * <p>An unrecognized {@code export} value declines rather than guessing a format: the caller
    * then writes JSON, which is the same behaviour as before the param existed.
+   *
+   * <p>The CSV is always written with {@code ;} and a {@code ,} decimal, whatever the UI language
+   * (ETP-6719 QA): a Spanish Excel opens it in columns with numbers it can sum.
    */
   static boolean tryExport(NeoResponse neoResponse, Map<String, String> queryParams,
       HttpServletResponse response) throws IOException {
@@ -169,7 +175,7 @@ final class NeoCsvExportService {
   }
 
   private static void writeCsv(PrintWriter writer, NeoExportTable table) {
-    writer.write(joinCsv(table.headers()));
+    writer.write(joinCsv(table.headers(), null));
     writer.write(CRLF);
 
     JSONArray rows = table.rows();
@@ -183,23 +189,25 @@ final class NeoCsvExportService {
     }
   }
 
-  private static String joinCsv(List<String> values) {
-    return joinCsv(values, null);
-  }
-
   /**
    * Joins one CSV line. In the phone column a plain phone number is written as-is, quoted, with
    * no apostrophe (ETP-6225): an apostrophe changes the value, so an exported file could not be
    * imported back. A phone-column value that is not a plain phone still goes through the
-   * neutralization like any other cell.
+   * neutralization like any other cell. A plain number in a numeric column (ETP-6719) is written
+   * unquoted and never neutralized, with a decimal comma: the apostrophe a leading {@code -}
+   * would get turns a negative amount into text.
    */
   private static String joinCsv(List<String> values, NeoExportTable table) {
     StringBuilder line = new StringBuilder();
     for (int i = 0; i < values.size(); i++) {
       if (i > 0) {
-        line.append(',');
+        line.append(CSV_SEPARATOR);
       }
       String value = values.get(i);
+      if (table != null && table.isNumberCell(i, value)) {
+        line.append(value.replace('.', ','));
+        continue;
+      }
       boolean plainPhone = table != null && table.isPhoneColumn(i) && NeoExportTable.isPlainPhone(value);
       line.append(plainPhone ? quoted(value) : csvField(value));
     }

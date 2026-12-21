@@ -28,7 +28,10 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.Address;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.AddressState;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Candidate;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicates;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Party;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.RegionRef;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.ScoredParty;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
 
 /**
@@ -48,6 +51,36 @@ final class InboxFakeLookups implements OcrLookups {
   Duplicates duplicates = new Duplicates(true, List.of());
   /** One list of candidates per line description, in line order. */
   List<List<Candidate>> products = new ArrayList<>();
+  Optional<List<List<HistoryProduct>>> history = Optional.empty();
+  String historyVendor;
+  /** The history by proximity (ETP-6364), one list per asked description; empty means no memory. */
+  Optional<List<List<HistoryProduct>>> near = Optional.empty();
+  /** The (vendor, descriptions) of each proximity ask, one entry per ask. */
+  final List<String> nearAsks = new ArrayList<>();
+  /** Vendors the whole-name similarity search returns, whatever the text (ETP-6361). */
+  List<ScoredParty> similar = new ArrayList<>();
+  /** The (name, floor, limit) of each similarity search. */
+  final List<String> similarAsks = new ArrayList<>();
+  /** The limit each product search was asked with, one entry per search. */
+  final List<Integer> productLimits = new ArrayList<>();
+  /** Regions by id (ETP-6361). */
+  final Map<String, RegionRef> regions = new HashMap<>();
+  /** The country id each printed country resolves to; a text not in the map resolves to none. */
+  final Map<String, String> countriesByPrinted = new HashMap<>();
+
+  @Override
+  public Optional<List<List<HistoryProduct>>> productHistory(String vendorId,
+      List<String> descriptions) {
+    historyVendor = vendorId;
+    return history;
+  }
+
+  @Override
+  public Optional<List<List<HistoryProduct>>> productHistoryNear(String vendorId,
+      List<String> descriptions) {
+    nearAsks.add(vendorId + "|" + descriptions);
+    return near;
+  }
   /** The tax answer for each requested rate (key: plain string of the rate, "" for no rate). */
   final Map<String, TaxAnswer> taxByRate = new HashMap<>();
   TaxAnswer defaultTaxAnswer = new TaxAnswer(true, null, List.of());
@@ -98,6 +131,22 @@ final class InboxFakeLookups implements OcrLookups {
   }
 
   @Override
+  public List<ScoredParty> similarVendors(String name, int minPercent, int limit) {
+    similarAsks.add(name + "|" + minPercent + "|" + limit);
+    return similar;
+  }
+
+  @Override
+  public Optional<RegionRef> regionById(String id) {
+    return Optional.ofNullable(regions.get(id));
+  }
+
+  @Override
+  public Optional<String> countryIdByPrinted(String printed) {
+    return Optional.ofNullable(countriesByPrinted.get(printed));
+  }
+
+  @Override
   public List<Party> vendorsByTaxId(String cleanTaxId, int limit) {
     taxIdSearches.add(cleanTaxId);
     return byTaxId.getOrDefault(cleanTaxId, List.of());
@@ -129,6 +178,12 @@ final class InboxFakeLookups implements OcrLookups {
   public List<List<Candidate>> productCandidates(List<String> descriptions) {
     productAsks.add(descriptions);
     return products;
+  }
+
+  @Override
+  public List<List<Candidate>> productCandidates(List<String> descriptions, int limit) {
+    productLimits.add(limit);
+    return productCandidates(descriptions);
   }
 
   @Override

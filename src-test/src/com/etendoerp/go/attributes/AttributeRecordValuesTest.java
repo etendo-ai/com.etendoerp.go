@@ -57,6 +57,9 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
+import org.openbravo.base.model.Entity;
+import org.openbravo.base.model.ModelProvider;
+import org.openbravo.base.model.Property;
 import org.openbravo.base.provider.OBProvider;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.core.OBContext;
@@ -85,6 +88,7 @@ import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
  *
  * @covers com.etendoerp.go.attributes.AttributeRecordValues
  * @covers com.etendoerp.go.attributes.AttributeRecordTarget
+ * @covers com.etendoerp.go.attributes.CustomFieldMandatory
  */
 public class AttributeRecordValuesTest {
 
@@ -105,6 +109,10 @@ public class AttributeRecordValuesTest {
   private MockedStatic<NeoAccessHelper> access;
   private MockedStatic<NeoMessageText> messages;
   private MockedStatic<OBProvider> providerStatic;
+  private MockedStatic<ModelProvider> modelProvider;
+
+  /** The length of ETGO_ATTR_RECORD_VALUE.VALUE_TEXT, as the model reports it. */
+  private static final int TEXT_COLUMN_LENGTH = 2000;
 
   private OBDal dal;
   private final Query<ETGOAttrDef> windowQuery = query();
@@ -230,6 +238,15 @@ public class AttributeRecordValuesTest {
     });
     providerStatic = mockStatic(OBProvider.class);
     providerStatic.when(OBProvider::getInstance).thenReturn(provider);
+
+    Property textColumn = mock(Property.class);
+    when(textColumn.getFieldLength()).thenReturn(TEXT_COLUMN_LENGTH);
+    Entity valueEntity = mock(Entity.class);
+    when(valueEntity.getProperty(ETGOAttrRecordValue.PROPERTY_TEXTVALUE)).thenReturn(textColumn);
+    ModelProvider model = mock(ModelProvider.class);
+    when(model.getEntity(ETGOAttrRecordValue.ENTITY_NAME)).thenReturn(valueEntity);
+    modelProvider = mockStatic(ModelProvider.class);
+    modelProvider.when(ModelProvider::getInstance).thenReturn(model);
   }
 
   @After
@@ -241,6 +258,7 @@ public class AttributeRecordValuesTest {
     access.close();
     resolver.close();
     providerStatic.close();
+    modelProvider.close();
   }
 
   // --- fixtures ----------------------------------------------------------------------------------
@@ -680,6 +698,37 @@ public class AttributeRecordValuesTest {
     assertNothingWritten();
   }
 
+  /**
+   * ETP-6747: a text longer than the value column reached the DAL, whose length check answered a raw 500
+   * ("ETGO_Attr_Record_Value.textValue: Value too long"). It is refused first, naming the field and the limit.
+   */
+  @Test
+  public void aTextOrListLongerThanTheValueColumnIsInvalidValueNamingTheField() throws Exception {
+    typedDefinitions();
+    String tooLong = "x".repeat(TEXT_COLUMN_LENGTH + 1);
+
+    for (String key : new String[] { TEXT_DEF, LIST_DEF }) {
+      NeoResponse response = AttributeRecordValues.write(write(new JSONObject().put(key, tooLong)));
+
+      assertError(response, 422, "invalid_value", ConfigurableAttributeRules.MSG_VALUE_TOO_LONG);
+      assertEquals(key, error(response).getString("field"));
+      messages.verify(() -> NeoMessageText.text(ConfigurableAttributeRules.MSG_VALUE_TOO_LONG,
+          new Object[] { "name " + key, TEXT_COLUMN_LENGTH }));
+    }
+    assertNothingWritten();
+  }
+
+  @Test
+  public void aTextOfExactlyTheColumnLengthIsWritten() throws Exception {
+    typedDefinitions();
+    String longest = "x".repeat(TEXT_COLUMN_LENGTH);
+
+    NeoResponse response = AttributeRecordValues.write(write(new JSONObject().put(TEXT_DEF, longest)));
+
+    assertEquals(200, response.getHttpStatus());
+    verify(created.get(0)).setTextValue(longest);
+  }
+
   @Test
   public void aSingleBadValueWritesNothingAtAll() throws Exception {
     typedDefinitions();
@@ -864,5 +913,67 @@ public class AttributeRecordValuesTest {
     verify(dal).rollbackAndClose();
     assertEquals(Collections.nCopies(2, "save"), saves);
   }
-}
 
+  // --- write: mandatory fields (ETP-6693) --------------------------------------------------------
+
+  private ETGOAttrDef mandatory(String id, String type, boolean active) {
+    ETGOAttrDef definition = definition(id, type, active);
+    when(definition.isMandatory()).thenReturn(true);
+    return definition;
+  }
+
+  @Test
+  public void aNullOnAMandatoryFieldIsRefusedNamingItAndNothingIsDeleted() throws Exception {
+    ETGOAttrDef text = mandatory(TEXT_DEF, "T", true);
+    storedValue(text, "red", true);
+
+    NeoResponse response = AttributeRecordValues.write(write(new JSONObject().put(TEXT_DEF, JSONObject.NULL)));
+
+    assertError(response, 422, "business_rule", ConfigurableAttributeRules.MSG_MANDATORY);
+    assertEquals(TEXT_DEF, error(response).getString("field"));
+    assertNothingWritten();
+    // The name fills {0}: a lone String argument would bind to text(key, language, args) and be read as a language.
+    messages.verify(() -> NeoMessageText.text(ConfigurableAttributeRules.MSG_MANDATORY, (Object) ("name " + TEXT_DEF)));
+  }
+
+  @Test
+  public void aWriteThatLeavesAMandatoryFieldWithoutAValueIsRefusedNamingIt() throws Exception {
+    definition(TEXT_DEF, "T", true);
+    mandatory(NUMBER_DEF, "N", true);
+
+    NeoResponse response = AttributeRecordValues.write(write(new JSONObject().put(TEXT_DEF, "red")));
+
+    assertError(response, 422, "business_rule", ConfigurableAttributeRules.MSG_MANDATORY);
+    assertEquals(NUMBER_DEF, error(response).getString("field"));
+    assertNothingWritten();
+    messages.verify(() -> NeoMessageText.text(ConfigurableAttributeRules.MSG_MANDATORY, (Object) ("name " + NUMBER_DEF)));
+  }
+
+  @Test
+  public void aMandatoryFieldIsSatisfiedByItsStoredValueOrByTheWriteItself() throws Exception {
+    definition(TEXT_DEF, "T", true);
+    ETGOAttrDef number = mandatory(NUMBER_DEF, "N", true);
+    mandatory(DATE_DEF, "D", true);
+    storedValue(number, null, true);
+
+    NeoResponse response = AttributeRecordValues.write(
+        write(new JSONObject().put(TEXT_DEF, "red").put(DATE_DEF, "2026-12-11")));
+
+    assertEquals(200, response.getHttpStatus());
+  }
+
+  @Test
+  public void anInactiveValueDoesNotSatisfyAMandatoryFieldButAnInactiveDefinitionIsNotRequired() throws Exception {
+    definition(TEXT_DEF, "T", true);
+    ETGOAttrDef number = mandatory(NUMBER_DEF, "N", true);
+    storedValue(number, null, false);
+    mandatory("DEF_OFF", "T", false);
+
+    NeoResponse refused = AttributeRecordValues.write(write(new JSONObject().put(TEXT_DEF, "red")));
+
+    assertEquals(NUMBER_DEF, error(refused).getString("field"));
+    NeoResponse accepted = AttributeRecordValues.write(
+        write(new JSONObject().put(TEXT_DEF, "red").put(NUMBER_DEF, 1)));
+    assertEquals(200, accepted.getHttpStatus());
+  }
+}

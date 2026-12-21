@@ -32,7 +32,8 @@ import org.hibernate.query.NativeQuery;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 
-import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
+import com.etendoerp.go.schemaforge.util.GoFeature;
+import com.etendoerp.go.schemaforge.util.GoFeatureAccess;
 import com.etendoerp.go.schemaforge.util.NeoReportParam;
 import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
 
@@ -138,7 +139,7 @@ public class GeneralLedgerReportHandler extends AbstractSqlReportHandler {
    */
   @Override
   public boolean isAccessibleForCurrentRole() {
-    return NeoAccessHelper.hasWindowAccess(ReportAccessCatalog.FINANCIAL_REPORTS_WINDOW_ID);
+    return GoFeatureAccess.hasReadAccess(GoFeature.FINANCIAL_REPORTS);
   }
 
   // -------------------------------------------------------------------------
@@ -383,7 +384,7 @@ public class GeneralLedgerReportHandler extends AbstractSqlReportHandler {
         "WITH gl AS ( "
             + "  SELECT ev.value AS account_no, ev.c_elementvalue_id AS account_id, ev.name AS account_name, "
             + "    fa.dateacct, fa.fact_acct_group_id, fa.fact_acct_id, "
-            + "    COALESCE(bp.name, fa.description) AS groupbyname, "
+            + "    COALESCE(bp.name, " + JournalEntriesReportHandler.FACT_DESCRIPTION_SQL + ") AS groupbyname, "
             + "    fa.amtacctdr, fa.amtacctcr, "
             + "    bp.name AS bpname, p.name AS productname, pj.name AS projectname, cc.name AS costcentername, "
             + "    DENSE_RANK() OVER (ORDER BY ev.value, ev.name) AS account_rn, "

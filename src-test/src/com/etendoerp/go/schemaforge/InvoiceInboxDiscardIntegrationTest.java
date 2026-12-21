@@ -24,6 +24,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.math.BigDecimal;
 import java.util.UUID;
 
 import org.codehaus.jettison.json.JSONArray;
@@ -68,6 +69,7 @@ import com.etendoerp.go.schemaforge.util.NeoDateFormat;
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxEditGate
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxApply
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxMarkReviewed
+ * @covers com.etendoerp.go.schemaforge.InvoiceInboxTiming
  */
 public class InvoiceInboxDiscardIntegrationTest extends OBBaseTest {
 
@@ -321,6 +323,37 @@ public class InvoiceInboxDiscardIntegrationTest extends OBBaseTest {
     assertEquals("FC-9", text("SELECT poreference" + BY_ID, id));
     assertEquals("Y", text("SELECT adjusted" + BY_ID, id));
     assertNull(text("SELECT extracted_data" + BY_ID, id));
+  }
+
+  @Test
+  public void aReviewTimeWriteLeavesTheOpenPanelsTokenValidAndTheNextEditIsNotStale()
+      throws Exception {
+    String id = row("PENDING_REVIEW", ORG_ID);
+    update("UPDATE etgo_incoming_document SET review_seconds = 0"
+        + " WHERE etgo_incoming_document_id = :id", id);
+    String token = tokenOf(id);
+
+    // two pings of the review timer while the person has the panel open (ETP-6615)
+    assertEquals(1, InvoiceInboxTiming.addReview(id, new String[] { CLIENT_ID },
+        new BigDecimal("30")));
+    assertEquals(1, InvoiceInboxTiming.addReview(id, new String[] { CLIENT_ID },
+        new BigDecimal("30")));
+
+    assertEquals("60", text("SELECT CAST(review_seconds AS integer)" + BY_ID, id));
+    assertEquals("the token the panel read is still the row's", token, tokenOf(id));
+    assertFalse(InvoiceInboxEditGate.isStale(OBDal.getInstance().get(IncomingDocument.class, id),
+        token));
+    try (MockedStatic<NeoAccessHelper> access = grantWindowAccess()) {
+      NeoResponse response = InvoiceInboxApply.apply(id,
+          body(token, "{op:'setHeader',documentNo:'FC-9'}"));
+
+      assertEquals("not 409 stale_document: " + response.getBody(), 200,
+          response.getHttpStatus());
+      assertFalse("the edit itself moves the token", token.equals(
+          response.getBody().getString("updated")));
+    }
+    assertEquals("the person's time survives their own edit", "60",
+        text("SELECT CAST(review_seconds AS integer)" + BY_ID, id));
   }
 
   @Test

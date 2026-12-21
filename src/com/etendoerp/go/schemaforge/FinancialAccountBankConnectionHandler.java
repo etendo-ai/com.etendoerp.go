@@ -931,6 +931,15 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
    * follows the running sync through {@code syncStatus}. When the lock cannot be taken at all the
    * answer is an {@code ERROR} carrying {@code code: BANK_SYNC_LOCK_UNAVAILABLE} (retriable).</p>
    *
+   * <p>An account with no live bank connection (never connected, disconnected but reconnectable,
+   * a cash account, or never connected with a country other than Spain; see
+   * {@link BankConnectionState}) is refused before any call to the bank:
+   * {@code status ERROR} with {@code code} {@code BANK_NOT_CONNECTED},
+   * {@code BANK_DISCONNECTED_RECONNECTABLE}, {@code BANK_NOT_APPLICABLE_CASH} or
+   * {@code BANK_CONNECTION_NOT_AVAILABLE_COUNTRY} and a translated
+   * message that names the account and the menu option to use. The SPA and the MCP get the same
+   * answer, whatever the refresh flag.</p>
+   *
    * <p>When the "already imported?" check failed during the run, the answer keeps the run's status
    * ({@code ERROR}, or {@code WARNING} when another bank connection still imported transactions)
    * and adds {@code code: BANK_SYNC_DUPLICATE_CHECK_FAILED} with a translated message instead of
@@ -954,6 +963,12 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
     FIN_FinancialAccount finAcc = loadAccount(accountId);
     if (finAcc == null) {
       return NeoResponse.error(404, MSG_ACCOUNT_NOT_FOUND);
+    }
+    // An account with no live bank connection has nothing to fetch: say so, with the menu option
+    // that fixes it, instead of letting the PSD2 module fail with its raw English error.
+    BankConnectionState state = BankConnectionState.of(finAcc);
+    if (state.blocksSync()) {
+      return notConnectedSyncAnswer(finAcc, state);
     }
     StringBuilder messages = new StringBuilder();
     // Single source of truth: the same per-account fetch behind the Classic "Get Bank Statement"
@@ -1008,6 +1023,29 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
     }
     // The PSD2 module stamps the account on the managed instance we already hold, so this reads
     // the fresh value without another query (ETP-5582).
+    data.put(KEY_LAST_SYNC_DATE, BankSyncStatusSupport.lastSyncJson(finAcc));
+    return FinancialAccountBankConnectionSupport.okData(data);
+  }
+
+  /**
+   * The answer of a sync of an account that has no live bank connection (never connected,
+   * disconnected but reconnectable, or a cash account): {@code status ERROR} with the state's
+   * {@code code}, a translated message that names the account and the menu option to use, and the
+   * account's {@code lastSyncDate}. Always HTTP 200, like the other outcomes; it is recorded as
+   * the account's last sync result, with its code, so {@code syncStatus} says the same. Nothing is
+   * asked of the bank.
+   *
+   * @param finAcc the account
+   * @param state  its state, one that {@link BankConnectionState#blocksSync()}
+   * @return the answer
+   * @throws JSONException when the answer cannot be built
+   */
+  private static NeoResponse notConnectedSyncAnswer(FIN_FinancialAccount finAcc,
+      BankConnectionState state) throws JSONException {
+    JSONObject data = new JSONObject();
+    BankSyncAnswerComposer.composeNotConnected(data, state, finAcc, NeoLanguage.currentCode());
+    BankSyncResultStore.saveResult(finAcc.getId(), data.optString(ACTION_STATUS),
+        data.optString(KEY_MESSAGE, null), data.optString(KEY_CODE, null));
     data.put(KEY_LAST_SYNC_DATE, BankSyncStatusSupport.lastSyncJson(finAcc));
     return FinancialAccountBankConnectionSupport.okData(data);
   }

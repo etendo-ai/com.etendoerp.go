@@ -51,6 +51,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
@@ -947,6 +948,7 @@ class TaxReportHandlerTest {
     NeoResponse response = handler.handle(buildPostContext(body));
 
     assertEquals(500, response.getHttpStatus());
+    assertEquals("server_error", response.getBody().getJSONObject("error").getString("code"));
   }
 
   /**
@@ -959,6 +961,56 @@ class TaxReportHandlerTest {
     NeoResponse response = handler.handle(buildPostContext(body));
 
     assertEquals(500, response.getHttpStatus());
+  }
+
+  /** ETP-6659: a missing exchange rate (P0001 from C_CURRENCY_RATE) is a 422 the caller can fix. */
+  @Test
+  void testPostWithMissingExchangeRateAnswers422BusinessRule() throws Exception {
+    PreparedStatement failing = mock(PreparedStatement.class);
+    when(connection.prepareStatement(anyString())).thenReturn(failing);
+    when(failing.executeQuery())
+        .thenThrow(new SQLException("ERROR: @NoConversionRate@ EUR USD 2025-06-30", "P0001"));
+
+    NeoResponse response = handler.handle(buildPostContext(buildValidBody("P", false, false)));
+
+    assertEquals(422, response.getHttpStatus());
+    JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals("business_rule", error.getString("code"));
+    assertFalse(error.getString("message").isEmpty());
+    verify(obDal).rollbackAndClose();
+  }
+
+  /** ETP-6659: a class-22 database error is an invalid value, not a 500. */
+  @Test
+  void testPostWithInvalidDatabaseValueAnswers422InvalidValue() throws Exception {
+    when(connection.prepareStatement(anyString()))
+        .thenThrow(new SQLException("invalid input", "22008"));
+
+    NeoResponse response = handler.handle(buildPostContext(buildValidBody("P", false, false)));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals("invalid_value", response.getBody().getJSONObject("error").getString("code"));
+  }
+
+  /** ETP-6659: bad or inverted dates are refused with a 400 before any query is prepared. */
+  @Test
+  void testPostWithInvalidDatesAnswers400BeforeAnyQuery() throws Exception {
+    String[][] cases = {
+        {"2026-13-01", "2026-12-31", "date_from_invalid"},
+        {"01/12/2026", "2026-12-31", "date_from_invalid"},
+        {"2025-01-01", "31/12/2025", "date_to_invalid"},
+        {"2025-12-31", "2025-01-01", "date_range_invalid"}};
+    for (String[] c : cases) {
+      JSONObject body = buildValidBody("P", false, false);
+      body.put("dateFrom", c[0]);
+      body.put("dateTo", c[1]);
+
+      NeoResponse response = handler.handle(buildPostContext(body));
+
+      assertEquals(400, response.getHttpStatus(), c[2]);
+      assertEquals(c[2], response.getBody().getString("error"), c[2]);
+    }
+    verify(connection, never()).prepareStatement(anyString());
   }
 
   // ---- resolveOrgId with explicit orgId -------------------------------------
@@ -1578,12 +1630,15 @@ class TaxReportHandlerTest {
   // ---- Currency conversion (ETP-4899) ---------------------------------------
 
   /**
-   * Regression for ETP-4899: with a currencyId in the filter, every amount column must be
-   * wrapped in C_CURRENCY_CONVERT_RATE. Before the fix the raw document-currency amounts
-   * were returned, so USD and EUR invoices were summed without conversion.
+   * ETP-4899 / ETP-6618: with a currencyId in the filter, every amount column is converted, and
+   * NOT rounded per line: the SQL multiplies by the invoice-specific rate, falling back to
+   * C_CURRENCY_RATE, so the aggregates can be rounded once in Java. The conversion keeps the
+   * shortcuts of the old C_CURRENCY_CONVERT_RATE call: a zero or NULL amount, or an invoice
+   * already in the target currency, is returned untouched and looks up no rate (so none can be
+   * missing for it). The target currency and the client are bound once, in the cv derived table.
    */
   @Test
-  void testCurrencyIdWrapsAllThreeAmountColumnsInConvertRate() throws Exception {
+  void testCurrencyIdConvertsAllThreeAmountColumnsWithoutRounding() throws Exception {
     mockResultSetRows(0);
     JSONObject body = buildValidBody("P", false, false);
     body.put("currencyId", "curr-001");
@@ -1591,17 +1646,19 @@ class TaxReportHandlerTest {
     assertEquals(200, handler.handle(buildPostContext(body)).getHttpStatus());
 
     String sql = captureSql();
-    assertTrue(sql.contains(
-            "C_CURRENCY_CONVERT_RATE(it.taxbaseamt, i.c_currency_id, ?, i.dateacct, NULL, ?, '0', crd.rate)"),
-        "tax base must be converted to the selected currency");
-    assertTrue(sql.contains(
-            "C_CURRENCY_CONVERT_RATE(it.taxamt, i.c_currency_id, ?, i.dateacct, NULL, ?, '0', crd.rate)"),
-        "tax amount must be converted to the selected currency");
-    assertTrue(sql.contains(
-            "C_CURRENCY_CONVERT_RATE(i.grandtotal, i.c_currency_id, ?, i.dateacct, NULL, ?, '0', crd.rate)"),
-        "document total must be converted to the selected currency");
-    assertEquals(CONVERTED_AMOUNT_COLUMNS, countOccurrences(sql, "C_CURRENCY_CONVERT_RATE("),
+    for (String col : new String[] { "it.taxbaseamt", "it.taxamt", "i.grandtotal" }) {
+      assertTrue(sql.contains("CASE WHEN COALESCE(" + col + ", 0) = 0 OR i.c_currency_id = cv.cur_to "
+              + "THEN " + col + " ELSE " + col + " * COALESCE(crd.rate, "
+              + "C_CURRENCY_RATE(i.c_currency_id, cv.cur_to, i.dateacct, NULL, cv.client_id, '0')) END"),
+          col + " must be converted exactly, preferring the invoice-specific rate: " + sql);
+    }
+    assertEquals(CONVERTED_AMOUNT_COLUMNS, countOccurrences(sql, "C_CURRENCY_RATE("),
         "exactly three amount columns are converted");
+    assertFalse(sql.contains("C_CURRENCY_CONVERT_RATE"), "the per-line rounding function is gone");
+    assertFalse(sql.toUpperCase().contains("ROUND("), "nothing is rounded in SQL");
+    assertEquals(1, countOccurrences(sql, "CROSS JOIN (SELECT CAST(? AS VARCHAR) AS cur_to, "
+            + "CAST(? AS VARCHAR) AS client_id) cv"),
+        "the target currency and the client are bound once, by one cv join");
   }
 
   /**
@@ -1623,7 +1680,7 @@ class TaxReportHandlerTest {
         "join must be scoped to the invoice");
     assertTrue(sql.contains("crd.c_currency_id     = i.c_currency_id"),
         "join must be scoped to the source currency");
-    assertTrue(sql.contains("crd.c_currency_id_to  = ?"),
+    assertTrue(sql.contains("crd.c_currency_id_to  = cv.cur_to"),
         "join must be scoped to the target currency");
     assertTrue(sql.contains("crd.isactive          = 'Y'"),
         "join must ignore inactive rates");
@@ -1644,8 +1701,9 @@ class TaxReportHandlerTest {
     assertEquals(200, handler.handle(buildPostContext(body)).getHttpStatus());
 
     String sql = captureSql();
-    assertFalse(sql.contains("C_CURRENCY_CONVERT_RATE"),
+    assertFalse(sql.contains("C_CURRENCY_RATE"),
         "no conversion without a target currency");
+    assertFalse(sql.contains("AS cur_to"), "no cv join without a target currency");
     assertFalse(sql.contains("c_conversion_rate_document"),
         "no rate join without a target currency");
     assertTrue(sql.contains("it.taxbaseamt    AS tax_base_amt"), "raw tax base column");
@@ -1668,8 +1726,9 @@ class TaxReportHandlerTest {
     assertEquals(200, handler.handle(buildPostContext(body)).getHttpStatus());
 
     String sql = captureSql();
-    assertFalse(sql.contains("C_CURRENCY_CONVERT_RATE"),
+    assertFalse(sql.contains("C_CURRENCY_RATE"),
         "an empty currencyId must behave like no currency at all");
+    assertFalse(sql.contains("AS cur_to"), "an empty currencyId must not add the cv join");
     assertFalse(sql.contains("c_conversion_rate_document"),
         "an empty currencyId must not add the rate join");
   }
@@ -1700,7 +1759,7 @@ class TaxReportHandlerTest {
     assertEquals(200, response.getHttpStatus());
 
     String sql = captureSql();
-    assertEquals(CONVERTED_AMOUNT_COLUMNS, countOccurrences(sql, "C_CURRENCY_CONVERT_RATE("),
+    assertEquals(CONVERTED_AMOUNT_COLUMNS, countOccurrences(sql, "C_CURRENCY_RATE("),
         "amounts must be converted to the client's default currency");
     assertTrue(sql.contains("LEFT JOIN c_conversion_rate_document crd"),
         "the invoice-specific rate join must be present");
@@ -1732,7 +1791,7 @@ class TaxReportHandlerTest {
     assertEquals(200, response.getHttpStatus());
 
     String sql = captureSql();
-    assertEquals(CONVERTED_AMOUNT_COLUMNS, countOccurrences(sql, "C_CURRENCY_CONVERT_RATE("),
+    assertEquals(CONVERTED_AMOUNT_COLUMNS, countOccurrences(sql, "C_CURRENCY_RATE("),
         "amounts must be converted to the client's default currency");
 
     List<Object> binds = captureBinds();
@@ -1906,7 +1965,7 @@ class TaxReportHandlerTest {
     assertEquals(200, response.getHttpStatus());
 
     String sql = captureSql();
-    assertFalse(sql.contains("C_CURRENCY_CONVERT_RATE"),
+    assertFalse(sql.contains("C_CURRENCY_RATE"),
         "no conversion when neither the org nor the client has a currency");
   }
 
@@ -1938,9 +1997,10 @@ class TaxReportHandlerTest {
   }
 
   /**
-   * Regression for ETP-4899: placeholders are positional, and the conversion ones live in
-   * the SELECT list and the join, both BEFORE the WHERE. Binding them in any other order
-   * silently shifts every filter value into the wrong slot.
+   * Regression for ETP-4899, re-pinned by ETP-6618: placeholders are positional, and the conversion
+   * ones live in the FROM clause (the cv derived table), before the WHERE. Binding them in any
+   * other order silently shifts every filter value into the wrong slot. The target currency and
+   * the client are bound ONCE (not per converted column any more).
    */
   @Test
   void testConversionBindsComeBeforeWhereBinds() throws Exception {
@@ -1951,28 +2011,22 @@ class TaxReportHandlerTest {
     assertEquals(200, handler.handle(buildPostContext(body)).getHttpStatus());
 
     List<Object> binds = captureBinds();
-    assertEquals(14, binds.size(),
-        "3 converted columns (2 binds each) + join + 2 language binds (ETP-5013) + 5 WHERE binds");
+    assertEquals(9, binds.size(),
+        "cv (currency + client) + 2 language binds (ETP-5013) + 5 WHERE binds");
 
-    // SELECT list: (targetCurrency, clientId) per converted amount column, in SELECT order.
+    // cv derived table: target currency, then client, once.
     assertEquals("curr-001", binds.get(0));
     assertEquals("test-client-id", binds.get(1));
-    assertEquals("curr-001", binds.get(2));
-    assertEquals("test-client-id", binds.get(3));
-    assertEquals("curr-001", binds.get(4));
-    assertEquals("test-client-id", binds.get(5));
-    // Join: target currency.
-    assertEquals("curr-001", binds.get(6));
     // ETP-5013: c_country_trl and ad_ref_list_trl language binds, right after the
     // conversion params and before the WHERE ones.
-    assertEquals("en_US", binds.get(7), "c_country_trl language");
-    assertEquals("en_US", binds.get(8), "ad_ref_list_trl language");
-    // WHERE, unchanged from before the fix.
-    assertEquals("N", binds.get(9), "isSOTrx for the purchase query");
-    assertEquals("test-client-id", binds.get(10));
-    assertEquals("test-org-id", binds.get(11));
-    assertEquals("2025-01-01", binds.get(12));
-    assertEquals("2025-12-31", binds.get(13));
+    assertEquals("en_US", binds.get(2), "c_country_trl language");
+    assertEquals("en_US", binds.get(3), "ad_ref_list_trl language");
+    // WHERE, unchanged.
+    assertEquals("N", binds.get(4), "isSOTrx for the purchase query");
+    assertEquals("test-client-id", binds.get(5));
+    assertEquals("test-org-id", binds.get(6));
+    assertEquals("2025-01-01", binds.get(7));
+    assertEquals("2025-12-31", binds.get(8));
   }
 
   /**
@@ -2031,9 +2085,154 @@ class TaxReportHandlerTest {
         "every placeholder must have exactly one bound value");
   }
 
+  // ---- Rounding once per aggregate (ETP-6618) ---------------------------------
+
+  /**
+   * Two lines of one 21 % tax converted to the report currency (19.5555 and 33.6061, exact): the
+   * group total is the sum of the exact amounts rounded ONCE (53.1616 -> 53.16), while each detail
+   * row is shown rounded on its own (19.56 and 33.61), so rows and total may differ by a cent by
+   * design. The target currency's precision drives it (0, 2 and 3 decimals), and with no target
+   * currency nothing is rounded at all.
+   */
+  @ParameterizedTest
+  @MethodSource("roundingCases")
+  void testGroupTotalIsRoundedOnceWhileRowsShowRoundedAmounts(String currencyId, Long precision,
+      String row1, String row2, String total) throws Exception {
+    mockResultSetRows(2);
+    when(resultSet.getString("tax_id")).thenReturn("tax-001", "tax-001");
+    when(resultSet.getBigDecimal("tax_amt")).thenReturn(new BigDecimal("19.5555"),
+        new BigDecimal("33.6061"));
+    JSONObject body = buildValidBody("P", true, false);
+    if (currencyId != null) {
+      Currency target = mock(Currency.class);
+      when(target.getStandardPrecision()).thenReturn(precision);
+      when(target.getSymbol()).thenReturn("$");
+      when(obDal.get(Currency.class, currencyId)).thenReturn(target);
+      body.put("currencyId", currencyId);
+    }
+
+    NeoResponse response = handler.handle(buildPostContext(body));
+
+    assertEquals(200, response.getHttpStatus());
+    JSONObject group = response.getBody().getJSONObject("response").getJSONObject("data")
+        .getJSONObject("purchase").getJSONArray("detail").getJSONObject(0);
+    JSONArray docs = group.getJSONArray("docs");
+    assertEquals(2, docs.length());
+    assertEquals(row1, getBd(docs.getJSONObject(0), "taxAmt").toPlainString());
+    assertEquals(row2, getBd(docs.getJSONObject(1), "taxAmt").toPlainString());
+    assertEquals(total, getBd(group, "taxAmt").toPlainString());
+  }
+
+  private static Stream<Arguments> roundingCases() {
+    return Stream.of(
+        Arguments.of("curr-2dp", 2L, "19.56", "33.61", "53.16"),
+        Arguments.of("curr-0dp", 0L, "20", "34", "53"),
+        Arguments.of("curr-3dp", 3L, "19.556", "33.606", "53.162"),
+        Arguments.of(null, null, "19.5555", "33.6061", "53.1616"));
+  }
+
+  /**
+   * The rounding helper behind every row and total: HALF_UP (away from zero, so a negative
+   * rectificative rounds symmetrically), applied only to an amount with MORE decimals than the
+   * currency's — an amount already in that currency keeps its exact stored scale — and a no-currency
+   * report ({@link TaxReportHandler.TaxRow#NO_ROUNDING}) is left untouched.
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "19.5555, 2, 19.56",
+      "2.345, 2, 2.35",
+      "-2.345, 2, -2.35",
+      "0.5, 0, 1",
+      "1210.00, 2, 1210.00",
+      "1.5, 2, 1.5",
+      "5, 2, 5",
+      "19.5555, 2147483647, 19.5555"
+  })
+  void testRoundOnceRoundsHalfUpOnlyBeyondTheCurrencyPrecision(String amount, int scale,
+      String expected) {
+    assertEquals(expected,
+        TaxReportHandler.TaxRow.roundOnce(new BigDecimal(amount), scale).toPlainString());
+  }
+
+  /**
+   * The dynamic view rounds like the classic sections: side and group totals and the tax KPI are
+   * the exact sum rounded once (19.5555 + 33.6061 -> 53.16; bases 100.0001 + 200.0002 -> 300.00),
+   * and each invoice line is shown rounded on its own.
+   */
+  @Test
+  void testViewTotalsAreRoundedOnceAndInvoiceLinesShowRoundedAmounts() throws Exception {
+    List<TaxReportHandler.TaxRow> rows = List.of(
+        viewRow("inv-1", "A-1", "100.0001", "19.5555"),
+        viewRow("inv-2", "B-2", "200.0002", "33.6061"));
+    TaxReportView.Options options = TaxReportView.Options.parse(new JSONObject(), "acct", "P");
+
+    JSONObject view = TaxReportView.build(rows, null, options, (sales, rectificative) -> "Factura");
+
+    JSONObject side = view.getJSONArray("sides").getJSONObject(0);
+    assertEquals("53.16", getBd(side, "taxAmt").toPlainString());
+    assertEquals("300.00", getBd(side, "taxBaseAmt").toPlainString());
+    JSONObject group = side.getJSONArray("groups").getJSONObject(0);
+    assertEquals("53.16", getBd(group, "taxAmt").toPlainString());
+    JSONArray invoices = group.getJSONArray("invoices");
+    assertEquals("19.56", getBd(invoices.getJSONObject(0), "taxAmt").toPlainString());
+    assertEquals("33.61", getBd(invoices.getJSONObject(1), "taxAmt").toPlainString());
+    JSONArray kpis = view.getJSONArray("kpis");
+    JSONObject inputTax = null;
+    for (int i = 0; i < kpis.length(); i++) {
+      if (TaxReportView.KPI_INPUT_TAX.equals(kpis.getJSONObject(i).getString("id"))) {
+        inputTax = kpis.getJSONObject(i);
+      }
+    }
+    assertNotNull(inputTax);
+    assertEquals("53.16", getBd(inputTax, "value").toPlainString());
+  }
+
+  /**
+   * Sorting invoice lines by amount orders by the amount AS SHOWN: bases 10.0049 and 10.0041 both
+   * read 10.00, so they tie and fall to the document number (A-1 first), instead of the exact
+   * values putting B-2 first and making the list look unsorted.
+   */
+  @Test
+  void testViewSortByAmountOrdersByTheRoundedBase() throws Exception {
+    List<TaxReportHandler.TaxRow> rows = new ArrayList<>(List.of(
+        viewRow("inv-2", "B-2", "10.0041", "1"), viewRow("inv-1", "A-1", "10.0049", "1")));
+    TaxReportView.Options options =
+        TaxReportView.Options.parse(new JSONObject().put("sort", "amount"), "acct", "P");
+
+    rows.sort(TaxReportView.invoiceOrder(options));
+
+    assertEquals("A-1", rows.get(0).docNo);
+    assertEquals("B-2", rows.get(1).docNo);
+  }
+
+  /** A side with no row totals an exact zero: no 0.00 is invented for it. */
+  @Test
+  void testViewKpiOfAnEmptySideIsAPlainZero() throws Exception {
+    JSONArray kpis = TaxReportView.buildKpis(List.of(), List.of(), "S");
+
+    assertEquals(BigDecimal.ZERO, kpis.getJSONObject(0).get("value"));
+  }
+
+  private static TaxReportHandler.TaxRow viewRow(String invoiceId, String docNo, String base,
+      String tax) {
+    TaxReportHandler.TaxRow row = new TaxReportHandler.TaxRow();
+    row.taxId = "tax-001";
+    row.taxName = "VAT 21%";
+    row.rate = new BigDecimal("21");
+    row.bPartnerId = "bp-001";
+    row.bPartner = "Acme Corp";
+    row.invoiceId = invoiceId;
+    row.docNo = docNo;
+    row.taxBaseAmt = new BigDecimal(base);
+    row.taxAmt = new BigDecimal(tax);
+    row.totalAmt = new BigDecimal(base).add(new BigDecimal(tax));
+    row.scale = 2;
+    return row;
+  }
+
   // ---- Private helpers -------------------------------------------------------
 
-  /** Amount columns the handler runs through C_CURRENCY_CONVERT_RATE. */
+  /** Amount columns the handler converts: tax base, tax amount, document total. */
   private static final int CONVERTED_AMOUNT_COLUMNS = 3;
 
   /**
