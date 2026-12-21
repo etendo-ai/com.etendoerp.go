@@ -9712,6 +9712,14 @@ period close or the accounting entries these two actions created or dropped. The
 refused; a failing Classic close restores the periods it closed, but nothing restores them after
 a later batch failure.
 
+**Divide-up entry of the year close (ETP-6405).** When the accounting schema has a retained-earnings
+account (`C_AcctSchema_GL.RetainedEarning_Acct`; the GOClient onboarding sets account 120, existing
+tenants get it from data-fix `R64-retained-earning-acct`), Classic's `CreateRegFactAcct` also posts a
+divide-up entry (`FactAcctType = 'D'`, dated the year end) that moves the regularized result from the
+income-summary account (129) to it, and the next year's opening carries it on that account.
+`DropRegFactAcct` (undo) removes it with the rest. Undo does not reopen the periods the close closed,
+as in Classic.
+
 **Declared divergence: Stock report, SQL contract vs `InventoryStockReportHandler` / MCP (ETP-6417).**
 The interactive Stock report (`inventory-stock-report` on the dynamic report engine, `dynamic-reports`
 flag) is answered by the Node engine from the `sql` block of its contract, not by this module. The MCP
@@ -13618,7 +13626,12 @@ added a second, MCP-reachable way to run it. **Drift risk:** each is now a dual 
 ETP-6065 (Classic year-close semantics): `generate_report_trial_balance` takes `includeClosingEntries`
 (default false: movements exclude O/R/C entries; true counts O/R/C inside the range, those dated
 `dateTo` included), and `generate_balance_sheet` counts R/C entries only when dated before each end
-date in force; both mirror `report-contract.json`. `generate_report_general_ledger` lists every entry type.
+date in force; both mirror `report-contract.json`. ETP-6405: `generate_balance_sheet` puts the
+not-yet-regularized result of earlier fiscal years on the schema's retained-earnings account
+(`C_AcctSchema_GL.RetainedEarning_Acct`, 120) and keeps only the year of `yearId` on the income-summary
+account (129); without that account both stay on 129. Divide-up entries (`FactAcctType = 'D'`) count
+like R/C. Amounts only: the contract's `result_scope` / `result_from` columns feed the SPA's explanation
+panel and are not returned by the tool. `generate_report_general_ledger` lists every entry type.
 `report-trial-balance` additionally ports `report-grouping.js`'s row-folding post-processing (as
 `TrialBalanceFolding`); `report-journal-entries` nests its own flat SQL result into one object per
 journal entry via `JournalEntriesGrouping` — a shape this handler defines for the MCP response
