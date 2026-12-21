@@ -574,6 +574,104 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     assertTrue(matchingData.toString(), matchingData.toString().contains(marker + "_SAMPLE"));
   }
 
+  /**
+   * ETP-6832: {@code _distinctSearch} and {@code attrFilters} together run one real HQL with both binds merged (the
+   * search bind and the attribute binds): a value is offered only when a row passes the search AND the filter.
+   */
+  @Test
+  public void theRestDistinctFetchNarrowsByTheSearchAndTheAttributeFilterTogether() throws Exception {
+    String tenFilter = textFilter("equals", "t1-40005");
+
+    JSONArray both = distinctSearchKeys(marker.toLowerCase() + "_match_", tenFilter);
+    assertEquals(both.toString(), 1, both.length());
+    assertTrue(both.toString(), both.toString().contains(marker + "_MATCH_5"));
+
+    // The filter matches only a MATCH product, so a search that excludes it leaves nothing.
+    JSONArray searchExcludes = distinctSearchKeys(marker.toLowerCase() + "_sample", tenFilter);
+    assertEquals(searchExcludes.toString(), 0, searchExcludes.length());
+
+    // The search matches the MATCH products, but none carries this value.
+    JSONArray filterExcludes = distinctSearchKeys(marker.toLowerCase() + "_match_",
+        textFilter("equals", "absent"));
+    assertEquals(filterExcludes.toString(), 0, filterExcludes.length());
+  }
+
+  /**
+   * ETP-6712 regression guard on the {@code _distinct} path: attribute filter values are bound, never spliced into
+   * HQL, so a quote or HQL-like text matches only the exact value, and {@code %} and {@code _} match literally.
+   */
+  @Test
+  public void theRestDistinctFetchBindsAttributeFilterValuesLiterally() throws Exception {
+    String hostile = "x' or '1'='1";
+    String quoted = newProduct("QUOTE");
+    String percent = newProduct("PERCENT");
+    String underscore = newProduct("UNDERSCORE");
+    String lookalike = newProduct("LOOKALIKE");
+    newValue(quoted, defText, hostile, null);
+    newValue(percent, defText, "100% sure", null);
+    newValue(underscore, defText, "a_b", null);
+    newValue(lookalike, defText, "axb 100x sure", null);
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+    String search = marker.toLowerCase() + "_";
+
+    JSONArray exact = distinctSearchKeys(search, textFilter("equals", hostile));
+    assertEquals(exact.toString(), 1, exact.length());
+    assertTrue(exact.toString(), exact.toString().contains(marker + "_QUOTE"));
+
+    JSONArray injected = distinctSearchKeys(search, textFilter("equals", "x' or 1=1 --"));
+    assertEquals(injected.toString(), 0, injected.length());
+
+    JSONArray percentOnly = distinctSearchKeys(search, textFilter("iContains", "0% s"));
+    assertEquals(percentOnly.toString(), 1, percentOnly.length());
+    assertTrue(percentOnly.toString(), percentOnly.toString().contains(marker + "_PERCENT"));
+
+    JSONArray underscoreOnly = distinctSearchKeys(search, textFilter("iContains", "a_b"));
+    assertEquals(underscoreOnly.toString(), 1, underscoreOnly.length());
+    assertTrue(underscoreOnly.toString(), underscoreOnly.toString().contains(marker + "_UNDERSCORE"));
+  }
+
+  /** ETP-6832: a deactivated definition in {@code attrFilters} refuses the {@code _distinct} fetch with a keyed 400. */
+  @Test
+  public void theRestDistinctFetchRefusesADeactivatedDefinitionInAttributeFilters() throws Exception {
+    String inactive = newDefinition("inactive", "T", 99);
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    exec("update etgo_attr_def set isactive = 'N' where etgo_attr_def_id = '" + inactive + "'");
+    asClientA();
+
+    Map<String, String> query = new HashMap<>();
+    query.put("_distinct", "searchKey");
+    query.put("attrFilters", textFilter(inactive, "equals", "anything"));
+
+    RestCall call = restList(query);
+
+    assertEquals(call.body(), 400, call.response.getHttpStatus());
+    JSONObject error = call.response.getBody().getJSONObject("error");
+    assertEquals(call.body(), AttributeListQuery.MSG_DEFINITION_NOT_USABLE, error.getJSONArray("messageKeys").getString(0));
+  }
+
+  private String textFilter(String operator, String value) throws Exception {
+    return textFilter(defText, operator, value);
+  }
+
+  private static String textFilter(String definition, String operator, String value) throws Exception {
+    return new JSONArray().put(new JSONObject().put("definitionId", definition).put("operator", operator)
+        .put("value", value)).toString();
+  }
+
+  /** The {@code data} of a REST {@code _distinct=searchKey} fetch with a search term and attribute filters. */
+  private JSONArray distinctSearchKeys(String search, String attrFilters) throws Exception {
+    Map<String, String> query = new HashMap<>();
+    query.put("_distinct", "searchKey");
+    query.put("_distinctSearch", search);
+    query.put("attrFilters", attrFilters);
+    RestCall call = restList(query);
+    assertEquals(call.body(), 200, call.response.getHttpStatus());
+    return call.page().getJSONArray("data");
+  }
+
   /** The page size follows {@code _endRow} but is capped at 10000, which bounds the id list spliced into HQL. */
   @Test
   public void thePageSizeIsCappedAtTenThousand() {
