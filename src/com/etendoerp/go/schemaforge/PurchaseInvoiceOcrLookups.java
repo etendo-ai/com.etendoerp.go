@@ -19,8 +19,10 @@ package com.etendoerp.go.schemaforge;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -108,8 +110,8 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
     try {
       OBQuery<BusinessPartner> query = OBDal.getInstance().createQuery(BusinessPartner.class,
           "as bp where bp.vendor = true and bp.active = true and bp.client.id = :clientId"
-              + " and upper(replace(replace(replace(replace(bp.taxID, '-', ''), ' ', ''),"
-              + " '.', ''), '/', '')) in (:spellings) order by bp.name");
+              + " and " + TaxIdNormalizer.cleanedExpression("bp.taxID")
+              + " in (:spellings) order by bp.name");
       query.setNamedParameter("clientId", OBContext.getOBContext().getCurrentClient().getId());
       query.setNamedParameter("spellings", spellings);
       query.setMaxResult(limit);
@@ -135,6 +137,12 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
   @Override
   public Optional<RegionRef> regionById(String id) {
     return PurchaseInvoiceOcrVendorSimilarity.regionById(id);
+  }
+
+  /** The ISO code and EU flag of the country {@link #countryIdByPrinted} resolves (ETP-6843 tax id key). */
+  @Override
+  public Optional<CountryFacts> countryFactsByPrinted(String printed) {
+    return PurchaseInvoiceOcrVendorSimilarity.countryFactsByPrinted(printed);
   }
 
   /** The country a new vendor's address is created with: Spain when blank, else by ISO code or name. */
@@ -568,6 +576,38 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
     return first == null || StringUtils.isBlank(first.optString(KEY_ID, ""))
         ? new Address(AddressState.MISSING, null)
         : new Address(AddressState.PRESENT, first.optString(KEY_ID));
+  }
+
+  @Override
+  public boolean vendorOrganizationWritable(String vendorId) {
+    return InvoiceInboxVendorAddressRefresh.vendorWritable(vendorId);
+  }
+
+  @Override
+  public boolean vendorHasActiveLocation(String vendorId) {
+    if (StringUtils.isBlank(vendorId)) {
+      return true;
+    }
+    try {
+      OBQuery<Location> query = OBDal.getInstance().createQuery(Location.class,
+          "as l where l.businessPartner.id = :vendor and l.active = true"
+              + " and l.client.id in (:clients) and l.organization.id in (:orgs)");
+      query.setNamedParameter("vendor", vendorId);
+      query.setNamedParameter("clients", Arrays.asList(
+          OBContext.getOBContext().getReadableClients()));
+      // the same organization visibility as vendorAddress (the invoice header's selector: the readable
+      // organizations of the user plus "*"): a location the user cannot see must not be reported as
+      // an existing address that is merely not bill-to (ETP-6843)
+      Set<String> orgs = new LinkedHashSet<>(Arrays.asList(
+          OBContext.getOBContext().getReadableOrganizations()));
+      orgs.add("0");
+      query.setNamedParameter("orgs", orgs);
+      query.setMaxResult(1);
+      return !query.list().isEmpty();
+    } catch (RuntimeException e) {
+      log.warn("OCR vendor locations lookup failed: {}", e.getClass().getSimpleName());
+      return true;
+    }
   }
 
   @Override

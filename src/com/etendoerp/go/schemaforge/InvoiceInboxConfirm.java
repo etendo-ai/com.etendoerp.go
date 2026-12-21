@@ -34,6 +34,7 @@ import org.openbravo.model.common.invoice.Invoice;
 
 import com.etendoerp.go.schemaforge.data.IncomingDocument;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups;
+import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 
 /**
  * ETP-6051 — the {@code confirm} action of the invoice inbox: {@code POST
@@ -59,13 +60,17 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups;
  * already confirmed answers {@code alreadyConfirmed: true} and emits nothing.</p>
  *
  * <p>Answers: 200 {@code {id, status, invoice {id, documentNo, identifier}, adjusted, createdVendor,
- * createdProducts, alreadyConfirmed, totalMismatch, matching}} (ETP-6520: {@code matching}, the
- * per-line links to receipts and orders, see {@link PurchaseInvoiceMatchingReport}; always present on a
- * success); refusals 403 {@code access_denied} / {@code org_not_allowed} /
+ * createdProducts, alreadyConfirmed, totalMismatch, matching, linkedAtConfirm?}} (ETP-6520:
+ * {@code matching}, the per-line links to receipts and orders, see {@link PurchaseInvoiceMatchingReport};
+ * always present on a success; ETP-6843: {@code linkedAtConfirm}, only when the confirmation linked the
+ * document to a vendor or products another document had created meanwhile); after the commit of a
+ * document that created a vendor, its pending siblings are re-linked ({@link InvoiceInboxSiblingRelink});
+ * refusals 403 {@code access_denied} / {@code org_not_allowed} /
  * {@code QUOTA_EXCEEDED}, 404 {@code not_found}, 409 {@code not_confirmable} / {@code stale_document},
  * 422 {@code not_valid} / {@code duplicate_invoice} / {@code missing_exchange_rate} /
  * {@code price_list_tax_included} / {@code vendor_address_missing} /
- * {@code vendor_address_incomplete} / {@code confirm_failed}.</p>
+ * {@code vendor_address_incomplete} / {@code confirm_failed}; 409 {@code vendor_exists} /
+ * {@code product_exists} (ETP-6843: see {@link InvoiceInboxConfirmRematch}).</p>
  */
 final class InvoiceInboxConfirm {
 
@@ -77,6 +82,16 @@ final class InvoiceInboxConfirm {
   static final String CODE_VENDOR_ADDRESS_MISSING = "vendor_address_missing";
   /** 422: a NEW vendor's address lacks fields the confirm requires; {@code error.fields} names them. */
   static final String CODE_VENDOR_ADDRESS_INCOMPLETE = "vendor_address_incomplete";
+  /**
+   * 409: the vendor of the document exists already (ETP-6843: another document of the same supplier
+   * created it, or several vendors share the tax id); the document was corrected and stored, or the
+   * candidates are listed, and it must be reviewed and confirmed again.
+   */
+  static final String CODE_VENDOR_EXISTS = "vendor_exists";
+  /** 422: the linked vendor has addresses but none is an invoice (bill-to) one (ETP-6843 CP-01). */
+  static final String CODE_VENDOR_ADDRESS_NOT_BILL_TO = "vendor_address_not_bill_to";
+  /** 409: a product the document would create exists already (ETP-6843); same handling as the vendor. */
+  static final String CODE_PRODUCT_EXISTS = "product_exists";
   static final String CODE_CONFIRM_FAILED = "confirm_failed";
   /** The {@code ERROR_CODE} a row carries after a failed confirmation. */
   static final String CONFIRM_FAILED = "CONFIRM_FAILED";
@@ -87,6 +102,11 @@ final class InvoiceInboxConfirm {
   private static final String KEY_SHARE_MS = "shareMs";
   /** The per-line result of the purchase auto-matching (ETP-6520); always present on a success. */
   static final String KEY_MATCHING = "matching";
+  /**
+   * ETP-6843: present only when the confirmation linked the document to a vendor or products that
+   * another document had created meanwhile: {@code {vendor: boolean, products: n}}.
+   */
+  static final String KEY_LINKED_AT_CONFIRM = "linkedAtConfirm";
 
   private InvoiceInboxConfirm() {
   }
@@ -123,12 +143,36 @@ final class InvoiceInboxConfirm {
       throws JSONException {
     JSONObject document = document(row);
     Optional<OcrLookups> lookups = InvoiceInboxReview.lookupsFor(row.getTargetType());
-    NeoResponse refusal = InvoiceInboxConfirmChecks.preflight(row, document, lookups);
-    if (refusal != null) {
-      return refusal;
-    }
     String rowId = row.getId();
     String clientId = row.getClient().getId();
+    // ETP-6843: before anything is judged or created, ask again whether the vendor and the products
+    // the document calls new still are (another document of the same supplier may have created them).
+    InvoiceInboxConfirmRematch.Outcome rematch;
+    try {
+      // ETP-6843: before ANY write of this confirmation (see the method): the address of an existing vendor
+      InvoiceInboxVendorAddressRefresh.lockIfAddressless(row, document, lookups);
+      rematch = InvoiceInboxConfirmRematch.run(row, document, lookups);
+    } catch (RuntimeException e) {
+      OBDal.getInstance().rollbackAndClose();
+      return failed(rowId, refusalOf(
+          NeoErrorResponses.fromException(e, "POST", "Inbox confirm " + rowId, null)));
+    }
+    if (rematch.refusal() != null) {
+      return rematch.refusal();
+    }
+    if (rematch.linkedAnything()) {
+      // the links are stored on the row: judge and create from the corrected document
+      document = document(row);
+    }
+    // ETP-6843: the vendor's address is asked again before judging; the stored stamp follows it
+    boolean addressRefreshed = InvoiceInboxVendorAddressRefresh.refreshLocked(row);
+    if (addressRefreshed) {
+      document = document(row);
+    }
+    NeoResponse refusal = InvoiceInboxConfirmChecks.preflight(row, document, lookups);
+    if (refusal != null) {
+      return rematch.linkedAnything() || addressRefreshed ? withStoredToken(refusal, row) : refusal;
+    }
     InvoiceInboxConfirmWork.Done done;
     try {
       done = InvoiceInboxConfirmWork.run(row, document, lookups);
@@ -150,7 +194,28 @@ final class InvoiceInboxConfirm {
     InvoiceInboxTiming.Times times = InvoiceInboxTiming.freezeAtConfirm(rowId,
         shareSeconds(shareMs, startedNanos));
     InvoiceInboxTelemetry.documentConfirmed(done.adjusted, clientId, times);
+    if (rematch.linkedAnything()) {
+      done = done.linkedAtConfirm(rematch.toJson());
+    }
+    // ETP-6843: the pending documents of the same new supplier now have a vendor to link to
+    InvoiceInboxSiblingRelink.afterConfirm(rowId, clientId, done.vendorId);
     return answerDone(rowId, done);
+  }
+
+  /**
+   * A refusal answered after the re-check stored links on the row (ETP-6843): the row moved, so the
+   * answer carries the NEW {@code updated} token and the row status, as the 409 of the re-check does,
+   * and the panel's next save is not refused as stale. A refusal that already names its token (the
+   * {@code not_valid} one) keeps it.
+   */
+  private static NeoResponse withStoredToken(NeoResponse refusal, IncomingDocument row)
+      throws JSONException {
+    JSONObject error = refusal.getBody() == null ? null : refusal.getBody().optJSONObject("error");
+    if (error != null && !error.has(KEY_UPDATED)) {
+      error.put(KEY_UPDATED, NeoDateFormat.toAuditToken(row.getUpdated()))
+          .put(InvoiceInboxEditGate.KEY_DOCUMENT_STATUS, row.getStatus());
+    }
+    return refusal;
   }
 
   /** The answer of a committed confirmation; a failure building it answers the idempotent shape. */
@@ -205,14 +270,19 @@ final class InvoiceInboxConfirm {
   private static NeoResponse success(String rowId, InvoiceInboxConfirmWork.Done done)
       throws JSONException {
     Invoice invoice = OBDal.getInstance().get(Invoice.class, done.invoiceId);
-    return NeoResponse.ok(answer(rowId, invoice, done.adjusted, done.createdVendor,
-        done.createdProducts, false, done.totalMismatch, done.matchingOrRead()));
+    JSONObject body = answer(rowId, invoice, done.adjusted, done.createdVendor,
+        done.createdProducts, false, done.totalMismatch, done.matchingOrRead(),
+        done.linkedAtConfirm);
+    if (done.createdVendorAddress) {
+      body.put("createdVendorAddress", true);
+    }
+    return NeoResponse.ok(body);
   }
 
   private static NeoResponse answerAlready(IncomingDocument row) throws JSONException {
     return NeoResponse.ok(answer(row.getId(), row.getInvoice(),
         Boolean.TRUE.equals(row.isAdjusted()), false, 0, true,
-        totalMismatchOf(row), alreadyMatching(row)));
+        totalMismatchOf(row), alreadyMatching(row), null));
   }
 
   /** The matching of the confirmed invoice, for the replay; empty when the row has no invoice. */
@@ -230,8 +300,8 @@ final class InvoiceInboxConfirm {
   /** The 200 body; the id is the inbox row's, as the other actions of the inbox answer. */
   private static JSONObject answer(String rowId, Invoice invoice, boolean adjusted,
       boolean createdVendor, int createdProducts, boolean already, boolean totalMismatch,
-      JSONArray matching) throws JSONException {
-    return new JSONObject().put("id", rowId)
+      JSONArray matching, JSONObject linkedAtConfirm) throws JSONException {
+    JSONObject answer = new JSONObject().put("id", rowId)
         .put("status", InvoiceInboxConfirmClaim.STATUS_CONFIRMED)
         .put("invoice", invoice == null ? JSONObject.NULL
             : new JSONObject().put("id", invoice.getId())
@@ -240,6 +310,10 @@ final class InvoiceInboxConfirm {
         .put("adjusted", adjusted).put("createdVendor", createdVendor)
         .put("createdProducts", createdProducts).put("alreadyConfirmed", already)
         .put("totalMismatch", totalMismatch).put(KEY_MATCHING, matching);
+    if (linkedAtConfirm != null) {
+      answer.put(KEY_LINKED_AT_CONFIRM, linkedAtConfirm);
+    }
+    return answer;
   }
 
   /** What a request carries: the stale-check token and the dialog share of the batch, in ms. */

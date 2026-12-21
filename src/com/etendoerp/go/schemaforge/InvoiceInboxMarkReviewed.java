@@ -118,6 +118,8 @@ final class InvoiceInboxMarkReviewed {
           InvoiceInboxEditGate.details(InvoiceInboxEditGate.KEY_DOCUMENT_STATUS, status),
           "status", status);
     }
+    // ETP-6843: the vendor's address is asked again; the stored stamp follows what the vendor has now
+    InvoiceInboxVendorAddressRefresh.refreshLocked(row);
     InvoiceInboxValidator.Result verdict = InvoiceInboxLiveChecks.verdict(document(row), row);
     if (!verdict.isValid()) {
       return notValid(row, verdict);

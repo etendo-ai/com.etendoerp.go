@@ -36,6 +36,12 @@ import org.apache.commons.lang3.StringUtils;
  *       fields, also end the line ({@code "Calle Alcalá 120, 28009 Madrid"}), they are removed first:
  *       they already have a field. A city is stripped only when a comma/dash/line break separates it
  *       (so {@code "Calle Madrid"} keeps its name) or when the postal code precedes it.</li>
+ *   <li><b>Street km N[,N]</b> ({@code "Ruta Provincial 15 km 29,5"}, {@code "Ruta 8 km 50"}): a
+ *       kilometre marker ending the line (the word {@code km}, case-insensitive, optional dot, then an
+ *       integer or a decimal with a comma or a dot) splits nothing: the whole line is the street and the
+ *       number stays blank (it becomes {@code s/n} on save). Tried first so that neither the decimal
+ *       comma nor the number after {@code km} is taken for a house number. A lone comma between two
+ *       digits ({@code "Calle Mayor 12,5"}) is never a separator either.</li>
  *   <li><b>Street Number[,] Floor</b> ({@code "Calle Mayor 10, 2ºB"}): the number token is followed
  *       by a floor/door fragment; the fragment goes to the Building Name. A fragment is recognised
  *       only when it starts with an ordinal ({@code 2º}, {@code 3ª}) or a known word ({@code piso},
@@ -107,7 +113,10 @@ public final class AddressLineSplitter {
     }
     String line = stripLocality(trimmed, StringUtils.trimToEmpty(postalCode),
         StringUtils.trimToEmpty(city));
-    Parts found = numberThenDetail(line);
+    Parts found = kilometreMarker(line);
+    if (found == null) {
+      found = numberThenDetail(line);
+    }
     if (found == null) {
       found = trailingNumber(line);
     }
@@ -178,6 +187,47 @@ public final class AddressLineSplitter {
     return isSeparator(c) || c == '-';
   }
 
+  // ── Street km N[,N] ──────────────────────────────────────────────────────────────────────────
+
+  /**
+   * "Street km 29,5": a kilometre marker {@code km[.] N[,N|.N]} ending the line (a road, not a
+   * street with a house number) splits NOTHING: the whole line is the street and the number stays
+   * blank, which the save then turns into {@code s/n} as for any street without a number (QA,
+   * ETP-6843 CP-19; {@code "km 5"} alone included). {@code null} when the line does not end that way or
+   * the marker is not a whole word ({@code "Pokm 3"} is street {@code Pokm}, number {@code 3}). Scans
+   * backwards, once.
+   */
+  private static Parts kilometreMarker(String line) {
+    int pos = line.length();
+    int digitsEnd = pos;
+    while (pos > 0 && isAsciiDigit(line.charAt(pos - 1))) {
+      pos--;
+    }
+    if (pos == digitsEnd) {
+      return null;
+    }
+    if (pos > 1 && isDecimalMark(line.charAt(pos - 1)) && isAsciiDigit(line.charAt(pos - 2))) {
+      pos--;
+      while (pos > 0 && isAsciiDigit(line.charAt(pos - 1))) {
+        pos--;
+      }
+    }
+    while (pos > 0 && (line.charAt(pos - 1) == ' ' || line.charAt(pos - 1) == '\t')) {
+      pos--;
+    }
+    if (pos > 0 && line.charAt(pos - 1) == '.') {
+      pos--;
+    }
+    if (pos < 2 || !line.regionMatches(true, pos - 2, "km", 0, 2)) {
+      return null;
+    }
+    int kmStart = pos - 2;
+    if (kmStart > 0 && !isGapChar(line.charAt(kmStart - 1))) {
+      return null;
+    }
+    return new Parts(line, "", "");
+  }
+
   // ── Street[,] Number ─────────────────────────────────────────────────────────────────────────
 
   private static Parts trailingNumber(String line) {
@@ -192,8 +242,17 @@ public final class AddressLineSplitter {
     if (sepStart == numberStart || sepStart == 0) {
       return null;
     }
+    if (isDecimalComma(line, sepStart, numberStart)) {
+      return null;
+    }
     String street = StringUtils.stripEnd(line.substring(0, sepStart).trim(), ", ");
     return new Parts(street, line.substring(numberStart), "");
+  }
+
+  /** A lone comma with a digit on each side ({@code "29,5"}): a decimal mark, not a separator. */
+  private static boolean isDecimalComma(String line, int sepStart, int numberStart) {
+    return numberStart - sepStart == 1 && line.charAt(sepStart) == ','
+        && isAsciiDigit(line.charAt(sepStart - 1)) && isAsciiDigit(line.charAt(numberStart));
   }
 
   /**
@@ -374,6 +433,10 @@ public final class AddressLineSplitter {
 
   private static boolean isAsciiLetter(char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+  }
+
+  private static boolean isDecimalMark(char c) {
+    return c == ',' || c == '.';
   }
 
   private static boolean isRangeChar(char c) {

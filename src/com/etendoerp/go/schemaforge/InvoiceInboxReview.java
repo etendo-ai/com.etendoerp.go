@@ -410,6 +410,8 @@ final class InvoiceInboxReview {
     }
     InvoiceInboxPaymentTerms.refreshProposal(document, row);
     refreshDuplicates(row, document);
+    // ETP-6843: the vendor's address as it is NOW, in the answer only (the read never writes)
+    InvoiceInboxVendorAddressRefresh.overlay(document, lookupsFor(row.getTargetType()));
     document.put(K_VALIDATION, InvoiceInboxLiveChecks.verdict(document, row).toJson());
     enrich(document, lookupsFor(row.getTargetType()));
     return document;

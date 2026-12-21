@@ -45,6 +45,21 @@ public final class InboxDocument {
   public static final String K_EXTRACTED = "extracted";
   public static final String K_ADDRESS_STATE = "addressState";
   public static final String K_LOCATION_ID = "locationId";
+  /**
+   * ETP-6843 CP-01: the address a linked vendor that has no active location at all would be created
+   * with at confirm, as the keys of {@code vendor.extracted} (address, address2, postalCode, city,
+   * country, countryName, region, regionName, buildingNumber, buildingName); present only while
+   * the vendor has none, edited by the {@code linkedVendorAddress} operation.
+   */
+  public static final String K_ADDRESS_DRAFT = "addressDraft";
+  /** Read-time only (never stored): whether a linked vendor's address can be created at confirm. */
+  public static final String K_ADDRESS_CREATABLE = "addressCreatable";
+  /** Read-time only (never stored): why a linked vendor has no usable address, see {@code A_KIND_*}. */
+  public static final String K_ADDRESS_MISSING_KIND = "addressMissingKind";
+  /** {@code addressMissingKind}: the vendor has no active location at all. */
+  public static final String A_KIND_NO_LOCATION = "noLocation";
+  /** {@code addressMissingKind}: the vendor has active locations but none is a bill-to one. */
+  public static final String A_KIND_NOT_BILL_TO = "notBillTo";
   public static final String K_TAX_ID = "taxId";
 
   public static final String K_DOCUMENT_NO = "documentNo";

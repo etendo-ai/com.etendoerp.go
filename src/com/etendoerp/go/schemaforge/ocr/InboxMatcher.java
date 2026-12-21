@@ -225,6 +225,7 @@ public final class InboxMatcher {
     if (structuredAddress.getAsBoolean()) {
       splitStructuredAddress(vendor);
     }
+    InboxTaxIdKey.seed(lookups, vendor);
     return vendor;
   }
 
@@ -264,8 +265,25 @@ public final class InboxMatcher {
     vendor.put(K_LOCATION_ID, present ? address.locationId() : JSONObject.NULL);
     if (address.state() == AddressState.MISSING) {
       notices.add("vendor_address_missing");
+      offerAddressDraft(vendor);
     }
     return present ? address.locationId() : null;
+  }
+
+  /**
+   * ETP-6843 CP-01: a linked vendor with no active location at all gets, when the document prints an
+   * address, the draft the confirmation would create it with (see {@link InboxAddressDraft}); a vendor that
+   * has locations, none of them a bill-to one, or one whose organization the user cannot write, gets none:
+   * nothing is created for it.
+   */
+  private void offerAddressDraft(JSONObject vendor) throws JSONException {
+    JSONObject extracted = vendor.optJSONObject(K_EXTRACTED);
+    if (InboxAddressDraft.usable(extracted)
+        && !lookups.vendorHasActiveLocation(vendor.optString(K_ID))
+        && lookups.vendorOrganizationWritable(vendor.optString(K_ID))) {
+      vendor.put(InboxDocument.K_ADDRESS_DRAFT,
+          InboxAddressDraft.from(extracted, structuredAddress.getAsBoolean()));
+    }
   }
 
   private JSONObject duplicate(JSONObject vendor, String documentNo, List<String> notices)

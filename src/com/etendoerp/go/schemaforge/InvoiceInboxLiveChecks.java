@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_CURRENCY_UNAVAILABLE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.A_MISSING;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_ADDRESS_DRAFT;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_ADDRESS_STATE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_CURRENCY_ID;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_EXTRACTED;
@@ -124,7 +125,7 @@ final class InvoiceInboxLiveChecks {
       live.missing.add(InvoiceInboxPaymentTerms.PAYMENT_TERMS);
     }
     try {
-      addVendorAddress(header.optJSONObject(K_VENDOR), live);
+      addVendorAddress(header.optJSONObject(K_VENDOR), live, row);
       if (StringUtils.isNotBlank(header.optString(K_CURRENCY_UNAVAILABLE, ""))
           || rateMissing(header, row)) {
         live.missing.add(EXCHANGE_RATE);
@@ -135,12 +136,10 @@ final class InvoiceInboxLiveChecks {
     return live;
   }
 
-  private static void addVendorAddress(JSONObject vendor, Live live) {
+  private static void addVendorAddress(JSONObject vendor, Live live, IncomingDocument row) {
     String state = vendor == null ? "" : vendor.optString(K_STATE, "");
     if (S_LINKED.equals(state)) {
-      if (A_MISSING.equals(vendor.optString(K_ADDRESS_STATE, ""))) {
-        live.missing.add(VENDOR_ADDRESS);
-      }
+      addLinkedVendorAddress(vendor, live, row);
       return;
     }
     InvoiceInboxAddressGap gap = newVendorGap(vendor);
@@ -155,6 +154,58 @@ final class InvoiceInboxLiveChecks {
           throw new IllegalStateException("Could not build the vendor address detail", e);
         }
       }
+    }
+  }
+
+  /**
+   * A LINKED vendor's address NOW (ETP-6843 CP-01): the bill-to address is read from the database each
+   * time, so one added in Contacts after the document was read unblocks it without re-picking the
+   * vendor. The stored {@code addressState} is only the answer when the address cannot be read (no
+   * lookups, a failure).
+   *
+   * <p>A vendor with no active location at all whose document carries an address draft
+   * ({@code vendor.addressDraft}) is judged like a NEW vendor's address ({@link InvoiceInboxAddressGap}:
+   * the confirmation creates it): it lacks the code only when the draft is complete, and, with the
+   * structured flag on, a gap carries its detail. Any other vendor without a bill-to address (no draft,
+   * or locations that are none a bill-to one) is the bare code.</p>
+   */
+  private static void addLinkedVendorAddress(JSONObject vendor, Live live, IncomingDocument row) {
+    boolean stored = A_MISSING.equals(vendor.optString(K_ADDRESS_STATE, ""));
+    Optional<OcrLookups> lookups = lookupsOf(row);
+    String vendorId = vendor.optString(K_ID, "");
+    OcrLookups.Address now = InvoiceInboxVendorAddressRefresh.live(vendorId, lookups);
+    boolean unknown = now.state() == OcrLookups.AddressState.UNKNOWN;
+    if (unknown ? !stored : now.state() != OcrLookups.AddressState.MISSING) {
+      return;
+    }
+    JSONObject draft = vendor.optJSONObject(K_ADDRESS_DRAFT);
+    if (unknown || draft == null
+        || InvoiceInboxVendorAddressRefresh.hasActiveLocation(vendorId, lookups)
+        || !InvoiceInboxVendorAddressRefresh.creatable(vendorId, lookups)) {
+      live.missing.add(VENDOR_ADDRESS);
+      return;
+    }
+    InvoiceInboxAddressGap gap = InvoiceInboxAddressGap.of(draft, structuredEnabled(),
+        InvoiceInboxLiveChecks::countries);
+    if (gap == null) {
+      return;
+    }
+    live.missing.add(VENDOR_ADDRESS);
+    if (gap.structured()) {
+      try {
+        live.details.put(VENDOR_ADDRESS, gap.toJson());
+      } catch (JSONException e) {
+        throw new IllegalStateException("Could not build the vendor address detail", e);
+      }
+    }
+  }
+
+  /** The lookups of the row's document type; empty when there is no row or they cannot be had. */
+  private static Optional<OcrLookups> lookupsOf(IncomingDocument row) {
+    try {
+      return row == null ? Optional.empty() : InvoiceInboxReview.lookupsFor(row.getTargetType());
+    } catch (RuntimeException e) {
+      return Optional.empty();
     }
   }
 
@@ -187,7 +238,7 @@ final class InvoiceInboxLiveChecks {
    * Whether the structured-address flag is on for the account of the request; total, so a context with
    * no resolvable account (a background reader) reads it as off, the rule before the flag.
    */
-  private static boolean structuredEnabled() {
+  static boolean structuredEnabled() {
     try {
       return InvoiceInboxApplyVendorAddress.structuredEnabled();
     } catch (RuntimeException e) {
@@ -195,6 +246,38 @@ final class InvoiceInboxLiveChecks {
           e.getClass().getSimpleName());
       return false;
     }
+  }
+
+  private static final String EU_COLUMN_SQL = "SELECT count(*) FROM information_schema.columns"
+      + " WHERE table_schema = current_schema() AND table_name = 'c_country'"
+      + " AND column_name = 'em_eucntry_iseucountry'";
+  private static final String EU_FLAG_SQL = "SELECT em_eucntry_iseucountry FROM c_country"
+      + " WHERE c_country_id = :id";
+  private static volatile Boolean euColumnPresent;
+
+  /**
+   * Whether a country is flagged as an EU one ({@code C_Country.EM_Eucntry_IsEuCountry}, the flag the
+   * Contacts address handler reads for its tax key rule). {@code false} when the column does not exist in
+   * this database (asked first: a failed query would abort the transaction) or the country is unknown.
+   *
+   * @param countryId the country id, may be {@code null}
+   * @return the flag
+   */
+  static boolean isEuCountry(String countryId) {
+    if (countryId == null) {
+      return false;
+    }
+    if (euColumnPresent == null) {
+      Object count = OBDal.getInstance().getSession().createNativeQuery(EU_COLUMN_SQL)
+          .uniqueResult();
+      euColumnPresent = count != null && ((Number) count).intValue() > 0;
+    }
+    if (!euColumnPresent) {
+      return false;
+    }
+    Object flag = OBDal.getInstance().getSession().createNativeQuery(EU_FLAG_SQL)
+        .setParameter("id", countryId).uniqueResult();
+    return "Y".equalsIgnoreCase(String.valueOf(flag));
   }
 
   /** The active countries and their translated names, for {@link InvoiceInboxConfirmSeeds}. */

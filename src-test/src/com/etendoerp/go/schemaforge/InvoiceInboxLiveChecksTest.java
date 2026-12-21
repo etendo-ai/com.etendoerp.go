@@ -255,6 +255,43 @@ class InvoiceInboxLiveChecksTest {
     assertFalse(verdict.toJson().has("missingDetail"));
   }
 
+  private static final String LOCATIONLESS_WITH_DRAFT = "{state:'linked',id:'V1',addressState:'MISSING',"
+      + "addressDraft:{address:'Calle 1',postalCode:'28001',city:'Madrid'}}";
+
+  private void vendorHasNoLocation(boolean organizationWritable) {
+    when(lookups.vendorAddress("V1")).thenReturn(
+        new OcrLookups.Address(OcrLookups.AddressState.MISSING, null));
+    when(lookups.vendorHasActiveLocation("V1")).thenReturn(false);
+    when(lookups.vendorOrganizationWritable("V1")).thenReturn(organizationWritable);
+  }
+
+  @Test
+  @DisplayName("ETP-6843: a locationless vendor with a complete draft lacks nothing while its organization can be written")
+  void aCompleteDraftOfAWritableOrganizationIsEnough() throws Exception {
+    vendorHasNoLocation(true);
+
+    try (MockedStatic<org.openbravo.dal.core.OBContext> context =
+        mockStatic(org.openbravo.dal.core.OBContext.class)) {
+      InvoiceInboxValidator.Result verdict = verdictWithFlag(false, LOCATIONLESS_WITH_DRAFT, row);
+
+      assertFalse(verdict.getMissing().contains("vendorAddress"), verdict.getMissing().toString());
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843: the same vendor of an organization the user cannot write is the bare vendorAddress blocker, draft or not")
+  void aStaleDraftOfAnUnwritableOrganizationIsTheBareBlocker() throws Exception {
+    vendorHasNoLocation(false);
+
+    try (MockedStatic<org.openbravo.dal.core.OBContext> context =
+        mockStatic(org.openbravo.dal.core.OBContext.class)) {
+      InvoiceInboxValidator.Result verdict = verdictWithFlag(true, LOCATIONLESS_WITH_DRAFT, row);
+
+      assertTrue(verdict.getMissing().contains("vendorAddress"), verdict.getMissing().toString());
+      assertFalse(verdict.toJson().has("missingDetail"), verdict.toJson().toString());
+    }
+  }
+
   @Test
   @DisplayName("ETP-6361: a country stored as id:<c_country_id> is usable; an unknown marker or a bare id is not")
   void aNewVendorsCountryAsIdMarker() throws Exception {

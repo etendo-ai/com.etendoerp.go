@@ -89,6 +89,15 @@ public interface OcrLookups {
   record RegionRef(String id, String name, String countryId) {
   }
 
+  /**
+   * What the tax id key suggestion needs of a country (ETP-6843).
+   *
+   * @param isoCode   the ISO code of the country
+   * @param euCountry whether it is flagged as an EU country ({@code C_Country.EM_Eucntry_IsEuCountry})
+   */
+  record CountryFacts(String isoCode, boolean euCountry) {
+  }
+
   /** What the review panel shows of a vendor next to its name (ETP-6050). */
   final class VendorDetails {
     private final String name;
@@ -950,6 +959,19 @@ public interface OcrLookups {
   }
 
   /**
+   * The ISO code and EU flag of the country a printed name stands for, resolved as
+   * {@link #countryIdByPrinted} does (ETP-6843: the seed of the vendor's tax id key).
+   *
+   * <p>Default: unknown, which the suggestion reads as the default country.</p>
+   *
+   * @param printed the country as printed or typed, may be blank
+   * @return the facts, empty when the country is not resolved
+   */
+  default Optional<CountryFacts> countryFactsByPrinted(String printed) {
+    return Optional.empty();
+  }
+
+  /**
    * A vendor the session can use, by id.
    *
    * @param id the partner id
@@ -964,6 +986,37 @@ public interface OcrLookups {
    * @return the state and the address
    */
   Address vendorAddress(String vendorId);
+
+  /**
+   * Whether the vendor has ANY active location (of the client of the tenant), whatever its flags
+   * (ETP-6843 CP-01: {@link #vendorAddress} only sees the bill-to ones). Told apart: a vendor
+   * with no location at all can be given one at confirm; one that has locations but no bill-to one
+   * cannot (nothing is marked or created).
+   *
+   * <p>Default: {@code true}, so a lookup that cannot ask never lets an address be created.</p>
+   *
+   * @param vendorId the partner id
+   * @return {@code false} only when it is known the vendor has no active location
+   */
+  default boolean vendorHasActiveLocation(String vendorId) {
+    return true;
+  }
+
+  /**
+   * Whether the user may write in the organization of the vendor (ETP-6843 CP-01): the location created
+   * for an existing vendor takes the VENDOR's organization, which the Contacts handler writes in admin
+   * mode without any check, so a vendor of {@code *} or of an organization outside the role's writable
+   * ones is never given an address from the inbox (the person adds it in Contacts). One rule for the
+   * review and the confirmation: {@code InvoiceInboxVendorAddressRefresh.vendorWritable}.
+   *
+   * <p>Default: {@code true} (the confirmation asks again and keeps its own refusal).</p>
+   *
+   * @param vendorId the partner id
+   * @return {@code false} when the address of this vendor cannot be created from the inbox
+   */
+  default boolean vendorOrganizationWritable(String vendorId) {
+    return true;
+  }
 
   /**
    * Documents of the vendor that already carry this supplier number (not voided).

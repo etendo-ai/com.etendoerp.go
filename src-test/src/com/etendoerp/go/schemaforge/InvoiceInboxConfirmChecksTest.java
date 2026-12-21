@@ -39,6 +39,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
@@ -72,6 +73,7 @@ class InvoiceInboxConfirmChecksTest {
   private MockedStatic<InvoiceInboxLiveChecks> live;
   private MockedStatic<InvoiceInboxMarkReviewed> markReviewed;
   private MockedStatic<OBCurrencyUtils> currencyUtils;
+  private MockedStatic<OBContext> context;
   private OBDal dal;
   private IncomingDocument row;
   private OcrLookups lookups;
@@ -86,6 +88,8 @@ class InvoiceInboxConfirmChecksTest {
     live = mockStatic(InvoiceInboxLiveChecks.class, org.mockito.Mockito.CALLS_REAL_METHODS);
     markReviewed = mockStatic(InvoiceInboxMarkReviewed.class);
     currencyUtils = mockStatic(OBCurrencyUtils.class);
+    // the address asks run in admin mode; the context itself is not under test
+    context = mockStatic(OBContext.class);
     notValid = NeoResponse.error(422, "not valid");
     markReviewed.when(() -> InvoiceInboxMarkReviewed.notValid(any(), any())).thenReturn(notValid);
     row = mock(IncomingDocument.class);
@@ -107,6 +111,7 @@ class InvoiceInboxConfirmChecksTest {
 
   @AfterEach
   void tearDown() {
+    context.close();
     currencyUtils.close();
     markReviewed.close();
     live.close();
@@ -433,15 +438,48 @@ class InvoiceInboxConfirmChecksTest {
   }
 
   @Test
-  @DisplayName("a linked vendor whose address disappeared since the review is vendor_address_missing")
+  @DisplayName("a linked vendor with no location at all and no address printed on the document is vendor_address_missing")
   void theAddressOfALinkedVendorIsAskedAgain() throws Exception {
     vendorPriceList(false);
     when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.MISSING, null));
+    when(lookups.vendorHasActiveLocation("V1")).thenReturn(false);
 
     assertRefusal(preflight(document(LINKED, PLAIN_LINE)), 422, "vendor_address_missing");
 
     when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.UNKNOWN, null));
     assertNull(preflight(document(LINKED, PLAIN_LINE)));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-01: a linked vendor with no location at all but an address draft goes on: the confirmation creates it")
+  void aDraftLetsALocationlessVendorThrough() throws Exception {
+    vendorPriceList(false);
+    when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.MISSING, null));
+    when(lookups.vendorHasActiveLocation("V1")).thenReturn(false);
+
+    assertNull(preflight(document("{state:'linked',id:'V1',addressDraft:{address:'Calle 1'}}",
+        PLAIN_LINE)));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-01: a linked vendor with locations but none bill-to is vendor_address_not_bill_to, draft or not")
+  void aVendorWithLocationsButNoBillToIsRefused() throws Exception {
+    vendorPriceList(false);
+    when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.MISSING, null));
+    when(lookups.vendorHasActiveLocation("V1")).thenReturn(true);
+
+    assertRefusal(preflight(document(LINKED, PLAIN_LINE)), 422, "vendor_address_not_bill_to");
+    assertRefusal(preflight(document("{state:'linked',id:'V1',addressDraft:{address:'Calle 1'}}",
+        PLAIN_LINE)), 422, "vendor_address_not_bill_to");
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-01: a vendor whose bill-to address exists passes whatever its stored stamp says")
+  void aPresentAddressPasses() throws Exception {
+    vendorPriceList(false);
+    when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.PRESENT, "LOC1"));
+
+    assertNull(preflight(document("{state:'linked',id:'V1',addressState:'MISSING'}", PLAIN_LINE)));
   }
 
   @Test

@@ -40,6 +40,11 @@ import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TAX;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TAX_RATE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_UNIT_PRICE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_VENDOR;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.A_MISSING;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_ADDRESS_DRAFT;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_ADDRESS_STATE;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_ID;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.S_LINKED;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.CURRENCY_MANUAL;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.MATCHED_MANUAL;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.S_NEW;
@@ -56,6 +61,8 @@ import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.schemaforge.ocr.InboxAddressDraft;
+import com.etendoerp.go.schemaforge.ocr.InboxTaxIdKey;
 import com.etendoerp.go.schemaforge.ocr.ReceiverTaxIdCheck;
 
 /**
@@ -267,9 +274,11 @@ final class InvoiceInboxReprocessMerge {
     boolean chosen = MATCHED_MANUAL.equals(cur.optString(K_MATCHED_BY, ""));
     boolean created = S_NEW.equals(cur.optString(K_STATE, "")) && (base == null
         || cur.optBoolean(InvoiceInboxApplyResolution.USER_CREATED, false)
-        || (!same(cur.opt(K_EXTRACTED), base.opt(K_EXTRACTED))
-            && (otherBase == null || !same(cur.opt(K_EXTRACTED), otherBase.opt(K_EXTRACTED)))));
+        || (!sameExtracted(cur.opt(K_EXTRACTED), base.opt(K_EXTRACTED))
+            && (otherBase == null
+                || !sameExtracted(cur.opt(K_EXTRACTED), otherBase.opt(K_EXTRACTED)))));
     if (!chosen && !created) {
+      carryEditedDraft(out, cur, header.optJSONObject(K_VENDOR));
       return;
     }
     JSONObject carried = new JSONObject(cur.toString());
@@ -277,9 +286,62 @@ final class InvoiceInboxReprocessMerge {
     if (chosen && freshVendor != null && freshVendor.optJSONObject(K_EXTRACTED) != null) {
       carried.put(K_EXTRACTED, freshVendor.get(K_EXTRACTED));
     }
+    if (carried.has(K_ADDRESS_DRAFT) && !draftEdited(cur)) {
+      // ETP-6843 CP-01: an untouched draft belongs to the previous reading; the new one derives its own
+      carried.remove(K_ADDRESS_DRAFT);
+    }
     header.put(K_VENDOR, carried);
     out.vendorCarried = true;
     out.anyEdit = true;
+  }
+
+  /**
+   * Two {@code vendor.extracted} blocks compared for an edit, without the tax id key when the stored
+   * one has none: a document stored before the key existed is not an edited one because the baseline,
+   * built now, carries the seeded key (ETP-6843). A key the person changed comes with the
+   * {@code userCreated} marker of {@code newVendor}, which is an edit by itself.
+   */
+  private static boolean sameExtracted(Object current, Object baseline) throws JSONException {
+    if (current instanceof JSONObject && baseline instanceof JSONObject
+        && !((JSONObject) current).has(InboxTaxIdKey.KEY)) {
+      JSONObject trimmed = new JSONObject(baseline.toString());
+      trimmed.remove(InboxTaxIdKey.KEY);
+      return same(current, trimmed);
+    }
+    return same(current, baseline);
+  }
+
+  /**
+   * ETP-6843 CP-01: the matcher's own vendor replaces the stored one, but the address draft the person
+   * EDITED for a linked vendor ({@code linkedVendorAddress}) is theirs and is laid over the new
+   * reading's vendor, when that is linked to the same vendor and still has no bill-to address; an
+   * untouched draft is not carried, the new reading derives its own ({@code InboxAddressDraft}).
+   */
+  private static void carryEditedDraft(Result out, JSONObject cur, JSONObject fresh)
+      throws JSONException {
+    if (fresh == null || !S_LINKED.equals(cur.optString(K_STATE, "")) || !draftEdited(cur)
+        || !S_LINKED.equals(fresh.optString(K_STATE, ""))
+        || !cur.optString(K_ID, "").equals(fresh.optString(K_ID, ""))
+        || !A_MISSING.equals(fresh.optString(K_ADDRESS_STATE, ""))) {
+      return;
+    }
+    fresh.put(K_ADDRESS_DRAFT, new JSONObject(cur.getJSONObject(K_ADDRESS_DRAFT).toString()));
+    out.anyEdit = true;
+  }
+
+  /**
+   * Whether the stored {@code addressDraft} of a vendor is not what the matcher derives from the
+   * vendor's stored extraction, in either structured-address layout (the flag may have changed since):
+   * the person edited it. No draft is no edit; a draft with no extraction to derive from is kept.
+   */
+  static boolean draftEdited(JSONObject vendor) throws JSONException {
+    JSONObject draft = vendor.optJSONObject(K_ADDRESS_DRAFT);
+    if (draft == null) {
+      return false;
+    }
+    JSONObject extracted = vendor.optJSONObject(K_EXTRACTED);
+    return extracted == null || !(same(draft, InboxAddressDraft.from(extracted, true))
+        || same(draft, InboxAddressDraft.from(extracted, false)));
   }
 
   /** Whether the shown payment term / due date are not the proposal the document stored first. */

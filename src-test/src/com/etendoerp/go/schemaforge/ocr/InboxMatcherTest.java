@@ -51,6 +51,7 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
  * @covers com.etendoerp.go.schemaforge.ocr.InboxMatcher
  * @covers com.etendoerp.go.schemaforge.ocr.InboxDocument
  * @covers com.etendoerp.go.schemaforge.ocr.InvoiceInboxPaymentEvidence
+ * @covers com.etendoerp.go.schemaforge.ocr.InboxTaxIdKey
  */
 class InboxMatcherTest {
 
@@ -289,6 +290,72 @@ class InboxMatcherTest {
     assertEquals("ES", extracted.getString("country"));
     assertEquals("a@acme.es", extracted.getString("email"));
     assertEquals("600", extracted.getString("phone"));
+    assertEquals("1", extracted.getString("taxIdKey"), "a Spanish vendor is seeded with the NIF key");
+  }
+
+  @Test
+  @DisplayName("the extracted vendor is seeded with the tax id key the country and the tax id suggest")
+  void theExtractedVendorIsSeededWithTheTaxIdKey() throws Exception {
+    lookups.countryFacts.put("ES", new OcrLookups.CountryFacts("ES", true));
+    lookups.countryFacts.put("AR", new OcrLookups.CountryFacts("AR", false));
+    lookups.countryFacts.put("FR", new OcrLookups.CountryFacts("FR", true));
+    lookups.countryFacts.put("Francia", new OcrLookups.CountryFacts("FR", true));
+
+    assertEquals("1", seededKey(extraction()), "a Spanish vendor");
+    assertEquals("4", seededKey(extraction().put("vendor_country", "AR")), "a non-EU country");
+    assertEquals("2", seededKey(extraction().put("vendor_country", "FR")), "another EU country");
+    assertEquals("2", seededKey(extraction().put("vendor_country", "Francia")), "a country printed by name");
+    assertEquals("1", seededKey(extraction().put("vendor_country", "Narnia")),
+        "an unresolved country is the default one");
+    assertEquals("1", seededKey(extraction().put("vendor_country", "")), "no country");
+  }
+
+  @Test
+  @DisplayName("without a country a printed EU VAT prefix seeds the community key; a Spanish id does not")
+  void aVatPrefixWithoutCountrySeedsTheCommunityKey() throws Exception {
+    JSONObject german = extraction().put("vendor_country", "");
+    german.getJSONObject("issuer").put(TAX_ID_RAW, "DE 811128135");
+    JSONObject twoLetters = extraction().put("vendor_country", "");
+    twoLetters.getJSONObject("issuer").put(TAX_ID_RAW, "DE");
+
+    assertEquals("2", seededKey(german));
+    assertEquals("1", seededKey(twoLetters), "a prefix alone is no VAT id");
+    assertEquals("1", seededKey(extraction().put("vendor_country", "")), "a Spanish CIF");
+  }
+
+  @Test
+  @DisplayName("the key seeded for a document read with the structured flag on is the same")
+  void theTaxIdKeyIsSeededWithTheStructuredFlagToo() throws Exception {
+    lookups.countryFacts.put("AR", new OcrLookups.CountryFacts("AR", false));
+
+    JSONObject extracted = extractedWith(true, "Calle Mayor 10", "5507", "Agrelo");
+    assertEquals("1", extracted.getString("taxIdKey"));
+    JSONObject document = new InboxMatcher(lookups, "ROW-ORG", () -> true)
+        .build(extraction().put("vendor_country", "AR"));
+    assertEquals("4", header(document).getJSONObject(VENDOR).getJSONObject("extracted")
+        .getString("taxIdKey"));
+  }
+
+  @Test
+  @DisplayName("the effective key is the stored valid one, else the suggestion; the typed country wins over the printed one")
+  void theEffectiveTaxIdKeyIsTheStoredOneElseTheSuggestion() throws Exception {
+    lookups.countryFacts.put("AR", new OcrLookups.CountryFacts("AR", false));
+    lookups.countryFacts.put("Francia", new OcrLookups.CountryFacts("FR", true));
+
+    assertEquals("3", InboxTaxIdKey.effective(lookups,
+        new JSONObject().put("country", "AR").put("taxIdKey", "3")), "a person's pick is kept");
+    assertEquals("4", InboxTaxIdKey.effective(lookups,
+        new JSONObject().put("country", "AR").put("taxIdKey", "9")), "an invalid stored key is re-suggested");
+    assertEquals("4", InboxTaxIdKey.effective(lookups, new JSONObject().put("country", "AR")),
+        "a legacy block has none");
+    assertEquals("2", InboxTaxIdKey.suggested(lookups,
+        new JSONObject().put("country", "AR").put("countryName", "Francia")), "the typed country wins");
+    assertEquals("1", InboxTaxIdKey.effective(null, null), "no lookups, no block");
+  }
+
+  private String seededKey(JSONObject extraction) throws Exception {
+    return header(build(extraction)).getJSONObject(VENDOR).getJSONObject("extracted")
+        .getString("taxIdKey");
   }
 
   @Test
@@ -382,6 +449,93 @@ class InboxMatcherTest {
     assertEquals("pending_vendor", document.getJSONArray("lines").getJSONObject(0)
         .getJSONObject("tax").getString(STATE));
     assertTrue(lookups.taxAsks.isEmpty());
+  }
+
+  // ---------------------------------------------------------------- ETP-6843 CP-01: the address draft
+
+  @Test
+  @DisplayName("a linked vendor with no location at all gets the draft of the printed address")
+  void aLocationlessVendorGetsTheAddressDraft() throws Exception {
+    lookups.address = new Address(AddressState.MISSING, null);
+    lookups.hasActiveLocation = false;
+
+    JSONObject vendor = header(build(extraction())).getJSONObject(VENDOR);
+
+    JSONObject draft = vendor.getJSONObject("addressDraft");
+    assertEquals("Calle 1", draft.getString("address"));
+    assertEquals("28001", draft.getString("postalCode"));
+    assertEquals("Madrid", draft.getString("city"));
+    assertFalse(draft.has("buildingNumber"), "flag off: the line stays whole");
+  }
+
+  @Test
+  @DisplayName("with the structured-address flag on the draft carries the split line")
+  void theDraftFollowsTheStructuredFlag() throws Exception {
+    lookups.address = new Address(AddressState.MISSING, null);
+    lookups.hasActiveLocation = false;
+
+    JSONObject vendor = header(new InboxMatcher(lookups, null, () -> true).build(extraction()))
+        .getJSONObject(VENDOR);
+
+    JSONObject draft = vendor.getJSONObject("addressDraft");
+    assertEquals("Calle", draft.getString("address"));
+    assertEquals("1", draft.getString("buildingNumber"));
+  }
+
+  @Test
+  @DisplayName("a vendor that has locations, none bill-to, gets no draft: nothing is created for it")
+  void aVendorWithLocationsGetsNoDraft() throws Exception {
+    lookups.address = new Address(AddressState.MISSING, null);
+    lookups.hasActiveLocation = true;
+
+    JSONObject vendor = header(build(extraction())).getJSONObject(VENDOR);
+
+    assertFalse(vendor.has("addressDraft"));
+    assertEquals("MISSING", vendor.getString("addressState"));
+  }
+
+  @Test
+  @DisplayName("a locationless vendor of an organization the user cannot write gets no draft, and its address stays MISSING")
+  void anUnwritableVendorOrganizationGetsNoDraft() throws Exception {
+    lookups.address = new Address(AddressState.MISSING, null);
+    lookups.hasActiveLocation = false;
+    lookups.organizationWritable = false;
+
+    JSONObject vendor = header(build(extraction())).getJSONObject(VENDOR);
+
+    assertFalse(vendor.has("addressDraft"));
+    assertEquals("MISSING", vendor.getString("addressState"));
+    assertTrue(vendor.isNull("locationId"));
+  }
+
+  @Test
+  @DisplayName("a document that prints no address offers no draft")
+  void noPrintedAddressNoDraft() throws Exception {
+    lookups.address = new Address(AddressState.MISSING, null);
+    lookups.hasActiveLocation = false;
+    JSONObject extraction = extraction();
+    for (String key : new String[] { "vendor_address", "vendor_postal_code", "vendor_city",
+        "vendor_country" }) {
+      extraction.put(key, "");
+    }
+
+    JSONObject vendor = header(build(extraction)).getJSONObject(VENDOR);
+
+    assertFalse(vendor.has("addressDraft"));
+  }
+
+  @Test
+  @DisplayName("a vendor that has its address, or a new one, never carries a draft")
+  void presentOrNewVendorsHaveNoDraft() throws Exception {
+    lookups.hasActiveLocation = false;
+
+    JSONObject present = header(build(extraction())).getJSONObject(VENDOR);
+    lookups.byTaxId.clear();
+    JSONObject newVendor = header(build(extraction())).getJSONObject(VENDOR);
+
+    assertFalse(present.has("addressDraft"));
+    assertEquals("new", newVendor.getString(STATE));
+    assertFalse(newVendor.has("addressDraft"));
   }
 
   @Test
@@ -1019,6 +1173,18 @@ class InboxMatcherTest {
     assertEquals("Polígono Industrial Norte", noNumber.getString("address"));
     assertFalse(noNumber.has("buildingNumber"));
     assertFalse(noNumber.has("buildingName"));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-19: a kilometre line seeds no building number, with the structured flag on or off")
+  void aKilometreLineSeedsNoBuildingNumber() throws Exception {
+    for (boolean structured : new boolean[] { true, false }) {
+      JSONObject extracted = extractedWith(structured, "Ruta Provincial 15 km 29,5", "5507", "Agrelo");
+
+      assertEquals("Ruta Provincial 15 km 29,5", extracted.getString("address"), "flag " + structured);
+      assertFalse(extracted.has("buildingNumber"), "flag " + structured);
+      assertFalse(extracted.has("buildingName"), "flag " + structured);
+    }
   }
 
   @Test

@@ -18,16 +18,22 @@
 package com.etendoerp.go.schemaforge;
 
 import java.text.Normalizer;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.apache.commons.lang3.StringUtils;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
 import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.schemaforge.ocr.InboxTaxIdKey;
 import com.etendoerp.go.schemaforge.util.AddressLineSplitter;
 import com.etendoerp.go.schemaforge.util.StructuredAddressComposer;
+import com.etendoerp.go.schemaforge.util.TaxIdKeySuggester;
 
 /**
  * What a NEW vendor is created with when an inbox document is confirmed (ETP-6051): the Java twin of
@@ -101,12 +107,22 @@ final class InvoiceInboxConfirmSeeds {
    * @return the body
    * @throws JSONException when the object cannot be built
    */
+  /** The Contacts field of the tax id key (public name {@code taxIdKey}). */
+  static final String KEY_TAX_ID_KEY = "oBTIKTaxIDKey";
+
   static JSONObject vendorBody(JSONObject extracted, boolean categoryType, String categoryId)
       throws JSONException {
     JSONObject body = new JSONObject().put("name", text(extracted, "name"));
     putIfPresent(body, "taxID", text(extracted, "taxId"));
     putIfPresent(body, "etgoEmail", text(extracted, K_EMAIL));
     putIfPresent(body, "etgoPhone", text(extracted, K_PHONE));
+    // ETP-6843: the tax id key the review shows; without it the handler would validate a foreign tax id
+    // as a Spanish NIF (the default key "1"). A block stored before the key existed sends none here:
+    // the confirmation adds the suggestion (InvoiceInboxConfirmWork)
+    String taxIdKey = text(extracted, InboxTaxIdKey.KEY);
+    if (TaxIdKeySuggester.isValid(taxIdKey)) {
+      body.put(KEY_TAX_ID_KEY, taxIdKey);
+    }
     // As the SPA's popup: the category of a purchase document is ALWAYS seeded
     // (resolveContactCategorySeed); with the flag off the seed also carries vendor = true
     // (seedDocumentType), with it on the type comes from the category alone.
@@ -143,6 +159,16 @@ final class InvoiceInboxConfirmSeeds {
     return typed.isEmpty() ? text(extracted, K_COUNTRY) : typed;
   }
 
+  /** The ISO code of the country of that id in the list, {@code null} when it is not there. */
+  static String isoOf(String countryId, List<CountryRow> countries) {
+    for (CountryRow row : countries) {
+      if (row.id.equals(countryId)) {
+        return row.isoCode;
+      }
+    }
+    return null;
+  }
+
   /**
    * The country id of the address: Spain when the document prints none, the matching one when it
    * prints one (by ISO code, by name or label, or by the explicit marker {@code id:<c_country_id>} with the
@@ -177,7 +203,116 @@ final class InvoiceInboxConfirmSeeds {
         return row.id;
       }
     }
+    return relaxedCountryId(printed, countries);
+  }
+
+  /**
+   * The leading words that dress a country's name on a document without being part of it: "República
+   * [Federal|Oriental|Bolivariana|Islámica] [de|del|de la|de los|de las]", "Rep.", "Republic of [the]",
+   * "Reino de...", "Kingdom of [the]". Matched on the folded text (lower case, no accents); "República
+   * Argentina" has no connector, so it is optional. The twin of {@code COUNTRY_PREFIX} of the SPA
+   * ({@code invoiceInboxCountry.js}), which is the reference: keep both in step. Bounded alternatives, no
+   * nested quantifier: linear on any input.
+   */
+  private static final java.util.regex.Pattern COUNTRY_PREFIX = java.util.regex.Pattern.compile(
+      "^(?:republica(?: (?:federal|oriental|bolivariana|islamica))?(?: (?:de la|de los|de las|del|de))?"
+          + "|rep\\.?(?: (?:de la|de los|de las|del|de))?"
+          + "|republic of(?: the)?"
+          + "|reino (?:de la|de los|de las|del|de)"
+          + "|kingdom of(?: the)?) ");
+
+  /** Names whose prefix-stripped form is ANOTHER country: "Republic of China" is Taiwan, stripped it would read China. */
+  private static final Set<String> NEVER_STRIPPED = Set.of("republica de china", "republic of china",
+      "rep. de china", "rep de china");
+
+  /** The separators between the segments of a printed line that carries a city before the country. */
+  private static final String COUNTRY_SEGMENT_SEPARATORS = ",\u00B7";
+
+  /** What a printed line leaves after a name and is not part of it. */
+  private static final String TRAILING_PUNCTUATION = " .,;:";
+
+  private static final int MIN_NAME_LENGTH = 3;
+  /** A run of control characters (line breaks, tabs) with the blanks around it. */
+  private static final java.util.regex.Pattern CONTROL_RUNS =
+      java.util.regex.Pattern.compile("\\s*\\p{Cntrl}[\\p{Cntrl}\\s]*");
+  /** Length of {@code C_BPartner_Location.NAME} (NVARCHAR(60)), as {@code ContactAddressName.NAME_MAX_LENGTH}. */
+  private static final int LOCATION_NAME_MAX_LENGTH = 60;
+  /** What a cut may leave dangling at the end of a name. */
+  private static final String TRAILING_SEPARATORS = " ,";
+
+  /**
+   * The fallback of {@link #countryId} once the exact ISO code / folded name matched nothing, the twin of
+   * {@code tolerantCountryIso} of the SPA ({@code invoiceInboxCountry.js}). Over the whole text and then
+   * over its LAST segment (after a comma or {@code ·}, a line that carries a city before the country): the
+   * name without its leading {@code República de...} / {@code Reino de...} dressing, then the text as it
+   * is, each of them only as a NAME (case and accents ignored, trailing punctuation dropped, at least 3
+   * characters: never a bare two-letter code, {@code "Rep. ES"} and {@code "Buenos Aires, BA"} are not
+   * countries). A name that dressing would turn into another country ({@code Republic of China}) is not
+   * stripped. Accepted only when exactly ONE active country results (counted by id), never by
+   * similarity. A real name such as {@code República Dominicana} never gets here, it matches exactly
+   * first.
+   *
+   * @param printed   the country as printed, not blank
+   * @param countries the countries to match against
+   * @return the id, or {@code null} when nothing or more than one country matches
+   */
+  private static String relaxedCountryId(String printed, List<CountryRow> countries) {
+    List<String> candidates = new ArrayList<>();
+    candidates.add(printed);
+    String[] segments = StringUtils.split(printed, COUNTRY_SEGMENT_SEPARATORS);
+    if (segments != null && segments.length > 1) {
+      candidates.add(segments[segments.length - 1]);
+    }
+    for (String candidate : candidates) {
+      String key = StringUtils.stripEnd(StringUtils.normalizeSpace(fold(candidate)),
+          TRAILING_PUNCTUATION);
+      String stripped = withoutCountryPrefix(key);
+      String found = stripped == null ? null : uniqueCountryByName(stripped, countries);
+      if (found == null) {
+        found = uniqueCountryByName(key, countries);
+      }
+      if (found != null) {
+        return found;
+      }
+    }
     return null;
+  }
+
+  /** The key without its leading dressing, {@code null} when it has none, must keep it or nothing is left. */
+  private static String withoutCountryPrefix(String key) {
+    if (NEVER_STRIPPED.contains(key)) {
+      return null;
+    }
+    java.util.regex.Matcher matcher = COUNTRY_PREFIX.matcher(key);
+    if (!matcher.find()) {
+      return null;
+    }
+    String rest = key.substring(matcher.end()).trim();
+    return rest.isEmpty() ? null : rest;
+  }
+
+  /**
+   * The id of the only country whose folded NAME is {@code key} (never an ISO code), else {@code null}:
+   * two countries with the same name, a name of fewer than 3 characters or none at all.
+   */
+  private static String uniqueCountryByName(String key, List<CountryRow> countries) {
+    if (key.length() < MIN_NAME_LENGTH) {
+      return null;
+    }
+    if (DEFAULT_COUNTRY_ALIASES.contains(key)) {
+      // "España" and "Spain" are Spain whatever the translation the tenant's country list carries
+      return firstByNames(countries, DEFAULT_COUNTRY_ALIASES);
+    }
+    String found = null;
+    for (CountryRow row : countries) {
+      if (key.equals(fold(row.name))) {
+        if (found != null && !found.equals(row.id)) {
+          return null;
+        }
+        found = row.id;
+      }
+    }
+    return found;
   }
 
   /**
@@ -255,26 +390,26 @@ final class InvoiceInboxConfirmSeeds {
   static JSONObject addressBody(JSONObject extracted, String countryId, String regionId)
       throws JSONException {
     JSONObject body = new JSONObject().put(K_COUNTRY, countryId);
-    String addressLine = text(extracted, K_ADDRESS);
+    String addressLine = line(extracted, K_ADDRESS);
     putIfPresent(body, "addressLine1", addressLine);
     boolean structured = StructuredAddressComposer.isEnabled(GoAccountResolver.currentAccountEmail());
     if (!structured) {
       // Flat layout only: with the flag on, Address2 is composed from the building number and name.
-      putIfPresent(body, "addressLine2", text(extracted, K_ADDRESS2));
+      putIfPresent(body, "addressLine2", line(extracted, K_ADDRESS2));
     }
-    putIfPresent(body, K_POSTAL_CODE, text(extracted, K_POSTAL_CODE));
-    putIfPresent(body, "cityName", text(extracted, K_CITY));
+    putIfPresent(body, K_POSTAL_CODE, line(extracted, K_POSTAL_CODE));
+    putIfPresent(body, "cityName", line(extracted, K_CITY));
     putIfPresent(body, K_REGION, regionId);
     if (structured) {
-      String number = text(extracted, K_BUILDING_NUMBER);
-      String buildingName = text(extracted, K_BUILDING_NAME);
+      String number = line(extracted, K_BUILDING_NUMBER);
+      String buildingName = line(extracted, K_BUILDING_NAME);
       String street = addressLine;
       if (number.isEmpty()) {
         // A document read while the flag was off, or a number the OCR line did not carry: the same
         // split the OCR applies when the flag is on (InboxMatcher), so the result is what the form
         // would have shown. An explicit number (typed or seeded) is never split again.
         AddressLineSplitter.Parts parts = AddressLineSplitter.split(addressLine,
-            text(extracted, K_POSTAL_CODE), text(extracted, K_CITY));
+            line(extracted, K_POSTAL_CODE), line(extracted, K_CITY));
         street = parts.street();
         number = parts.number();
         if (buildingName.isEmpty()) {
@@ -284,8 +419,86 @@ final class InvoiceInboxConfirmSeeds {
       putIfPresent(body, "streetName", street);
       putIfPresent(body, K_BUILDING_NUMBER, number);
       putIfPresent(body, K_BUILDING_NAME, buildingName);
+      addressLine = StructuredAddressComposer.composeAddressLines(street, number, buildingName)
+          .getAddress1();
     }
+    String name = locationName(line(extracted, K_CITY), addressLine);
+    if (!hasLetterOrDigit(name)) {
+      // nothing to name the address by (no street, no city, or only punctuation): the vendor's name, so the
+      // Contacts handler never stores its default "." (which the core trigger turns into ".,")
+      name = locationName("", line(extracted, "name"));
+    }
+    putIfPresent(body, "name", hasLetterOrDigit(name) ? name : "");
     return body;
+  }
+
+  /**
+   * The value of a key as ONE line: every control or line-break character ({@code \r}, {@code \n},
+   * {@code \t}, ...) and the blanks around a run of them become a single space, then trimmed. A printed
+   * address often carries the line breaks of the document; stored raw they end up in
+   * {@code C_Location.ADDRESS1} and in the location name (ETP-6843).
+   */
+  private static String line(JSONObject extracted, String key) {
+    return singleLine(text(extracted, key));
+  }
+
+  /** As {@link #line}, for a text. */
+  static String singleLine(String value) {
+    return value == null ? "" : CONTROL_RUNS.matcher(value).replaceAll(" ").trim();
+  }
+
+  /** A name part: one line, or empty when it holds no letter or digit (a lone {@code ","} is nothing). */
+  private static String namePart(String value) {
+    String one = singleLine(value);
+    return hasLetterOrDigit(one) ? one : "";
+  }
+
+  private static boolean hasLetterOrDigit(String value) {
+    return value != null && value.codePoints().anyMatch(Character::isLetterOrDigit);
+  }
+
+  /**
+   * The name of the new address, as the app's address editor builds it: {@code "city, address line 1"},
+   * each part only when present. Sent explicitly because without a name the Contacts handler stores
+   * the AD default {@code "."}, and the core trigger on {@code C_BPartner_Location} rewrites a name
+   * that starts with a dot into {@code "." + location name}, a name that reads as a leading dot in
+   * the lists (ETP-6843 CP-30). Control characters and line breaks of the parts become one space, and a part
+   * with no letter or digit (a lone comma) is left out. Blank when
+   * there is neither city nor line (nothing to name it by; {@link #addressBody} then uses the vendor's name),
+   * never starts with a dot and never exceeds 60 characters (see {@link #shortened}).
+   *
+   * @param city        the printed city, may be blank
+   * @param addressLine the first address line as saved, may be {@code null}
+   * @return the name, or blank when there is nothing to build it from
+   */
+  static String locationName(String city, String addressLine) {
+    String cityPart = namePart(city);
+    String linePart = namePart(addressLine);
+    String joined = Stream.of(cityPart, linePart).filter(StringUtils::isNotBlank)
+        .collect(Collectors.joining(", "));
+    String name = joined.length() <= LOCATION_NAME_MAX_LENGTH ? joined
+        : shortened(cityPart, linePart);
+    return StringUtils.stripStart(name, ". ");
+  }
+
+  /**
+   * The rule when {@code "<city>, <line>"} exceeds the 60 characters of {@code C_BPartner_Location.NAME}
+   * (NVARCHAR(60)): the city is kept and the address line is cut to what is left after {@code ", "}, then
+   * the separators and spaces a cut leaves at its end are dropped; a line that leaves nothing is
+   * dropped with its separator; a city that alone fills the column ({@code >= 58} characters) is cut to 60
+   * the same way. Mirrored by the app's editor ({@code purchaseInvoiceDescriptor.js}).
+   */
+  private static String shortened(String city, String line) {
+    if (city.isEmpty()) {
+      return StringUtils.stripEnd(StringUtils.left(line, LOCATION_NAME_MAX_LENGTH), TRAILING_SEPARATORS);
+    }
+    int room = LOCATION_NAME_MAX_LENGTH - city.length() - 2;
+    if (room <= 0) {
+      return StringUtils.stripEnd(StringUtils.left(city, LOCATION_NAME_MAX_LENGTH),
+          TRAILING_SEPARATORS);
+    }
+    String cut = StringUtils.stripEnd(StringUtils.left(line, room), TRAILING_SEPARATORS);
+    return cut.isEmpty() ? city : city + ", " + cut;
   }
 
   /**
