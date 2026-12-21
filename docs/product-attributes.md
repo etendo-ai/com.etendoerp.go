@@ -279,6 +279,8 @@ included, plus the read predicate), see "NEO contract".
   `NeoReadPredicates#fetchRead` answers it with `NeoListAggregateQuery#summaryResponse` (core's summary functions,
   core's joins and where clause, plus the attribute predicate with its values bound) in the same shape core gives. The
   attribute sort does not apply to a summary. Without a custom-field parameter core answers `_summary` unchanged.
+  A blank `_summary=` sent with custom-field parameters is not a summary: it answers 400
+  `custom_fields_invalid_parameter` (`messageKeys: [ETGO_CustomFieldsListReadOnly]`).
 - `?_distinct=<field>` (the filter dropdown values) applies the custom-field filter (`attrFilters` or the
   single-filter form) as the list does (ETP-6832): `CustomFieldsListContributor#listNarrowing` ANDs the same
   `exists` predicate (`AttributeListQuery#narrowing`, built by `AttributeListHql`, values bound as parameters)

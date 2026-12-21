@@ -167,7 +167,7 @@ public class NeoListContributorsTest {
   }
 
   @Test
-  public void aContributorRefusalPropagatesFromDistinctNarrowing() {
+  public void aContributorRefusalPropagatesFromListNarrowing() {
     NeoResponse refusal = NeoResponse.error(400, "no");
     NeoListContributor refuses = mock(NeoListContributor.class);
     when(refuses.listNarrowing(CONTEXT)).thenThrow(new NeoRefusalException(refusal, "KEY"));
@@ -179,7 +179,7 @@ public class NeoListContributorsTest {
   }
 
   @Test
-  public void theDefaultDistinctNarrowingIsNone() {
+  public void theDefaultListNarrowingIsNone() {
     assertSame(NeoListNarrowing.none(), new NeoListContributor() { }.listNarrowing(CONTEXT));
   }
 

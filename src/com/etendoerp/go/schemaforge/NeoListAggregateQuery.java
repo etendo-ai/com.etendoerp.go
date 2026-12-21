@@ -172,6 +172,8 @@ public final class NeoListAggregateQuery {
    * @throws NeoRefusalException when a contributor refuses a parameter it owns
    */
   public List<Object[]> groupBy(String selectClause, String groupByClause) {
+    // Re-running the contributors' toggle point per call is cheap: it does real work only for a request that carries
+    // attribute parameters, and it repeats a check that already passed earlier in the same request.
     NeoListNarrowing narrowing = contributorsNarrowing();
     OBQuery<BaseOBObject> obq = narrowed(createService(), null, narrowing.getPredicate(),
         narrowing.getParams(), "");

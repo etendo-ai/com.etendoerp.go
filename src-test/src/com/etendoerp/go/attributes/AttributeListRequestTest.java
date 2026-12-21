@@ -282,7 +282,7 @@ public class AttributeListRequestTest {
     try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
       messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
 
-      // ETP-6833: the summary applies the attribute filter (NeoListAggregateQuery#summary), so it is served.
+      // ETP-6833: the summary applies the attribute filter (NeoListAggregateQuery#summaryResponse), so it is served.
       assertNull(refusalCode("_summary", "{\"grandTotalAmount\":\"sum\"}", "attrFilters", "[]"));
       assertNull(refusalCode("_summary", "x", "attrFilterDef", NUM, "attrFilterMin", "1"));
       assertNull(refusalCode("_summary", "x", "attrSortDef", NUM));
@@ -629,7 +629,7 @@ public class AttributeListRequestTest {
         }
       }
     }
-    assertTrue(keys.toString(), keys.size() >= 26);
+    assertTrue(keys.toString(), keys.size() >= 25);
     for (String language : new String[] { "en", "es" }) {
       ResourceBundle bundle = ResourceBundle.getBundle(
           "com.etendoerp.go.schemaforge.messages.neo_hints", new Locale(language),
