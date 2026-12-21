@@ -291,6 +291,8 @@ public class NeoTelemetryService {
       PROP_CORRECT_COUNT,
       PROP_CRITICAL,
       PROP_DURATION_MS,
+      // ETP-6230: when the first document was completed or posted (ISO-8601 instant).
+      "documentAt",
       "entity",
       "entityType",
       "flow",
@@ -413,12 +415,26 @@ public class NeoTelemetryService {
    * @param clientId the {@code AD_Client_ID} the event happened under, or {@code null}
    */
   public void emit(String eventName, Map<String, ?> properties, String clientId) {
+    emit(eventName, properties, clientId, null);
+  }
+
+  /**
+   * Emits a sanitized backend event dated at {@code at} instead of now (ETP-6230: an event detected
+   * after the fact carries the moment it describes).
+   *
+   * @param eventName backend event name
+   * @param properties event properties
+   * @param clientId the {@code AD_Client_ID} the event happened under, or {@code null}
+   * @param at the event's time, or {@code null} for now
+   */
+  public void emit(String eventName, Map<String, ?> properties, String clientId, Instant at) {
     if (!isBackendEvent(eventName)) {
       return;
     }
     try {
       sink.emit(new NeoTelemetryEvent(eventName, sanitizeProperties(properties),
-          Instant.now(clock), StringUtils.trimToNull(clientId), identityOf(clientId)));
+          at != null ? at : Instant.now(clock), StringUtils.trimToNull(clientId),
+          identityOf(clientId)));
     } catch (Exception e) {
       log.warn("Backend telemetry sink failed for event {}: {} {}", eventName,
           e.getClass().getSimpleName(), e.getMessage());

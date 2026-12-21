@@ -480,8 +480,8 @@ identifies anybody.
 | Event | Emitted | Once? | Properties |
 |---|---|---|---|
 | `backend_productive_environment_created` | right after the onboarding commit (`EtendoGoJwtServlet`), only when `preparation.paidUpgrade` | by construction (a paid upgrade is a new tenant) | - |
-| `backend_calendar_review_completed` | Primeros pasos confirm / regenerate (after its commit) and a successful manual **open** in `PeriodOpenCloseHandler` | once per tenant **per kind** | `type` (`confirm`, `modify` for regenerate), `source` (`first_steps`, `calendar_window` REST, `mcp`, `batch`) |
-| `backend_first_document_processed` | outcome probe after a successful write | once per tenant | `operation` (`post` when the request's action was `post`, else `complete`), `source`, `entity`, `specName` |
+| `backend_calendar_review_completed` | Primeros pasos confirm / regenerate (after its commit) and a successful manual **open** in `PeriodOpenCloseHandler` | once per tenant **per kind** (so up to two per tenant, one per origin: KPI 1a needs the `first_steps` one even when a manual open came first; reports count distinct `account_id`) | `type` (`confirm`, `modify` for regenerate), `source` (`first_steps`, `calendar_window` REST, `mcp`, `batch`) |
+| `backend_first_document_processed` | outcome probe after a successful write | once per tenant | about the **document found**, not the write that triggered the probe: `entity` (its table, e.g. `c_invoice`), `operation` (`post` when the row is `Posted='Y'`, else `complete`), `documentAt` (its `updated`, ISO-8601); `source` = channel of the write that revealed it. The event is **dated at `documentAt`** (now, if older than Mixpanel's 5-day `/track` limit) |
 | `backend_period_refused` | every refusal keyed `PeriodNotAvailable` / `PeriodNotValid` | no | `operation`, `source`, `errorCode`, `entity`, `specName` |
 
 `source` for the last two: `spa` (any REST call that is not a batch), `mcp`, `batch` (REST batch,
@@ -493,7 +493,7 @@ manual-open review derives its `source` from the write channel instead; see Limi
 signup event is emitted for every paid onboarding). `backend_period_refused` goes out for every
 tenant. Follow-up: `tenant_type` when ETP-6072 lands; `ad_client_id` when ETP-6228 lands.
 
-**Threading.** The hooks only *enqueue* `{clientId, source, entity, operation hint}` (REST:
+**Threading.** The hooks only *enqueue* small values (probe: `{clientId, source}`; refusals also entity and operation) (REST:
 `NeoServlet` / `NeoPseudoSpecDispatcher`; MCP: `McpAccountingKpiObserver`, called from
 `McpServlet.recordToolCall` *before* the `McpUsageLogger.isEnabled()` early return, so the KPI does
 not depend on the usage-log switch; async batch: the `BatchJobService` worker). One daemon sender
@@ -503,8 +503,12 @@ business connection, nothing a failure can propagate to the request. Errors are 
 and forgotten.
 
 **Probe cost control.** The probe scans seven tables, six of which have no `ad_client_id`-leading index, so it is
-bounded: at most **one probe per tenant per 60 s** (writes inside the window are coalesced and
-the next probe after it sees them), and a tenant found *not* review-required is skipped for 10
+bounded: at most **one probe per tenant per 60 s**. A write while a probe is already scheduled adds
+nothing (that probe runs after it); a write inside the 60 s window after a probe marks the tenant
+pending and the probe runs when the window ends, so no write is ever dropped (ETP-6230 QA: the
+completing write used to be skipped and the event arrived on a later, unrelated write, hours late).
+The pending flag is cleared when the probe starts, so a write during a probe schedules the next one.
+A tenant found *not* review-required is skipped for 10
 minutes (a TTL, not permanent, because the marker can be set later). The probe also runs about
 **5 s after** the write is queued, not at once: the request's transaction is committed by
 `DalRequestFilter` after the hook returns, and the probe runs on its own connection, so it can only
@@ -551,14 +555,17 @@ Async batch rows are observed in the worker as each row finishes.
 
 **Limitations.**
 - *Late detection:* a document completed or posted outside a request (async batch worker, Etendo
-  Classic, background posting) is only seen on the tenant's next NEO write, and carries that
-  write's `source`/`operation`. The probe is also asynchronous, so it can lag the commit by one
-  write.
-- `operation` is derived from the request's *action* name (`post`, else `complete`; a plain CRUD
-  write with no action is `complete`), not from which flag the data shows. For
+  Classic, background posting) is only seen on the tenant's next NEO write, whose channel becomes
+  the event's `source`. The event's time is still the document's `updated`, so funnels are not
+  moved by the lag (except past Mixpanel's 5-day limit, where it is sent dated now).
+- `documentAt` is the row's last update: right after the first completion it is the completion or
+  posting moment; when several documents already exist (a tenant that was productive before the
+  event shipped) it is the earliest `updated` across the seven tables (each probe query orders by
+  `updated`), which is later than the real first completion when that document was edited after
+  completing (seen in production: invoices completed at signup, `updated` 46 days later). Such tenants have no cohort event and fall outside every KPI.
+- `operation` of `backend_first_document_processed` comes from the row's `Posted` flag. For
   `backend_period_refused` it is the action name, else the HTTP method or MCP verb.
-- *Probe lag:* the probe is delayed ~5 s and throttled to one per tenant per 60 s, so the first
-  document can be reported up to a minute (or, if the tenant stops writing, one write) late, and a
+- *Probe lag:* the probe runs ~5 s after a write, or at the end of the tenant's 60 s window; a
   commit slower than the delay is seen on the next probe.
 - `manual_open` reviews are queued with `NeoBatchScope.runAfterCommit`: inside a batch scope (REST
   `/sws/neo/batch`, MCP `etendo_batch`, sync or async) they are sent after the batch commits and
