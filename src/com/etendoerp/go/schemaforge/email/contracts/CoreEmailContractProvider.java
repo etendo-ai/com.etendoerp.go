@@ -48,6 +48,9 @@ public final class CoreEmailContractProvider implements EmailContractProvider {
   // of "does this account already have a password", so a different limit would be arbitrary.
   private static final int SET_PASSWORD_RECIPIENT_THROTTLE_LIMIT = 3;
   private static final int NEW_ACCOUNT_RECIPIENT_THROTTLE_LIMIT = 2;
+  // ETP-6782: same ceiling as new-account. An anonymous caller can ask for this mail by registering
+  // a taken address, so the limit bounds how often they can make the owner's inbox ring.
+  private static final int ACCOUNT_EXISTS_RECIPIENT_THROTTLE_LIMIT = 2;
   private static final int ENVIRONMENT_READY_RECIPIENT_THROTTLE_LIMIT = 2;
   // ETP-4798: one more than reset-password. Asking for the confirmation link again is a normal
   // thing to do (the first mail lands in spam, the user mistypes nothing but waits), and the
@@ -100,6 +103,12 @@ public final class CoreEmailContractProvider implements EmailContractProvider {
         new AccountLinkEmailContract("new-account", contractResolver,
             NEW_ACCOUNT_RECIPIENT_THROTTLE_LIMIT, ACCOUNT_LINK_THROTTLE_WINDOW_SECONDS, null,
             ValidityWindow.Unit.DAYS, NOTE_EXPIRY),
+        // ETP-6782: the anonymous re-registration notice. Its link is the plain sign-in screen,
+        // with no token (nothing expires), and its recipient is the account's own address,
+        // resolved server-side from accountId.
+        new AccountLinkEmailContract("account-exists", contractResolver,
+            ACCOUNT_EXISTS_RECIPIENT_THROTTLE_LIMIT, ACCOUNT_LINK_THROTTLE_WINDOW_SECONDS, null,
+            NOTE_IGNORE),
         new AccountLinkEmailContract("environment-ready", contractResolver,
             ENVIRONMENT_READY_RECIPIENT_THROTTLE_LIMIT, ACCOUNT_LINK_THROTTLE_WINDOW_SECONDS,
             DASHBOARD_LINK_PATH),

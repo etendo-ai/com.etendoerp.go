@@ -344,6 +344,58 @@ public class TransactionalAuthEmailSenderTest {
   }
 
   @Test
+  public void sendAccountExistsUsesTheSignInLinkWithNoTokenLanguageOrRecordId() throws Exception {
+    // ETP-6782: triggered by an anonymous request, so it carries no credential and lets the
+    // requester choose nothing about somebody else's mail.
+    System.setProperty(PublicUrlResolver.APP_BASE_URL_PROPERTY, TEST_APP_BASE_URL);
+    TransactionalEmailService emailService = mock(TransactionalEmailService.class);
+    TransactionalAuthEmailSender sender = new TransactionalAuthEmailSender(emailService);
+    Account account = account("account-1");
+
+    JSONObject command = sendAndCaptureCommand(emailService,
+        () -> sender.sendAccountExists(account),
+        "account-exists");
+
+    assertBaseCommand(command);
+    assertEquals("https://app.example.test/onboarding",
+        command.getString(EmailContractCommandSupport.FIELD_LINK));
+    assertFalse(command.has(EmailContractCommandSupport.FIELD_LANGUAGE));
+    assertFalse(command.has("expiresAt"));
+    assertFalse(command.toString().contains("Token"));
+    // The idempotency record is the account and the 15-minute window: "sent once, ever" per
+    // account would mean the owner is told the first time and never again.
+    assertTrue(command.getString(EmailContractCommandSupport.FIELD_RECORD_ID)
+        .startsWith("account-1:"));
+  }
+
+  @Test
+  public void theAccountExistsNoticeIsAskedAgainInTheNextWindowButNotInTheSame() {
+    Account account = account("account-1");
+    java.time.Instant start = java.time.Instant.parse("2026-12-21T12:00:00Z");
+
+    String first = TransactionalAuthEmailSender.accountExistsRecordId(account, start);
+
+    assertEquals(first, TransactionalAuthEmailSender.accountExistsRecordId(account,
+        start.plusSeconds(899)));
+    assertNotEquals(first, TransactionalAuthEmailSender.accountExistsRecordId(account,
+        start.plusSeconds(900)));
+    assertNotEquals(first, TransactionalAuthEmailSender.accountExistsRecordId(
+        account("account-2"), start));
+  }
+
+  @Test
+  public void sendAccountExistsRefusesANullAccountAndSendsNothingWithoutABaseUrl() {
+    TransactionalEmailService emailService = mock(TransactionalEmailService.class);
+    TransactionalAuthEmailSender sender = new TransactionalAuthEmailSender(emailService);
+
+    assertFalse(sender.sendAccountExists(null));
+    // no etendo.go.app.baseUrl: no link to give, so no mail
+    assertFalse(sender.sendAccountExists(account("account-1")));
+
+    verify(emailService, never()).send(any(), any());
+  }
+
+  @Test
   public void sendVerifyEmailRefusesIncompleteInput() {
     TransactionalEmailService emailService = mock(TransactionalEmailService.class);
     TransactionalAuthEmailSender sender = new TransactionalAuthEmailSender(emailService);

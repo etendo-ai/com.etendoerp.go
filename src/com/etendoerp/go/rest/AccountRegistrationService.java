@@ -37,6 +37,10 @@ import com.etendoerp.go.supportaccess.SupportAccessGuard;
  * ({@code /sws/go/signup/v1}, ETP-5847): whether an address is taken, reserved company names, the
  * email-verification mail, and the mailed one-time tokens.
  *
+ * <p>ETP-6782: it also decides what an anonymous registration of an address that is already taken
+ * mails ({@link #notifyExistingRegistration}), because the HTTP answer is the same for every
+ * address and the owner's mailbox is the only place the difference shows.
+ *
  * <p>Public because the signup API lives in its own package; the DAL helpers it wraps stay
  * package-private. Callers own the OBContext: every method here expects the SYSTEM admin context
  * both servlets set before touching accounts.
@@ -50,7 +54,17 @@ public class AccountRegistrationService {
   // the signup API's login link, because the link is now also how an account registered without a
   // password gets in from another browser.
   static final long EMAIL_VERIFICATION_TTL_SECONDS = SignupAccountService.LOGIN_LINK_TTL_SECONDS;
+  /**
+   * ETP-6782: how long an anonymous re-registration of an address that still owes its confirmation
+   * leaves the link already mailed alone. A new link replaces the old one (only its hash is kept),
+   * so without this an anonymous caller could keep re-posting the address and cycle the owner's
+   * link. It is the {@code verify-email} throttle window. The authenticated
+   * {@code /verify-email/resend} does not use it: its caller is the owner.
+   */
+  static final long ANONYMOUS_REISSUE_COOLDOWN_SECONDS = 900L;
   private static final String CONTRACT_NEW_ACCOUNT = "new-account";
+  private static final String CONTRACT_ACCOUNT_EXISTS =
+      TransactionalAuthEmailSender.CONTRACT_ACCOUNT_EXISTS;
   private static final String HASH_ALGORITHM = "SHA-256";
 
   /** What an email address already is, for a caller that has to tell the user. */
@@ -99,6 +113,70 @@ public class AccountRegistrationService {
   }
 
   /**
+   * ETP-6782: what registering an address that already has an account mails to its owner. The
+   * HTTP answer is the same as for a new address, so this is the only place the case shows, and
+   * only in the owner's mailbox.
+   *
+   * <ul>
+   *   <li>support address: nothing, and no lookup at all;
+   *   <li>still owing its confirmation: a fresh confirmation and login link, unless the link
+   *       already mailed is younger than {@link #ANONYMOUS_REISSUE_COOLDOWN_SECONDS}
+   *       (see {@link #anonymousReissueAllowed});
+   *   <li>confirmed, or predating ETP-4798: the {@code account-exists} notice. It carries no
+   *       token: an anonymous caller must never be able to make the server mint a credential.
+   * </ul>
+   *
+   * <p>Never throws and never reports what it did: a throttled, misconfigured or failing send must
+   * not change the answer either.
+   *
+   * @param email the address, trimmed and lower-cased
+   * @param language the language the caller sent (used only for the confirmation mail)
+   */
+  void notifyExistingRegistration(String email, String language) {
+    try {
+      // First, and before any log line: the support account is hidden from the lookup below.
+      if (SupportAccessGuard.isSupportEmail(email)) {
+        return;
+      }
+      Account account = EtendoGoJwtDalHelper.findActiveAccountByEmail(email);
+      if (account == null) {
+        return;
+      }
+      if (EmailVerificationDalHelper.isEmailVerificationPending(account)) {
+        if (anonymousReissueAllowed(account)) {
+          issueEmailVerification(account, language, false);
+        }
+        return;
+      }
+      sendAuthEmailBestEffort(CONTRACT_ACCOUNT_EXISTS,
+          () -> authEmailSender.sendAccountExists(account));
+    } catch (RuntimeException e) {
+      log.warn("Existing-address registration notice failed for {} without changing the answer",
+          EtendoGoJwtServlet.maskEmail(email), e);
+    }
+  }
+
+  /**
+   * ETP-6782: whether an anonymous registration may replace the confirmation link of an account.
+   * True when the account holds no link expiry, when the link has expired, or when it was issued
+   * at least {@link #ANONYMOUS_REISSUE_COOLDOWN_SECONDS} ago. The issue time is the stored expiry
+   * minus {@link #EMAIL_VERIFICATION_TTL_SECONDS}: {@link #issueEmailVerification} is the only
+   * writer of that expiry and always stores it with that TTL.
+   */
+  boolean anonymousReissueAllowed(Account account) {
+    return anonymousReissueAllowed(account, Instant.now());
+  }
+
+  boolean anonymousReissueAllowed(Account account, Instant now) {
+    Date expiresAt = (Date) account.get(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_EXPIRES);
+    if (expiresAt == null || !expiresAt.toInstant().isAfter(now)) {
+      return true;
+    }
+    Instant issuedAt = expiresAt.toInstant().minusSeconds(EMAIL_VERIFICATION_TTL_SECONDS);
+    return !issuedAt.isAfter(now.minusSeconds(ANONYMOUS_REISSUE_COOLDOWN_SECONDS));
+  }
+
+  /**
    * Whether a company name is reserved for a client that is still being provisioned
    * (ETP-5548), so a signup cannot claim it.
    *
@@ -142,8 +220,16 @@ public class AccountRegistrationService {
       String verifyTokenHash = hashAuthToken(verifyToken);
       String verifyLink = EtendoGoAuthLinkBuilder.loginLink(verifyToken);
       if (verifyLink == null) {
-        log.warn("Email verification skipped because the public app base URL "
-            + "({}) is not configured", PublicUrlResolver.APP_BASE_URL_PROPERTY);
+        if (welcome) {
+          // ETP-6782: registering opens no session, so this mail is the only way in.
+          log.error("Email verification skipped because the public app base URL ({}) is not "
+              + "configured: the new account {} has no session and no mailed link",
+              PublicUrlResolver.APP_BASE_URL_PROPERTY,
+              EtendoGoJwtServlet.maskEmail(account.getEmail()));
+        } else {
+          log.warn("Email verification skipped because the public app base URL "
+              + "({}) is not configured", PublicUrlResolver.APP_BASE_URL_PROPERTY);
+        }
         if (welcome) {
           sendAuthEmailBestEffort(CONTRACT_NEW_ACCOUNT,
               () -> authEmailSender.sendNewAccount(account, language));
@@ -172,7 +258,7 @@ public class AccountRegistrationService {
       log.warn("Email verification could not be issued", e);
     }
     if (tokenStored) {
-      revertUnusableEmailVerifyToken(account, previousTokenState);
+      revertUnusableEmailVerifyToken(account, previousTokenState, welcome);
     }
   }
 
@@ -186,7 +272,7 @@ public class AccountRegistrationService {
    * can click.
    */
   private void revertUnusableEmailVerifyToken(Account account,
-      EmailVerificationDalHelper.EmailVerifyTokenState previousTokenState) {
+      EmailVerificationDalHelper.EmailVerifyTokenState previousTokenState, boolean welcome) {
     boolean hadPendingToken = previousTokenState != null && previousTokenState.hasToken();
     try {
       EmailVerificationDalHelper.restoreEmailVerifyToken(account, previousTokenState);
@@ -198,6 +284,11 @@ public class AccountRegistrationService {
     if (hadPendingToken) {
       log.warn("Email verification re-send could not be delivered; the previously issued token was "
           + "restored, so the account stays gated and its earlier link still works");
+    } else if (welcome) {
+      // ETP-6782: registering opens no session, so a lost welcome mail leaves the user no way in.
+      log.error("Email verification token dropped because its mail could not be sent — the new "
+          + "account {} has no session and no mailed link",
+          EtendoGoJwtServlet.maskEmail(account.getEmail()));
     } else {
       log.warn("Email verification token dropped because its mail could not be sent — "
           + "the account is left ungated rather than locked out");

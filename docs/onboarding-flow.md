@@ -40,6 +40,11 @@ address field in the Company step regardless of the flag's real value. The front
 `capabilities` object from both register (password + SSO) and login (password + SSO) responses into
 `setCapabilities`, matching what session-restore already did.
 
+**ETP-6782:** registering opens no session, so a new sign-up's first session is the one the mailed
+login link opens, and `POST /sws/go/session/link` carries `capabilities` too (the register answer no
+longer does). `LoginLinkStep` forwards it to `setCapabilities`, so the flag still reaches the Company
+step of a brand-new account.
+
 Client resolution never uses the company name (ETP-5548). The classic path
 creates the client under a **provisioning name** (`ProvisioningClientName`,
 `PEND-<32 hex>`: the checkout `requestId` without hyphens for a paid attempt,
@@ -826,8 +831,13 @@ tenant.
 The onboarding flow participates in the local-account transactional auth email
 model:
 
-- `/sws/go/register` sends `new-account` after the account commit; since ETP-6081 it carries
-  the one-time login link (see *Sign-up without a password* below).
+- `/sws/go/register` and `/sws/go/session/register` answer `202 check_email` for every
+  well-formed request and mail the case to the address's owner (ETP-6782): a new address gets
+  `new-account` after the account commit, which since ETP-6081 carries the one-time login link
+  (see *Sign-up without a password* below); an address that still owes its confirmation gets a
+  fresh `verify-email` link (at most once per 15 minutes for an anonymous caller); a confirmed
+  account gets `account-exists`, with no token; the support address gets nothing. Every send is
+  best-effort and never changes the answer.
 - `/sws/go/onboarding` sends `environment-ready` only after onboarding commits.
 - Both emails use server-generated links based on `etendo.go.app.baseUrl` or
   `ETGO_APP_BASE_URL`.
@@ -891,8 +901,9 @@ The register form asks for name, email and, optionally, a phone. No password.
 - **The account.** `POST /sws/go/session/register` (and legacy `/register`) treats `password` as
   optional. Without one the account is created with no local password, like a signup API account;
   a password that is sent is still checked against the policy and stored, so a client that asks
-  for one keeps working. The session opened by the register call carries the onboarding on in that
-  browser (`AUTH_METHOD = 'link'` for a passwordless account).
+  for one keeps working. Registering opens no session (ETP-6782): every well-formed request answers
+  `202 {"status":"check_email"}`, and the mailed link opens the session
+  (`AUTH_METHOD = 'link'` for a passwordless account). The register screen shows "Check your inbox".
 - **The welcome mail.** `new-account` carries the **one-time login link**
   (`/onboarding?loginToken=`), valid 7 days, instead of the confirmation-only link.
   `AccountRegistrationService.issueEmailVerification` stores one token as both the confirmation
@@ -910,6 +921,36 @@ The register form asks for name, email and, optionally, a phone. No password.
   The login screen says so under that action ("Created your account without a password?"). A
   password sign-in of a passwordless account still answers `INVALID_CREDENTIALS`, the same as a
   wrong password, so the screen does not reveal which addresses have an account.
+- **Registering does not reveal which addresses have an account (ETP-6782).** Pentest PR291026.1
+  M4: registering an address that had an account answered `400 EMAIL_ALREADY_REGISTERED` while a
+  new one answered `201` with a session, so anyone could check whether a person or company uses
+  Etendo. Now `/session/register` and the legacy `/register` give the same answer in every case:
+  - **Response.** `202 {"status":"check_email"}`, no session, no cookie, no `account` in the body.
+    A session cannot be part of the answer, because only a new address could be given one. The
+    answers that never depended on the address are unchanged (`400` for a malformed request or a
+    weak password, `429` from the rate limit, `500 REGISTER_SERVER_ERROR` when a new account
+    cannot be stored).
+  - **A new address.** The account is created and `new-account` is mailed with the login link.
+  - **An address that owes its confirmation.** `verify-email` with a fresh link, but only when the
+    link already mailed is at least 15 minutes old or expired
+    (`AccountRegistrationService.ANONYMOUS_REISSUE_COOLDOWN_SECONDS`). A new link replaces the
+    old one, so without that wait an anonymous caller could keep re-posting the address and cycle
+    the owner's link. A send that is refused or fails puts the earlier link back
+    (`issueEmailVerification`). The authenticated "send the link again" has no such wait.
+  - **A confirmed account** (or one that predates ETP-4798). `account-exists`: its button goes to
+    the sign-in screen, it names "Forgot password?" as the way in and it carries **no token**,
+    because an anonymous request must never make the server mint a credential. The greeting uses
+    the account's stored name and its language, never what the request sent. Contract throttle:
+    2 per recipient per 15 minutes, and at most one per account per 15-minute window.
+  - **The support address.** Nothing is sent and no lookup is done.
+  - **Best-effort.** A throttled, misconfigured or failing send changes nothing in the answer. A
+    welcome mail that is lost is logged at ERROR (`the new account ... has no session and no
+    mailed link`): registering opens no session any more, so that mail is the only way in, and a
+    missing `etendo.go.app.baseUrl` blocks every new sign-up.
+  - **The signup API keeps its `409`.** `/sws/go/signup/v1` sits behind an API key and keeps
+    telling `EMAIL_ALREADY_REGISTERED` by decision (see [signup-api.md](signup-api.md)).
+  - follow-up: Equalize the register response time for new and existing addresses. A new address
+    writes an account and a taken one only sends a mail, so the response time may still differ.
 - **Company invitations are unchanged.** The invitation's register screen still asks for a password
   (`RegisterStep askPassword`), because `register-and-accept` requires one.
 

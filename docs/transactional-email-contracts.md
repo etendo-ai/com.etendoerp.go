@@ -124,6 +124,15 @@ Each contract must implement these steps in order:
 
 Feature implementations should provide contracts through `EmailContractProvider`. Document contracts should inject an `EmailDocumentRecordResolver` owned by the document implementation. Do not add document-specific resolver methods to the framework package.
 
+Edge cases of `account-exists` (ETP-6782), triggered by an anonymous request:
+
+- The support account's address: nothing is sent and the account is not looked up.
+- The throttle is exceeded (2 per recipient per 15 minutes, one per account per 15-minute window): the send is dropped silently and the HTTP answer is unchanged.
+- No public app base URL is configured: no link to give, so no mail.
+- The provider fails: the failure is swallowed and the HTTP answer is unchanged.
+- The caller's name or language never reaches the mail: the greeting and language are the account's own.
+- It carries no token, so a request that triggers it cannot obtain a credential.
+
 Edge cases every contract family must cover:
 
 - The caller references a record they cannot access.
@@ -227,7 +236,7 @@ Auth transactional emails are created server-side by the `/sws/go/*` endpoints. 
 
 | Endpoint | Transactional email behavior |
 |----------|------------------------------|
-| `POST /sws/go/register` | Creates the local account, commits it, issues a hashed 24h email-verification token, then sends `new-account` best-effort with the confirmation link as its call to action and the selected UI language when provided (ETP-4798) |
+| `POST /sws/go/register` and `POST /sws/go/session/register` | Answers a neutral `202 {"status":"check_email"}` for every well-formed request, with no session, so the response does not tell whether the address already has an account (ETP-6782). A new address: creates the local account, commits it, issues a hashed 7-day one-time login-link token (ETP-6081), then sends `new-account` best-effort with that link as its call to action and the selected UI language when provided. An address that owes its confirmation: sends `verify-email` with a fresh link, unless the link already mailed is under 15 minutes old. A confirmed account: sends `account-exists` (sign-in link, no token). The support address: nothing. Every send is best-effort; a refused, throttled or failed one never changes the answer |
 | `POST /sws/go/password-reset/request` | Returns neutral success for known, unknown, disabled, throttled, or provider-failed cases; known active accounts receive a hashed expiring reset token only when the best-effort `reset-password` email is accepted for delivery |
 | `POST /sws/go/password-reset/confirm` | Accepts one valid unexpired token once, changes the password, clears/consumes reset token fields, and clears the platform session token |
 | `POST /sws/go/change-password` | Requires a valid platform bearer token and current password, changes the password, rotates the platform token, and sends `password-changed` best-effort |
@@ -293,7 +302,10 @@ Email delivery failure is audited and must not roll back registration, onboardin
 
 ### Email ownership confirmation and its fail-open rule (ETP-4798)
 
-`/sws/go/register` still returns a usable session token — the account exists and can call `/me`,
+Since ETP-6782 `/sws/go/register` returns no session at all (`202 check_email`): the session comes
+from the link in the welcome mail (`POST /sws/go/session/link`), which also confirms the address. Until
+then the account exists but nobody holds a session for it. For a session that does exist while the
+address is unconfirmed (an SSO sign-in, an older account), the account can call `/me`,
 `/verify-email/resend` and `/logout`. What an unconfirmed address blocks is entering onboarding at
 all: the web client lands on a confirm-your-email wall instead of step 1, and the backend
 independently refuses the one irreversible, costly step (creating the tenant) with
@@ -345,6 +357,7 @@ link we mailed.
 |----------|-------------------|------------------|-------------------------|
 | `reset-password` | `reset-password` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link` |
 | `new-account` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link`; optional `language` |
+| `account-exists` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link` (the sign-in screen, never a token); the account's stored name and language are used, and no `recordId` is needed (the sender sends the account and a 15-minute window) |
 | `verify-email` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link`, `recordId` (the verification token hash); optional `language` |
 | `environment-ready` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `recordId` |
 | `company-invitation` | `custom` | `ETGO_Invitation.email` resolved by `recordId` | `version`, `recordId`, `link`; optional `language` |

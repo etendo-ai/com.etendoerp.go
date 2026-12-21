@@ -191,7 +191,8 @@ import com.smf.securewebservices.utils.SecureWebServicesUtils;
  * Mapped to /sws/go/* via AD_MODEL_OBJECT_MAPPING (ID: FB313FD86E7846F8992F4C61B7230066).
  *
  * Endpoints:
- *   POST /sws/go/register     — Create a new account (public, no auth)
+ *   POST /sws/go/register     — Register an account (public, no auth). 202 check_email for every
+ *                               well-formed request (ETP-6782); the session comes from the mailed link
  *   POST /sws/go/login        — Authenticate and get session token (public, no auth)
  *   POST /sws/go/sso/{provider} — Exchange a provider credential for a session token (public)
  *   POST /sws/go/password-reset/request — Request neutral password reset email (public)
@@ -291,6 +292,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private static final String FIELD_PLAN_KEY = "planKey";
   private static final String FIELD_REPLACE_PURCHASE_ID = "replacePurchaseId";
   private static final String STATUS_CHECKOUT_CREATED = "CREATED";
+  /** ETP-6782: the register answer, the same for a new address and for a taken one. */
+  private static final String STATUS_CHECK_EMAIL = "check_email";
   private static final String CODE_PURCHASE_SELECTION_CHANGED = "PURCHASE_SELECTION_CHANGED";
   private static final String PURCHASE_SELECTION_CHANGED_MESSAGE =
       "The pending checkout changed. Please review the purchase again.";
@@ -359,7 +362,6 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private static final String CODE_REGISTER_MISSING_FIELDS = "REGISTER_MISSING_FIELDS";
   private static final String CODE_REGISTER_EMPTY_FIELDS = "REGISTER_EMPTY_FIELDS";
   private static final String CODE_INVALID_EMAIL_FORMAT = "INVALID_EMAIL_FORMAT";
-  private static final String CODE_EMAIL_ALREADY_REGISTERED = "EMAIL_ALREADY_REGISTERED";
   private static final String CODE_REGISTER_SERVER_ERROR = "REGISTER_SERVER_ERROR";
   private static final String CODE_LOGIN_MISSING_FIELDS = "LOGIN_MISSING_FIELDS";
   private static final String CODE_INVALID_CREDENTIALS = "INVALID_CREDENTIALS";
@@ -2953,7 +2955,16 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   /**
    * POST /sws/go/register
    * Body: { "email": "...", "name": "...", "password": "...", "language": "es_ES" }
-   * Returns 201 with session token on success, 400 if email is taken.
+   * Returns 202 {@code {"status":"check_email"}} for every well-formed request (ETP-6782), whether
+   * or not the address already had an account, with no session and no account in the body: the
+   * session comes from the link in the mailed message.
+   *
+   * <p>ETP-6782: the answer must not tell a new address from a taken one, and a session can only be
+   * given to a new one, so none is given. A new address gets the welcome mail with its one-time
+   * login link; an address that still owes its confirmation gets a fresh link (at most once per
+   * 15 minutes for an anonymous caller); a confirmed account gets the {@code account-exists}
+   * notice; the support address gets nothing. Every send is best-effort and never changes the
+   * answer.
    *
    * <p>ETP-6081: {@code password} is optional. Without it the account is created with no local
    * password, like an account of the signup API: the session opened here keeps the onboarding
@@ -2961,14 +2972,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * password" lets it create one later. A password that is sent is still validated and stored, so
    * a client that still asks for one keeps working.
    */
-  private void handleRegister(HttpServletRequest request, HttpServletResponse response)
-      throws IOException {
-    handleRegister(request, response, false);
-  }
-
   private void handleSessionRegister(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
-    handleRegister(request, response, true);
+    handleRegister(request, response);
   }
 
   /**
@@ -3005,8 +3011,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     }
   }
 
-  private void handleRegister(HttpServletRequest request, HttpServletResponse response,
-      boolean createCookieSession) throws IOException {
+  private void handleRegister(HttpServletRequest request, HttpServletResponse response)
+      throws IOException {
     JSONObject body;
     try {
       body = readJsonBody(request);
@@ -3063,11 +3069,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       OBContext.setOBContext("0", "0", "0", "0");
       OBContext.setAdminMode(true);
 
-      // ETP-5351: the support account's address is taken even though the lookup hides that account.
-      if (SupportAccessGuard.isSupportEmail(email)
-          || EtendoGoJwtDalHelper.findActiveAccountByEmail(email) != null) {
-        writeError(response, HttpServletResponse.SC_BAD_REQUEST, CODE_EMAIL_ALREADY_REGISTERED,
-            "Email already registered", "Email already registered");
+      String normalizedLanguage = StringUtils.trimToNull(language);
+      // ETP-5351: the support account's address is taken even though the lookup hides that account;
+      // emailStatus keeps that rule in one place. ETP-6782: a taken address is answered exactly like
+      // a new one. Its owner learns about it by mail, and nothing is created or changed.
+      if (accountRegistration.emailStatus(email)
+          != AccountRegistrationService.EmailStatus.AVAILABLE) {
+        accountRegistration.notifyExistingRegistration(email, normalizedLanguage);
+        writeRegisterAccepted(response);
         return;
       }
 
@@ -3087,23 +3096,12 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       // createAccount committed the account; this commit carries its phone, sector and terms. Its
       // HubSpot event waits for the address to be confirmed (ETP-6082, handleVerifyEmail).
       EtendoGoDalHelper.commitDalChanges("account sign-up details", log);
-      String normalizedLanguage = StringUtils.trimToNull(language);
-      // ETP-4798: the session token below still comes back, so the user keeps filling in the
-      // onboarding form and their draft keeps saving. What the unconfirmed address blocks is the
-      // one irreversible, costly step — creating the tenant in handleOnboarding.
+      // ETP-4798: the welcome mail carries the one-time login link. Since ETP-6782 registering
+      // opens no session (see writeRegisterAccepted), that link is how the account gets in. What
+      // the unconfirmed address blocks is the one irreversible, costly step — creating the tenant
+      // in handleOnboarding.
       issueEmailVerification(account, normalizedLanguage, true);
-
-      if (createCookieSession) {
-        IssuedGoSession issued = goSessionService.create(account.getId(),
-            registerAuthMethod(passwordHash), request.getHeader(HEADER_USER_AGENT), null);
-        writeSessionResponse(response, HttpServletResponse.SC_CREATED, account, issued);
-      } else {
-        JSONObject result = new JSONObject();
-        result.put(FIELD_STATUS, STATUS_SUCCESS);
-        result.put(FIELD_TOKEN, legacySessionToken);
-        result.put(FIELD_ACCOUNT, buildAccountJson(account));
-        writeResponse(response, HttpServletResponse.SC_CREATED, result);
-      }
+      writeRegisterAccepted(response);
     } catch (RuntimeException e) {
       EtendoGoDalHelper.rollbackDalChanges("account registration", e, log);
       log.error("Database error during account registration", e);
@@ -3123,18 +3121,24 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     return password == null || PasswordPolicy.isStrong(password);
   }
 
+  /**
+   * ETP-6782: the one answer {@code /register} and {@code /session/register} give to a well-formed
+   * request, for a new address and for a taken one: {@code 202 {"status":"check_email"}}. No
+   * session, no account and no cookie, so nothing in the response says whether the address had an
+   * account.
+   *
+   * <p>follow-up: Equalize the register response time for new and existing addresses
+   */
+  private void writeRegisterAccepted(HttpServletResponse response)
+      throws IOException, JSONException {
+    JSONObject result = new JSONObject();
+    result.put(FIELD_STATUS, STATUS_CHECK_EMAIL);
+    writeResponse(response, HttpServletResponse.SC_ACCEPTED, result);
+  }
+
   /** The stored hash of the sign-up password, or {@code null} for a passwordless account. */
   private static String registerPasswordHash(String password) {
     return password == null ? null : PasswordHasher.hash(password);
-  }
-
-  /**
-   * The method recorded on the sign-up session. A passwordless account is let in by the link it
-   * gets mailed, so its first session is recorded under that one; the stored values are a closed
-   * list ({@code ETGO_GOS_AUTHMETHOD}).
-   */
-  private static String registerAuthMethod(String passwordHash) {
-    return passwordHash == null ? AUTH_METHOD_LINK : FIELD_PASSWORD;
   }
 
   /** Work done for an authenticated login/session-create request, still in admin mode. */
@@ -7811,6 +7815,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       result.put(FIELD_STATUS, STATUS_SUCCESS);
       result.put(FIELD_ACCOUNT, buildAccountJson(consumed));
       result.put(FIELD_CSRF_TOKEN, issued.getCsrfToken());
+      // ETP-6782: registering opens no session, so this link is a new sign-up's first one and has
+      // to carry what register's answer used to (ETP-5806).
+      result.put(FIELD_CAPABILITIES, buildSessionCapabilities(consumed.getEmail()));
       result.put(FIELD_ENVIRONMENT, new JSONObject().put(FIELD_USER_ID,
           environmentUserId == null ? JSONObject.NULL : environmentUserId));
       writeResponse(response, HttpServletResponse.SC_OK, result);
