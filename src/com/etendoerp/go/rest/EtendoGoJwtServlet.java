@@ -361,6 +361,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private static final String CODE_INVALID_EMAIL_FORMAT = "INVALID_EMAIL_FORMAT";
   private static final String CODE_EMAIL_ALREADY_REGISTERED = "EMAIL_ALREADY_REGISTERED";
   private static final String CODE_REGISTER_SERVER_ERROR = "REGISTER_SERVER_ERROR";
+  /** ETP-6780: the caller is over the register/resend budget. */
+  private static final String CODE_RATE_LIMITED = "RATE_LIMITED";
+  /** {@code HttpServletResponse} has no constant for 429. */
+  private static final int HTTP_TOO_MANY_REQUESTS = 429;
+  private static final String RATE_LIMITED_MESSAGE = "Too many requests, try again later";
   private static final String CODE_LOGIN_MISSING_FIELDS = "LOGIN_MISSING_FIELDS";
   private static final String CODE_INVALID_CREDENTIALS = "INVALID_CREDENTIALS";
   private static final String CODE_LOGIN_SERVER_ERROR = "LOGIN_SERVER_ERROR";
@@ -608,6 +613,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private final GoSessionService goSessionService;
   // Package-visible so tests can swap the database-backed role lookups for a fake.
   GoSessionRoleReconciler sessionRoleReconciler = new GoSessionRoleReconciler();
+  /** ETP-6780: per-IP and per-target budgets of register and verification resend. */
+  SignupRateLimits signupRateLimits = new SignupRateLimits();
   // ETP-5351 — support access. Package-visible so tests can replace them with mocks.
   SupportAccessService supportAccessService = new SupportAccessService();
   SupportHandoffService supportHandoffService;
@@ -3044,6 +3051,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
           "Invalid email format", "Invalid email format");
       return;
     }
+    // ETP-6780 (pentest PR291026.1 M2): the budget is charged before any lookup or mail, so a
+    // refused call costs nothing and answers the same whether or not the address exists.
+    SignupRateLimits.Decision budget = signupRateLimits.allowRegister(request.getRemoteAddr(),
+        email);
+    if (!budget.allowed()) {
+      writeRateLimited(response, budget.retryAfterSeconds());
+      return;
+    }
     // ETP-4665: the email later becomes AD_USER.USERNAME/NAME (60) during provisioning, so an
     // over-long address is only detected halfway through tenant creation. Reject it at signup.
     OnboardingFieldLimits.LengthViolation violation = OnboardingFieldLimits.firstViolation(
@@ -3496,6 +3511,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * Body: { "email": "..." }
    * Always returns neutral success for syntactically valid requests.
    */
+  // follow-up: Rate-limit the password reset request endpoint per IP
   private void handlePasswordResetRequest(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
     JSONObject body;
@@ -3740,7 +3756,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * confirmed, or nothing was pending, so the response carries no account state and a double-click
    * on "resend" is harmless. Neutrality here is about not restating what the caller already knows —
    * unlike the password-reset request, this endpoint is authenticated, so a genuine server failure
-   * is reported as one rather than hidden behind a success.
+   * is reported as one rather than hidden behind a success. The one exception is the rate limit
+   * (ETP-6780): over the per-account or per-IP budget it answers 429 {@code RATE_LIMITED} with
+   * {@code Retry-After}, and does not re-issue the token.
    *
    * <p>Only re-issues when a confirmation is genuinely pending. In particular it does not mint a
    * first token for an account that predates ETP-4798: doing so would move that account from
@@ -3749,6 +3767,13 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private void handleResendVerifyEmail(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
     runWithAuthenticatedAccount(request, response, "email verification resend", account -> {
+      // ETP-6780: per-account and per-IP budget, charged before the token is re-issued.
+      SignupRateLimits.Decision budget = signupRateLimits.allowResend(request.getRemoteAddr(),
+          account.getId());
+      if (!budget.allowed()) {
+        writeRateLimited(response, budget.retryAfterSeconds());
+        return;
+      }
       String language = StringUtils.trimToNull(request.getParameter(FIELD_LANGUAGE));
       if (EmailVerificationDalHelper.isEmailVerificationPending(account)) {
         issueEmailVerification(account, language, false);
@@ -8580,6 +8605,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * ETP-4664 — lets the frontend translate the error by {@code code} instead of
    * showing the raw (English) {@code message}/{@code userMessage} text.
    */
+  /** ETP-6780: 429 {@code RATE_LIMITED} with a {@code Retry-After} of the refusing window. */
+  private void writeRateLimited(HttpServletResponse response, long retryAfterSeconds)
+      throws IOException {
+    response.setHeader("Retry-After", String.valueOf(retryAfterSeconds));
+    writeError(response, HTTP_TOO_MANY_REQUESTS, CODE_RATE_LIMITED, RATE_LIMITED_MESSAGE,
+        RATE_LIMITED_MESSAGE);
+  }
+
   private void writeError(HttpServletResponse response, int status, String code, String message,
       String userMessage) throws IOException {
     try {

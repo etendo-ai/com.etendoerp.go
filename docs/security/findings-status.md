@@ -117,3 +117,14 @@ Security/architecture sign-off is still required before changing any ADR status 
 - The missing black-box/credentialed evidence is recorded as an explicit external dependency, not
   represented as a passing result.
 - Implementation tasks consume these red findings; closure is verified later in ETP-4579.
+
+## Pentest PR291026.1 — M2: no rate limit on registration or verification resend (ETP-6780)
+
+**Corrected in source (backend limits).** Reproduced on 2026-12-21: 8 registrations answered 201
+and 6 resends 200. `POST /sws/go/session/register` (and `/register`) now allows 5 per 15 min per IP
+and 3 per hour per canonical mailbox (`+tag` dropped); `POST /sws/go/verify-email/resend` allows 3
+per 15 min per account and 10 per 15 min per IP. Over budget: `429 RATE_LIMITED` with `Retry-After`
+(`SignupRateLimits`, pinned by `GoSessionEndpointsTest`, `EtendoGoJwtServletTest`,
+`SignupRateLimitsTest`). Per-IP limits need `RemoteIpValve` on the deployed Tomcat. Still open:
+follow-up: Add a CAPTCHA to the register form after a threshold; follow-up: Decide trial
+eligibility for plus-alias email addresses.

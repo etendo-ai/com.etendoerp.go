@@ -893,6 +893,16 @@ The register form asks for name, email and, optionally, a phone. No password.
   a password that is sent is still checked against the policy and stored, so a client that asks
   for one keeps working. The session opened by the register call carries the onboarding on in that
   browser (`AUTH_METHOD = 'link'` for a passwordless account).
+- **Rate limits (ETP-6780, pentest PR291026.1 M2).** `SignupRateLimits`, in memory per node and
+  keyed on `getRemoteAddr` (the real client IP behind Tomcat's `RemoteIpValve`), is charged before
+  any lookup or mail, on both `/session/register` and legacy `/register`: **5 per 15 min per IP**
+  and **3 per hour per mailbox**, where the mailbox is the lower-cased address with the `+tag` of
+  its local part dropped (`victim+1@x` and `victim+2@x` share one budget). Over budget the answer
+  is `429` `{"error":{"code":"RATE_LIMITED",…}}` with `Retry-After`, identical whether or not the
+  address exists. Aliases can still each become an account: follow-up: Decide trial eligibility for
+  plus-alias email addresses. No CAPTCHA yet: follow-up: Add a CAPTCHA to the register form after a
+  threshold. The SPA shows its generic error for the 429: follow-up: Translate the RATE_LIMITED
+  error on the register and verify-email screens.
 - **The welcome mail.** `new-account` carries the **one-time login link**
   (`/onboarding?loginToken=`), valid 7 days, instead of the confirmation-only link.
   `AccountRegistrationService.issueEmailVerification` stores one token as both the confirmation
@@ -904,7 +914,8 @@ The register form asks for name, email and, optionally, a phone. No password.
   - an old `?verifyToken=` link keeps working, because the confirmation columns are unchanged.
 - **Resend.** "Send the link again" (`/verify-email/resend`) mails a fresh login link in the
   `verify-email` message; a send that fails puts back the previous token and link, so the one
-  already in the inbox keeps working.
+  already in the inbox keeps working. Limited to **3 per 15 min per account** and **10 per 15 min
+  per IP**: beyond that, `429 RATE_LIMITED` with `Retry-After` and no new token (ETP-6780).
 - **Coming back later.** The link works once. Afterwards the account signs in through "Forgot
   password?", which for an account with no password mails `set-password` and lets it create one.
   The login screen says so under that action ("Created your account without a password?"). A

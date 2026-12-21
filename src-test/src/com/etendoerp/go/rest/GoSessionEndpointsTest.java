@@ -33,6 +33,7 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -315,6 +316,81 @@ public class GoSessionEndpointsTest {
       servlet.doPost(jsonPost("/session", new JSONObject().put("email", EMAIL)), resp.response);
     }
     assertEquals(400, resp.status);
+  }
+
+  /** Posts one {@code /session/register} for {@code email} from {@code remoteAddr}. */
+  private CapturedResponse registerFrom(String remoteAddr, String email) throws Exception {
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn("ACC-" + email);
+    when(account.getEmail()).thenReturn(email);
+    when(account.getName()).thenReturn("User");
+    IssuedGoSession issued = new IssuedGoSession(
+        "session-register", "refresh-register", "csrf-register", new GoSessionRecord());
+    when(goSessionService.create(any(), any(), any(), any())).thenReturn(issued);
+    CapturedResponse resp = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail(anyString())).thenReturn(null);
+      dal.when(() -> EtendoGoJwtDalHelper.createAccount(anyString(), any(), anyString(),
+          anyString())).thenReturn(account);
+      HttpServletRequest req = jsonPost("/session/register", new JSONObject()
+          .put("email", email)
+          .put("name", "User"));
+      when(req.getRemoteAddr()).thenReturn(remoteAddr);
+      servlet.doPost(req, resp.response);
+    }
+    return resp;
+  }
+
+  @Test
+  public void registrationsBeyondTheIpBudgetAreRefusedWith429() throws Exception {
+    // ETP-6780 (pentest PR291026.1 M2): 8 registrations in a row were all 201.
+    for (int i = 1; i <= SignupRateLimits.REGISTER_PER_IP_LIMIT; i++) {
+      assertEquals(201, registerFrom("10.0.0.1", "user" + i + "@example.com").status);
+    }
+    verify(goSessionService, times(SignupRateLimits.REGISTER_PER_IP_LIMIT))
+        .create(any(), any(), any(), any());
+
+    CapturedResponse refused = registerFrom("10.0.0.1", "user6@example.com");
+
+    assertEquals(429, refused.status);
+    assertEquals("RATE_LIMITED",
+        new JSONObject(refused.body.toString()).getJSONObject("error").getString("code"));
+    assertEquals("900", refused.headers.get("Retry-After"));
+    verify(goSessionService, times(SignupRateLimits.REGISTER_PER_IP_LIMIT))
+        .create(any(), any(), any(), any());
+  }
+
+  @Test
+  public void plusAliasesOfOneMailboxShareOneBudget() throws Exception {
+    assertEquals(201, registerFrom("10.0.0.1", "victim+1@example.com").status);
+    assertEquals(201, registerFrom("10.0.0.2", "Victim+2@example.com").status);
+    assertEquals(201, registerFrom("10.0.0.3", "victim+3@example.com").status);
+
+    assertEquals(429, registerFrom("10.0.0.4", "victim+4@example.com").status);
+    assertEquals(201, registerFrom("10.0.0.5", "other@example.com").status);
+  }
+
+  @Test
+  public void aRefusedRegistrationAnswersTheSameWhetherOrNotTheAddressExists() throws Exception {
+    for (int i = 1; i <= SignupRateLimits.REGISTER_PER_IP_LIMIT; i++) {
+      registerFrom("10.0.0.1", "user" + i + "@example.com");
+    }
+    CapturedResponse resp = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail(anyString()))
+          .thenReturn(mock(Account.class));
+      HttpServletRequest req = jsonPost("/session/register", new JSONObject()
+          .put("email", "taken@example.com").put("name", "User"));
+      when(req.getRemoteAddr()).thenReturn("10.0.0.1");
+      servlet.doPost(req, resp.response);
+      dal.verify(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail(anyString()), never());
+    }
+
+    assertEquals(429, resp.status);
+    assertEquals("RATE_LIMITED",
+        new JSONObject(resp.body.toString()).getJSONObject("error").getString("code"));
   }
 
   @Test
