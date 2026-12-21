@@ -135,17 +135,16 @@ final class LoginAttemptLimiter {
     private final boolean accountReserved;
     private volatile long lockSeconds;
 
-    private Attempt(boolean allowed, String scope, long retryAfterSeconds,
-        boolean ipCeilingReached, String accountKey, String ipKey, boolean ipSlotHeld,
-        long ipWindowStart, boolean accountReserved) {
-      this.allowed = allowed;
+    private Attempt(String scope, long retryAfterSeconds, String accountKey, String ipKey,
+        IpResult ip, boolean accountReserved) {
+      this.allowed = scope == null;
       this.scope = scope;
       this.retryAfterSeconds = retryAfterSeconds;
-      this.ipCeilingReached = ipCeilingReached;
+      this.ipCeilingReached = ip.reached;
       this.accountKey = accountKey;
       this.ipKey = ipKey;
-      this.ipSlotHeld = ipSlotHeld;
-      this.ipWindowStart = ipWindowStart;
+      this.ipSlotHeld = ip.held;
+      this.ipWindowStart = ip.windowStart;
       this.accountReserved = accountReserved;
     }
 
@@ -220,17 +219,16 @@ final class LoginAttemptLimiter {
 
     IpResult ipResult = reserveIpSlot(ip, now);
     if (ipResult.refused) {
-      return new Attempt(false, SCOPE_IP, seconds(ipResult.retryAfterMillis), false, account, ip,
-          false, ipResult.windowStart, false);
+      return new Attempt(SCOPE_IP, seconds(ipResult.retryAfterMillis), account, ip, ipResult,
+          false);
     }
     AccountResult accountResult = reserveAccount(account, now);
     if (accountResult.refused) {
       // The IP slot stays counted: refusals count toward the IP ceiling.
-      return new Attempt(false, SCOPE_ACCOUNT, seconds(accountResult.retryAfterMillis),
-          ipResult.reached, account, ip, ipResult.held, ipResult.windowStart, false);
+      return new Attempt(SCOPE_ACCOUNT, seconds(accountResult.retryAfterMillis), account, ip,
+          ipResult, false);
     }
-    return new Attempt(true, null, 0, ipResult.reached, account, ip, ipResult.held,
-        ipResult.windowStart, accountResult.reserved);
+    return new Attempt(null, 0, account, ip, ipResult, accountResult.reserved);
   }
 
   private IpResult reserveIpSlot(String ip, long now) {
