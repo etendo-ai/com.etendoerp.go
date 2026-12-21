@@ -913,6 +913,40 @@ The register form asks for name, email and, optionally, a phone. No password.
 - **Company invitations are unchanged.** The invitation's register screen still asks for a password
   (`RegisterStep askPassword`), because `register-and-accept` requires one.
 
+## Sign-in throttling (ETP-6781)
+
+`POST /sws/go/session` and the legacy `POST /sws/go/login` share one limiter
+(`LoginAttemptLimiter`, called from `handleCredentialLogin`) against online password guessing and
+credential stuffing (pentest PR291026.1, M3).
+
+- **Per account** (the email, trimmed and lower-cased as the account lookup does): the first 4 wrong
+  passwords answer the usual `401 INVALID_CREDENTIALS`; the 5th also starts a lock of 30 s. Each
+  failure after a lock has expired doubles it (30 s, 1 min, 2 min ... capped at 15 min). An account
+  with no failure for 1 h is forgotten; a correct password outside a lock resets the counter.
+- **Per client IP** (`getRemoteAddr()`): 20 failed or refused attempts across any accounts within
+  15 min block that IP for the rest of the window. A successful sign-in gives its slot back, so many
+  users signing in correctly behind one NAT are never blocked.
+- **Answer while locked or blocked:** `429` with code `LOGIN_RATE_LIMITED` and a `Retry-After`
+  header (seconds). The check runs before the account lookup and the password check, so the correct
+  password is refused too and no session is created. The lock ends by itself; no admin action.
+- **Parallel requests:** each attempt is reserved atomically before the password is checked, and
+  attempts still being verified count. A burst gets at most 5 password checks per account per lock
+  cycle and at most 20 per IP. A request refused during a lock never extends it.
+- **No account enumeration:** unknown emails and accounts without a password are counted and locked
+  exactly like real ones, so the `401`/`429` sequence does not reveal which addresses exist.
+- **Single node:** counters live in the JVM (same basis as the portal limiter): production runs one
+  `etendo-core` task, a restart clears them, and scaling out would make each task count on its own.
+- **Trusted proxies:** the IP limit relies on production's Tomcat `RemoteIpValve` trusting **only**
+  the known proxy addresses (CloudFront/ALB). A valve that trusted any proxy would let an attacker
+  send a new `X-Forwarded-For` on each request and dodge the IP limit; without the valve every client
+  shares the proxy address.
+- **Log:** one `WARN` line `Login throttled: scope=<account|ip> ...` each time a lock or block
+  starts (see [backend-observability.md](backend-observability.md)). Refused requests inside a lock
+  do not log.
+- **Not covered:** the sign-in screen has no message for `LOGIN_RATE_LIMITED` yet and shows its
+  generic connection error (it must ship with this change's deploy); no multi-factor authentication
+  is offered. follow-up: Offer multi-factor authentication for GO accounts
+
 ## Onboarding Draft (resume support)
 
 The create-environment wizard can be resumed after a re-login. The in-progress
