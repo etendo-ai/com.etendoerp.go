@@ -657,6 +657,8 @@ final class McpParentScope {
   /**
    * The parent tab, as core resolves it: the previous tab by {@code SEQNO} at {@code TABLEVEL - 1}
    * within the same window ({@code KernelUtils_data.xsql}). Cached — it costs an SQL query.
+   *
+   * <p>follow-up: Stop caching DAL Tab objects across requests in McpParentScope</p>
    */
   private static Tab parentTabOf(Tab tab) {
     try {
