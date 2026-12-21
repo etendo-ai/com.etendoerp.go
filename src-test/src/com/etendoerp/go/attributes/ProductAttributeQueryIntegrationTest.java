@@ -689,6 +689,96 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     return call.page().getJSONArray("data");
   }
 
+  /**
+   * ETP-6833: the list's whole-set aggregate ({@link NeoListAggregateQuery#groupBy}, which listTotals and the
+   * payment and financial-account summaries go through) counts only the rows the custom-field filter keeps,
+   * alone and combined with a core criterion.
+   */
+  @Test
+  public void groupByCountsOnlyTheRowsTheAttributeFilterKeeps() throws Exception {
+    String between = "[{\"definitionId\":\"" + defNumber + "\",\"operator\":\"between\",\"start\":100,\"end\":110}]";
+    long unfiltered = groupedCount(Map.of());
+    long filtered = groupedCount(Map.of("attrFilters", between));
+    assertEquals(MATCHING_PRODUCTS, filtered);
+    assertTrue("the filter must hide rows: " + unfiltered, unfiltered > filtered);
+
+    // Combined with a core criterion: names MATCH_1.. whose value is exactly 100 (i % 11 == 0).
+    String exactly = "[{\"definitionId\":\"" + defNumber + "\",\"operator\":\"between\",\"start\":100,\"end\":100}]";
+    String criteria = new JSONObject().put("_constructor", "AdvancedCriteria").put("operator", "and")
+        .put("criteria", new JSONArray().put(new JSONObject().put("fieldName", "name")
+            .put("operator", "startsWith").put("value", marker + "_MATCH_1")))
+        .toString();
+    long expected = 0;
+    for (int i = 0; i < MATCHING_PRODUCTS; i++) {
+      if (("MATCH_" + i).startsWith("MATCH_1") && i % 11 == 0) {
+        expected++;
+      }
+    }
+    assertTrue(expected > 0);
+    assertEquals(expected, groupedCount(Map.of("attrFilters", exactly, "criteria", criteria)));
+  }
+
+  @Test
+  public void groupByOfAFilterThatMatchesNothingIsEmptyAndDoesNotFail() throws Exception {
+    String none = "[{\"definitionId\":\"" + defNumber + "\",\"operator\":\"between\",\"start\":900,\"end\":901}]";
+
+    assertEquals(0L, groupedCount(Map.of("attrFilters", none)));
+  }
+
+  @Test
+  public void groupByTotalsOfACaseInsensitiveTextFilterEqualThePage() throws Exception {
+    Map<String, String> query = Map.of("attrFilters", textFilter("iEquals", "T1-40005"));
+
+    long total = groupedCount(query);
+
+    assertEquals(1L, total);
+    Map<String, String> params = new HashMap<>(query);
+    params.put("_startRow", "0");
+    params.put("_endRow", "9");
+    params.put("_noCount", "false");
+    assertEquals(total, listPageOf(params).getTotalRows());
+  }
+
+  /** ETP-6712 on the aggregate path: a quote or HQL fragment is bound, so it matches only its exact value. */
+  @Test
+  public void groupByBindsAHostileAttributeFilterValueLiterally() throws Exception {
+    String hostile = "x' or '1'='1";
+    newValue(newProduct("QUOTE"), defText, hostile, null);
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+
+    assertEquals(1L, groupedCount(Map.of("attrFilters", textFilter("iEquals", hostile))));
+    assertEquals(0L, groupedCount(Map.of("attrFilters", textFilter("iEquals", "x' or 1=1 --"))));
+  }
+
+  /** The count of the list's whole set for these query params, as {@code listTotals} asks it. */
+  private static long groupedCount(Map<String, String> query) {
+    Map<String, String> params = new HashMap<>(query);
+    SFEntity header = CustomFieldTargets.header(CustomFieldTargets.spec("product"));
+    NeoContext context = NeoContext.builder().specName("product").entityName(header.getName()).sfEntity(header)
+        .adTab(header.getADTab()).queryParams(params).build();
+    rememberListParams(context);
+    long total = 0;
+    try (MockedStatic<CustomFieldsFlag> flag = mockStatic(CustomFieldsFlag.class, CALLS_REAL_METHODS)) {
+      flag.when(CustomFieldsFlag::isEnabled).thenReturn(true);
+      for (Object[] row : NeoListAggregateQuery.of(context).groupBy("count(e.id), e.active", "e.active")) {
+        total += ((Number) row[0]).longValue();
+      }
+    }
+    return total;
+  }
+
+  private static NeoListPage listPageOf(Map<String, String> params) {
+    SFEntity header = CustomFieldTargets.header(CustomFieldTargets.spec("product"));
+    NeoContext context = NeoContext.builder().specName("product").entityName(header.getName()).sfEntity(header)
+        .adTab(header.getADTab()).queryParams(params).build();
+    try (MockedStatic<CustomFieldsFlag> flag = mockStatic(CustomFieldsFlag.class, CALLS_REAL_METHODS)) {
+      flag.when(CustomFieldsFlag::isEnabled).thenReturn(true);
+      return listPage(context);
+    }
+  }
+
   /** The page size follows {@code _endRow} but is capped at 10000, which bounds the id list spliced into HQL. */
   @Test
   public void thePageSizeIsCappedAtTenThousand() {

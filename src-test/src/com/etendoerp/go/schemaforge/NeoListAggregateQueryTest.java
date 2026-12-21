@@ -218,6 +218,7 @@ public class NeoListAggregateQueryTest {
   private MockedConstruction<?> factories;
   private final List<Map<String, String>> serviceParams = new ArrayList<>();
   private AdvancedQueryBuilder builder;
+  private DataEntityQueryService service;
   private OBDal dal;
   @SuppressWarnings("rawtypes")
   private OBQuery obq;
@@ -232,7 +233,7 @@ public class NeoListAggregateQueryTest {
     when(builder.getWhereClause()).thenReturn("");
     when(builder.getOrderByClause()).thenReturn("");
     when(builder.getNamedParameters()).thenReturn(new HashMap<>());
-    DataEntityQueryService service = mock(DataEntityQueryService.class);
+    service = mock(DataEntityQueryService.class);
     when(service.getQueryBuilder()).thenReturn(builder);
     when(service.getEntityName()).thenReturn(ENTITY);
     when(service.isFilterOnActive()).thenReturn(true);
@@ -419,5 +420,184 @@ public class NeoListAggregateQueryTest {
     assertEquals(2, serviceParams.size());
     assertFalse("of() feeds core without _sortBy", serviceParams.get(0).containsKey("_sortBy"));
     assertEquals("name", serviceParams.get(1).get("_sortBy"));
+  }
+
+  // ---- groupBy / summaryResponse and the list contributors' narrowing (ETP-6833) ----
+
+  private static final String HOSTILE = "x' or '1'='1";
+
+  private static final NeoListNarrowing ATTR = NeoListNarrowing.of(
+      "exists (select 1 from V v where v.recordId = e.id and v.textValue = :attrV0)", Map.of("attrV0", HOSTILE));
+
+  /** Makes the mocked OBQuery remember what is bound, as the real one does. */
+  private void rememberBoundParams() {
+    java.util.concurrent.atomic.AtomicReference<Object> bound = new java.util.concurrent.atomic.AtomicReference<>(
+        new HashMap<String, Object>());
+    org.mockito.Mockito.doAnswer(inv -> {
+      bound.set(inv.getArgument(0));
+      return null;
+    }).when(obq).setNamedParameters(any());
+    when(obq.getNamedParameters()).thenAnswer(inv -> bound.get());
+  }
+
+  @SuppressWarnings("unchecked")
+  private Query<Object[]> stubGroupedSession() {
+    when(query.getQueryString()).thenReturn("select e.id from Product e where e.active = true");
+    org.hibernate.Session session = mock(org.hibernate.Session.class);
+    Query<Object[]> grouped = mock(Query.class);
+    when(dal.getSession()).thenReturn(session);
+    when(session.createQuery(anyString(), org.mockito.ArgumentMatchers.<Class<Object[]>>any())).thenReturn(grouped);
+    when(grouped.list()).thenReturn(List.<Object[]>of(new Object[] { 3L }));
+    return grouped;
+  }
+
+  @Test
+  public void groupByAndsTheContributorsNarrowingAndBindsItsValuesNeverConcatenatingThem() {
+    NeoContext c = ctx();
+    NeoListAggregateQuery.remember(c, Map.of("criteria", "{}"));
+    rememberBoundParams();
+    Query<Object[]> grouped = stubGroupedSession();
+    try (MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+      contributors.when(() -> NeoListContributors.listNarrowing(c)).thenReturn(ATTR);
+
+      List<Object[]> rows = NeoListAggregateQuery.of(c).groupBy("count(e.id)", "e.active");
+
+      assertEquals(1, rows.size());
+      String where = hql();
+      assertEquals(" where (" + ATTR.getPredicate() + ")", where);
+      assertFalse("the value is bound, not spliced", where.contains(HOSTILE));
+      assertEquals(HOSTILE, boundParams().get("attrV0"));
+      verify(obq).setSelectClause("count(e.id)");
+      ArgumentCaptor<String> hql = ArgumentCaptor.forClass(String.class);
+      verify(dal.getSession()).createQuery(hql.capture(), org.mockito.ArgumentMatchers.<Class<Object[]>>any());
+      assertTrue(hql.getValue(), hql.getValue().endsWith(" group by e.active"));
+      assertFalse(hql.getValue().contains(HOSTILE));
+      verify(grouped).setParameter("attrV0", HOSTILE);
+    }
+  }
+
+  @Test
+  public void groupByAndsTheNarrowingOntoCoresWhereClause() {
+    NeoContext c = ctx();
+    NeoListAggregateQuery.remember(c, Map.of("criteria", "{}"));
+    when(builder.getWhereClause()).thenReturn(" where e.client.id = :alias_0");
+    rememberBoundParams();
+    stubGroupedSession();
+    try (MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+      contributors.when(() -> NeoListContributors.listNarrowing(c)).thenReturn(ATTR);
+
+      NeoListAggregateQuery.of(c).groupBy("count(e.id)", "e.active");
+
+      assertEquals(" where e.client.id = :alias_0 and (" + ATTR.getPredicate() + ")", hql());
+    }
+  }
+
+  @Test
+  public void groupByOverANoNarrowingContextIsCoresFilteredSetUnchanged() {
+    NeoContext c = ctx();
+    NeoListAggregateQuery.remember(c, Map.of("criteria", "{}"));
+    when(builder.getWhereClause()).thenReturn(" where e.active = true");
+    stubGroupedSession();
+    try (MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+      contributors.when(() -> NeoListContributors.listNarrowing(c)).thenReturn(NeoListNarrowing.none());
+
+      NeoListAggregateQuery.of(c).groupBy("count(e.id)", "e.active");
+
+      assertEquals(" where e.active = true", hql());
+    }
+  }
+
+  @Test
+  public void groupByOfAForParamsQueryHasNoContextSoItIsNeverNarrowed() {
+    stubGroupedSession();
+    try (MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+      filtered().groupBy("count(e.id)", "e.active");
+
+      contributors.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  public void sortedOfKeepsTheContextSoItsGroupByIsNarrowedToo() {
+    NeoContext c = ctx();
+    NeoListAggregateQuery.remember(c, params());
+    rememberBoundParams();
+    stubGroupedSession();
+    try (MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+      contributors.when(() -> NeoListContributors.listNarrowing(c)).thenReturn(ATTR);
+
+      NeoListAggregateQuery.sortedOf(c).groupBy("count(e.id)", "e.active");
+
+      contributors.verify(() -> NeoListContributors.listNarrowing(c));
+      assertEquals(" where (" + ATTR.getPredicate() + ")", hql());
+    }
+  }
+
+  @Test
+  public void aContributorRefusalInsideGroupByPropagatesBeforeAnyQueryIsBuilt() {
+    NeoContext c = ctx();
+    NeoListAggregateQuery.remember(c, Map.of("criteria", "{}"));
+    NeoRefusalException refusal = new NeoRefusalException(NeoResponse.error(400, "no"), "KEY");
+    try (MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+      contributors.when(() -> NeoListContributors.listNarrowing(c)).thenThrow(refusal);
+
+      try {
+        NeoListAggregateQuery.of(c).groupBy("count(e.id)", "e.active");
+        fail("the refusal must propagate");
+      } catch (NeoRefusalException thrown) {
+        assertEquals(refusal, thrown);
+      }
+      org.mockito.Mockito.verify(dal, org.mockito.Mockito.never()).createQuery(anyString(), anyString());
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private org.codehaus.jettison.json.JSONObject summary(NeoListNarrowing narrowing, List<String> fields,
+      Object rowValues, boolean single) throws Exception {
+    when(builder.getSelectClause()).thenReturn("sum(e.a), count(e.b)");
+    when(service.getSummaryFields()).thenReturn(fields);
+    when(query.uniqueResult()).thenReturn(rowValues);
+    String body = filtered().summaryResponse(narrowing);
+    return new org.codehaus.jettison.json.JSONObject(body).getJSONObject("response");
+  }
+
+  @Test
+  public void summaryResponseWithSeveralFunctionsHasCoresShape() throws Exception {
+    rememberBoundParams();
+    org.codehaus.jettison.json.JSONObject response = summary(ATTR, List.of("a", "b"), new Object[] { 7, 9 }, false);
+
+    assertEquals(0, response.getInt("status"));
+    assertEquals(0, response.getInt("startRow"));
+    assertEquals(1, response.getInt("endRow"));
+    assertEquals(1, response.getInt("totalRows"));
+    assertEquals(1, response.getJSONArray("data").length());
+    org.codehaus.jettison.json.JSONObject row = response.getJSONArray("data").getJSONObject(0);
+    assertEquals(7, row.getInt("a"));
+    assertEquals(9, row.getInt("b"));
+    assertTrue(row.getBoolean("isGridSummary"));
+    verify(obq).setSelectClause("sum(e.a), count(e.b)");
+    assertEquals(" where (" + ATTR.getPredicate() + ")", hql());
+    assertEquals(HOSTILE, boundParams().get("attrV0"));
+    assertFalse(hql().contains(HOSTILE));
+  }
+
+  @Test
+  public void summaryResponseWithOneFunctionReadsAScalar() throws Exception {
+    org.codehaus.jettison.json.JSONObject response = summary(NeoListNarrowing.none(), List.of("name"), 5L, true);
+
+    org.codehaus.jettison.json.JSONObject row = response.getJSONArray("data").getJSONObject(0);
+    assertEquals(5L, row.getLong("name"));
+    assertTrue(row.getBoolean("isGridSummary"));
+    assertEquals("", hql());
+  }
+
+  @Test
+  public void summaryResponseOverAnEmptySetStillAnswersOneFlaggedRow() throws Exception {
+    org.codehaus.jettison.json.JSONObject response = summary(ATTR, List.of("a", "b"), null, false);
+
+    assertEquals(1, response.getInt("totalRows"));
+    org.codehaus.jettison.json.JSONObject row = response.getJSONArray("data").getJSONObject(0);
+    assertFalse(row.has("a"));
+    assertTrue(row.getBoolean("isGridSummary"));
   }
 }

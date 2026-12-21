@@ -179,6 +179,31 @@ public class NeoListContributorsTest {
   }
 
   @Test
+  public void aRefusalAfterAnEarlierNarrowingStillPropagatesAndNoPartialNarrowingIsReturned() {
+    NeoListContributor narrows = mock(NeoListContributor.class);
+    NeoListContributor refuses = mock(NeoListContributor.class);
+    NeoResponse refusal = NeoResponse.error(400, "no");
+    when(narrows.listNarrowing(CONTEXT)).thenReturn(NeoListNarrowing.of("e.a = :a", Map.of("a", 1)));
+    when(refuses.listNarrowing(CONTEXT)).thenThrow(new NeoRefusalException(refusal, "KEY"));
+
+    NeoRefusalException thrown = thrown(NeoRefusalException.class,
+        () -> NeoListContributors.listNarrowing(List.of(narrows, refuses), CONTEXT));
+
+    assertSame(refusal, thrown.getResponse());
+  }
+
+  @Test
+  public void twoContributorsBindingTheSameParameterNameFailInsteadOfRebindingOne() {
+    NeoListContributor first = mock(NeoListContributor.class);
+    NeoListContributor second = mock(NeoListContributor.class);
+    when(first.listNarrowing(CONTEXT)).thenReturn(NeoListNarrowing.of("e.a = :p", Map.of("p", 1)));
+    when(second.listNarrowing(CONTEXT)).thenReturn(NeoListNarrowing.of("e.b = :p", Map.of("p", 2)));
+
+    thrown(IllegalStateException.class,
+        () -> NeoListContributors.listNarrowing(List.of(first, second), CONTEXT));
+  }
+
+  @Test
   public void theDefaultListNarrowingIsNone() {
     assertSame(NeoListNarrowing.none(), new NeoListContributor() { }.listNarrowing(CONTEXT));
   }
