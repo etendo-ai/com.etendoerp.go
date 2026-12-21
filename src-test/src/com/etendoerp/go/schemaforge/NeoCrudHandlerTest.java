@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -86,6 +87,7 @@ import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.model.ad.ui.Window;
 import org.openbravo.service.json.JsonConstants;
 
+import com.etendoerp.go.common.RequestTimingFilter;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoDistinctFetchSupport;
@@ -387,6 +389,97 @@ class NeoCrudHandlerTest {
 
       verify(servlet).handleWithHooks(eq("orderHook"), any(), eq(request), eq(response));
       verify(servlet).writeResponse(response, hookResponse);
+    }
+
+    @Test
+    @DisplayName("a GET export hands the hook response and query to the CSV service")
+    void getExportDelegatesToTheCsvService() throws Exception {
+      SFSpec spec = mock(SFSpec.class);
+      SFEntity entity = createMockEntity(true, false, false, false, false, false);
+      Tab adTab = mock(Tab.class);
+      Table table = mock(Table.class);
+      HttpServletRequest request = mock(HttpServletRequest.class);
+      HttpServletResponse response = mock(HttpServletResponse.class);
+      NeoServlet.NeoPathInfo pathInfo = new NeoServlet.NeoPathInfo("testSpec", "orders", null);
+      when(spec.getId()).thenReturn("SPEC-1");
+      when(entity.getADTab()).thenReturn(adTab);
+      when(entity.getJavaQualifier()).thenReturn("orderHook");
+      when(adTab.getTable()).thenReturn(table);
+      when(table.getName()).thenReturn("Order");
+      when(servlet.findEntity("SPEC-1", "orders")).thenReturn(entity);
+      Map<String, String> query = new HashMap<>();
+      query.put("export", "csv");
+      when(servlet.extractQueryParams(any())).thenReturn(query);
+      NeoResponse hookResponse = NeoResponse.ok(new JSONObject());
+      when(servlet.handleWithHooks(eq("orderHook"), any(), eq(request), eq(response)))
+          .thenReturn(hookResponse);
+
+      try (MockedStatic<NeoCsvExportService> csv = Mockito.mockStatic(NeoCsvExportService.class)) {
+        csv.when(() -> NeoCsvExportService.tryExport(any(), any(), any())).thenReturn(true);
+
+        handler.handleWindowEntityCrud(spec, pathInfo, "GET", request, response);
+
+        csv.verify(() -> NeoCsvExportService.tryExport(eq(hookResponse), eq(query), eq(response)));
+      }
+      verify(servlet, never()).writeResponse(any(), any());
+    }
+
+    /**
+     * Drives a REST DELETE through {@code handleWindowEntityCrud} with a request whose slow-request
+     * detail was already published by the servlet; the hook step stands in for core's remove by
+     * recording a timing on the context it receives (and optionally failing afterwards).
+     */
+    private HttpServletRequest runRestDelete(RuntimeException failure) throws Exception {
+      SFSpec spec = mock(SFSpec.class);
+      SFEntity entity = createMockEntity(false, false, false, false, false, true);
+      Tab adTab = mock(Tab.class);
+      Table table = mock(Table.class);
+      HttpServletRequest request = mock(HttpServletRequest.class);
+      HttpServletResponse response = mock(HttpServletResponse.class);
+      when(spec.getId()).thenReturn("SPEC-1");
+      when(entity.getADTab()).thenReturn(adTab);
+      when(adTab.getTable()).thenReturn(table);
+      when(table.getName()).thenReturn("ADUser");
+      when(servlet.findEntity("SPEC-1", "contact")).thenReturn(entity);
+      when(servlet.extractQueryParams(any())).thenReturn(new HashMap<>());
+      when(request.getAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE))
+          .thenReturn("neo method=DELETE spec=contacts entity=contact");
+      when(servlet.handleWithHooks(any(), any(), eq(request), eq(response)))
+          .thenAnswer(inv -> {
+            NeoContext context = inv.getArgument(1);
+            context.setAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE, 7L);
+            if (failure != null) {
+              throw failure;
+            }
+            return NeoResponse.ok(new JSONObject());
+          });
+      NeoServlet.NeoPathInfo pathInfo = new NeoServlet.NeoPathInfo("contacts", "contact", "REC-1");
+      try (MockedStatic<NeoActionRecordGuard> guard = allowWriteTarget()) {
+        try {
+          handler.handleWindowEntityCrud(spec, pathInfo, "DELETE", request, response);
+        } catch (RuntimeException expected) {
+          if (expected != failure) {
+            throw expected;
+          }
+        }
+      }
+      return request;
+    }
+
+    @Test
+    @DisplayName("a REST DELETE appends the core remove time to the slow-request detail")
+    void restDeleteAppendsTheRemoveTiming() throws Exception {
+      HttpServletRequest request = runRestDelete(null);
+      verify(request).setAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE,
+          "neo method=DELETE spec=contacts entity=contact remove=7ms");
+    }
+
+    @Test
+    @DisplayName("a REST DELETE that fails still appends the core remove time")
+    void failedRestDeleteAppendsTheRemoveTiming() throws Exception {
+      HttpServletRequest request = runRestDelete(new IllegalStateException("boom"));
+      verify(request).setAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE,
+          "neo method=DELETE spec=contacts entity=contact remove=7ms");
     }
 
     /**
@@ -1024,6 +1117,84 @@ class NeoCrudHandlerTest {
     void postDoesNotRemember() throws Exception {
       assertTrue(run("POST", "REC-1").isEmpty());
     }
+
+    /** Runs a default-path DELETE whose core remove answers (or throws) and returns the context. */
+    private NeoContext runDelete(Throwable removeFailure) throws Exception {
+      org.openbravo.service.json.DefaultJsonDataService json;
+      try (MockedStatic<org.openbravo.base.weld.WeldUtils> weld =
+          mockStatic(org.openbravo.base.weld.WeldUtils.class)) {
+        json = mock(org.openbravo.service.json.DefaultJsonDataService.class);
+      }
+      if (removeFailure != null) {
+        when(json.remove(any())).thenThrow(removeFailure);
+      } else {
+        when(json.remove(any())).thenReturn("{\"response\":{\"status\":0,\"data\":[]}}");
+      }
+      NeoContext context = buildContext("DELETE", "REC-1", tab(), null, null, null);
+      try (MockedStatic<BatchService> batch = mockStatic(BatchService.class);
+          MockedStatic<NeoFieldFilter> filter = mockStatic(NeoFieldFilter.class);
+          MockedStatic<NeoParentTabFilterResolver> parent =
+              mockStatic(NeoParentTabFilterResolver.class);
+          MockedStatic<NeoTabDefaultSort> sort = mockStatic(NeoTabDefaultSort.class)) {
+        batch.when(BatchService::currentJsonService).thenReturn(json);
+        filter.when(() -> NeoFieldFilter.forEntity(any(), anyString(), any()))
+            .thenReturn(mock(NeoFieldFilter.class));
+        filter.when(() -> NeoFieldFilter.forEntity(any(), anyString()))
+            .thenReturn(mock(NeoFieldFilter.class));
+        try {
+          handler.handleDefault(context);
+        } catch (RuntimeException expected) {
+          // the failure of core's remove is the scenario; the timing must be recorded anyway
+        }
+      }
+      return context;
+    }
+
+    @Test
+    @DisplayName("a DELETE records the milliseconds spent in core remove")
+    void deleteRecordsTheRemoveTiming() throws Exception {
+      Object millis = runDelete(null).getAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE);
+      assertTrue(millis instanceof Long && (Long) millis >= 0L);
+    }
+
+    @Test
+    @DisplayName("a DELETE whose core remove throws still records the timing")
+    void failedDeleteRecordsTheRemoveTiming() throws Exception {
+      Object millis = runDelete(new IllegalStateException("boom"))
+          .getAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE);
+      assertTrue(millis instanceof Long);
+    }
+
+    @Test
+    @DisplayName("a GET never records a remove timing")
+    void getDoesNotRecordTheRemoveTiming() throws Exception {
+      assertNull(runGet().getAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE));
+    }
+
+    private NeoContext runGet() throws Exception {
+      org.openbravo.service.json.DefaultJsonDataService json;
+      try (MockedStatic<org.openbravo.base.weld.WeldUtils> weld =
+          mockStatic(org.openbravo.base.weld.WeldUtils.class)) {
+        json = mock(org.openbravo.service.json.DefaultJsonDataService.class);
+      }
+      when(json.fetch(any())).thenReturn("{\"response\":{\"status\":0,\"data\":[]}}");
+      NeoContext context = buildContext("GET", "REC-1", tab(), null, null, null);
+      try (MockedStatic<BatchService> batch = mockStatic(BatchService.class);
+          MockedStatic<NeoFieldFilter> filter = mockStatic(NeoFieldFilter.class);
+          MockedStatic<NeoReadPredicates> preds = mockStatic(NeoReadPredicates.class);
+          MockedStatic<NeoParentTabFilterResolver> parent =
+              mockStatic(NeoParentTabFilterResolver.class);
+          MockedStatic<NeoTabDefaultSort> sort = mockStatic(NeoTabDefaultSort.class);
+          MockedStatic<NeoListAggregateQuery> agg = mockStatic(NeoListAggregateQuery.class)) {
+        batch.when(BatchService::currentJsonService).thenReturn(json);
+        filter.when(() -> NeoFieldFilter.forEntity(any(), anyString(), any()))
+            .thenReturn(mock(NeoFieldFilter.class));
+        filter.when(() -> NeoFieldFilter.forEntity(any(), anyString()))
+            .thenReturn(mock(NeoFieldFilter.class));
+        handler.handleDefault(context);
+      }
+      return context;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1109,6 +1280,175 @@ class NeoCrudHandlerTest {
 
       assertTrue(params.get(JsonConstants.ADDITIONAL_PROPERTIES_PARAMETER)
           .contains(NeoPropertyPathsTestSupport.PATH_AMOUNT));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // query-parameter guard on the non-HTTP path (ETP-6712)
+  // -------------------------------------------------------------------------
+
+  /**
+   * ETP-6712: {@code NeoServlet} refuses a list parameter core would read as query text for every
+   * REST request; {@code buildDalParams} checks the map it hands to core again, for the callers
+   * that reach it without one. The values are inert placeholders.
+   */
+  @Nested
+  @DisplayName("buildDalParams refuses list parameters core would read as query text (ETP-6712)")
+  class QueryParamGuard {
+
+    private Tab tab(String hqlWhere) {
+      Tab adTab = mock(Tab.class);
+      Table table = mock(Table.class);
+      Window window = mock(Window.class);
+      when(table.getName()).thenReturn("FIN_Payment");
+      when(adTab.getTable()).thenReturn(table);
+      when(adTab.getId()).thenReturn("tab-1");
+      when(adTab.getWindow()).thenReturn(window);
+      when(window.getId()).thenReturn("win-1");
+      when(adTab.getHqlwhereclause()).thenReturn(hqlWhere);
+      when(adTab.getTabLevel()).thenReturn(0L);
+      return adTab;
+    }
+
+    /** handleDefault with every collaborator stubbed; the datasource is never reached on refusal. */
+    private NeoResponse list(Map<String, String> query,
+        org.openbravo.service.json.DefaultJsonDataService[] seen) throws Exception {
+      org.openbravo.service.json.DefaultJsonDataService json;
+      try (MockedStatic<org.openbravo.base.weld.WeldUtils> weld =
+          mockStatic(org.openbravo.base.weld.WeldUtils.class)) {
+        json = mock(org.openbravo.service.json.DefaultJsonDataService.class);
+      }
+      seen[0] = json;
+      when(json.fetch(any())).thenReturn("{\"response\":{\"status\":0,\"data\":[]}}");
+      try (MockedStatic<BatchService> batch = mockStatic(BatchService.class);
+          MockedStatic<NeoFieldFilter> filter = mockStatic(NeoFieldFilter.class);
+          MockedStatic<NeoReadPredicates> preds = mockStatic(NeoReadPredicates.class);
+          MockedStatic<NeoParentTabFilterResolver> parent =
+              mockStatic(NeoParentTabFilterResolver.class);
+          MockedStatic<NeoTabDefaultSort> sort = mockStatic(NeoTabDefaultSort.class);
+          MockedStatic<NeoListAggregateQuery> agg = mockStatic(NeoListAggregateQuery.class);
+          MockedStatic<ModelProvider> models = mockStatic(ModelProvider.class)) {
+        batch.when(BatchService::currentJsonService).thenReturn(json);
+        filter.when(() -> NeoFieldFilter.forEntity(any(), anyString(), any()))
+            .thenReturn(mock(NeoFieldFilter.class));
+        filter.when(() -> NeoFieldFilter.forEntity(any(), anyString()))
+            .thenReturn(mock(NeoFieldFilter.class));
+        ModelProvider provider = mock(ModelProvider.class);
+        models.when(ModelProvider::getInstance).thenReturn(provider);
+        return handler.handleDefault(
+            buildContext("GET", null, tab(null), mock(SFEntity.class), null, query));
+      }
+    }
+
+    private void assertRefusedWith400(NeoResponse response, String parameter) throws Exception {
+      assertEquals(400, response.getHttpStatus());
+      JSONObject error = response.getBody().getJSONObject("error");
+      assertEquals(NeoQueryParamGuard.CODE_REFUSED, error.getString("code"));
+      assertTrue(error.getString("message").contains("'" + parameter + "'"),
+          error.getString("message"));
+    }
+
+    @Test
+    @DisplayName("a refused _sortBy on a list GET is a 400 query_parameter_refused, not a 500")
+    void aRefusedSortOnTheListPathIsA400() throws Exception {
+      org.openbravo.service.json.DefaultJsonDataService[] seen =
+          new org.openbravo.service.json.DefaultJsonDataService[1];
+      Map<String, String> query = new HashMap<>();
+      query.put(JsonConstants.SORTBY_PARAMETER, "fn(name)");
+
+      NeoResponse response = list(query, seen);
+
+      assertRefusedWith400(response, JsonConstants.SORTBY_PARAMETER);
+      verify(seen[0], never()).fetch(any());
+    }
+
+    @Test
+    @DisplayName("a refused criteria on a list GET is a 400 naming criteria")
+    void aRefusedCriteriaOnTheListPathIsA400() throws Exception {
+      org.openbravo.service.json.DefaultJsonDataService[] seen =
+          new org.openbravo.service.json.DefaultJsonDataService[1];
+      Map<String, String> query = new HashMap<>();
+      query.put("criteria", "[{\"operator\":\"exists\",\"existsQuery\":\"x\",\"value\":[]}]");
+
+      assertRefusedWith400(list(query, seen), "criteria");
+      verify(seen[0], never()).fetch(any());
+    }
+
+    @Test
+    @DisplayName("a refused _summary on a list GET is a 400 naming _summary")
+    void aRefusedSummaryOnTheListPathIsA400() throws Exception {
+      org.openbravo.service.json.DefaultJsonDataService[] seen =
+          new org.openbravo.service.json.DefaultJsonDataService[1];
+      Map<String, String> query = new HashMap<>();
+      query.put(JsonConstants.SUMMARY_PARAMETER, "{\"amount\":\"fn\"}");
+
+      assertRefusedWith400(list(query, seen), JsonConstants.SUMMARY_PARAMETER);
+    }
+
+    @Test
+    @DisplayName("a refused parameter on the _distinct path is a 400, not the generic 500")
+    void aRefusedParameterOnTheDistinctPathIsA400() throws Exception {
+      Tab adTab = tab(null);
+      Map<String, String> params = new HashMap<>();
+      params.put("_distinct", "documentStatus");
+      params.put(JsonConstants.SORTBY_PARAMETER, "fn(name)");
+      NeoContext context = buildContext("GET", null, adTab, mock(SFEntity.class), null, params);
+
+      try (MockedStatic<ModelProvider> mpMock = Mockito.mockStatic(ModelProvider.class);
+           MockedStatic<NeoExtensionDispatcher> dispatcher =
+               Mockito.mockStatic(NeoExtensionDispatcher.class);
+           MockedStatic<NeoListAggregateQuery> agg =
+               Mockito.mockStatic(NeoListAggregateQuery.class)) {
+        dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(null);
+        ModelProvider mp = mock(ModelProvider.class);
+        mpMock.when(ModelProvider::getInstance).thenReturn(mp);
+        Entity entity = mock(Entity.class);
+        when(mp.getEntity("FIN_Payment")).thenReturn(entity);
+        Property prop = mock(Property.class);
+        when(prop.getName()).thenReturn("documentStatus");
+        when(prop.isPrimitive()).thenReturn(true);
+        when(entity.getProperty("documentStatus", false)).thenReturn(prop);
+
+        NeoResponse response = (NeoResponse) invokePrivate(handler, "handleDistinctFetch",
+            new Class<?>[] { Tab.class, Map.class, NeoContext.class }, adTab, params, context);
+
+        assertRefusedWith400(response, JsonConstants.SORTBY_PARAMETER);
+        agg.verify(() -> NeoListAggregateQuery.forParams(any()), never());
+      }
+    }
+
+    @Test
+    @DisplayName("the server's own where clause and default sort are not refused; the ETP-5568 strip holds")
+    void serverAddedDefaultsAreNotRefusedAndTheWhereStripHolds() throws Exception {
+      Tab adTab = tab("e.active = true");
+      Map<String, String> query = new HashMap<>();
+      query.put("whereAndFilterClause", "placeholder-clause");
+      query.put("_where", "placeholder-clause");
+      query.put("_neoWhere", "placeholder-clause");
+      query.put("criteria", "[{\"fieldName\":\"name\",\"operator\":\"equals\",\"value\":\"v\"}]");
+      NeoContext context = buildContext("GET", null, adTab, mock(SFEntity.class), null, query);
+
+      try (MockedStatic<NeoTabDefaultSort> sort = mockStatic(NeoTabDefaultSort.class);
+           MockedStatic<ModelProvider> models = mockStatic(ModelProvider.class)) {
+        models.when(ModelProvider::getInstance).thenReturn(mock(ModelProvider.class));
+        // A default sort the guard would refuse if it were the client's: it is the server's.
+        sort.when(() -> NeoTabDefaultSort.applyIfAbsent(any(), any(Tab.class), anyString()))
+            .thenAnswer(inv -> {
+              Map<String, String> p = inv.getArgument(0);
+              p.put(JsonConstants.SORTBY_PARAMETER, "fn(lineNo)");
+              return null;
+            });
+
+        @SuppressWarnings("unchecked")
+        Map<String, String> params = (Map<String, String>) invokePrivate(handler,
+            "buildDalParams", new Class<?>[] { NeoContext.class, Tab.class, String.class },
+            context, adTab, "FIN_Payment");
+
+        assertEquals("(e.active = true)", params.get("whereAndFilterClause"));
+        assertFalse(params.containsKey("_where"));
+        assertFalse(params.containsKey("_neoWhere"));
+        assertEquals("fn(lineNo)", params.get(JsonConstants.SORTBY_PARAMETER));
+      }
     }
   }
 
@@ -3402,6 +3742,102 @@ class NeoCrudHandlerTest {
         assertEquals("CO", data.getJSONObject(0).getString("id"));
         assertFalse(response.getBoolean("hasMore"));
         verify(query).distinctValues(eq("e.documentStatus"), eq(null), eq(null), eq(0), eq(51));
+      }
+    }
+
+    @Test
+    @DisplayName("ETP-6832: a contributor refusal on the _distinct path is answered as is, not as a 500")
+    void aContributorRefusalOnTheDistinctPathIsAnsweredAsIs() throws Exception {
+      Tab adTab = distinctTab("C_Order");
+      Map<String, String> params = new HashMap<>();
+      params.put("_distinct", "documentStatus");
+      NeoContext context = buildContext("GET", null, adTab, mock(SFEntity.class), null, params);
+      NeoResponse refusal = NeoResponse.error(403, "feature off");
+
+      try (MockedStatic<ModelProvider> mpMock = Mockito.mockStatic(ModelProvider.class);
+           MockedStatic<NeoExtensionDispatcher> dispatcher =
+               Mockito.mockStatic(NeoExtensionDispatcher.class);
+           MockedStatic<NeoListContributors> contributors =
+               Mockito.mockStatic(NeoListContributors.class);
+           MockedStatic<NeoListAggregateQuery> agg =
+               Mockito.mockStatic(NeoListAggregateQuery.class)) {
+        dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(null);
+        ModelProvider mp = mock(ModelProvider.class);
+        mpMock.when(ModelProvider::getInstance).thenReturn(mp);
+        stubProperty(mp, "C_Order", "documentStatus", true);
+        contributors.when(() -> NeoListContributors.distinctNarrowing(any(NeoContext.class)))
+            .thenThrow(new NeoRefusalException(refusal, "KEY"));
+
+        NeoResponse result = invokeDistinctFetch(adTab, params, context);
+
+        assertSame(refusal, result);
+        assertEquals(403, result.getHttpStatus());
+        agg.verify(() -> NeoListAggregateQuery.forParams(any()), never());
+      }
+    }
+
+    @Test
+    @DisplayName("ETP-6832: the search predicate and the contributors' narrowing are ANDed, their binds merged")
+    void theSearchPredicateAndTheNarrowingAreCombined() throws Exception {
+      Tab adTab = distinctTab("C_Order");
+      Map<String, String> params = new HashMap<>();
+      params.put("_distinct", "documentStatus");
+      params.put("_distinctSearch", "Co");
+      NeoContext context = buildContext("GET", null, adTab, mock(SFEntity.class), null, params);
+
+      try (MockedStatic<ModelProvider> mpMock = Mockito.mockStatic(ModelProvider.class);
+           MockedStatic<NeoExtensionDispatcher> dispatcher =
+               Mockito.mockStatic(NeoExtensionDispatcher.class);
+           MockedStatic<NeoListContributors> contributors =
+               Mockito.mockStatic(NeoListContributors.class);
+           MockedStatic<NeoListAggregateQuery> agg =
+               Mockito.mockStatic(NeoListAggregateQuery.class)) {
+        dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(null);
+        ModelProvider mp = mock(ModelProvider.class);
+        mpMock.when(ModelProvider::getInstance).thenReturn(mp);
+        stubProperty(mp, "C_Order", "documentStatus", true);
+        NeoListAggregateQuery query = stubQuery(agg, newParamsCaptor(), Arrays.asList("CO"));
+        contributors.when(() -> NeoListContributors.distinctNarrowing(any(NeoContext.class)))
+            .thenReturn(NeoListNarrowing.of("exists (narrow :attrBind)", Map.of("attrBind", "v")));
+
+        NeoResponse result = invokeDistinctFetch(adTab, params, context);
+
+        assertEquals(200, result.getHttpStatus());
+        ArgumentCaptor<String> predicate = ArgumentCaptor.forClass(String.class);
+        verify(query).distinctValues(eq("e.documentStatus"), predicate.capture(),
+            eq(Map.of("search", "%co%", "attrBind", "v")), eq(0), eq(51));
+        assertTrue(predicate.getValue().contains("e.documentStatus"), predicate.getValue());
+        assertTrue(predicate.getValue().endsWith(") and (exists (narrow :attrBind))"), predicate.getValue());
+      }
+    }
+
+    @Test
+    @DisplayName("ETP-6832: the narrowing alone reaches the query when there is no search")
+    void theNarrowingAloneReachesTheQuery() throws Exception {
+      Tab adTab = distinctTab("C_Order");
+      Map<String, String> params = new HashMap<>();
+      params.put("_distinct", "documentStatus");
+      NeoContext context = buildContext("GET", null, adTab, mock(SFEntity.class), null, params);
+
+      try (MockedStatic<ModelProvider> mpMock = Mockito.mockStatic(ModelProvider.class);
+           MockedStatic<NeoExtensionDispatcher> dispatcher =
+               Mockito.mockStatic(NeoExtensionDispatcher.class);
+           MockedStatic<NeoListContributors> contributors =
+               Mockito.mockStatic(NeoListContributors.class);
+           MockedStatic<NeoListAggregateQuery> agg =
+               Mockito.mockStatic(NeoListAggregateQuery.class)) {
+        dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(null);
+        ModelProvider mp = mock(ModelProvider.class);
+        mpMock.when(ModelProvider::getInstance).thenReturn(mp);
+        stubProperty(mp, "C_Order", "documentStatus", true);
+        NeoListAggregateQuery query = stubQuery(agg, newParamsCaptor(), Arrays.asList("CO"));
+        contributors.when(() -> NeoListContributors.distinctNarrowing(any(NeoContext.class)))
+            .thenReturn(NeoListNarrowing.of("exists (narrow :attrBind)", Map.of("attrBind", "v")));
+
+        invokeDistinctFetch(adTab, params, context);
+
+        verify(query).distinctValues(eq("e.documentStatus"), eq("exists (narrow :attrBind)"),
+            eq(Map.of("attrBind", "v")), eq(0), eq(51));
       }
     }
 

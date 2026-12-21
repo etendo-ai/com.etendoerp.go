@@ -598,14 +598,18 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
 
   @Override
   public List<List<Candidate>> productCandidates(List<String> descriptions) {
-    return productCandidates(descriptions, PurchaseInvoiceOcrProductSearch.DEFAULT_CANDIDATES);
+    List<List<Candidate>> out = new ArrayList<>();
+    for (String description : descriptions) {
+      out.add(PurchaseInvoiceOcrProductSearch.search(description));
+    }
+    return out;
   }
 
   @Override
   public List<List<Candidate>> productCandidates(List<String> descriptions, int limit) {
     List<List<Candidate>> out = new ArrayList<>();
     for (String description : descriptions) {
-      out.add(PurchaseInvoiceOcrProductSearch.search(description, limit));
+      out.add(PurchaseInvoiceOcrProductSearch.searchForRanking(description, limit));
     }
     return out;
   }
@@ -614,6 +618,12 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
   public Optional<List<List<HistoryProduct>>> productHistory(String vendorId,
       List<String> descriptions) {
     return PurchaseInvoiceProductHistory.find(vendorId, descriptions);
+  }
+
+  @Override
+  public Optional<List<List<HistoryProduct>>> productHistoryNear(String vendorId,
+      List<String> descriptions) {
+    return PurchaseInvoiceProductHistory.findSimilar(vendorId, descriptions);
   }
 
   @Override

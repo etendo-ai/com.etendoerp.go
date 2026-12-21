@@ -17,7 +17,6 @@
 
 package com.etendoerp.go.schemaforge;
 
-import org.openbravo.base.weld.WeldUtils;
 
 /** Runs the {@link NeoListContributor}s discovered by CDI; the only way shared NEO code reaches them. */
 public final class NeoListContributors {
@@ -27,7 +26,7 @@ public final class NeoListContributors {
 
   /** The first contributor page for this list, or {@code null} when every contributor declines. */
   static NeoListPage listPage(NeoContext context, String readPredicate) {
-    return listPage(WeldUtils.getInstances(NeoListContributor.class), context, readPredicate);
+    return listPage(NeoContributorDiscovery.instances(NeoListContributor.class), context, readPredicate);
   }
 
   static NeoListPage listPage(Iterable<NeoListContributor> contributors, NeoContext context,
@@ -43,7 +42,7 @@ public final class NeoListContributors {
 
   /** The list response after every contributor enriched it, in discovery order. */
   static NeoResponse enrichList(NeoContext context, NeoResponse response) {
-    return enrichList(WeldUtils.getInstances(NeoListContributor.class), context, response);
+    return enrichList(NeoContributorDiscovery.instances(NeoListContributor.class), context, response);
   }
 
   static NeoResponse enrichList(Iterable<NeoListContributor> contributors, NeoContext context,
@@ -53,5 +52,36 @@ public final class NeoListContributors {
       current = contributor.enrichList(context, current);
     }
     return current;
+  }
+
+  /** The read-by-id response after every contributor enriched it, in discovery order (ETP-6584). */
+  static NeoResponse enrichRead(NeoContext context, NeoResponse response) {
+    return enrichRead(NeoContributorDiscovery.instances(NeoListContributor.class), context, response);
+  }
+
+  static NeoResponse enrichRead(Iterable<NeoListContributor> contributors, NeoContext context,
+      NeoResponse response) {
+    NeoResponse current = response;
+    for (NeoListContributor contributor : contributors) {
+      current = contributor.enrichRead(context, current);
+    }
+    return current;
+  }
+
+  /**
+   * The narrowing of a {@code _distinct} value fetch: every contributor's, ANDed (ETP-6832).
+   *
+   * @throws NeoRefusalException when a contributor refuses a parameter it owns
+   */
+  static NeoListNarrowing distinctNarrowing(NeoContext context) {
+    return distinctNarrowing(NeoContributorDiscovery.instances(NeoListContributor.class), context);
+  }
+
+  static NeoListNarrowing distinctNarrowing(Iterable<NeoListContributor> contributors, NeoContext context) {
+    NeoListNarrowing narrowing = NeoListNarrowing.none();
+    for (NeoListContributor contributor : contributors) {
+      narrowing = narrowing.and(contributor.distinctNarrowing(context));
+    }
+    return narrowing;
   }
 }

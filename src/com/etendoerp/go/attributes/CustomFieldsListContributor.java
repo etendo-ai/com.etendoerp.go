@@ -19,17 +19,23 @@ package com.etendoerp.go.attributes;
 
 import javax.enterprise.context.Dependent;
 
+import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONObject;
+
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoListContributor;
+import com.etendoerp.go.schemaforge.NeoListNarrowing;
 import com.etendoerp.go.schemaforge.NeoListPage;
+import com.etendoerp.go.schemaforge.NeoRefusalException;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
  * Plugs custom fields into every NEO REST list through the generic {@link NeoListContributor} hook: the
  * attribute filter/sort page ({@link AttributeListQuery}) and the {@code attrGrid=true} payload
- * ({@link AttributeGridPayload}). Both decline at once for a list without attribute parameters. The
- * {@code custom-fields} flag and the parameter checks already ran at the toggle point
- * ({@link CustomFieldsFlag#refusalForListParameters}) before any of this.
+ * ({@link AttributeGridPayload}), and the same attribute filter on a {@code _distinct} value fetch. All decline
+ * at once for a list without attribute parameters. On a list, the {@code custom-fields} flag and the parameter
+ * checks already ran at the toggle point ({@link CustomFieldsFlag#refusalForListParameters}) before any of this; a
+ * {@code _distinct} fetch skips the hook pipeline, so {@link #distinctNarrowing} runs that toggle point itself.
  */
 @Dependent
 public class CustomFieldsListContributor implements NeoListContributor {
@@ -42,6 +48,39 @@ public class CustomFieldsListContributor implements NeoListContributor {
 
   @Override
   public NeoResponse enrichList(NeoContext context, NeoResponse response) {
-    return AttributeGridPayload.requested(context) ? AttributeGridPayload.attach(context, response) : response;
+    NeoResponse grid = AttributeGridPayload.requested(context) ? AttributeGridPayload.attach(context, response)
+        : response;
+    // ETP-6584: the public API's payload; it declines by itself (flag off, another entity, an error response).
+    return CustomFieldValuesPayload.attach(context, grid);
+  }
+
+  /**
+   * ETP-6832: a {@code _distinct} value fetch is narrowed by the attribute filter exactly as the list page is. The
+   * fetch is served before the hook pipeline, so the toggle point runs here: flag off, a window that does not accept
+   * custom fields, a read by id or an orphan parameter answer the same refusal as on the list.
+   */
+  @Override
+  public NeoListNarrowing distinctNarrowing(NeoContext context) {
+    NeoResponse refusal = CustomFieldsFlag.refusalForListParameters(context);
+    if (refusal != null) {
+      throw new NeoRefusalException(refusal, messageKeyOf(refusal));
+    }
+    return AttributeListQuery.distinctNarrowing(context);
+  }
+
+  /** The first {@code messageKeys} entry of a refusal body, or its {@code code}. */
+  private static String messageKeyOf(NeoResponse refusal) {
+    JSONObject error = refusal.getBody() == null ? null : refusal.getBody().optJSONObject("error");
+    if (error == null) {
+      return null;
+    }
+    JSONArray keys = error.optJSONArray("messageKeys");
+    return keys != null && keys.length() > 0 ? keys.optString(0) : error.optString("code", null);
+  }
+
+  /** ETP-6584: a read by id carries the custom fields of its record when asked with {@code attrValues=true}. */
+  @Override
+  public NeoResponse enrichRead(NeoContext context, NeoResponse response) {
+    return CustomFieldValuesPayload.attach(context, response);
   }
 }

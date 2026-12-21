@@ -1,0 +1,43 @@
+<?xml version="1.0"?>
+  <database name="FUNCTION ETGO_AGENT_MSG_RATING">
+    <function name="ETGO_AGENT_MSG_RATING" type="VARCHAR" volatility="IMMUTABLE">
+      <parameter name="p_metadata" type="VARCHAR" mode="in">
+        <default/>
+      </parameter>
+      <parameter name="p_field" type="VARCHAR" mode="in">
+        <default/>
+      </parameter>
+      <body><![CDATA[v_json JSONB;
+  v_rating JSONB;
+  v_value VARCHAR;
+BEGIN
+  -- ETP-6557: the thumbs up/down of an agent chat answer lives in etcop_message.metadata as
+  -- {"rating":{"value":"up|down","comment":...,"ratedAt":...}}. The metadata is free text (null,
+  -- empty or not JSON on old rows): any problem reading it is "no rating", never an error, so the
+  -- views that call this function (the monitoring panel) cannot break.
+  IF p_metadata IS NULL OR position('"rating"' IN p_metadata) = 0 THEN
+    RETURN NULL;
+  END IF;
+  v_json := p_metadata::jsonb;
+  IF jsonb_typeof(v_json) <> 'object' THEN
+    RETURN NULL;
+  END IF;
+  v_rating := v_json -> 'rating';
+  IF v_rating IS NULL OR jsonb_typeof(v_rating) <> 'object' THEN
+    RETURN NULL;
+  END IF;
+  v_value := v_rating ->> 'value';
+  IF v_value IS NULL OR v_value NOT IN ('up', 'down') THEN
+    RETURN NULL;
+  END IF;
+  IF p_field = 'comment' THEN
+    RETURN NULLIF(v_rating ->> 'comment', '');
+  END IF;
+  RETURN v_value;
+EXCEPTION
+  WHEN OTHERS THEN
+    RETURN NULL;
+END ETGO_AGENT_MSG_RATING
+]]></body>
+    </function>
+  </database>

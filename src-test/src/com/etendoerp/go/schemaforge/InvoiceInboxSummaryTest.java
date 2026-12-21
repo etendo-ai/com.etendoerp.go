@@ -351,6 +351,19 @@ class InvoiceInboxSummaryTest {
   }
 
   @Test
+  @DisplayName("ETP-6364: historyMatch does not change what counts as a new product")
+  void newProductsIgnoresHistoryMatch() throws Exception {
+    JSONArray lines = new JSONArray()
+        .put(new JSONObject().put("product", new JSONObject().put(STATE, "linked")
+            .put("matchedBy", "history").put("historyMatch", "similar")))
+        .put(new JSONObject().put("product", new JSONObject().put(STATE, "new")
+            .put("historyMatch", "similar")))
+        .put(new JSONObject().put("product", new JSONObject().put(STATE, "new")));
+
+    assertEquals(2, InvoiceInboxSummary.newProducts(lines));
+  }
+
+  @Test
   @DisplayName("syncFrom writes the currency, the warning and the new products count")
   void syncFromWritesTheDerivedColumns() throws Exception {
     Currency eur = currency(2);

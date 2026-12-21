@@ -288,6 +288,18 @@ public class AttributeListRequestTest {
   }
 
   @Test
+  public void aDistinctFetchWithAttributeParametersIsNoLongerRefused() throws Exception {
+    try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
+      messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
+
+      assertNull(refusalCode("_distinct", "name", "attrFilters", "[]"));
+      assertNull(refusalCode("_distinct", "name", "attrFilterDef", NUM, "attrFilterMin", "1"));
+      assertNull(refusalCode("_distinct", "name", "attrSortDef", NUM));
+      assertEquals(List.of("_summary"), AttributeListRequest.VALUE_FETCH_PARAMETERS);
+    }
+  }
+
+  @Test
   public void theGridPayloadWithListCriteriaPasses() throws Exception {
     try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
       messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
@@ -385,6 +397,20 @@ public class AttributeListRequestTest {
     AttributeListHql between = hqlOf(op(DAT, "between", ",\"start\":\"2026-01-01\",\"end\":\"2026-01-31\""));
     assertEquals(midnight("2026-01-01"), between.getIdsBinds().get("attrV0From"));
     assertEquals(midnight("2026-02-01"), between.getIdsBinds().get("attrV0To"));
+  }
+
+  /** ETP-6584: the public API's gte / lte on a date are the whole calendar day, inclusive. */
+  @Test
+  public void dateGreaterOrEqualAndLessOrEqualIncludeTheWholeDay() {
+    AttributeListHql from = hqlOf(op(DAT, "greaterOrEqual", ",\"value\":\"2026-03-01\""));
+    assertTrue(from.getPredicate(), from.getPredicate().endsWith(" and attrf0.dateValue >= :attrV0From)"));
+    assertEquals("from the start of the day", midnight("2026-03-01"), from.getIdsBinds().get("attrV0From"));
+    assertFalse(from.getIdsBinds().containsKey("attrV0To"));
+
+    AttributeListHql until = hqlOf(op(DAT, "lessOrEqual", ",\"value\":\"2026-03-01\""));
+    assertTrue(until.getPredicate(), until.getPredicate().endsWith(" and attrf0.dateValue < :attrV0To)"));
+    assertEquals("up to the end of the day", midnight("2026-03-02"), until.getIdsBinds().get("attrV0To"));
+    assertFalse(until.getIdsBinds().containsKey("attrV0From"));
   }
 
   @Test

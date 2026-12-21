@@ -277,6 +277,27 @@ class InvoiceInboxValidatorTest {
     assertMissing(none, "line[0].product");
   }
 
+  @Test
+  @DisplayName("ETP-6364: the validator reads only state, id and new: historyMatch changes no verdict")
+  void historyMatchIsInvisibleToTheValidator() throws Exception {
+    JSONObject plain = complete();
+    JSONObject similar = complete();
+    firstLine(similar).getJSONObject(PRODUCT).put("matchedBy", "history").put("historyMatch", "similar");
+    assertTrue(validate(plain).isValid());
+    assertTrue(validate(similar).isValid());
+
+    JSONObject ambiguous = complete();
+    firstLine(ambiguous).put(PRODUCT, new JSONObject().put(STATE, AMBIGUOUS).put("historyMatch", "similar"));
+    assertMissing(ambiguous, "line[0].product");
+
+    JSONObject newWithout = complete();
+    firstLine(newWithout).put(PRODUCT, new JSONObject().put(STATE, NEW).put("historyMatch", "similar"));
+    JSONObject newPlain = complete();
+    firstLine(newPlain).put(PRODUCT, new JSONObject().put(STATE, NEW));
+    assertEquals(validate(newPlain).getMissing(), validate(newWithout).getMissing());
+    assertFalse(validate(newWithout).isValid());
+  }
+
   /** ETP-6050 D8: a new product also needs the category and the unit it will be created with. */
   private static JSONObject newProductWithCategoryAndUnit() throws Exception {
     return new JSONObject().put(STATE, NEW).put("new",

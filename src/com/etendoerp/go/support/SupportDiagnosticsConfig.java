@@ -35,6 +35,7 @@ final class SupportDiagnosticsConfig {
   static final String PROP_GITHUB_REPO = "support.github.repo";
   static final String PROP_ROADMAP_OWNER = "support.github.roadmap.owner";
   static final String PROP_ROADMAP_NUMBER = "support.github.roadmap.number";
+  static final String PROP_BFF_SECRET = "support.bff.secret";
   static final String PROP_DATADOG_API_KEY = "support.datadog.api.key";
   static final String PROP_DATADOG_APP_KEY = "support.datadog.app.key";
   static final String PROP_DATADOG_API_URL = "support.datadog.api.url";
@@ -45,6 +46,7 @@ final class SupportDiagnosticsConfig {
   static final String ENV_GITHUB_REPO = "ETGO_SUPPORT_GITHUB_REPO";
   static final String ENV_ROADMAP_OWNER = "ETGO_SUPPORT_GITHUB_ROADMAP_OWNER";
   static final String ENV_ROADMAP_NUMBER = "ETGO_SUPPORT_GITHUB_ROADMAP_NUMBER";
+  static final String ENV_BFF_SECRET = "ETGO_SUPPORT_BFF_SECRET";
   static final String ENV_DATADOG_API_KEY = "ETGO_SUPPORT_DATADOG_API_KEY";
   static final String ENV_DATADOG_APP_KEY = "ETGO_SUPPORT_DATADOG_APP_KEY";
   static final String ENV_DATADOG_API_URL = "ETGO_SUPPORT_DATADOG_API_URL";
@@ -63,6 +65,7 @@ final class SupportDiagnosticsConfig {
   final String githubRepo;
   final String roadmapOwner;
   final int roadmapNumber;
+  final String bffSecret;
   final String datadogApiKey;
   final String datadogAppKey;
   final String datadogApiUrl;
@@ -74,6 +77,7 @@ final class SupportDiagnosticsConfig {
     this.githubRepo = b.githubRepo;
     this.roadmapOwner = b.roadmapOwner;
     this.roadmapNumber = b.roadmapNumber;
+    this.bffSecret = b.bffSecret;
     this.datadogApiKey = b.datadogApiKey;
     this.datadogAppKey = b.datadogAppKey;
     this.datadogApiUrl = b.datadogApiUrl;
@@ -91,6 +95,7 @@ final class SupportDiagnosticsConfig {
     private String githubRepo;
     private String roadmapOwner;
     private int roadmapNumber;
+    private String bffSecret;
     private String datadogApiKey;
     private String datadogAppKey;
     private String datadogApiUrl;
@@ -114,6 +119,11 @@ final class SupportDiagnosticsConfig {
 
     Builder roadmapNumber(int value) {
       this.roadmapNumber = value;
+      return this;
+    }
+
+    Builder bffSecret(String value) {
+      this.bffSecret = value;
       return this;
     }
 
@@ -156,6 +166,7 @@ final class SupportDiagnosticsConfig {
             DEFAULT_ROADMAP_OWNER))
         .roadmapNumber(parseNumber(ConfigPropertyReader.readConfigValue(PROP_ROADMAP_NUMBER, ENV_ROADMAP_NUMBER,
             null)))
+        .bffSecret(ConfigPropertyReader.readConfigValue(PROP_BFF_SECRET, ENV_BFF_SECRET, null))
         .datadogApiKey(ConfigPropertyReader.readConfigValue(PROP_DATADOG_API_KEY, ENV_DATADOG_API_KEY, null))
         .datadogAppKey(ConfigPropertyReader.readConfigValue(PROP_DATADOG_APP_KEY, ENV_DATADOG_APP_KEY, null))
         .datadogApiUrl(ConfigPropertyReader.readConfigValue(PROP_DATADOG_API_URL, ENV_DATADOG_API_URL,
@@ -179,6 +190,11 @@ final class SupportDiagnosticsConfig {
 
   boolean githubEnabled() {
     return githubToken != null && !githubToken.isBlank();
+  }
+
+  /** Whether the BFF-only endpoints (roadmap, code search) can be served at all: they need a shared secret. */
+  boolean bffSecretConfigured() {
+    return bffSecret != null && !bffSecret.isBlank();
   }
 
   boolean datadogConfigured() {

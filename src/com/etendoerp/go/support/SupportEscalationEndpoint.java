@@ -44,7 +44,10 @@ import com.etendoerp.go.schemaforge.data.SupportConversation;
  * (Epic ETP-3504, fusion Copilot + ValerIA, phase F2). The core creates the Jira ticket itself and
  * escalates it, so the Copilot needs one call. Only with {@link SupportFeatureFlags#copilotNativeSupport}
  * on (else 404, as if the endpoint did not exist). Body: {@code {reason, kind?: "person" |
- * "system_failure", context?, findings?, attachments?}}.
+ * "system_failure" | "suggestion" | "bug", context?, findings?, attachments?}}. {@code suggestion} and
+ * {@code bug} (an idea or a failure the user asks to pass to the team) exist only with
+ * {@link SupportFeatureFlags#supportRoadmapTool}; they open a support-type and a bug-type ticket, and, unlike
+ * {@code system_failure}, need no error in the context.
  * <ul>
  * <li>{@code chatId}: the Copilot chat's id as the support case id (see
  * {@link SupportConversationsServlet#requestedConversationId}); the case is loaded or created for the
@@ -56,8 +59,11 @@ import com.etendoerp.go.schemaforge.data.SupportConversation;
  * NOTHING changes in the case — in particular no human takeover without a ticket.</li>
  * <li>Otherwise the ticket is created (linked to the previous one of a reopened case), the Copilot
  * conversation and an internal note posted, moved to "Work in progress" and assigned; the case keeps
- * the ticket, the reporter and the takeover: {@code 200 {ticket, alreadyEscalated:false}}. A failure
- * of any step after the creation is only logged.</li>
+ * the ticket, the reporter and the takeover: {@code 200 {ticket, alreadyEscalated:false}}. Not for
+ * {@code suggestion} and {@code bug}: each of those always opens its own new ticket (never the case's),
+ * without transition or assignee, and does NOT hand the chat to a person, the agent keeps answering; the case
+ * follows the ticket ({@link #linkReportToTicket}: Jira comments and the closure reach the chat) unless it
+ * already follows another one. A failure of any step after the creation is only logged.</li>
  * <li>{@code attachments} (optional, {@code [{name, mimeType, data(base64)}]}, the chat's files): uploaded to
  * the ticket last, within the same budget ({@link SupportJiraAttachments}: 10 files of 10 MB, images,
  * PDF, Word, Excel, CSV, text; the rest is skipped and logged, never an error). They are also kept in
@@ -126,9 +132,13 @@ final class SupportEscalationEndpoint {
         return;
       }
       String kind = body.optString(FIELD_KIND, SupportJiraEscalation.KIND_PERSON).trim();
-      if (!isValidKind(kind)) {
+      // "suggestion" and "bug" (an idea or a failure the user asks to pass to the team) exist only with the
+      // roadmap-tool flag; without it they are as unknown as any other kind.
+      boolean userReports = SupportFeatureFlags.supportRoadmapTool(accountEmail, ctx.clientId);
+      if (!isValidKind(kind, userReports)) {
         SupportConversationsServlet.writeError(response, HttpServletResponse.SC_BAD_REQUEST,
-            "Field kind must be \"person\" or \"system_failure\"");
+            userReports ? "Field kind must be \"person\", \"system_failure\", \"suggestion\" or \"bug\""
+                : "Field kind must be \"person\" or \"system_failure\"");
         return;
       }
 
@@ -142,7 +152,8 @@ final class SupportEscalationEndpoint {
         return;
       }
       try {
-        escalateLocked(chatId, body, reason, kind);
+        escalateLocked(chatId, body, reason, kind,
+            SupportFeatureFlags.supportJiraCreateVerify(accountEmail, ctx.clientId));
       } finally {
         lock.unlock();
       }
@@ -155,9 +166,11 @@ final class SupportEscalationEndpoint {
     }
   }
 
-  private static boolean isValidKind(String kind) {
+  private static boolean isValidKind(String kind, boolean userReports) {
     return SupportJiraEscalation.KIND_PERSON.equals(kind)
-        || SupportJiraEscalation.KIND_SYSTEM_FAILURE.equals(kind);
+        || SupportJiraEscalation.KIND_SYSTEM_FAILURE.equals(kind)
+        || (userReports && (SupportJiraEscalation.KIND_SUGGESTION.equals(kind)
+            || SupportJiraEscalation.KIND_BUG.equals(kind)));
   }
 
   /** Waits up to {@link SupportConversationsServlet#escalationLockWaitMs} for the lock; false if it was not got. */
@@ -170,8 +183,26 @@ final class SupportEscalationEndpoint {
     }
   }
 
+  /**
+   * Flag support-jira-create-verify: the escalation is accepted at once, the ticket is made in the background and the
+   * chat is told its key when it exists; 503 when Jira is not configured.
+   */
+  private void acceptInBackground(String chatId, String reason, String kind, SupportJiraEscalation.Request req,
+      List<SupportJiraAttachments.FileToUpload> files) throws Exception {
+    if (!SupportJiraEscalation.isConfigured()) {
+      SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_SERVICE_UNAVAILABLE,
+          new JSONObject().put(SupportConversationsServlet.FIELD_ERROR, ERROR_TICKET_UNAVAILABLE));
+      return;
+    }
+    SupportEscalationJob job = new SupportEscalationJob(store, ctx, chatId, reason, kind, req, files);
+    job.start();
+    log.info("Support case {} escalation ({}) accepted, request {}", chatId, kind, job.requestId);
+    SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_ACCEPTED,
+        pendingResult(job.requestId));
+  }
+
   /** The escalation proper, with the chat's lock held. */
-  private void escalateLocked(String chatId, JSONObject body, String reason, String kind)
+  private void escalateLocked(String chatId, JSONObject body, String reason, String kind, boolean createVerify)
       throws Exception {
     SupportConversation conv = store.findConversation(chatId);
     if (conv != null && !SupportConversationsServlet.belongsToUser(conv, ctx.userId)) {
@@ -184,6 +215,16 @@ final class SupportEscalationEndpoint {
         body.optJSONArray(SupportConversationsServlet.FIELD_ATTACHMENTS));
     if (isEscalatedToPerson(conv)) {
       replyAlreadyEscalated(conv, files);
+      return;
+    }
+
+    // Flag support-jira-create-verify: the same escalation of this chat a few minutes ago is not started twice.
+    String rememberedId = createVerify ? SupportEscalationJob.rememberedRequest(chatId, kind, reason) : null;
+    if (rememberedId != null) {
+      log.info("Support case {}: {} repeated, request {} answered again instead of starting another", chatId, kind,
+          rememberedId);
+      SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_ACCEPTED,
+          pendingResult(rememberedId));
       return;
     }
 
@@ -206,13 +247,21 @@ final class SupportEscalationEndpoint {
     SupportJiraEscalation.Request req = buildEscalationRequest(conv, chatId, ctx, reason, kind, userEmail,
         appContext);
     req.attachments = files;
+    req.createVerify = createVerify;
+    if (createVerify) {
+      acceptInBackground(chatId, reason, kind, req, files);
+      return;
+    }
     // Right after the ticket exists, before comments, transition, assignment and files: the case holds
     // the key and it is COMMITTED. Jira's webhooks about our own comments arrive within moments and look
     // the case up by key; until then they would find nothing and be dropped.
     final SupportConversation[] caseHolder = { conv };
     final boolean[] linkedEarly = { false };
+    final boolean handOver = !SupportJiraEscalation.isUserReport(kind);
+    // A hand-off links the case AND puts it under takeover; a report's ticket is linked without the takeover
+    // (the agent keeps the chat), so Jira's comments and its closure reach the chat all the same.
     req.onTicketCreated = key -> {
-      caseHolder[0] = linkCaseToTicket(caseHolder[0], chatId, reason, key, null, new Date());
+      caseHolder[0] = linkTicket(caseHolder[0], chatId, reason, key, null, new Date(), handOver);
       linkedEarly[0] = true;
       store.commitAndStart();
     };
@@ -223,7 +272,7 @@ final class SupportEscalationEndpoint {
       return;
     }
 
-    caseHolder[0] = completeLink(caseHolder[0], linkedEarly[0], result, chatId, reason);
+    caseHolder[0] = completeLink(caseHolder[0], linkedEarly[0], result, chatId, reason, handOver);
     // Committed before the lock is released: a second escalation of this chat must see it escalated.
     store.commitAndStart();
     // After the ticket work, so the Jira time budget is untouched; whatever Jira did with the files,
@@ -231,7 +280,7 @@ final class SupportEscalationEndpoint {
     if (storeFilesInEtendo(caseHolder[0], ctx, files) > 0) {
       store.commitAndStart();
     }
-    log.info("Support case {} escalated to a person: ticket {} ({})", chatId, result.ticketKey, kind);
+    log.info("Support case {} escalated ({}): ticket {}", chatId, kind, result.ticketKey);
     SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_OK,
         escalationResult(result.ticketKey, false));
   }
@@ -262,19 +311,31 @@ final class SupportEscalationEndpoint {
             body.optString(SupportConversationsServlet.FIELD_LOCALE, null)));
   }
 
-  /** Links the case to the ticket unless the early link (on creation) already did; commits nothing. */
-  private SupportConversation completeLink(SupportConversation current, boolean linkedEarly,
-      SupportJiraEscalation.Result result, String chatId, String reason) {
+  /**
+   * Links the case to the ticket unless the early link (on creation) already did; commits nothing.
+   *
+   * @param handOver true for a hand-off to a person, false for an idea or a failure report
+   */
+  SupportConversation completeLink(SupportConversation current, boolean linkedEarly,
+      SupportJiraEscalation.Result result, String chatId, String reason, boolean handOver) {
     if (linkedEarly) {
-      // Already linked and committed; only what the escalation learned afterwards is left.
-      if (result.reporterAccountId != null) {
+      // Already linked and committed; only what the escalation learned afterwards is left. A report's ticket
+      // may have been left unlinked (the case already follows another ticket): then it is not this one's.
+      boolean ours = handOver || result.ticketKey.equals(current.getJiraTicketKey());
+      if (result.reporterAccountId != null && ours) {
         current.setJiraReporterAccountId(result.reporterAccountId);
         store.saveConversation(current);
       }
       return current;
     }
     // An existing ticket was reused: this is the only link.
-    return linkCaseToTicket(current, chatId, reason, result.ticketKey, result.reporterAccountId, new Date());
+    return linkTicket(current, chatId, reason, result.ticketKey, result.reporterAccountId, new Date(), handOver);
+  }
+
+  SupportConversation linkTicket(SupportConversation existing, String chatId, String reason,
+      String ticketKey, String reporterAccountId, Date now, boolean handOver) {
+    return handOver ? linkCaseToTicket(existing, chatId, reason, ticketKey, reporterAccountId, now)
+        : linkReportToTicket(existing, chatId, reason, ticketKey, reporterAccountId, now);
   }
 
   /**
@@ -303,12 +364,13 @@ final class SupportEscalationEndpoint {
   }
 
   /**
-   * Links the case to its ticket and puts it under human takeover (creating the case when the chat has
-   * none, reopening it when closed), and saves it. Safe to run twice.
+   * Links the case to its ticket and puts it under human takeover (creating the case when the chat has none,
+   * reopening it when closed), and saves it. Safe to run twice. Only for the hand-off kinds: the ticket of an
+   * idea or a failure report ({@link SupportJiraEscalation#isUserReport}) goes through {@link #linkReportToTicket}.
    *
    * @return the case (the new one when it had to be created)
    */
-  private SupportConversation linkCaseToTicket(SupportConversation existing, String chatId,
+  SupportConversation linkCaseToTicket(SupportConversation existing, String chatId,
       String reason, String ticketKey, String reporterAccountId, Date now) {
     SupportConversation conv = existing;
     if (conv == null) {
@@ -327,10 +389,52 @@ final class SupportEscalationEndpoint {
     return conv;
   }
 
+  /**
+   * Links the case to the ticket of an idea or a failure report ({@link SupportJiraEscalation#isUserReport}), so the
+   * Jira webhooks (a support person's comments, the closure) find the chat and the views show the ticket. Unlike
+   * {@link #linkCaseToTicket} it does NOT put the case under human takeover: the agent keeps answering the chat.
+   * The case holds one ticket key only, so a case that already follows another ticket (a hand-off, an earlier
+   * report) keeps it and this ticket stays unlinked (logged). Safe to run twice. Saves, commits nothing.
+   *
+   * @return the case (the new one when the chat had none)
+   */
+  SupportConversation linkReportToTicket(SupportConversation existing, String chatId, String reason,
+      String ticketKey, String reporterAccountId, Date now) {
+    SupportConversation conv = existing;
+    if (conv == null) {
+      conv = newEscalationConversation(chatId, reason, now);
+      conv.setHumanTakeover(false);
+    } else {
+      String current = conv.getJiraTicketKey();
+      if (current != null && !current.isEmpty()) {
+        if (!current.equals(ticketKey)) {
+          log.warn("Support case {}: ticket {} of a report NOT linked, the case already follows {}: its Jira "
+              + "comments will not reach the chat", chatId, ticketKey, current);
+        }
+        return conv;
+      }
+      if (SupportConversationsServlet.STATUS_CLOSED.equals(conv.getStatus())) {
+        SupportConversationSupport.applyReopenState(conv, now, true);
+      }
+    }
+    conv.setJiraTicketKey(ticketKey);
+    if (reporterAccountId != null) {
+      conv.setJiraReporterAccountId(reporterAccountId);
+    }
+    conv.setLastActivity(now);
+    store.saveConversation(conv);
+    return conv;
+  }
+
   private static boolean isEscalatedToPerson(SupportConversation conv) {
     return conv != null && conv.getJiraTicketKey() != null && !conv.getJiraTicketKey().isEmpty()
         && Boolean.TRUE.equals(conv.isHumanTakeover())
         && SupportConversationsServlet.STATUS_OPEN.equals(conv.getStatus());
+  }
+
+  /** {@code 202}: accepted, the ticket is being made (flag support-jira-create-verify). */
+  private static JSONObject pendingResult(String requestId) throws JSONException {
+    return new JSONObject().put("status", "pending").put("requestId", requestId);
   }
 
   private static JSONObject escalationResult(String ticket, boolean already) throws JSONException {
@@ -349,15 +453,17 @@ final class SupportEscalationEndpoint {
     for (int i = 0; findings != null && i < findings.length(); i++) {
       req.findings.add(findings.optString(i));
     }
-    String key = conv == null ? null : conv.getJiraTicketKey();
+    // An idea or a failure report always gets its own, new ticket: the case's ticket belongs to the person
+    // hand-off and is never reused (or linked to) by a report.
+    String key = conv == null || SupportJiraEscalation.isUserReport(kind) ? null : conv.getJiraTicketKey();
     boolean hasKey = key != null && !key.isEmpty();
     boolean closed = conv != null && SupportConversationsServlet.STATUS_CLOSED.equals(conv.getStatus());
     if (hasKey && !closed) {
       req.existingKey = key;
     } else if (hasKey) {
       req.previousKey = key;
-    } else if (conv != null && conv.getPreviousJiraTicketKey() != null
-        && !conv.getPreviousJiraTicketKey().isEmpty()) {
+    } else if (conv != null && !SupportJiraEscalation.isUserReport(kind)
+        && conv.getPreviousJiraTicketKey() != null && !conv.getPreviousJiraTicketKey().isEmpty()) {
       req.previousKey = conv.getPreviousJiraTicketKey();
     }
     if (req.existingKey == null) {
@@ -367,6 +473,15 @@ final class SupportEscalationEndpoint {
     req.internalNote = SupportJiraEscalation.buildInternalNote(reason, appContext,
         SupportJiraEscalation.Settings.fromRuntime().datadogUrl);
     return req;
+  }
+
+  /** A case for the chat that is not handed to a person: no ticket key, no takeover (it only holds the system's messages). */
+  SupportConversation newReportConversation(String chatId, String reason, Date now) {
+    SupportConversation conv = newEscalationConversation(chatId, reason, now);
+    conv.setHumanTakeover(false);
+    // Saved now: the message that follows refers to it.
+    store.saveConversation(conv);
+    return conv;
   }
 
   /** The support case of a Copilot chat, created like a new conversation is, without the ADK. */

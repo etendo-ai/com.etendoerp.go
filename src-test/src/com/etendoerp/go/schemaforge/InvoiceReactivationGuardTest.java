@@ -375,6 +375,77 @@ public class InvoiceReactivationGuardTest {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // ETP-6759 — "tbaiSent": TBAI_REACTIVATE_INV refuses any invoice with em_tbai_issent='Y'
+  // ---------------------------------------------------------------------------
+
+  /**
+   * A TicketBAI-accepted invoice with no rectificativa used to pass this guard, and the database's
+   * own TicketBAI extension point then refused the reactivation. It is refused up front now.
+   */
+  @Test
+  public void anInvoiceSentToTicketBaiIsBlockedWithItsOwnReason() throws Exception {
+    Invoice invoice = invoice(true);
+    when(invoice.getETGOTbaiStatus()).thenReturn("Recibido");
+    when(invoice.isTbaiIssent()).thenReturn(true);
+
+    JSONObject body = body(check(reactivateAction(rootBody("RE")), invoice, rectificativaRows()));
+
+    assertFalse(body.getBoolean("success"));
+    assertEquals(InvoiceReactivationGuard.MSG_REACTIVATE_TBAI_SENT,
+        body.getJSONArray("messageKeys").getString(0));
+    assertTrue(body.getString("message").contains("TicketBAI"));
+  }
+
+  @Test
+  public void aRejectedTicketBaiInvoiceIsNotSentAndStaysReactivatable() throws Exception {
+    Invoice invoice = invoice(true);
+    when(invoice.getETGOTbaiStatus()).thenReturn("Rechazado");
+    when(invoice.isTbaiIssent()).thenReturn(false);
+
+    assertNull(check(reactivateAction(rootBody("RE")), invoice, rectificativaRows()));
+  }
+
+  @Test
+  public void theFiscalRectifiedReasonWinsOverTbaiSent() throws Exception {
+    Invoice invoice = invoice(true);
+    when(invoice.getETGOTbaiStatus()).thenReturn("Recibido");
+    when(invoice.isTbaiIssent()).thenReturn(true);
+
+    JSONObject body = body(check(reactivateAction(rootBody("RE")), invoice,
+        rectificativaRows("RECT-010")));
+
+    assertEquals(InvoiceReactivationGuard.MSG_REACTIVATE_FISCAL_RECTIFIED,
+        body.getJSONArray("messageKeys").getString(0));
+  }
+
+  @Test
+  public void enrichNamesTheTbaiSentReasonWithoutFiscalDetails() throws Exception {
+    Invoice invoice = invoice(true);
+    when(invoice.isTbaiIssent()).thenReturn(true);
+    JSONObject rec = new JSONObject();
+
+    try (MockedStatic<OBContext> obc = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> dal = Mockito.mockStatic(OBDal.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dal.when(OBDal::getInstance).thenReturn(obDal);
+      when(obDal.get(Invoice.class, INVOICE_ID)).thenReturn(invoice);
+      Connection conn = mock(Connection.class);
+      when(obDal.getConnection()).thenReturn(conn);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      ResultSet rs = rectificativaRows();
+      when(ps.executeQuery()).thenReturn(rs);
+      InvoiceReactivationGuard.enrichReactivationBlock(rec, INVOICE_ID);
+    }
+
+    assertTrue(rec.getBoolean("reactivationBlocked"));
+    assertEquals(InvoiceReactivationGuard.REASON_TBAI_SENT,
+        rec.getString("reactivationBlockedReason"));
+    assertFalse(rec.has("reactivationBlockedFiscalSystem"));
+    assertFalse(rec.has("reactivationBlockedRectificativas"));
+  }
+
   /** The message lists every completed rectificativa, in the plural form. */
   @Test
   public void multipleCompletedRectificativasAreAllListed() throws Exception {

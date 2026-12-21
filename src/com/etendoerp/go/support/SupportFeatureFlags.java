@@ -36,6 +36,18 @@ public final class SupportFeatureFlags {
   /** JSON key of the native-support capability in {@code /sws/support/capabilities} (Epic ETP-3504, 11-30). */
   public static final String CAPABILITY_COPILOT_NATIVE_SUPPORT = "copilotNativeSupport";
 
+  /** JSON key of the roadmap-tool capability in {@code /sws/support/capabilities} (Epic ETP-3504, 12-14). */
+  public static final String CAPABILITY_SUPPORT_ROADMAP_TOOL = "supportRoadmapTool";
+
+  /** JSON keys of the answer-quality, turn-logging, strong-model and code-search capabilities (Epic ETP-3504, 12-14). */
+  public static final String CAPABILITY_SUPPORT_ANSWER_QUALITY = "supportAnswerQuality";
+  public static final String CAPABILITY_SUPPORT_TURN_LOGGING = "supportTurnLogging";
+  public static final String CAPABILITY_SUPPORT_STRONG_MODEL = "supportStrongModel";
+  public static final String CAPABILITY_SUPPORT_CODE_SEARCH = "supportCodeSearch";
+
+  /** JSON key of the user-features capability (Epic ETP-3504, 12-15). */
+  public static final String CAPABILITY_SUPPORT_USER_FEATURES = "supportUserFeatures";
+
   private SupportFeatureFlags() {
   }
 
@@ -66,6 +78,95 @@ public final class SupportFeatureFlags {
   public static boolean copilotNativeSupport(String accountEmail, String clientId) {
     return unifiedSupportCopilot(accountEmail, clientId)
         && isEnabled(GoFeatureFlags.FLAG_COPILOT_NATIVE_SUPPORT, accountEmail, clientId);
+  }
+
+  /**
+   * Whether the Copilot has the roadmap tool and opens support tickets for ideas and reports. It only
+   * counts on top of the native support: the unified, the native and this flag must all resolve to on.
+   *
+   * @param accountEmail the {@code ETGO_ACCOUNT} email; blank matches no per-account rule
+   * @param clientId the tenant; blank is omitted
+   * @return {@code true} only when native support and the roadmap-tool flag are both on
+   */
+  public static boolean supportRoadmapTool(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_ROADMAP_TOOL, accountEmail, clientId);
+  }
+
+  /**
+   * The answer-quality prompt rules of the native support; needs native support on as well.
+   *
+   * @param accountEmail the {@code ETGO_ACCOUNT} email; blank matches no per-account rule
+   * @param clientId the tenant; blank is omitted
+   * @return {@code true} only when native support and this flag are both on
+   */
+  public static boolean supportAnswerQuality(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_ANSWER_QUALITY, accountEmail, clientId);
+  }
+
+  /**
+   * The per-turn diagnostics log line of the AI BFF; needs native support on as well.
+   *
+   * @param accountEmail the {@code ETGO_ACCOUNT} email; blank matches no per-account rule
+   * @param clientId the tenant; blank is omitted
+   * @return {@code true} only when native support and this flag are both on
+   */
+  public static boolean supportTurnLogging(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_TURN_LOGGING, accountEmail, clientId);
+  }
+
+  /**
+   * The stronger model of the native support (the AI BFF reads its id from the environment); needs native
+   * support on as well.
+   *
+   * @param accountEmail the {@code ETGO_ACCOUNT} email; blank matches no per-account rule
+   * @param clientId the tenant; blank is omitted
+   * @return {@code true} only when native support and this flag are both on
+   */
+  public static boolean supportStrongModel(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_STRONG_MODEL, accountEmail, clientId);
+  }
+
+  /**
+   * The verified Jira ticket creation of the support escalation (recover after a timeout, no duplicates); needs
+   * native support on as well.
+   *
+   * @param accountEmail the {@code ETGO_ACCOUNT} email; blank matches no per-account rule
+   * @param clientId the tenant; blank is omitted
+   * @return {@code true} only when native support and this flag are both on
+   */
+  public static boolean supportJiraCreateVerify(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_JIRA_CREATE_VERIFY, accountEmail, clientId);
+  }
+
+  /**
+   * The read-only code search of the native support ({@code POST /sws/support/code-search}); needs native
+   * support on as well.
+   *
+   * @param accountEmail the {@code ETGO_ACCOUNT} email; blank matches no per-account rule
+   * @param clientId the tenant; blank is omitted
+   * @return {@code true} only when native support and this flag are both on
+   */
+  public static boolean supportCodeSearch(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_CODE_SEARCH, accountEmail, clientId);
+  }
+
+  /**
+   * The user's own product features ({@code POST /sws/support/features}, flag state on the roadmap items); needs
+   * native support on as well.
+   *
+   * @param accountEmail the {@code ETGO_ACCOUNT} email; blank matches no per-account rule
+   * @param clientId the tenant; blank is omitted
+   * @return {@code true} only when native support and this flag are both on
+   */
+  public static boolean supportUserFeatures(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_USER_FEATURES, accountEmail, clientId);
   }
 
   /**

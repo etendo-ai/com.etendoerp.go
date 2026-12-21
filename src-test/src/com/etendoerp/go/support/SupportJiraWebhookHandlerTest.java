@@ -1962,4 +1962,99 @@ class SupportJiraWebhookHandlerTest {
       assertTrue(capture.toString().contains("\"status\":\"ok\""));
     }
   }
+
+  // -------------------------------------------------------------------------
+  // Webhook events that match no conversation are logged (WARN): a ticket made without its link to the chat
+  // (as the async suggestions were) must show up in the logs, not be dropped silently.
+  // -------------------------------------------------------------------------
+
+  @Nested
+  @DisplayName("Unmatched webhook events log a WARN with the issue key and the reason, nothing personal")
+  class UnmatchedEventsAreLogged {
+
+    private final List<String> warnings = new ArrayList<>();
+    private org.apache.logging.log4j.core.config.LoggerConfig loggerConfig;
+    private org.apache.logging.log4j.core.appender.AbstractAppender appender;
+
+    @org.junit.jupiter.api.BeforeEach
+    void captureWarnings() {
+      String name = SupportJiraWebhookHandler.class.getName();
+      org.apache.logging.log4j.core.config.Configurator.setLevel(name, org.apache.logging.log4j.Level.WARN);
+      org.apache.logging.log4j.core.LoggerContext context =
+          (org.apache.logging.log4j.core.LoggerContext) org.apache.logging.log4j.LogManager.getContext(false);
+      loggerConfig = context.getConfiguration().getLoggerConfig(name);
+      appender = new org.apache.logging.log4j.core.appender.AbstractAppender("unmatched-capture", null, null, true,
+          org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY) {
+        @Override
+        public void append(org.apache.logging.log4j.core.LogEvent event) {
+          if (event.getLevel() == org.apache.logging.log4j.Level.WARN) {
+            warnings.add(event.getMessage().getFormattedMessage());
+          }
+        }
+      };
+      appender.start();
+      loggerConfig.addAppender(appender, org.apache.logging.log4j.Level.WARN, null);
+      context.updateLoggers();
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void stopCapturing() {
+      loggerConfig.removeAppender("unmatched-capture");
+      appender.stop();
+    }
+
+    @Test
+    @DisplayName("A comment on an issue no conversation is linked to: still no_conversation, plus a WARN with the key")
+    void commentWithoutConversationWarns() throws Exception {
+      StringWriter capture = new StringWriter();
+      HttpServletResponse response = mockResponse(capture);
+      SupportJiraWebhookHandler.JiraWebhookComment comment = new SupportJiraWebhookHandler.JiraWebhookComment(
+          "EGS-711", "c1", "Agente Secreto", "agente@secreto.test", "acc-1", "Texto privado del comentario", null);
+
+      SupportJiraWebhookHandler.storeJiraWebhookComment(store, response, comment);
+
+      assertTrue(capture.toString().contains("no_conversation"));
+      assertEquals(1, warnings.size());
+      assertTrue(warnings.get(0).contains("EGS-711"), warnings.get(0));
+      assertTrue(warnings.get(0).contains("no conversation is linked"), warnings.get(0));
+      assertTrue(warnings.get(0).contains("comment"), warnings.get(0));
+      assertFalse(warnings.get(0).contains("Agente Secreto") || warnings.get(0).contains("secreto.test")
+          || warnings.get(0).contains("Texto privado"), "nothing personal in the log");
+    }
+
+    @Test
+    @DisplayName("A closure and an assignee reset on an unlinked issue warn too")
+    void closureAndAssigneeResetWarn() throws Exception {
+      SupportJiraWebhookHandler.handleTicketClosed(store, mockResponse(new StringWriter()), "EGS-712");
+      SupportJiraWebhookHandler.handleAssigneeReset(store, mockResponse(new StringWriter()), "EGS-713");
+
+      assertEquals(2, warnings.size(), warnings.toString());
+      assertTrue(warnings.get(0).contains("EGS-712") && warnings.get(0).contains("ticket closed"));
+      assertTrue(warnings.get(1).contains("EGS-713") && warnings.get(1).contains("assignee reset"));
+    }
+
+    @Test
+    @DisplayName("A linked issue does not warn")
+    void linkedIssueDoesNotWarn() throws Exception {
+      StringWriter capture = new StringWriter();
+      SupportConversation conv = mockConversation("conv-ok");
+      when(store.findConversationByJiraKey("EGS-714")).thenReturn(conv);
+
+      SupportJiraWebhookHandler.handleTicketClosed(store, mockResponse(capture), "EGS-714");
+
+      assertTrue(capture.toString().contains("\"status\":\"ok\""));
+      assertTrue(warnings.isEmpty(), warnings.toString());
+    }
+
+    @Test
+    @DisplayName("The key is cleaned before it is logged (no line breaks or odd characters) and cut to a sane length")
+    void keyIsSanitised() {
+      SupportJiraWebhookHandler.warnUnmatched("EGS-1\nFORGED " + "X".repeat(100), "comment");
+
+      assertEquals(1, warnings.size());
+      assertFalse(warnings.get(0).contains("\n"));
+      assertFalse(warnings.get(0).contains("FORGED "));
+      assertTrue(warnings.get(0).length() < 200);
+    }
+  }
 }

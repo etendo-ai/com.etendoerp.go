@@ -27,6 +27,7 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -61,6 +62,8 @@ import com.etendoerp.go.rest.AccountRegistrationService.EmailStatus;
 import com.etendoerp.go.rest.SignupAccountService;
 import com.etendoerp.go.rest.SignupAccountService.LinkRefusal;
 import com.etendoerp.go.rest.SignupAccountService.LoginLink;
+import com.etendoerp.go.rest.SignupAccountService.DemoReplacement;
+import com.etendoerp.go.rest.SignupAccountService.ReplaceOutcome;
 import com.etendoerp.go.rest.SignupAccountService.RetryOutcome;
 
 /**
@@ -115,6 +118,7 @@ class SignupApiServletTest {
   void tearDown() {
     obContext.close();
     System.clearProperty(SignupApiKeys.PROPERTY);
+    System.clearProperty(SignupDemoReplacement.CHANNELS_PROPERTY);
   }
 
   private void call(String method, String path, String key, String json) throws Exception {
@@ -362,6 +366,106 @@ class SignupApiServletTest {
 
     assertEquals(409, status);
     assertEquals("RETRY_NOT_ALLOWED", error().getString("code"));
+  }
+
+  // ===================== ETP-6861: replacing a demo =====================
+
+  private static final String REPLACE = "/accounts/" + ACCOUNT_ID + "/demo/replace";
+
+  @Test
+  void aChannelThatIsNotNamedMayNotReplaceADemo() throws Exception {
+    call("POST", REPLACE, "");
+    assertEquals(403, status);
+    assertEquals("CHANNEL_NOT_ALLOWED", error().getString("code"));
+
+    resetBody();
+    System.setProperty(SignupDemoReplacement.CHANNELS_PROPERTY, "ci, crm");
+    call("POST", REPLACE, "");
+    assertEquals(403, status);
+    verify(signups, never()).replaceDemo(anyString(), any());
+  }
+
+  @Test
+  void unsetTheAgentChannelMayReplaceAndASetListOverridesIt() throws Exception {
+    String agentKey = "agent-key-0123456789abcdef0123456789abcdef";
+    System.setProperty(SignupApiKeys.PROPERTY, "web:" + SignupApiKeysTest.hashOf(KEY)
+        + ",agent:" + SignupApiKeysTest.hashOf(agentKey));
+    when(signups.replaceDemo(eq(ACCOUNT_ID), any())).thenReturn(ReplaceOutcome.STARTED);
+
+    call("POST", REPLACE, agentKey, "");
+    assertEquals(202, status);
+
+    resetBody();
+    System.setProperty(SignupDemoReplacement.CHANNELS_PROPERTY, "ci");
+    call("POST", REPLACE, agentKey, "");
+    assertEquals(403, status);
+    assertEquals("CHANNEL_NOT_ALLOWED", error().getString("code"));
+    verify(signups, times(1)).replaceDemo(anyString(), any());
+  }
+
+  @Test
+  void aNamedChannelReplacesTheDemoWithTheGivenChanges() throws Exception {
+    System.setProperty(SignupDemoReplacement.CHANNELS_PROPERTY, "ci,web");
+    when(signups.replaceDemo(eq(ACCOUNT_ID), any())).thenReturn(ReplaceOutcome.STARTED);
+
+    call("POST", REPLACE, "{\"companyName\":\" CI 21-12 \",\"includeSampleData\":true}");
+
+    assertEquals(202, status);
+    assertEquals("provisioning", json().getString("status"));
+    verify(signups).replaceDemo(ACCOUNT_ID, new DemoReplacement("CI 21-12", true));
+  }
+
+  @Test
+  void anEmptyBodyKeepsTheCurrentCompanyData() throws Exception {
+    System.setProperty(SignupDemoReplacement.CHANNELS_PROPERTY, "web");
+    when(signups.replaceDemo(eq(ACCOUNT_ID), any())).thenReturn(ReplaceOutcome.STARTED);
+
+    call("POST", REPLACE, "");
+
+    assertEquals(202, status);
+    verify(signups).replaceDemo(ACCOUNT_ID, new DemoReplacement(null, null));
+    verifyNoInteractions(registration);
+  }
+
+  @Test
+  void aBadReplacementBodyIsRefusedBeforeAnythingChanges() throws Exception {
+    System.setProperty(SignupDemoReplacement.CHANNELS_PROPERTY, "web");
+
+    call("POST", REPLACE, "{\"companyName\":\"  \"}");
+    assertEquals(400, status);
+    assertEquals("companyName", error().getString("field"));
+
+    resetBody();
+    call("POST", REPLACE, "{\"includeSampleData\":\"yes\"}");
+    assertEquals(400, status);
+
+    resetBody();
+    when(registration.isReservedCompanyName("Etendo")).thenReturn(true);
+    call("POST", REPLACE, "{\"companyName\":\"Etendo\"}");
+    assertEquals(400, status);
+    assertEquals("RESERVED_COMPANY_NAME", error().getString("code"));
+
+    verify(signups, never()).replaceDemo(anyString(), any());
+  }
+
+  @Test
+  void eachRefusalHasItsOwnCode() throws Exception {
+    System.setProperty(SignupDemoReplacement.CHANNELS_PROPERTY, "web");
+    Object[][] cases = {
+        {ReplaceOutcome.NOT_FOUND, 404, "ACCOUNT_NOT_FOUND"},
+        {ReplaceOutcome.NOT_INTERNAL, 403, "DOMAIN_NOT_ALLOWED"},
+        {ReplaceOutcome.NOT_VERIFIED, 409, "EMAIL_NOT_VERIFIED"},
+        {ReplaceOutcome.IN_PROGRESS, 409, "PROVISIONING_IN_PROGRESS"},
+        {ReplaceOutcome.FAILED, 409, "ENVIRONMENT_NOT_READY"},
+        {ReplaceOutcome.OTHER_ENVIRONMENTS, 409, "ACCOUNT_HAS_OTHER_ENVIRONMENTS"},
+    };
+    for (Object[] refusal : cases) {
+      resetBody();
+      when(signups.replaceDemo(eq(ACCOUNT_ID), any())).thenReturn((ReplaceOutcome) refusal[0]);
+      call("POST", REPLACE, "");
+      assertEquals(refusal[1], status, refusal[0].toString());
+      assertEquals(refusal[2], error().getString("code"));
+    }
   }
 
   @Test

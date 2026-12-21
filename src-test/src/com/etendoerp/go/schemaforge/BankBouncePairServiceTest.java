@@ -180,6 +180,8 @@ class BankBouncePairServiceTest {
    */
   @BeforeEach
   void setUp() {
+    resetInternalTenant();
+    seedInternalTenantFalse();
     for (String column : new String[] { StatementLineDiscard.COL_IS_DISCARDED,
         StatementLineDiscard.COL_DISCARD_LINE, StatementLineDiscard.COL_TRANSACTION_IDENTIFIER,
         BankBouncePairService.COL_PAIR_LINE, BankBouncePairService.COL_DISCARDED_AT,
@@ -242,6 +244,7 @@ class BankBouncePairServiceTest {
   void tearDown() {
     BankBounceKpiTelemetry.setTelemetryService(null);
     BankBounceAi.reset();
+    resetInternalTenant();
     filter.close();
     flag.close();
     messages.close();
@@ -3429,28 +3432,55 @@ class BankBouncePairServiceTest {
     }
   }
 
+  /** Clears the {@code NeoInternalTenant} cache so no answer leaks between tests. */
+  private static void resetInternalTenant() {
+    try {
+      java.lang.reflect.Method reset =
+          com.etendoerp.go.schemaforge.telemetry.NeoInternalTenant.class
+              .getDeclaredMethod("resetForTests");
+      reset.setAccessible(true);
+      reset.invoke(null);
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  /** Caches {@code internal = false} for the test tenant, so no DB read happens on the sender. */
+  @SuppressWarnings("unchecked")
+  private static void seedInternalTenantFalse() {
+    try {
+      java.lang.reflect.Field field =
+          com.etendoerp.go.schemaforge.telemetry.NeoInternalTenant.class
+              .getDeclaredField("INTERNAL_UNTIL");
+      field.setAccessible(true);
+      ((Map<String, Long>) field.get(null)).put(CLIENT_ID, Long.MAX_VALUE);
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
   /** The properties of a decision whose proposal detection gave. */
   private static final Set<String> DECIDED_KEYS = Set.of("account_id", "channel", "flag_enabled",
       "detection_signal", "signals_count", "confidence", "ambiguous", "adjacent", "preselected",
-      "chosen_among_alternatives", "decision", "surface");
+      "chosen_among_alternatives", "decision", "surface", "internal");
   /** {@link #DECIDED_KEYS} with the four AI facts of a recommended and assessed decision. */
   private static final Set<String> DECIDED_AI_KEYS = Set.of("account_id", "channel",
       "flag_enabled", "detection_signal", "signals_count", "confidence", "ambiguous", "adjacent",
       "preselected", "chosen_among_alternatives", "decision", "surface", "ai_assessed",
-      "ai_recommended", "ai_probability", "ai_recommendation_accepted");
+      "ai_recommended", "ai_probability", "ai_recommendation_accepted", "internal");
   /** The properties of a {@code failed} decision on a group detection does not see. */
   private static final Set<String> DECIDED_UNKNOWN_PROPOSAL_KEYS = Set.of("account_id", "channel",
-      "flag_enabled", "decision", "surface");
+      "flag_enabled", "decision", "surface", "internal");
   /** The properties of a restored pair. */
   private static final Set<String> RESTORED_KEYS = Set.of("account_id", "channel", "flag_enabled",
-      "detection_signal", "confidence", "preselected", "days_since_decided");
+      "detection_signal", "confidence", "preselected", "days_since_decided", "internal");
   /** The properties of a restored pair whose discard time is unknown. */
   private static final Set<String> RESTORED_KEYS_WITHOUT_DAYS = Set.of("account_id", "channel",
-      "flag_enabled", "detection_signal", "confidence", "preselected");
+      "flag_enabled", "detection_signal", "confidence", "preselected", "internal");
   /** The properties of the {@code applySuggestions} summary. */
   private static final Set<String> SUMMARY_KEYS = Set.of("account_id", "channel", "flag_enabled",
       "pairs_shown", "pairs_discarded", "pairs_unchecked", "pairs_sent_to_panel",
-      "preselection_changed");
+      "preselection_changed", "internal");
 
   /** The sanitized events the real telemetry service of {@link #realTelemetry} submitted. */
   private final List<NeoTelemetryEvent> sent = new CopyOnWriteArrayList<>();
@@ -3515,6 +3545,7 @@ class BankBouncePairServiceTest {
     assertEquals(kept, event.getProperties(), "the allowlist dropped or changed a property");
     assertEquals(keys, event.getProperties().keySet());
     assertEquals(Boolean.TRUE, event.getProperties().get("flag_enabled"));
+    assertEquals(Boolean.FALSE, event.getProperties().get("internal"));
     assertNoRecordData(event.getProperties());
   }
 

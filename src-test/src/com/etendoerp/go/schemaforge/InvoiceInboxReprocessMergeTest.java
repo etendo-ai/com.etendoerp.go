@@ -457,6 +457,48 @@ class InvoiceInboxReprocessMergeTest {
         .getString("name"));
   }
 
+  private static JSONObject similarHistory(String id) throws JSONException {
+    return new JSONObject().put("state", "linked").put("id", id).put("matchedBy", "history")
+        .put("historyMatch", "similar");
+  }
+
+  @Test
+  @DisplayName("ETP-6364: an automatic near-history product nobody edited takes the new reading's product whole; no stale historyMatch leaks, a new one is carried intact")
+  void anAutomaticSimilarHistoryProductFollowsTheNewReading() throws Exception {
+    JSONObject current = baseline();
+    current.getJSONArray("lines").getJSONObject(0).put("product", similarHistory("OLD0"));
+    current.getJSONArray("lines").getJSONObject(1).put("product", similarHistory("OLD1"));
+    JSONObject fresh = fresh();
+    fresh.getJSONArray("lines").getJSONObject(1).put("product", similarHistory("NEW1"));
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(current,
+        baseline(), fresh);
+
+    JSONObject identical = lineOf(result, 0).getJSONObject("product");
+    assertEquals("P0", identical.getString("id"));
+    assertFalse(identical.has("historyMatch"));
+    JSONObject near = lineOf(result, 1).getJSONObject("product");
+    assertEquals(similarHistory("NEW1").toString(), near.toString());
+    assertFalse(result.anyEdit());
+  }
+
+  @Test
+  @DisplayName("ETP-6364: a manual product is carried exactly as stored (extra keys and all), and a near-history one the user did not touch is not an edit")
+  void aManualProductIsCarriedUntouched() throws Exception {
+    JSONObject manual = new JSONObject().put("state", "linked").put("id", "PX")
+        .put("name", "Mine").put("matchedBy", "manual")
+        .put("candidates", new JSONArray().put(new JSONObject().put("id", "P3")));
+    JSONObject current = baseline();
+    current.getJSONArray("lines").getJSONObject(0).put("product", new JSONObject(manual.toString()));
+    current.getJSONArray("lines").getJSONObject(1).put("product", similarHistory("OLD1"));
+
+    InvoiceInboxReprocessMerge.Result result = merge(current);
+
+    assertEquals(manual.toString(), lineOf(result, 0).getJSONObject("product").toString());
+    assertFalse(lineOf(result, 1).getJSONObject("product").has("historyMatch"));
+    assertTrue(result.anyEdit());
+  }
+
   @Test
   @DisplayName("a line the user removed stays removed")
   void aRemovedLineStaysRemoved() throws Exception {
@@ -521,5 +563,146 @@ class InvoiceInboxReprocessMergeTest {
 
     assertEquals("F-2", header(result).getString("documentNo"));
     assertFalse(result.anyEdit());
+  }
+
+  // ---------------------------------------------------------------- ETP-6361: both address layouts
+
+  private static JSONObject flatAddress() throws JSONException {
+    return new JSONObject().put("name", "Acme").put("taxId", "B1").put("address", "Calle Mayor 10");
+  }
+
+  private static JSONObject splitAddress() throws JSONException {
+    return new JSONObject().put("name", "Acme").put("taxId", "B1").put("address", "Calle Mayor")
+        .put("buildingNumber", "10");
+  }
+
+  private static JSONObject newVendorWith(JSONObject extracted) throws JSONException {
+    return new JSONObject().put("state", "new").put("extracted", extracted);
+  }
+
+  private static JSONObject docWith(JSONObject vendor) throws JSONException {
+    return document("F-1", "2026-10-30", vendor);
+  }
+
+  @Test
+  @DisplayName("ETP-6361: a stored flat vendor equal to the other-layout baseline is untouched: the fresh split replaces it")
+  void aStoredFlatVendorIsReplacedWhenItMatchesTheOtherLayoutBaseline() throws Exception {
+    JSONObject fresh = docWith(newVendorWith(splitAddress()));
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(
+        docWith(newVendorWith(flatAddress())), docWith(newVendorWith(splitAddress())),
+        docWith(newVendorWith(flatAddress())), fresh);
+
+    assertEquals(splitAddress().toString(),
+        header(result).getJSONObject("vendor").getJSONObject("extracted").toString());
+    assertFalse(result.vendorCarried());
+    assertFalse(result.anyEdit());
+  }
+
+  @Test
+  @DisplayName("ETP-6361: the mirror: a stored split vendor, flat baseline, split other layout: the fresh flat replaces it")
+  void aStoredSplitVendorIsReplacedWhenItMatchesTheOtherLayoutBaseline() throws Exception {
+    JSONObject fresh = docWith(newVendorWith(flatAddress()));
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(
+        docWith(newVendorWith(splitAddress())), docWith(newVendorWith(flatAddress())),
+        docWith(newVendorWith(splitAddress())), fresh);
+
+    assertEquals(flatAddress().toString(),
+        header(result).getJSONObject("vendor").getJSONObject("extracted").toString());
+    assertFalse(result.vendorCarried());
+    assertFalse(result.anyEdit());
+  }
+
+  @Test
+  @DisplayName("ETP-6361: an address the person edited (equal to neither baseline) is carried")
+  void aUserEditedAddressIsCarried() throws Exception {
+    JSONObject edited = new JSONObject().put("name", "Acme").put("taxId", "B1")
+        .put("address", "Avenida del Sol 3");
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(
+        docWith(newVendorWith(edited)), docWith(newVendorWith(splitAddress())),
+        docWith(newVendorWith(flatAddress())), docWith(newVendorWith(splitAddress())));
+
+    assertEquals("Avenida del Sol 3",
+        header(result).getJSONObject("vendor").getJSONObject("extracted").getString("address"));
+    assertTrue(result.vendorCarried());
+    assertTrue(result.anyEdit());
+  }
+
+  @Test
+  @DisplayName("ETP-6361: an edited building number or building name is carried")
+  void anEditedBuildingNumberOrNameIsCarried() throws Exception {
+    JSONObject number = splitAddress().put("buildingNumber", "12");
+    JSONObject name = splitAddress().put("buildingName", "Torre Norte");
+
+    for (JSONObject edited : new JSONObject[] {number, name}) {
+      InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(
+          docWith(newVendorWith(edited)), docWith(newVendorWith(splitAddress())),
+          docWith(newVendorWith(flatAddress())), docWith(newVendorWith(splitAddress())));
+
+      assertEquals(edited.toString(),
+          header(result).getJSONObject("vendor").getJSONObject("extracted").toString());
+      assertTrue(result.vendorCarried());
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: the userCreated marker carries the vendor even if its extracted equals a baseline")
+  void theUserCreatedMarkerIsCarriedEvenWhenItEqualsABaseline() throws Exception {
+    JSONObject created = newVendorWith(flatAddress()).put(InvoiceInboxApplyResolution.USER_CREATED, true);
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(
+        docWith(created), docWith(newVendorWith(splitAddress())),
+        docWith(newVendorWith(flatAddress())), docWith(newVendorWith(splitAddress())));
+
+    assertTrue(header(result).getJSONObject("vendor").getBoolean(InvoiceInboxApplyResolution.USER_CREATED));
+    assertEquals(flatAddress().toString(),
+        header(result).getJSONObject("vendor").getJSONObject("extracted").toString());
+    assertTrue(result.vendorCarried());
+  }
+
+  @Test
+  @DisplayName("ETP-6361: a manual vendor choice is carried with the fresh extracted, whatever the baselines")
+  void aManualVendorChoiceIsCarriedWithTheFreshExtracted() throws Exception {
+    JSONObject chosen = vendor("linked", "V7", "manual", "Mine");
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(
+        docWith(chosen), docWith(newVendorWith(splitAddress())),
+        docWith(newVendorWith(flatAddress())), docWith(newVendorWith(splitAddress())));
+
+    JSONObject merged = header(result).getJSONObject("vendor");
+    assertEquals("V7", merged.getString("id"));
+    assertEquals(splitAddress().toString(), merged.getJSONObject("extracted").toString());
+    assertTrue(result.vendorCarried());
+  }
+
+  @Test
+  @DisplayName("ETP-6361: no other-layout baseline, or two equal baselines, behave as before")
+  void withoutADistinctOtherLayoutBaselineTheOldBehaviourHolds() throws Exception {
+    JSONObject stored = docWith(newVendorWith(flatAddress()));
+    JSONObject base = docWith(newVendorWith(splitAddress()));
+    JSONObject fresh = docWith(newVendorWith(splitAddress()));
+
+    InvoiceInboxReprocessMerge.Result threeArg = InvoiceInboxReprocessMerge.merge(stored, base, fresh);
+    InvoiceInboxReprocessMerge.Result nullOther = InvoiceInboxReprocessMerge.merge(stored, base, null, fresh);
+    InvoiceInboxReprocessMerge.Result sameOther = InvoiceInboxReprocessMerge.merge(stored, base,
+        docWith(newVendorWith(splitAddress())), fresh);
+
+    // The stored flat vendor differs from the only baseline: an edit, carried.
+    for (InvoiceInboxReprocessMerge.Result result : List.of(threeArg, nullOther, sameOther)) {
+      assertTrue(result.vendorCarried());
+      assertEquals(flatAddress().toString(),
+          header(result).getJSONObject("vendor").getJSONObject("extracted").toString());
+    }
+    assertEquals(threeArg.document().toString(), nullOther.document().toString());
+    assertEquals(threeArg.document().toString(), sameOther.document().toString());
+
+    // And a stored vendor equal to the baseline is untouched in all three.
+    JSONObject untouched = docWith(newVendorWith(splitAddress()));
+    assertFalse(InvoiceInboxReprocessMerge.merge(untouched, base, fresh).vendorCarried());
+    assertFalse(InvoiceInboxReprocessMerge.merge(untouched, base, null, fresh).vendorCarried());
+    assertFalse(InvoiceInboxReprocessMerge.merge(untouched, base,
+        docWith(newVendorWith(splitAddress())), fresh).vendorCarried());
   }
 }

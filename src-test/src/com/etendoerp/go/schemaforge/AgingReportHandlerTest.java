@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -40,8 +41,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 
 import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -76,6 +79,9 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * summary/detail row building, meta building, and the describe/handle entry point.
  *
  * @covers com.etendoerp.go.schemaforge.AgingReportHandler
+ * @covers com.etendoerp.go.schemaforge.AgingPayableReportHandler
+ * @covers com.etendoerp.go.schemaforge.AgingDueDates
+ * @covers com.etendoerp.go.schemaforge.AgingOverdueSelection
  */
 class AgingReportHandlerTest {
 
@@ -1003,6 +1009,12 @@ class AgingReportHandlerTest {
       }
       assertTrue(names.contains("glId"));
       assertTrue(names.contains("showDetails"));
+      NeoReportParam overdueOnly = declared.stream()
+          .filter(param -> "overdueOnly".equals(param.getName())).findFirst().orElseThrow();
+      assertEquals(NeoReportParam.TYPE_BOOLEAN, overdueOnly.getType());
+      assertFalse(overdueOnly.isRequired());
+      assertFalse(names.contains("visibleContactIds"));
+      assertFalse(names.contains("expandedContactIds"));
 
       // recOrPay is a closed set with a non-neutral default, not a requirement: declaring it
       // required would reject calls that work today.
@@ -1010,6 +1022,273 @@ class AgingReportHandlerTest {
       assertEquals("recOrPay", recOrPay.getString("name"));
       assertFalse(recOrPay.getBoolean("required"));
       assertEquals("RECEIVABLES", recOrPay.getJSONArray("allowedValues").getString(0));
+    }
+  }
+
+  @Nested
+  @DisplayName("Overdue-only aging on both report directions")
+  class OverdueOnly {
+
+    private static final String AS_OF = "2026-12-15";
+
+    @ParameterizedTest
+    @ValueSource(strings = {"RECEIVABLES", "PAYABLES"})
+    void mcpReturnsOverdueBalancesAndDocumentsWithOverdueMetadata(String side) throws Exception {
+      JSONObject report = runAging(side, true, new JSONObject().put("overdueOnly", true)
+          .put("showDetails", true));
+
+      JSONObject meta = report.getJSONObject("meta");
+      assertEquals(side, meta.getString("recOrPay"));
+      assertEquals(AS_OF, meta.getString("currentDate"));
+      assertTrue(meta.getBoolean("overdueOnly"));
+      JSONObject columns = meta.getJSONObject("columns");
+      assertFalse(columns.has("current"));
+      assertTrue(columns.getString("total").contains("overdue buckets"));
+      assertTrue(columns.getString("net").contains("minus credits"));
+      assertTrue(columns.getString("docs[].dueDates").contains("overdue installments"));
+
+      JSONArray rows = report.getJSONArray("data");
+      assertEquals(2, report.getInt("count"));
+      assertEquals(2, rows.length());
+      JSONObject juan = rows.getJSONObject(0);
+      assertEquals("juan", juan.getString("bPartnerId"));
+      assertAmount(juan, "current", "0");
+      assertAmount(juan, "total", "571.40");
+      assertAmount(juan, "credits", "13.52");
+      assertAmount(juan, "net", "557.88");
+      JSONObject negativeNet = rows.getJSONObject(1);
+      assertEquals("negative-net", negativeNet.getString("bPartnerId"));
+      assertAmount(negativeNet, "total", "10");
+      assertAmount(negativeNet, "credits", "25");
+      assertAmount(negativeNet, "net", "-15");
+      assertOverdueTotals(report.getJSONObject("totals"));
+
+      JSONArray docs = juan.getJSONArray("docs");
+      assertEquals(2, docs.length());
+      JSONObject doc = docs.getJSONObject(0);
+      assertEquals("juan-mixed", doc.getString("invoiceId"));
+      assertAmount(doc, "current", "0");
+      assertAmount(doc, "days60", "216.20");
+      JSONObject olderDoc = docs.getJSONObject(1);
+      assertEquals("juan-old", olderDoc.getString("invoiceId"));
+      assertAmount(olderDoc, "days150plus", "355.20");
+      JSONArray dueDates = doc.getJSONArray("dueDates");
+      assertEquals(1, dueDates.length());
+      assertEquals("2026-10-20", dueDates.getJSONObject(0).getString("dueDate"));
+      assertAmount(dueDates.getJSONObject(0), "outstanding", "216.20");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"RECEIVABLES", "PAYABLES"})
+    void explicitNormalModeAndDefaultPreserveCurrentAmountsAndDocuments(String side)
+        throws Exception {
+      JSONObject request = new JSONObject().put("showDetails", true);
+      JSONObject report = runAging(side, true, request);
+      JSONObject normal = runAging(side, true, request.put("overdueOnly", false));
+      assertEquals(report.getJSONArray("data").toString(), normal.getJSONArray("data").toString());
+      assertEquals(report.getJSONObject("totals").toString(),
+          normal.getJSONObject("totals").toString());
+      assertFalse(normal.getJSONObject("meta").getBoolean("overdueOnly"));
+      assertTrue(normal.getJSONObject("meta").getJSONObject("columns").has("current"));
+
+      JSONArray rows = normal.getJSONArray("data");
+      assertEquals(4, rows.length());
+      JSONObject juan = rows.getJSONObject(0);
+      assertAmount(juan, "current", "815.54");
+      assertAmount(juan, "total", "1386.94");
+      assertAmount(juan, "credits", "13.52");
+      assertAmount(juan, "net", "1373.42");
+      JSONArray docs = juan.getJSONArray("docs");
+      assertEquals(4, docs.length());
+      assertEquals(2, docs.getJSONObject(0).getJSONArray("dueDates").length());
+      assertEquals("juan-current", docs.getJSONObject(3).getString("invoiceId"));
+      assertAmount(docs.getJSONObject(3), "current", "15.54");
+      assertEquals("current-only", rows.getJSONObject(2).getString("bPartnerId"));
+      assertEquals("credit-only", rows.getJSONObject(3).getString("bPartnerId"));
+      assertAmount(normal.getJSONObject("totals"), "current", "940.54");
+      assertAmount(normal.getJSONObject("totals"), "net", "1472.42");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"RECEIVABLES", "PAYABLES"})
+    void exportPreservesVisibleOrderAndOnlyIncludesExpandedDocuments(String side) throws Exception {
+      JSONObject report = runAging(side, false, new JSONObject().put("overdueOnly", true)
+          .put("visibleContactIds",
+              new JSONArray(List.of("negative-net", "foreign", "juan", "negative-net", "current-only")))
+          .put("expandedContactIds", new JSONArray(List.of("juan", "foreign", "current-only"))));
+
+      JSONArray rows = report.getJSONArray("data");
+      assertEquals(2, rows.length());
+      assertEquals("negative-net", rows.getJSONObject(0).getString("bPartnerId"));
+      assertFalse(rows.getJSONObject(0).has("docs"));
+      JSONObject expanded = rows.getJSONObject(1);
+      assertEquals("juan", expanded.getString("bPartnerId"));
+      JSONArray docs = expanded.getJSONArray("docs");
+      assertEquals(2, docs.length());
+      assertEquals("juan-mixed", docs.getJSONObject(0).getString("invoiceId"));
+      assertAmount(docs.getJSONObject(0), "current", "0");
+      assertEquals("juan-old", docs.getJSONObject(1).getString("invoiceId"));
+      // REST (SPA and exports) never receives the MCP-only totals block.
+      assertFalse(report.has("totals"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"RECEIVABLES", "PAYABLES"})
+    void exportSelectsOnlyTheSelectedContactsAndHonorsAnEmptyList(String side) throws Exception {
+      JSONObject request = new JSONObject().put("overdueOnly", true)
+          .put("visibleContactIds", new JSONArray(List.of("negative-net")));
+      JSONObject selected = runAging(side, false, request);
+      assertEquals(1, selected.getInt("count"));
+      assertFalse(selected.has("totals"));
+      JSONObject row = selected.getJSONArray("data").getJSONObject(0);
+      assertAmount(row, "total", "10");
+      assertAmount(row, "net", "-15");
+
+      JSONObject empty = runAging(side, false, request.put("visibleContactIds", new JSONArray()));
+      assertEquals(0, empty.getInt("count"));
+      assertEquals(0, empty.getJSONArray("data").length());
+      assertFalse(empty.has("totals"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"RECEIVABLES", "PAYABLES"})
+    void mcpTotalsOnlyCoverTheSelectedContacts(String side) throws Exception {
+      JSONObject selected = runAging(side, true, new JSONObject().put("overdueOnly", true)
+          .put("visibleContactIds", new JSONArray(List.of("negative-net"))));
+      JSONObject selectedTotals = selected.getJSONObject("totals");
+      assertAmount(selectedTotals, "total", "10");
+      assertAmount(selectedTotals, "net", "-15");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "visibleContactIds,string",
+        "visibleContactIds,number",
+        "visibleContactIds,object",
+        "expandedContactIds,string",
+        "expandedContactIds,number",
+        "expandedContactIds,object"
+    })
+    @DisplayName("Non-array contact selections answer 400 and run no report query")
+    void nonArrayContactSelectionIsRejectedBeforeAnyQuery(String param, String kind)
+        throws Exception {
+      Object value = switch (kind) {
+        case "string" -> "B1";
+        case "number" -> 42;
+        default -> new JSONObject().put("id", "B1");
+      };
+      try (MockedStatic<NeoAccessHelper> accessMock = mockAccessGranted();
+           MockedStatic<FIN_Utility> paymentStatusMock = mockStatic(FIN_Utility.class);
+           MockedConstruction<AgingDao> daoConstruction = mockConstruction(AgingDao.class)) {
+        NeoResponse result = handler.handle(NeoContext.builder().httpMethod("POST")
+            .requestBody(new JSONObject().put("orgId", "org-id").put(param, value)).build());
+
+        assertEquals(400, result.getHttpStatus());
+        assertEquals("Contact selections must be arrays",
+            result.getBody().getJSONObject("error").getString("message"));
+        assertTrue(daoConstruction.constructed().isEmpty());
+        paymentStatusMock.verifyNoInteractions();
+      }
+    }
+
+    @Test
+    @DisplayName("A valid array does not mask a non-array sibling selection")
+    void aValidArrayDoesNotMaskANonArraySibling() throws Exception {
+      try (MockedStatic<NeoAccessHelper> accessMock = mockAccessGranted();
+           MockedConstruction<AgingDao> daoConstruction = mockConstruction(AgingDao.class)) {
+        NeoResponse result = handler.handle(NeoContext.builder().httpMethod("POST")
+            .requestBody(new JSONObject()
+                .put("visibleContactIds", new JSONArray(List.of("juan")))
+                .put("expandedContactIds", "juan")).build());
+
+        assertEquals(400, result.getHttpStatus());
+        assertTrue(daoConstruction.constructed().isEmpty());
+      }
+    }
+
+    private JSONObject runAging(String side, boolean mcp, JSONObject body) throws Exception {
+      AgingReportHandler reportHandler = "PAYABLES".equals(side)
+          ? new AgingPayableReportHandler() : handler;
+      OBDal dal = mock(OBDal.class, RETURNS_DEEP_STUBS);
+      Organization org = mock(Organization.class);
+      ownedBy(org, "own-client");
+      AcctSchema schema = mock(AcctSchema.class);
+      when(schema.getId()).thenReturn("SCHEMA-1");
+      Currency currency = mock(Currency.class);
+      when(currency.getStandardPrecision()).thenReturn(2L);
+      when(schema.getCurrency()).thenReturn(currency);
+      when(org.getGeneralLedger()).thenReturn(schema);
+      when(dal.get(Organization.class, "org-id")).thenReturn(org);
+      when(dal.getSession().createNativeQuery(anyString())
+          .setParameterList(eq("ids"), any(List.class)).list()).thenReturn(List.of(
+              new Object[] {"juan-mixed", "2026-10-20", new BigDecimal("216.20")},
+              new Object[] {"juan-mixed", "2027-01-01", new BigDecimal("800")}));
+      FieldProvider[] balances = {
+          stubFieldProvider(Map.of("BPartnerID", "juan", "BPartner", "Juan Perez",
+              "amount0", "815.54", "amount2", "216.20", "amount5", "355.20",
+              "Total", "1386.94", "credit", "13.52", "net", "1373.42")),
+          stubFieldProvider(Map.of("BPartnerID", "negative-net", "amount0", "5",
+              "amount1", "10", "Total", "15", "credit", "25", "net", "-10")),
+          stubFieldProvider(Map.of("BPartnerID", "current-only", "amount0", "120",
+              "Total", "120", "net", "120")),
+          stubFieldProvider(Map.of("BPartnerID", "credit-only", "credit", "11", "net", "-11"))
+      };
+      FieldProvider[] docs = {
+          stubFieldProvider(Map.of("BPARTNER", "juan", "INVOICE_ID", "juan-mixed",
+              "INVOICE_DATE", "2026-08-12", "AMOUNT2", "216.20")),
+          stubFieldProvider(Map.of("BPARTNER", "juan", "INVOICE_ID", "juan-mixed",
+              "INVOICE_DATE", "2026-08-12", "AMOUNT0", "800")),
+          stubFieldProvider(Map.of("BPARTNER", "juan", "INVOICE_ID", "juan-old",
+              "INVOICE_DATE", "2026-08-13", "AMOUNT5", "355.20")),
+          stubFieldProvider(Map.of("BPARTNER", "juan", "INVOICE_ID", "juan-current",
+              "INVOICE_DATE", "2026-12-11", "AMOUNT0", "15.54")),
+          stubFieldProvider(Map.of("BPARTNER", "negative-net", "INVOICE_ID", "negative-net-overdue",
+              "INVOICE_DATE", "2026-11-21", "AMOUNT1", "10"))
+      };
+      try (MockedStatic<NeoAccessHelper> accessMock = mockAccessGranted();
+           MockedStatic<FIN_Utility> paymentStatusMock = mockStatic(FIN_Utility.class);
+           MockedStatic<OBContext> contextMock = mockOwnTenantContext();
+           MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+           MockedConstruction<OrganizationStructureProvider> orgProviderConstruction =
+               mockConstruction(OrganizationStructureProvider.class, (provider, ignored) ->
+                   when(provider.getChildTree("org-id", true)).thenReturn(Collections.singleton("org-id")));
+           MockedConstruction<AgingDao> daoConstruction = mockConstruction(AgingDao.class,
+               (dao, ignored) -> {
+                 when(dao.getOpenReceivablesAgingSchedule(any(), anyString(), eq("SCHEMA-1"),
+                     any(), anyString(), anyString(), anyString(), anyString(), eq("org-id"),
+                     any(), eq(side), eq(false), eq(true))).thenReturn(balances);
+                 when(dao.getOpenReceivablesAgingScheduleDetails(any(), any(), any(), any(),
+                     any(), eq(side), anyString(), anyString(), anyString(), anyString(),
+                     anyString(), eq(false), eq(true))).thenReturn(docs);
+               })) {
+        paymentStatusMock.when(FIN_Utility::getListPaymentConfirmed).thenReturn(List.of("RPR"));
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        body.put("orgId", "org-id").put("currentDate", AS_OF);
+        NeoResponse result = reportHandler.handle(NeoContext.builder().httpMethod("POST")
+            .requestBody(body).mcpOrigin(mcp).build());
+
+        assertEquals(200, result.getHttpStatus(), () -> result.getBody().toString());
+        assertEquals(1, daoConstruction.constructed().size());
+        return result.getBody().getJSONObject("response");
+      }
+    }
+
+    private void assertOverdueTotals(JSONObject totals) throws JSONException {
+      assertEquals(2, totals.getInt("partners"));
+      assertAmount(totals, "current", "0");
+      assertAmount(totals, "days30", "10");
+      assertAmount(totals, "days60", "216.20");
+      assertAmount(totals, "days90", "0");
+      assertAmount(totals, "days120", "0");
+      assertAmount(totals, "days150plus", "355.20");
+      assertAmount(totals, "total", "581.40");
+      assertAmount(totals, "credits", "38.52");
+      assertAmount(totals, "net", "542.88");
+    }
+
+    private void assertAmount(JSONObject row, String key, String expected) throws JSONException {
+      assertEquals(0, new BigDecimal(expected).compareTo(new BigDecimal(row.getString(key))),
+          () -> key + " should be " + expected + " in " + row);
     }
   }
 

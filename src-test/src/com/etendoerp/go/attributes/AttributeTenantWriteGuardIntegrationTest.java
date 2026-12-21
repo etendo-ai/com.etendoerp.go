@@ -32,6 +32,7 @@ import org.openbravo.base.weld.test.WeldBaseTest;
 import org.openbravo.dal.core.DalUtil;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.access.Role;
 import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.plm.ProductCategory;
 
@@ -263,9 +264,19 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
     OBContext.setAdminMode(false);
   }
 
+  /**
+   * Client B, whose role (QA Testing Admin) is not a client admin in the sample data. Only an administrator writes
+   * custom field definitions (ETP-6865), so the session's role is detached and flagged client admin in memory only:
+   * it is never flushed, and the next {@code setOBContext} reloads it from the database.
+   */
   private static void asClientB() {
     OBContext.setOBContext(USER, ROLE_B, CLIENT_B, ORG_B);
     OBContext.setAdminMode(false);
+    Role role = OBContext.getOBContext().getRole();
+    if (OBDal.getInstance().getSession().contains(role)) {
+      OBDal.getInstance().getSession().evict(role);
+    }
+    role.setClientAdmin(true);
   }
 
   private static void leaveAdminMode() {

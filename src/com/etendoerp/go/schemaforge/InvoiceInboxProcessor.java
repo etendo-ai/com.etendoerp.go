@@ -358,6 +358,11 @@ public final class InvoiceInboxProcessor {
       return;
     }
     OBContext.setOBContext(claimed.userId(), roleId, claimed.clientId(), claimed.orgId());
+    if (claimed.email() && !hasEmailScope(claimed, roleId)) {
+      log.warn("Invoice inbox: mail document {} has an invalid technical scope", id);
+      endWithError(id, ERR_SERVICE, pass);
+      return;
+    }
     // Admin mode, as on every NEO and MCP request: it only skips the role's entity-access check, which
     // the Schema Forge configuration tables (spec, entity, field) read by the selector lookups fail
     // for a business role. The DAL still filters every query by the role's readable clients and
@@ -374,6 +379,15 @@ public final class InvoiceInboxProcessor {
       }
       return null;
     });
+  }
+
+  private static boolean hasEmailScope(Claimed claimed, String roleId) {
+    OBContext context = OBContext.getOBContext();
+    return roleId.equals(context.getRole().getId())
+        && claimed.userId().equals(context.getUser().getId())
+        && claimed.clientId().equals(context.getCurrentClient().getId())
+        && claimed.orgId().equals(context.getCurrentOrganization().getId())
+        && InvoiceInboxEmailIntake.supportsMailScope(context, claimed.orgId());
   }
 
   /** Ends the row in {@code ERROR} with a code, and notes it in the pass. */
@@ -513,11 +527,17 @@ public final class InvoiceInboxProcessor {
       return;
     }
     long started = System.nanoTime();
+    // The structured-address flag is decided once; the previous reading is also built in the opposite
+    // layout, so a vendor stored before the flag changed (single line vs split) is not mistaken for an edit.
     InboxMatcher matcher = new InboxMatcher(lookups.get(), claimed.orgId());
-    JSONObject fresh = matcher.build(extraction);
-    JSONObject baseline = baselineOf(matcher, claimed.extractedData(), id);
+    boolean structured = matcher.structuredAddress();
+    InboxMatcher current = matcher.withStructuredAddress(structured);
+    InboxMatcher other = matcher.withStructuredAddress(!structured);
+    JSONObject fresh = current.build(extraction);
+    JSONObject baseline = baselineOf(current, claimed.extractedData(), id);
+    JSONObject otherBaseline = baselineOf(other, claimed.extractedData(), id);
     InvoiceInboxReprocessMerge.Result merged = InvoiceInboxReprocessMerge.merge(
-        parseOrNull(claimed.currentData()), baseline, fresh);
+        parseOrNull(claimed.currentData()), baseline, otherBaseline, fresh);
     OBDal.getInstance().rollbackAndClose();
     pass.timing.match(System.nanoTime() - started);
     persistReprocessed(id, merged, extraction, lookups.get(), pass);
