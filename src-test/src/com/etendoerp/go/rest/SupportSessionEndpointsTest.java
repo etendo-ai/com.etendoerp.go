@@ -32,6 +32,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.BufferedReader;
@@ -523,7 +524,7 @@ public class SupportSessionEndpointsTest {
     assertEquals(202, resp.status);
     assertEquals("check_email", new JSONObject(resp.body.toString()).getString("status"));
     verify(goSessionService, never()).create(anyString(), anyString(), any(), any());
-    org.mockito.Mockito.verifyNoInteractions(emailSender);
+    verifyNoInteractions(emailSender);
   }
 
   @Test

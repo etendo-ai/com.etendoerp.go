@@ -226,13 +226,11 @@ public class AccountRegistrationService {
               + "configured: the new account {} has no session and no mailed link",
               PublicUrlResolver.APP_BASE_URL_PROPERTY,
               EtendoGoJwtServlet.maskEmail(account.getEmail()));
+          sendAuthEmailBestEffort(CONTRACT_NEW_ACCOUNT,
+              () -> authEmailSender.sendNewAccount(account, language));
         } else {
           log.warn("Email verification skipped because the public app base URL "
               + "({}) is not configured", PublicUrlResolver.APP_BASE_URL_PROPERTY);
-        }
-        if (welcome) {
-          sendAuthEmailBestEffort(CONTRACT_NEW_ACCOUNT,
-              () -> authEmailSender.sendNewAccount(account, language));
         }
         return;
       }

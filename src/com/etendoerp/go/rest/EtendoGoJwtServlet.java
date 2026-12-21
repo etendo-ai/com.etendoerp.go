@@ -2952,26 +2952,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     }
   }
 
-  /**
-   * POST /sws/go/register
-   * Body: { "email": "...", "name": "...", "password": "...", "language": "es_ES" }
-   * Returns 202 {@code {"status":"check_email"}} for every well-formed request (ETP-6782), whether
-   * or not the address already had an account, with no session and no account in the body: the
-   * session comes from the link in the mailed message.
-   *
-   * <p>ETP-6782: the answer must not tell a new address from a taken one, and a session can only be
-   * given to a new one, so none is given. A new address gets the welcome mail with its one-time
-   * login link; an address that still owes its confirmation gets a fresh link (at most once per
-   * 15 minutes for an anonymous caller); a confirmed account gets the {@code account-exists}
-   * notice; the support address gets nothing. Every send is best-effort and never changes the
-   * answer.
-   *
-   * <p>ETP-6081: {@code password} is optional. Without it the account is created with no local
-   * password, like an account of the signup API: the session opened here keeps the onboarding
-   * going, the welcome mail carries a one-time login link for any other browser, and "forgot
-   * password" lets it create one later. A password that is sent is still validated and stored, so
-   * a client that still asks for one keeps working.
-   */
+  /** POST /sws/go/session/register: the same handler as {@code /sws/go/register}. */
   private void handleSessionRegister(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
     handleRegister(request, response);
@@ -3011,6 +2992,25 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     }
   }
 
+  /**
+   * POST /sws/go/register
+   * Body: { "email": "...", "name": "...", "password": "...", "language": "es_ES" }
+   * Returns 202 {@code {"status":"check_email"}} for every well-formed request (ETP-6782), whether
+   * or not the address already had an account, with no session and no account in the body: the
+   * session comes from the link in the mailed message.
+   *
+   * <p>ETP-6782: the answer must not tell a new address from a taken one, and a session can only be
+   * given to a new one, so none is given. A new address gets the welcome mail with its one-time
+   * login link; an address that still owes its confirmation gets a fresh link (at most once per
+   * 15 minutes for an anonymous caller); a confirmed account gets the {@code account-exists}
+   * notice; the support address gets nothing. Every send is best-effort and never changes the
+   * answer.
+   *
+   * <p>ETP-6081: {@code password} is optional. Without it the account is created with no local
+   * password, like an account of the signup API: the welcome mail carries the one-time login link
+   * that signs in, and "forgot password" lets it create one later. A password that is sent is
+   * still validated and stored, so a client that still asks for one keeps working.
+   */
   private void handleRegister(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
     JSONObject body;

@@ -1408,6 +1408,48 @@ public class EtendoGoJwtServletTest {
   }
 
   @Test
+  public void authenticatedResendReissuesEvenWhenTheMailedLinkIsOneMinuteOld() throws Exception {
+    // ETP-6782: the 15-minute cooldown applies to the anonymous register path only. The signed-in
+    // owner pressing resend must still get a fresh link, whatever age the pending one has.
+    ResponseCapture resp = mockResponse();
+    HttpServletRequest req = authenticatedRequest("/verify-email/resend", "valid-token");
+    TransactionalAuthEmailSender emailSender = mock(TransactionalAuthEmailSender.class);
+    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender);
+
+    Account account = mock(Account.class);
+    Instant issuedOneMinuteAgo = Instant.now().minusSeconds(60);
+    when(account.get(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_EXPIRES)).thenReturn(Date.from(
+        issuedOneMinuteAgo.plusSeconds(AccountRegistrationService.EMAIL_VERIFICATION_TTL_SECONDS)));
+    EmailVerificationDalHelper.EmailVerifyTokenState pendingToken =
+        mock(EmailVerificationDalHelper.EmailVerifyTokenState.class);
+    when(pendingToken.hasToken()).thenReturn(true);
+    when(emailSender.sendVerifyEmail(any(Account.class), anyString(), anyString(), any(), any(Date.class)))
+        .thenReturn(true);
+
+    try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+         MockedStatic<EtendoGoAuthLinkBuilder> linkMock = mockStatic(EtendoGoAuthLinkBuilder.class);
+         MockedStatic<EtendoGoJwtDalHelper> dalMock = mockStatic(EtendoGoJwtDalHelper.class);
+         MockedStatic<EmailVerificationDalHelper> verifyMock = mockStatic(EmailVerificationDalHelper.class)) {
+      linkMock.when(() -> EtendoGoAuthLinkBuilder.loginLink(anyString()))
+          .thenReturn(VERIFY_LINK);
+      dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByBearerToken("valid-token"))
+          .thenReturn(account);
+      verifyMock.when(() -> EmailVerificationDalHelper.isEmailVerificationPending(account))
+          .thenReturn(true);
+      verifyMock.when(() -> EmailVerificationDalHelper.captureEmailVerifyToken(account))
+          .thenReturn(pendingToken);
+
+      servletWithEmailSender.doPost(req, resp.response);
+
+      verifyMock.verify(() -> EmailVerificationDalHelper.storeEmailVerifyToken(
+          eq(account), anyString(), any(Date.class)));
+    }
+
+    assertEquals(200, resp.status);
+    verify(emailSender).sendVerifyEmail(any(Account.class), anyString(), anyString(), any(), any(Date.class));
+  }
+
+  @Test
   public void registerWhoseWelcomeMailFailsLeavesTheAccountUngated() throws Exception {
     // The other half of the same rule: on a FIRST issue there is no earlier token to fall back on,
     // so a failed send must restore to "no token" and leave the account ungated. Gating it would

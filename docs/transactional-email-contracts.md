@@ -357,7 +357,7 @@ link we mailed.
 |----------|-------------------|------------------|-------------------------|
 | `reset-password` | `reset-password` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link` |
 | `new-account` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link`; optional `language` |
-| `account-exists` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link` (the sign-in screen, never a token); the account's stored name and language are used, and no `recordId` is needed (the sender sends the account and a 15-minute window) |
+| `account-exists` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link` (the sign-in screen, never a token); the account's stored name and language are used, and the `recordId` is built by the server as `accountId:<epochSecond/900>` (the account and a 15-minute window), never taken from the caller |
 | `verify-email` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link`, `recordId` (the verification token hash); optional `language` |
 | `environment-ready` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `recordId` |
 | `company-invitation` | `custom` | `ETGO_Invitation.email` resolved by `recordId` | `version`, `recordId`, `link`; optional `language` |
