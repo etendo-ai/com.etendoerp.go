@@ -551,9 +551,8 @@ public class NeoListAggregateQueryTest {
     }
   }
 
-  @SuppressWarnings("unchecked")
   private org.codehaus.jettison.json.JSONObject summary(NeoListNarrowing narrowing, List<String> fields,
-      Object rowValues, boolean single) throws Exception {
+      Object rowValues) throws Exception {
     when(builder.getSelectClause()).thenReturn("sum(e.a), count(e.b)");
     when(service.getSummaryFields()).thenReturn(fields);
     when(query.uniqueResult()).thenReturn(rowValues);
@@ -564,7 +563,7 @@ public class NeoListAggregateQueryTest {
   @Test
   public void summaryResponseWithSeveralFunctionsHasCoresShape() throws Exception {
     rememberBoundParams();
-    org.codehaus.jettison.json.JSONObject response = summary(ATTR, List.of("a", "b"), new Object[] { 7, 9 }, false);
+    org.codehaus.jettison.json.JSONObject response = summary(ATTR, List.of("a", "b"), new Object[] { 7, 9 });
 
     assertEquals(0, response.getInt("status"));
     assertEquals(0, response.getInt("startRow"));
@@ -583,7 +582,7 @@ public class NeoListAggregateQueryTest {
 
   @Test
   public void summaryResponseWithOneFunctionReadsAScalar() throws Exception {
-    org.codehaus.jettison.json.JSONObject response = summary(NeoListNarrowing.none(), List.of("name"), 5L, true);
+    org.codehaus.jettison.json.JSONObject response = summary(NeoListNarrowing.none(), List.of("name"), 5L);
 
     org.codehaus.jettison.json.JSONObject row = response.getJSONArray("data").getJSONObject(0);
     assertEquals(5L, row.getLong("name"));
@@ -593,7 +592,7 @@ public class NeoListAggregateQueryTest {
 
   @Test
   public void summaryResponseOverAnEmptySetStillAnswersOneFlaggedRow() throws Exception {
-    org.codehaus.jettison.json.JSONObject response = summary(ATTR, List.of("a", "b"), null, false);
+    org.codehaus.jettison.json.JSONObject response = summary(ATTR, List.of("a", "b"), null);
 
     assertEquals(1, response.getInt("totalRows"));
     org.codehaus.jettison.json.JSONObject row = response.getJSONArray("data").getJSONObject(0);
