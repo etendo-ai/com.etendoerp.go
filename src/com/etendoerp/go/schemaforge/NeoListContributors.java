@@ -67,4 +67,21 @@ public final class NeoListContributors {
     }
     return current;
   }
+
+  /**
+   * The narrowing of a {@code _distinct} value fetch: every contributor's, ANDed (ETP-6832).
+   *
+   * @throws NeoRefusalException when a contributor refuses a parameter it owns
+   */
+  static NeoListNarrowing distinctNarrowing(NeoContext context) {
+    return distinctNarrowing(NeoContributorDiscovery.instances(NeoListContributor.class), context);
+  }
+
+  static NeoListNarrowing distinctNarrowing(Iterable<NeoListContributor> contributors, NeoContext context) {
+    NeoListNarrowing narrowing = NeoListNarrowing.none();
+    for (NeoListContributor contributor : contributors) {
+      narrowing = narrowing.and(contributor.distinctNarrowing(context));
+    }
+    return narrowing;
+  }
 }
