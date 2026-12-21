@@ -32,9 +32,9 @@ import com.etendoerp.go.onboarding.pool.TenantPoolStore;
  * Background process "Tenant Pool Filler" (ETP-5389): keeps {@code ETGO_TENANT_POOL} topped up to
  * {@link TenantPoolConfig#poolSize()} READY tenants.
  *
- * <p>Scheduled for the System client by {@code TenantPoolScheduleStartup} and runs whatever the
- * flag says, so switching the flag on or off takes effect without a restart: with the flag off a
- * run does nothing. The {@code AD_Process} is {@code PREVENTCONCURRENT='Y'}; {@link
+ * <p>Scheduled for the System client by {@code TenantPoolScheduleStartup}. The pool is always on
+ * since the {@code onboarding-tenant-pool} flag was retired (ETP-6731); a pool size of 0
+ * ({@link TenantPoolConfig#PROP_SIZE}) is how an instance keeps no READY tenants. The {@code AD_Process} is {@code PREVENTCONCURRENT='Y'}; {@link
  * TenantPoolFiller} adds an in-JVM guard on top.
  */
 public class TenantPoolFillProcess extends DalBaseProcess {
@@ -47,13 +47,6 @@ public class TenantPoolFillProcess extends DalBaseProcess {
   @Override
   protected void doExecute(ProcessBundle bundle) {
     OBError result = new OBError();
-    if (!isPoolEnabled()) {
-      result.setType("Success");
-      result.setTitle("Tenant pool disabled");
-      result.setMessage("Flag onboarding-tenant-pool is off; nothing to do");
-      bundle.setResult(result);
-      return;
-    }
     TenantPoolFiller.FillReport report = newFiller().fill(TenantPoolConfig.poolSize(),
         OnboardingProvisioningChain.provisioningVersion(), Instant.now());
     log.info("Tenant pool filler: {}", report);
@@ -61,10 +54,6 @@ public class TenantPoolFillProcess extends DalBaseProcess {
     result.setTitle("Tenant pool filler");
     result.setMessage(report.toString());
     bundle.setResult(result);
-  }
-
-  boolean isPoolEnabled() {
-    return TenantPoolConfig.isEnabled(null);
   }
 
   TenantPoolFiller newFiller() {

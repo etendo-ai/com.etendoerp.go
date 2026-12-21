@@ -1,0 +1,53 @@
+<?xml version="1.0"?>
+  <database name="FUNCTION ETGO_SII_PENDING_RECORDS">
+    <function name="ETGO_SII_PENDING_RECORDS" type="VARCHAR" volatility="STABLE">
+      <parameter name="p_c_invoice_id" type="VARCHAR" mode="in">
+        <default/>
+      </parameter>
+      <body><![CDATA[/*************************************************************************
+ * ETP-6284 - Stored computed value of C_Invoice.EM_ETGO_Sii_Pending_Records:
+ * 'Y' when at least one SII record of the invoice never reached the AEAT, so
+ * "Enviar a SII" sends it again as an A0. Mirrors SIIRecordStatus (Java):
+ * only identified rows (record_type) created after the last unidentified
+ * non-EE row count; a record is pending when its latest row is not CO, AE nor
+ * BA and none of its counted rows was accepted (CO / AE).
+ * TOTAL FUNCTION: Refresh_Mode = 'S' runs it inside the transaction that
+ * writes AEATSII_FACTURAS, so every case returns a value, never an error.
+ *************************************************************************/
+v_count NUMBER;
+BEGIN
+  IF (p_c_invoice_id IS NULL) THEN
+    RETURN 'N';
+  END IF;
+
+  SELECT COUNT(*) INTO v_count
+  FROM aeatsii_facturas f
+  WHERE f.c_invoice_id = p_c_invoice_id
+  AND f.isactive = 'Y'
+  AND f.record_type IS NOT NULL
+  AND COALESCE(f.estado, 'EE') NOT IN ('CO', 'AE', 'BA')
+  AND NOT EXISTS (SELECT 1 FROM aeatsii_facturas u
+    WHERE u.c_invoice_id = f.c_invoice_id AND u.isactive = 'Y' AND u.record_type IS NULL
+    AND COALESCE(u.estado, 'EE') <> 'EE' AND u.created > f.created)
+  AND NOT EXISTS (SELECT 1 FROM aeatsii_facturas f2
+    WHERE f2.c_invoice_id = f.c_invoice_id AND f2.isactive = 'Y'
+    AND f2.record_type = f.record_type
+    AND COALESCE(f2.record_number, ' ') = COALESCE(f.record_number, ' ')
+    AND (f2.created > f.created
+      OR (f2.estado IN ('CO', 'AE')
+        AND NOT EXISTS (SELECT 1 FROM aeatsii_facturas u2
+          WHERE u2.c_invoice_id = f2.c_invoice_id AND u2.isactive = 'Y'
+          AND u2.record_type IS NULL AND COALESCE(u2.estado, 'EE') <> 'EE'
+          AND u2.created > f2.created))));
+
+  IF (v_count > 0) THEN
+    RETURN 'Y';
+  END IF;
+  RETURN 'N';
+EXCEPTION
+  WHEN OTHERS THEN
+    RETURN 'N';
+END ETGO_SII_PENDING_RECORDS
+]]></body>
+    </function>
+  </database>

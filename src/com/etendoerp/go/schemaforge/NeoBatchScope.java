@@ -27,6 +27,8 @@ import java.util.function.Supplier;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.hibernate.Session;
+import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.featureflags.FeatureFlagContext;
@@ -66,6 +68,11 @@ public final class NeoBatchScope {
   private static final ThreadLocal<NeoBatchScope> CURRENT = new ThreadLocal<>();
   /** The async job whose rows run on this thread, see {@link JobCarry}; {@code null} otherwise. */
   private static final ThreadLocal<JobCarry> CURRENT_JOB = new ThreadLocal<>();
+  /**
+   * ETP-6584: the after-commit actions of a single write whose transaction a non-batch owner ends
+   * ({@code NeoWriteContributors}). Not a scope: the write keeps its own channel and rules.
+   */
+  private static final ThreadLocal<List<Runnable>> DEFERRED_AFTER_COMMIT = new ThreadLocal<>();
   /** The kill switch is environment level: no targeting key, no attributes. */
   private static final FeatureFlagContext ENVIRONMENT = FeatureFlagContext.environment();
 
@@ -329,7 +336,9 @@ public final class NeoBatchScope {
    * customization's {@code afterHandle()} runs the record is committed and the action runs at
    * once. Inside a batch the commit is deferred to {@link BatchService} (IMP-23): the action is
    * queued and runs only after the batch's {@code commitAndClose()} succeeded, so a batch — or an
-   * import row — that rolls back runs none of its actions.</p>
+   * import row — that rolls back runs none of its actions. A single write whose commit a write
+   * contributor defers ({@link #deferAfterCommit()}, ETP-6584) queues them the same way, without
+   * becoming a batch.</p>
    *
    * <p>Meant for side effects that must not describe a write that never happened, such as
    * telemetry. An action that throws is logged and swallowed: it can neither undo the commit nor
@@ -342,10 +351,58 @@ public final class NeoBatchScope {
       return;
     }
     NeoBatchScope scope = CURRENT.get();
-    if (scope == null) {
-      runQuietly(action);
-    } else {
+    if (scope != null) {
       scope.afterCommitActions.add(action);
+      return;
+    }
+    List<Runnable> deferred = DEFERRED_AFTER_COMMIT.get();
+    if (deferred != null) {
+      deferred.add(action);
+    } else {
+      runQuietly(action);
+    }
+  }
+
+  /**
+   * Starts queueing the {@link #runAfterCommit} actions of a write that is not a batch but whose
+   * commit is deferred to its caller (ETP-6584, {@code NeoWriteContributors}). <b>Must be paired
+   * with {@link #endDeferredAfterCommit(List)} in a finally block</b>, passing the value returned
+   * here. A batch scope opened inside still takes its own actions.
+   *
+   * @return the queue that was current before (normally {@code null}), to restore on end
+   */
+  static List<Runnable> deferAfterCommit() {
+    List<Runnable> previous = DEFERRED_AFTER_COMMIT.get();
+    DEFERRED_AFTER_COMMIT.set(new ArrayList<>());
+    return previous;
+  }
+
+  /**
+   * Stops queueing and restores {@code previous}. The queued actions are returned, not run: the
+   * caller runs them with {@link #runAll(List)} only once its commit succeeded, and drops them on a
+   * rollback.
+   *
+   * @param previous the value {@link #deferAfterCommit()} returned
+   * @return the actions queued since then
+   */
+  static List<Runnable> endDeferredAfterCommit(List<Runnable> previous) {
+    List<Runnable> queued = DEFERRED_AFTER_COMMIT.get();
+    if (previous == null) {
+      DEFERRED_AFTER_COMMIT.remove();
+    } else {
+      DEFERRED_AFTER_COMMIT.set(previous);
+    }
+    return queued == null ? List.of() : queued;
+  }
+
+  /**
+   * Runs after-commit actions, each one logged and swallowed if it throws.
+   *
+   * @param actions the actions, in order
+   */
+  static void runAll(List<Runnable> actions) {
+    for (Runnable action : actions) {
+      runQuietly(action);
     }
   }
 
@@ -388,7 +445,10 @@ public final class NeoBatchScope {
    *
    * <p>The whole memo is dropped when the DAL session changes. A process that commits inside the
    * batch closes the session ({@code BatchService.TransactionTracker} detects the same thing), and
-   * a DAL object loaded in the old one is detached: reusing it would fail on its first lazy read.</p>
+   * a DAL object loaded in the old one is detached: reusing it would fail on its first lazy read.
+   * A {@code session.clear()} (or {@code evict}) keeps the same session but detaches every object
+   * in it, so a remembered DAL object the current session no longer contains is dropped and
+   * reloaded on its next use; the reload counts as a miss.</p>
    *
    * @param key    the lookup's identity; namespace it by the owning class
    * @param loader the lookup itself
@@ -412,8 +472,13 @@ public final class NeoBatchScope {
     }
     long[] stats = scope.memoStats.computeIfAbsent(namespaceOf(key), k -> new long[3]);
     if (scope.memo.containsKey(key)) {
-      stats[0]++;
-      return (T) scope.memo.get(key);
+      Object remembered = scope.memo.get(key);
+      if (!isDetached(remembered)) {
+        stats[0]++;
+        return (T) remembered;
+      }
+      // a session.clear()/evict detached it while the session stayed the same: reload below
+      scope.memo.remove(key);
     }
     stats[1]++;
     long started = System.nanoTime();
@@ -464,6 +529,24 @@ public final class NeoBatchScope {
   static Map<String, long[]> currentMemoStats() {
     NeoBatchScope scope = CURRENT.get();
     return scope != null ? scope.memoStats : Map.of();
+  }
+
+  /** Whether {@code value} is a DAL object the current session no longer holds (cleared or evicted). */
+  private static boolean isDetached(Object value) {
+    if (!(value instanceof BaseOBObject)) {
+      return false;
+    }
+    Object session = currentSession();
+    if (!(session instanceof Session)) {
+      return false;
+    }
+    try {
+      return !((Session) session).contains(value);
+    } catch (RuntimeException e) {
+      log.debug("[BATCH] memo could not check whether {} is still attached: {}",
+          value.getClass().getName(), e.toString());
+      return false;
+    }
   }
 
   private static Object currentSession() {

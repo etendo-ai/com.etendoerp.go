@@ -82,6 +82,7 @@ import com.etendoerp.go.payment.TenantPlanService;
 import com.etendoerp.go.payment.invoicing.PaymentLedger;
 import com.etendoerp.go.payment.HostedCheckoutService;
 import com.etendoerp.go.accounts.AccessPasses;
+import com.etendoerp.go.accounts.InternalAccounts;
 import com.etendoerp.go.payment.CheckoutConfiguration;
 import com.etendoerp.go.payment.BillingEventStore;
 import com.etendoerp.go.payment.BillingOfferConfiguration;
@@ -474,6 +475,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private static final String FIELD_SECTOR_MISSING = "sectorMissing";
   /** ETP-6363 — the account's first qualification milestone, on {@code /me}. */
   static final String FIELD_FIRST_KEY_ACTION = "firstKeyAction";
+  /**
+   * Whether the account is the team's or a test account ({@link InternalAccounts}), so the browser
+   * marks its analytics as internal traffic. Only the answer leaves the server.
+   */
+  static final String FIELD_IS_INTERNAL = "isInternal";
   static final String FIELD_FIRST_KEY_ACTION_NAME = "action";
   static final String FIELD_FIRST_KEY_ACTION_AT = "at";
   /** ETP-6363 — the lead attribution a sign-up sends (HubSpot's visitor cookie and page). */
@@ -4140,6 +4146,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       // ETP-6082: the onboarding asks the business sector only when the account has none yet.
       result.put(FIELD_SECTOR_MISSING, isSectorMissing(account));
       putFirstKeyAction(result, account.getId());
+      result.put(FIELD_IS_INTERNAL, InternalAccounts.isInternal(account.getEmail()));
 
       writeResponse(response, HttpServletResponse.SC_OK, result);
     } catch (RuntimeException e) {
@@ -5888,6 +5895,20 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    */
   SignupProvisioningResult provisionSignupEnvironment(String accountId, String accountEmail,
       String accountName, JSONObject form, OnboardingStreamWriter progress) {
+    return provisionSignupEnvironment(accountId, accountEmail, accountName, form, progress, null);
+  }
+
+  /**
+   * ETP-6861 — the same creation, for a demo that replaces the account's current one
+   * ({@code POST /signup/v1/accounts/{id}/demo/replace}). The demo being replaced is still active
+   * until the new one is ready, so the paywall leaves it out of what the account owns: replacing
+   * the only demo is not asking for an additional environment.
+   *
+   * @param replacingClientId the demo this one replaces, or {@code null} for a first environment
+   */
+  SignupProvisioningResult provisionSignupEnvironment(String accountId, String accountEmail,
+      String accountName, JSONObject form, OnboardingStreamWriter progress,
+      String replacingClientId) {
     OnboardingRequestData onboardingRequest = new OnboardingRequestData();
     onboardingRequest.clientName = form.optString(FIELD_CLIENT_NAME, "").trim();
     onboardingRequest.currencyIso = form.optString(FIELD_CURRENCY, "EUR").trim();
@@ -5908,7 +5929,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
           "Unknown currency: " + onboardingRequest.currencyIso);
     }
     TenantPaywallService.Outcome paywall =
-        evaluatePaywall(accountId, accountEmail, onboardingRequest);
+        evaluatePaywall(accountId, accountEmail, onboardingRequest, replacingClientId);
     if (paywall.getDecision().isBlocked() || paywall.isProductive()) {
       return new SignupProvisioningResult(null,
           "The account cannot create a free demo environment");
@@ -6902,10 +6923,22 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    */
   private TenantPaywallService.Outcome evaluatePaywall(String accountId, String accountEmail,
       OnboardingRequestData onboardingRequest) {
+    return evaluatePaywall(accountId, accountEmail, onboardingRequest, null);
+  }
+
+  /**
+   * @param replacedClientId an environment the request replaces, left out of what the account owns
+   *     (ETP-6861); {@code null} counts every environment
+   */
+  private TenantPaywallService.Outcome evaluatePaywall(String accountId, String accountEmail,
+      OnboardingRequestData onboardingRequest, String replacedClientId) {
     OBContext.setOBContext(ZERO_ID, ZERO_ID, ZERO_ID, ZERO_ID);
     OBContext.setAdminMode(true);
     try {
-      boolean ownsEnvironment = EtendoGoJwtDalHelper.countTenantsOwnedByAccountEmail(accountEmail) > 0;
+      int owned = replacedClientId == null
+          ? EtendoGoJwtDalHelper.countTenantsOwnedByAccountEmail(accountEmail)
+          : EtendoGoJwtDalHelper.countTenantsOwnedByAccountEmail(accountEmail, replacedClientId);
+      boolean ownsEnvironment = owned > 0;
       boolean resuming = isResumingOwnedTenant(
           ProvisioningClientName.of(accountId, onboardingRequest.paymentToken), accountEmail);
       return tenantPaywallService.evaluate(ownsEnvironment, resuming, false,
@@ -8469,6 +8502,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     accountJson.put("name", account.getName());
     // ETP-6082: the onboarding asks the business sector only when the account has none yet.
     accountJson.put(FIELD_SECTOR_MISSING, isSectorMissing(account));
+    accountJson.put(FIELD_IS_INTERNAL, InternalAccounts.isInternal(account.getEmail()));
     return accountJson;
   }
 

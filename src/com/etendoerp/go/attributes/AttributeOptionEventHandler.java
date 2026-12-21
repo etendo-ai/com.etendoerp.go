@@ -20,6 +20,9 @@ import java.util.Arrays;
 import javax.enterprise.event.Observes;
 
 import org.hibernate.FlushMode;
+import org.hibernate.engine.spi.EntityEntry;
+import org.hibernate.engine.spi.SessionImplementor;
+import org.hibernate.engine.spi.Status;
 import org.hibernate.query.Query;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
@@ -66,8 +69,12 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
         || !AttributeTenantWriteGuard.ownerIsReadable(event)) {
       return; // another tenant's row is refused by the guard alone, neutrally
     }
+    CustomFieldsAdminGate.requireAdmin();
     ETGOAttrDefOption option = (ETGOAttrDefOption) event.getTargetInstance();
     rejectIfUsed(option.getAttributeDefinition(), option.getValue());
+    if (Boolean.TRUE.equals(option.isActive()) && !isBeingDeleted(option.getAttributeDefinition())) {
+      rejectIfLastOptionOfMandatory(option.getAttributeDefinition(), option.getId());
+    }
   }
 
   private void validate(EntityPersistenceEvent event, boolean update) {
@@ -77,6 +84,7 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
     if (update && !AttributeTenantWriteGuard.ownerIsReadable(event)) {
       return; // another tenant's row: only the guard's neutral "Record not found" may answer, never a rule below
     }
+    CustomFieldsAdminGate.requireAdmin();
     ETGOAttrDefOption option = (ETGOAttrDefOption) event.getTargetInstance();
     ETGOAttrDef definition = (ETGOAttrDef) event.getCurrentState(
         option.getEntity().getProperty(ETGOAttrDefOption.PROPERTY_ATTRIBUTEDEFINITION));
@@ -121,6 +129,34 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
     boolean isActive = Boolean.TRUE.equals(updateEvent.getCurrentState(entity.getProperty(ETGOAttrDefOption.PROPERTY_ACTIVE)));
     if (wasActive && !isActive) {
       rejectIfUsed(definition, key);
+      rejectIfLastOptionOfMandatory(definition, option.getId());
+    }
+  }
+
+  /**
+   * Whether the definition itself is being deleted in this session: its options then go with it (cascade), and the
+   * last option of a mandatory list may go too.
+   */
+  private static boolean isBeingDeleted(ETGOAttrDef definition) {
+    if (definition == null) {
+      return false;
+    }
+    EntityEntry entry = ((SessionImplementor) OBDal.getInstance().getSession()).getPersistenceContext()
+        .getEntry(definition);
+    return entry != null && (entry.getStatus() == Status.DELETED || entry.getStatus() == Status.GONE);
+  }
+
+  /**
+   * ETP-6693: an active mandatory list field must keep at least one active option, or no record could ever fill it.
+   * Refuses deactivating or deleting {@code optionId} when no other active option of the definition is left.
+   */
+  private static void rejectIfLastOptionOfMandatory(ETGOAttrDef definition, String optionId) {
+    if (!CustomFieldMandatory.binds(definition)
+        || !ConfigurableAttributeRules.TYPE_ENUM.equals(definition.getDataType())) {
+      return;
+    }
+    if (AttributeDefinitionEventHandler.activeOptionCount(definition.getId(), optionId) == 0) {
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_MANDATORY_LIST_NEEDS_OPTION);
     }
   }
 

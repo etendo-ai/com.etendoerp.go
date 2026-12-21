@@ -375,6 +375,77 @@ public class InvoiceReactivationGuardTest {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // ETP-6759 — "tbaiSent": TBAI_REACTIVATE_INV refuses any invoice with em_tbai_issent='Y'
+  // ---------------------------------------------------------------------------
+
+  /**
+   * A TicketBAI-accepted invoice with no rectificativa used to pass this guard, and the database's
+   * own TicketBAI extension point then refused the reactivation. It is refused up front now.
+   */
+  @Test
+  public void anInvoiceSentToTicketBaiIsBlockedWithItsOwnReason() throws Exception {
+    Invoice invoice = invoice(true);
+    when(invoice.getETGOTbaiStatus()).thenReturn("Recibido");
+    when(invoice.isTbaiIssent()).thenReturn(true);
+
+    JSONObject body = body(check(reactivateAction(rootBody("RE")), invoice, rectificativaRows()));
+
+    assertFalse(body.getBoolean("success"));
+    assertEquals(InvoiceReactivationGuard.MSG_REACTIVATE_TBAI_SENT,
+        body.getJSONArray("messageKeys").getString(0));
+    assertTrue(body.getString("message").contains("TicketBAI"));
+  }
+
+  @Test
+  public void aRejectedTicketBaiInvoiceIsNotSentAndStaysReactivatable() throws Exception {
+    Invoice invoice = invoice(true);
+    when(invoice.getETGOTbaiStatus()).thenReturn("Rechazado");
+    when(invoice.isTbaiIssent()).thenReturn(false);
+
+    assertNull(check(reactivateAction(rootBody("RE")), invoice, rectificativaRows()));
+  }
+
+  @Test
+  public void theFiscalRectifiedReasonWinsOverTbaiSent() throws Exception {
+    Invoice invoice = invoice(true);
+    when(invoice.getETGOTbaiStatus()).thenReturn("Recibido");
+    when(invoice.isTbaiIssent()).thenReturn(true);
+
+    JSONObject body = body(check(reactivateAction(rootBody("RE")), invoice,
+        rectificativaRows("RECT-010")));
+
+    assertEquals(InvoiceReactivationGuard.MSG_REACTIVATE_FISCAL_RECTIFIED,
+        body.getJSONArray("messageKeys").getString(0));
+  }
+
+  @Test
+  public void enrichNamesTheTbaiSentReasonWithoutFiscalDetails() throws Exception {
+    Invoice invoice = invoice(true);
+    when(invoice.isTbaiIssent()).thenReturn(true);
+    JSONObject rec = new JSONObject();
+
+    try (MockedStatic<OBContext> obc = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> dal = Mockito.mockStatic(OBDal.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dal.when(OBDal::getInstance).thenReturn(obDal);
+      when(obDal.get(Invoice.class, INVOICE_ID)).thenReturn(invoice);
+      Connection conn = mock(Connection.class);
+      when(obDal.getConnection()).thenReturn(conn);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      ResultSet rs = rectificativaRows();
+      when(ps.executeQuery()).thenReturn(rs);
+      InvoiceReactivationGuard.enrichReactivationBlock(rec, INVOICE_ID);
+    }
+
+    assertTrue(rec.getBoolean("reactivationBlocked"));
+    assertEquals(InvoiceReactivationGuard.REASON_TBAI_SENT,
+        rec.getString("reactivationBlockedReason"));
+    assertFalse(rec.has("reactivationBlockedFiscalSystem"));
+    assertFalse(rec.has("reactivationBlockedRectificativas"));
+  }
+
   /** The message lists every completed rectificativa, in the plural form. */
   @Test
   public void multipleCompletedRectificativasAreAllListed() throws Exception {
@@ -805,5 +876,168 @@ public class InvoiceReactivationGuardTest {
     assertEquals("fiscal", rec.getString("reactivationBlockedReason"));
     assertFalse(rec.has("reactivationBlockedRemittances"));
     assertEquals("TicketBAI", rec.getJSONArray("reactivationBlockedFiscalSystem").getString(0));
+  }
+
+  // ---------------------------------------------------------------------------
+  // ETP-6247 CP-61: a returned line no longer holds, voided payments refuse
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Runs {@code body} with OBDal answering {@code invoice}, the remittance HQL answering
+   * {@code remittanceRows}, and the voided-payments HQL answering {@code voidedDocNos} (or throwing
+   * when it is null). Every HQL text is added to {@code hqls}.
+   */
+  private static <T> T withVoidedPayments(Invoice invoice, List<Object[]> remittanceRows,
+      List<String> voidedDocNos, List<String> hqls, java.util.concurrent.Callable<T> body)
+      throws Exception {
+    try (MockedStatic<OBContext> obc = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> dal = Mockito.mockStatic(OBDal.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dal.when(OBDal::getInstance).thenReturn(obDal);
+      when(obDal.get(Invoice.class, INVOICE_ID)).thenReturn(invoice);
+      Session session = mock(Session.class);
+      when(obDal.getSession()).thenReturn(session);
+      @SuppressWarnings("unchecked")
+      Query<Object[]> remittanceQuery = mock(Query.class);
+      when(session.createQuery(anyString(), eq(Object[].class))).thenAnswer(inv -> {
+        hqls.add(inv.getArgument(0));
+        return remittanceQuery;
+      });
+      when(remittanceQuery.setParameter(anyString(), any())).thenReturn(remittanceQuery);
+      when(remittanceQuery.list()).thenReturn(remittanceRows);
+      @SuppressWarnings("unchecked")
+      Query<String> voidedQuery = mock(Query.class);
+      if (voidedDocNos == null) {
+        when(session.createQuery(anyString(), eq(String.class)))
+            .thenThrow(new IllegalStateException("hql failure"));
+      } else {
+        when(session.createQuery(anyString(), eq(String.class))).thenAnswer(inv -> {
+          hqls.add(inv.getArgument(0));
+          return voidedQuery;
+        });
+        when(voidedQuery.setParameter(anyString(), any())).thenReturn(voidedQuery);
+        when(voidedQuery.list()).thenReturn(voidedDocNos);
+      }
+      Connection conn = mock(Connection.class);
+      when(obDal.getConnection()).thenReturn(conn);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      ResultSet none = rectificativaRows();
+      when(ps.executeQuery()).thenReturn(none);
+      return body.call();
+    }
+  }
+
+  private static NeoResponse checkVoided(Invoice invoice, List<Object[]> remittanceRows,
+      List<String> voidedDocNos) throws Exception {
+    return withVoidedPayments(invoice, remittanceRows, voidedDocNos, new ArrayList<>(),
+        () -> InvoiceReactivationGuard.checkReactivation(reactivateAction(rootBody("RE"))));
+  }
+
+  @Test
+  public void anInvoiceLinkedToAVoidedPaymentIsRefusedNamingTheDocumentNumber() throws Exception {
+    JSONObject body = body(checkVoided(invoice(true), List.of(), List.of("1000150")));
+
+    assertFalse(body.getBoolean("success"));
+    assertEquals("ETGO_InvoiceReactivateVoidedPayments",
+        body.getJSONArray("messageKeys").getString(0));
+    assertEquals(InvoiceReactivationGuard.MSG_REACTIVATE_VOIDED_PAYMENTS,
+        body.getJSONArray("messageKeys").getString(0));
+    JSONArray payments = body.getJSONObject("messageParams").getJSONArray("payments");
+    assertEquals(1, payments.length());
+    assertEquals("1000150", payments.getString(0));
+    assertEquals("The invoice has voided or returned payments (1000150) and cannot be reactivated.",
+        body.getString("message"));
+    assertFalse("no remittance to open", body.getJSONObject("messageParams").has("remittanceId"));
+  }
+
+  @Test
+  public void severalVoidedPaymentsAreAllListedInOrder() throws Exception {
+    JSONObject body = body(checkVoided(invoice(true), List.of(), List.of("1000150", "1000151")));
+
+    JSONArray payments = body.getJSONObject("messageParams").getJSONArray("payments");
+    assertEquals(2, payments.length());
+    assertEquals("1000150", payments.getString(0));
+    assertEquals("1000151", payments.getString(1));
+    assertTrue(body.getString("message"), body.getString("message").contains("(1000150, 1000151)"));
+  }
+
+  /** A live payment with no remittance is not this guard's business: it reaches Classic as before. */
+  @Test
+  public void anInvoiceWithoutVoidedPaymentsIsNotBlocked() throws Exception {
+    assertNull(checkVoided(invoice(true), List.of(), List.of()));
+  }
+
+  @Test
+  public void aNonProcessedInvoiceIsNeverBlockedByVoidedPayments() throws Exception {
+    assertNull(checkVoided(invoice(false), List.of(), List.of("1000150")));
+  }
+
+  @Test
+  public void theRemittanceReasonWinsOverTheVoidedPaymentsOne() throws Exception {
+    JSONObject body = body(checkVoided(invoice(true),
+        List.<Object[]>of(remittance("REM-1", "1000028", "PE")), List.of("1000150")));
+
+    assertEquals("ETGO_InvoiceReactivateInRemittance",
+        body.getJSONArray("messageKeys").getString(0));
+  }
+
+  @Test
+  public void aVoidedPaymentsReadErrorFailsOpen() throws Exception {
+    assertNull(checkVoided(invoice(true), List.of(), null));
+    assertNull(withVoidedPayments(invoice(true), List.of(), null, new ArrayList<>(),
+        () -> InvoiceReactivationGuard.computeBlock(INVOICE_ID)));
+  }
+
+  @Test
+  public void aVoidedPaymentsBlockIsCarriedByComputeBlockAndExposedOnGet() throws Exception {
+    JSONObject rec = new JSONObject();
+    InvoiceReactivationGuard.Block block = withVoidedPayments(invoice(true), List.of(),
+        List.of("1000150"), new ArrayList<>(), () -> {
+          InvoiceReactivationGuard.enrichReactivationBlock(rec, INVOICE_ID);
+          return InvoiceReactivationGuard.computeBlock(INVOICE_ID);
+        });
+
+    assertNotNull(block);
+    assertEquals(InvoiceReactivationGuard.REASON_VOIDED_PAYMENTS, block.reason);
+    assertEquals(List.of("1000150"), block.voidedPayments);
+    assertTrue(rec.getBoolean("reactivationBlocked"));
+    assertEquals("voidedPayments", rec.getString("reactivationBlockedReason"));
+    JSONArray payments = rec.getJSONArray("reactivationBlockedPayments");
+    assertEquals(1, payments.length());
+    assertEquals("1000150", payments.getString(0));
+    assertFalse(rec.has("reactivationBlockedRemittances"));
+    assertFalse(rec.has("reactivationBlockedFiscalSystem"));
+    assertFalse(rec.has("reactivationBlockedRectificativas"));
+  }
+
+  @Test
+  public void theRemittanceHqlIgnoresLinesWhosePaymentIsVoidedButKeepsLinesWithoutPayment()
+      throws Exception {
+    List<String> hqls = new ArrayList<>();
+    withVoidedPayments(invoice(true), List.of(), List.of(), hqls,
+        () -> InvoiceReactivationGuard.computeBlock(INVOICE_ID));
+
+    String hql = hqls.get(0);
+    assertTrue(hql, hql.contains("left join rl.payment as lp"));
+    assertTrue(hql, hql.contains("(lp is null or lp.status <> 'RPVOID')"));
+    // the CP-43 conditions are untouched
+    assertTrue(hql, hql.contains("r.remittanceStatus <> 'AN'"));
+    assertTrue(hql, hql.contains("rl.paymentScheduleDetail.id in (select psd.id"));
+    assertTrue(hql, hql.contains("rl.payment.id in (select pd.finPayment.id"));
+  }
+
+  @Test
+  public void theVoidedPaymentsHqlIsLimitedToVoidedNonPrepaymentsOfTheInvoice() throws Exception {
+    List<String> hqls = new ArrayList<>();
+    withVoidedPayments(invoice(true), List.of(), List.of(), hqls,
+        () -> InvoiceReactivationGuard.computeBlock(INVOICE_ID));
+
+    String hql = hqls.get(1);
+    assertTrue(hql, hql.startsWith("select distinct p.documentNo"));
+    assertTrue(hql, hql.contains("ips.invoice.id = :invoice"));
+    assertTrue(hql, hql.contains("p.status = 'RPVOID'"));
+    assertTrue(hql, hql.contains("pd.isprepayment = false"));
+    assertTrue(hql, hql.contains("order by p.documentNo"));
   }
 }

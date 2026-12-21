@@ -945,4 +945,48 @@ public class McpHookExecutorTest {
     plain.resolveServerCreateFields(NeoContext.builder().requestBody(body).build());
     assertEquals(1, body.length());
   }
+
+  // ── buildReadProviderParams guard (ETP-6712) ──────────────────────────
+
+  private static McpRoutingException refusedProviderParams(String filters) throws Exception {
+    try {
+      McpHookExecutor.buildReadProviderParams(new JSONObject(filters), null, 0, 10, null);
+    } catch (McpRoutingException e) {
+      return e;
+    }
+    fail("filters " + filters + " must be refused");
+    return null;
+  }
+
+  @Test
+  public void testProviderParamsRefuseAFilterKeyHoldingARefusedValue() throws Exception {
+    String[][] cases = {
+        { "{\"_sortBy\":\"fn(name)\"}", "_sortBy" },
+        { "{\"criteria\":\"[{\\\"operator\\\":\\\"exists\\\"}]\"}", "criteria" },
+        { "{\"_summary\":\"{\\\"amount\\\":\\\"fn\\\"}\"}", "_summary" },
+        { "{\"businessPartnerId\":\"bp1\",\"_orderBy\":\"fn(name)\"}", "_orderBy" } };
+    for (String[] c : cases) {
+      McpRoutingException e = refusedProviderParams(c[0]);
+      assertEquals(McpConstants.ERROR_VALIDATION, e.getErrorCode());
+      assertEquals(c[1], e.getField());
+      JSONObject envelope = new JSONObject(McpToolResponses.buildRoutingErrorBody(e,
+          "etendo_list"));
+      assertEquals(422, envelope.getInt("status"));
+    }
+  }
+
+  @Test
+  public void testProviderParamsKeepPlainFiltersUnchanged() throws Exception {
+    java.util.Map<String, String> params = McpHookExecutor.buildReadProviderParams(
+        new JSONObject("{\"businessPartnerId\":\"bp1\",\"kind\":\"expenses\","
+            + "\"_sortBy\":\"-name\",\"n\":3}"), "P1", 5, 10, null);
+
+    assertEquals("bp1", params.get("businessPartnerId"));
+    assertEquals("expenses", params.get("kind"));
+    assertEquals("3", params.get("n"));
+    assertEquals("-name", params.get("_sortBy"));
+    assertEquals("P1", params.get(McpConstants.PARAM_PARENT_ID));
+    assertEquals("5", params.get("_startRow"));
+    assertEquals("14", params.get("_endRow"));
+  }
 }

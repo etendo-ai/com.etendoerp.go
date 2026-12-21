@@ -80,6 +80,8 @@ final class FinancialAccountDeleteSupport {
   static final String REASON_REMITTANCES = "This account has remittances recorded.";
 
   private static final Logger log = LogManager.getLogger(FinancialAccountDeleteSupport.class);
+  /** The {@code client} property every client-enabled entity carries. */
+  private static final String PROPERTY_CLIENT = "client";
   /** How many remittance document numbers the 409 message names before saying "and N more". */
   static final int REMITTANCE_DOCS_SHOWN = 5;
 
@@ -97,7 +99,15 @@ final class FinancialAccountDeleteSupport {
    * solely by the archive guard), every other check here deliberately does NOT filter on
    * {@code active}: a {@code RESTRICT} FK blocks a hard delete regardless of whether the
    * referencing row is soft-deleted, so a delete must be refused even when the only reference left
-   * is, say, an inactive bank connection or a closed reconciliation.
+   * is, say, an inactive bank connection or a closed reconciliation. For the same reason they
+   * ignore the role's readable organizations (a FK ignores them too) and are scoped only to the
+   * account's own client (see {@link #unfilteredCriteria}).
+   *
+   * <p>A reference none of these checks names (e.g. an inactive transaction, the invoice register
+   * book, a FK added later) is not lost: {@code deleteAccount} turns the resulting FK violation
+   * into a generic 409.
+   *
+   * <p>follow-up: Align the financial account list delete flags with the DELETE checks
    *
    * @param hasTransactions
    *     the result of {@link FinancialAccountHandler#hasTransactions}, computed by the caller
@@ -227,8 +237,7 @@ final class FinancialAccountDeleteSupport {
 
   /** Document numbers of every remittance of the account, ordered, regardless of status/active. */
   static List<String> remittanceDocumentNos(FIN_FinancialAccount account) {
-    OBCriteria<Remittance> criteria = OBDal.getInstance().createCriteria(Remittance.class);
-    criteria.setFilterOnActive(false);
+    OBCriteria<Remittance> criteria = unfilteredCriteria(Remittance.class, account);
     criteria.add(Restrictions.eq(Remittance.PROPERTY_FINANCIALACCOUNT, account));
     criteria.addOrderBy(Remittance.PROPERTY_DOCUMENTNO, true);
     List<String> docs = new ArrayList<>();
@@ -238,11 +247,27 @@ final class FinancialAccountDeleteSupport {
     return docs;
   }
 
+  /**
+   * A criteria that sees every row a FK could point from: it ignores the active flag and the
+   * role's readable organizations and clients (the defaults of {@link OBCriteria}, which a FK does
+   * not honour), and is restricted to the account's own client so rows of another tenant are never
+   * read.
+   */
+  private static <T extends BaseOBObject> OBCriteria<T> unfilteredCriteria(Class<T> entityClass,
+      FIN_FinancialAccount account) {
+    OBCriteria<T> criteria = OBDal.getInstance().createCriteria(entityClass);
+    criteria.setFilterOnActive(false);
+    criteria.setFilterOnReadableOrganization(false);
+    criteria.setFilterOnReadableClients(false);
+    criteria.add(Restrictions.eq(PROPERTY_CLIENT, account.getClient()));
+    return criteria;
+  }
+
   /** Shared {@code OBCriteria} probe reused by every blocker check above: does at least one row
    *  of {@code entityClass} reference {@code account} through {@code fkProperty}? */
   private static <T extends BaseOBObject> boolean hasAnyRow(Class<T> entityClass, String fkProperty,
       FIN_FinancialAccount account) {
-    OBCriteria<T> criteria = OBDal.getInstance().createCriteria(entityClass);
+    OBCriteria<T> criteria = unfilteredCriteria(entityClass, account);
     criteria.add(Restrictions.eq(fkProperty, account));
     criteria.setMaxResults(1);
     return criteria.uniqueResult() != null;
@@ -253,7 +278,7 @@ final class FinancialAccountDeleteSupport {
    *  {@code PopulateSpecHelper.deleteExistingChildren}. */
   private static <T extends BaseOBObject> void removeAll(Class<T> entityClass, String fkProperty,
       FIN_FinancialAccount account) {
-    OBCriteria<T> criteria = OBDal.getInstance().createCriteria(entityClass);
+    OBCriteria<T> criteria = unfilteredCriteria(entityClass, account);
     criteria.add(Restrictions.eq(fkProperty, account));
     for (T row : criteria.list()) {
       OBDal.getInstance().remove(row);

@@ -277,6 +277,27 @@ class InvoiceInboxValidatorTest {
     assertMissing(none, "line[0].product");
   }
 
+  @Test
+  @DisplayName("ETP-6364: the validator reads only state, id and new: historyMatch changes no verdict")
+  void historyMatchIsInvisibleToTheValidator() throws Exception {
+    JSONObject plain = complete();
+    JSONObject similar = complete();
+    firstLine(similar).getJSONObject(PRODUCT).put("matchedBy", "history").put("historyMatch", "similar");
+    assertTrue(validate(plain).isValid());
+    assertTrue(validate(similar).isValid());
+
+    JSONObject ambiguous = complete();
+    firstLine(ambiguous).put(PRODUCT, new JSONObject().put(STATE, AMBIGUOUS).put("historyMatch", "similar"));
+    assertMissing(ambiguous, "line[0].product");
+
+    JSONObject newWithout = complete();
+    firstLine(newWithout).put(PRODUCT, new JSONObject().put(STATE, NEW).put("historyMatch", "similar"));
+    JSONObject newPlain = complete();
+    firstLine(newPlain).put(PRODUCT, new JSONObject().put(STATE, NEW));
+    assertEquals(validate(newPlain).getMissing(), validate(newWithout).getMissing());
+    assertFalse(validate(newWithout).isValid());
+  }
+
   /** ETP-6050 D8: a new product also needs the category and the unit it will be created with. */
   private static JSONObject newProductWithCategoryAndUnit() throws Exception {
     return new JSONObject().put(STATE, NEW).put("new",
@@ -583,5 +604,30 @@ class InvoiceInboxValidatorTest {
 
     assertEquals(InvoiceInboxValidator.FOREIGN_RECEIVER, result.getErrorCode());
     assertFalse(result.getMissing().contains("vendorAddress"));
+  }
+
+  // ---------------------------------------------------------------- the global discount (ETP-6361)
+
+  @Test
+  @DisplayName("a global discount between 0 and 100 (both included), or none, keeps the document valid")
+  void aUsableGlobalDiscountIsValid() throws Exception {
+    for (Object discount : new Object[] { 0, 0.0001, 12.5, 100 }) {
+      JSONObject document = complete();
+      header(document).put("discount", discount);
+      assertTrue(validate(document).isValid(), "discount " + discount);
+    }
+    JSONObject withNull = complete();
+    header(withNull).put("discount", JSONObject.NULL);
+    assertTrue(validate(withNull).isValid(), "a null discount is no discount");
+  }
+
+  @Test
+  @DisplayName("a global discount out of range or not a number is reported missing as discount")
+  void anUnusableGlobalDiscountIsReported() throws Exception {
+    for (Object discount : new Object[] { -1, -0.0001, 100.0001, 150, "ten" }) {
+      JSONObject document = complete();
+      header(document).put("discount", discount);
+      assertMissing(document, "discount");
+    }
   }
 }

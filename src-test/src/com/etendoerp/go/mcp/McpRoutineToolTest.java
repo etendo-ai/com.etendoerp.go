@@ -50,6 +50,7 @@ import org.openbravo.dal.service.OBDal;
  * @covers com.etendoerp.go.mcp.McpRoutineTool
  * @covers com.etendoerp.go.mcp.McpRoutineSteps
  * @covers com.etendoerp.go.mcp.McpRoutineParams
+ * @covers com.etendoerp.go.mcp.McpStepsPlan
  */
 class McpRoutineToolTest {
 
@@ -88,7 +89,7 @@ class McpRoutineToolTest {
   private McpRoutineStore.Owner caller = ALICE;
 
   private JSONObject handle(JSONObject args, McpRoutineSteps.StepRunner runner) {
-    return new McpRoutineTool(store, () -> caller, runner).handle(args);
+    return new McpRoutineTool(store, () -> caller, runner, null).handle(args);
   }
 
   private static JSONObject step(String id, String tool, JSONObject args) throws Exception {
@@ -239,40 +240,18 @@ class McpRoutineToolTest {
   }
 
   @Test
-  @DisplayName("the routine profile is unchanged by ETP-6567: no forEach or when, delete and email still refused")
-  void routineProfileUnchanged() throws Exception {
-    JSONObject forEach = handle(exec(step("a", "etendo_create", new JSONObject())
-        .put("forEach", new JSONArray())), scripted());
-    JSONObject when = handle(exec(step("a", "etendo_create", new JSONObject())
-        .put("when", new JSONObject())), scripted());
+  @DisplayName("delete and email stay out of a routine: refused before anything runs")
+  void deleteAndEmailRefused() throws Exception {
     JSONObject email = handle(exec(step("a", "etendo_send_document_email", new JSONObject())),
         scripted());
-    JSONObject report = handle(exec(step("a", "generate_sales_order_report", new JSONObject())),
-        scripted());
+    JSONObject delete = handle(exec(step("a", "etendo_delete", new JSONObject())), scripted());
 
-    for (JSONObject refused : List.of(forEach, when, email, report)) {
+    for (JSONObject refused : List.of(email, delete)) {
       assertTrue(refused.getBoolean("isError"));
       assertEquals("etendo_routine", bodyOf(refused).getString("tool"));
+      assertTrue(bodyOf(refused).getString("detail").contains("a routine cannot run"));
     }
-    assertTrue(bodyOf(forEach).getString("detail").contains("unknown key 'forEach'"));
-    assertTrue(bodyOf(when).getString("detail").contains("unknown key 'when'"));
-    assertTrue(bodyOf(email).getString("detail").contains("a routine cannot run"));
     assertTrue(events.isEmpty());
-  }
-
-  @Test
-  @DisplayName("a [*] or $item written in a routine stays a literal path or text, as before ETP-6567")
-  void routineKeepsStarAndItemLiteral() throws Exception {
-    JSONObject result = handle(exec(
-        step("l", "etendo_list", new JSONObject()),
-        step("u", "etendo_update", new JSONObject().put("x", "$item").put("ids",
-            "$ref:l.data[*].id"))), scripted(
-        McpToolRouter.wrapAsTextContent(new JSONObject().put("data",
-            new JSONArray().put(new JSONObject().put("id", "A")))), created("U")));
-
-    assertTrue(result.getBoolean("isError"));
-    assertEquals(List.of("etendo_list", "commit"), events);
-    assertTrue(bodyOf(result).getJSONObject("stepError").getString("detail").contains("'*'"));
   }
 
   @Test
@@ -537,11 +516,11 @@ class McpRoutineToolTest {
   // ── help ─────────────────────────────────────────────────────────────
 
   @Test
-  @DisplayName("help answers the format and four examples, and takes no other argument")
+  @DisplayName("help answers the format and five examples, and takes no other argument")
   void helpAnswersTheFormat() throws Exception {
     JSONObject body = bodyOf(handle(new JSONObject().put("mode", "help"), scripted()));
     assertTrue(body.getString("references").contains("$ref:<id>.<path>"));
-    assertEquals(4, body.getJSONArray("examples").length());
+    assertEquals(5, body.getJSONArray("examples").length());
     assertTrue(handle(new JSONObject().put("mode", "help").put("name", "x"), scripted())
         .getBoolean("isError"));
   }
@@ -552,7 +531,11 @@ class McpRoutineToolTest {
     JSONObject list = McpToolRouter.wrapAsTextContent(new JSONObject().put("data",
         new JSONArray().put(new JSONObject().put("id", "ROW1"))));
     JSONObject done = McpToolRouter.wrapAsTextContent(new JSONObject().put("success", true));
-    JSONObject exec = handle(new JSONObject(McpRoutineHelp.EXAMPLE_EXEC),
+    JSONObject execCall = new JSONObject(McpRoutineHelp.EXAMPLE_EXEC);
+    JSONObject plan = handle(execCall, scripted());
+    assertFalse(plan.optBoolean("isError", false), plan.toString());
+    assertTrue(calls.isEmpty(), "the plan runs nothing");
+    JSONObject exec = handle(execCall.put("confirm", bodyOf(plan).getString("confirm")),
         scripted(list, list, created("INV1"), created("LINE1"), done));
     assertFalse(exec.optBoolean("isError", false), exec.toString());
 
@@ -562,7 +545,9 @@ class McpRoutineToolTest {
     assertFalse(saved.optBoolean("isError", false), saved.toString());
 
     calls.clear();
-    JSONObject ran = handle(new JSONObject(McpRoutineHelp.EXAMPLE_RUN),
+    JSONObject runCall = new JSONObject(McpRoutineHelp.EXAMPLE_RUN);
+    JSONObject runPlan = handle(runCall, scripted());
+    JSONObject ran = handle(runCall.put("confirm", bodyOf(runPlan).getString("confirm")),
         scripted(list, list, created("INV2"), created("LINE2"), done));
     assertFalse(ran.optBoolean("isError", false), ran.toString());
     assertEquals("Globex", calls.get(0).getJSONObject("filters").getJSONObject("name")
@@ -572,6 +557,255 @@ class McpRoutineToolTest {
 
     JSONObject direct = handle(new JSONObject(McpRoutineHelp.EXAMPLE_SAVE), scripted());
     assertFalse(direct.optBoolean("isError", false), direct.toString());
+  }
+
+  // ── forEach, when, return ────────────────────────────────────────────
+
+  private static JSONObject listOf(int totalRows, String... ids) throws Exception {
+    JSONArray data = new JSONArray();
+    for (String id : ids) {
+      data.put(new JSONObject().put("id", id));
+    }
+    return McpToolRouter.wrapAsTextContent(new JSONObject().put("data", data)
+        .put("totalRows", totalRows));
+  }
+
+  private static JSONObject done() throws Exception {
+    return McpToolRouter.wrapAsTextContent(new JSONObject().put("success", true));
+  }
+
+  private static JSONObject actionStep(String id, Object recordId) throws Exception {
+    return step(id, "etendo_action", new JSONObject().put("spec", "sales-invoice")
+        .put("id", recordId).put("action", "complete"));
+  }
+
+  @Test
+  @DisplayName("forEach over a $ref list runs the step once per item with $item substituted")
+  void forEachRunsOncePerItem() throws Exception {
+    JSONObject result = handle(exec(
+        step("water", "etendo_list", new JSONObject().put("spec", "product")),
+        step("lines", "etendo_create", new JSONObject().put("spec", "sales-invoice")
+            .put("fields", new JSONObject().put("product", "$item.id")))
+            .put("forEach", "$ref:water.data")),
+        scripted(listOf(2, "P1", "P2"), created("L1"), created("L2")));
+
+    assertFalse(result.optBoolean("isError", false), result.toString());
+    assertEquals("P1", calls.get(1).getJSONObject("fields").getString("product"));
+    assertEquals("P2", calls.get(2).getJSONObject("fields").getString("product"));
+    JSONObject lines = bodyOf(result).getJSONObject("results").getJSONObject("lines");
+    assertEquals(2, lines.getInt("count"));
+    assertEquals("L2", lines.getJSONArray("data").getJSONObject(1).getJSONObject("data")
+        .getString("id"));
+  }
+
+  @Test
+  @DisplayName("a false when skips the step, and a later reference to it fails as skipped")
+  void falseWhenSkipsAndLaterReferenceFails() throws Exception {
+    JSONObject result = handle(exec(
+        step("found", "etendo_list", new JSONObject().put("spec", "contacts")),
+        step("bp", "etendo_create", new JSONObject().put("spec", "contacts"))
+            .put("when", new JSONObject().put("$ref:found.totalRows", new JSONObject()
+                .put("gt", 0))),
+        step("addr", "etendo_create", new JSONObject().put("spec", "contacts")
+            .put("parentId", "$ref:bp"))),
+        scripted(listOf(0)));
+
+    assertTrue(result.getBoolean("isError"));
+    assertEquals(List.of("etendo_list"), events.subList(0, 1));
+    assertEquals(1, calls.size(), "the skipped step made no call");
+    JSONObject body = bodyOf(result);
+    assertEquals("addr", body.getJSONObject("failedAt").getString("id"));
+    assertTrue(body.toString().contains("was skipped"), body.toString());
+  }
+
+  @Test
+  @DisplayName("return answers the projected values, [*] included, instead of results")
+  void returnProjectsTheAnswer() throws Exception {
+    JSONObject call = exec(
+        step("water", "etendo_list", new JSONObject().put("spec", "product")),
+        step("bp", "etendo_create", new JSONObject().put("spec", "contacts")))
+        .put("return", new JSONObject().put("bpId", "$ref:bp")
+            .put("productIds", "$ref:water.data[*].id"));
+    JSONObject body = bodyOf(handle(call, scripted(listOf(2, "P1", "P2"), created("BP1"))));
+
+    assertFalse(body.has("results"));
+    JSONObject projected = body.getJSONObject("result");
+    assertEquals("BP1", projected.getString("bpId"));
+    assertEquals("[\"P1\",\"P2\"]", projected.getJSONArray("productIds").toString());
+  }
+
+  // ── plan and confirm ─────────────────────────────────────────────────
+
+  @Test
+  @DisplayName("an exec with an action and no confirm answers the plan and runs nothing")
+  void actionWithoutConfirmAnswersPlan() throws Exception {
+    JSONObject result = handle(exec(bpStep("Acme"), actionStep("complete", "$ref:bp")),
+        scripted());
+
+    assertFalse(result.optBoolean("isError", false), result.toString());
+    JSONObject plan = bodyOf(result);
+    assertFalse(plan.getBoolean("ran"));
+    assertEquals("[\"complete\"]", plan.getJSONArray("irreversible").toString());
+    assertFalse(plan.getString("confirm").isEmpty());
+    assertFalse(plan.has("executionId"));
+    assertTrue(calls.isEmpty());
+    assertTrue(store.executions.isEmpty(), "no execution is recorded for a plan");
+  }
+
+  @Test
+  @DisplayName("the exec sent back with its confirm runs; another confirm is refused and runs nothing")
+  void confirmRunsAndMismatchIsRefused() throws Exception {
+    JSONObject call = exec(bpStep("Acme"), actionStep("complete", "$ref:bp"));
+    String confirm = bodyOf(handle(call, scripted())).getString("confirm");
+
+    for (String wrong : List.of("garbled", confirm.substring(1) + "0")) {
+      JSONObject refused = handle(new JSONObject(call.toString()).put("confirm", wrong),
+          scripted());
+      assertTrue(refused.getBoolean("isError"));
+      assertEquals("confirm", bodyOf(refused).getString("field"));
+    }
+    assertTrue(calls.isEmpty());
+
+    JSONObject ran = handle(call.put("confirm", confirm), scripted(created("BP1"), done()));
+    assertFalse(ran.optBoolean("isError", false), ran.toString());
+    assertEquals("BP1", calls.get(1).getString("id"));
+  }
+
+  @Test
+  @DisplayName("every run of a routine with an action is planned, and a confirm binds its params")
+  void everyRunIsPlannedAndConfirmBindsParams() throws Exception {
+    JSONObject saved = save("complete", new JSONObject().put("invoice",
+        param("string", true, "Invoice id")), actionStep("complete", "$param.invoice"));
+    assertFalse(saved.optBoolean("isError", false), saved.toString());
+
+    JSONObject a = new JSONObject().put("invoice", "INV-A");
+    JSONObject first = bodyOf(run("complete", a));
+    JSONObject second = bodyOf(run("complete", a));
+    assertFalse(first.getBoolean("ran"));
+    assertFalse(second.getBoolean("ran"));
+    assertTrue(calls.isEmpty());
+
+    JSONObject withOther = handle(new JSONObject().put("mode", "run").put("name", "complete")
+        .put("params", new JSONObject().put("invoice", "INV-B"))
+        .put("confirm", first.getString("confirm")), scripted(done()));
+    assertTrue(withOther.getBoolean("isError"));
+    assertEquals("confirm", bodyOf(withOther).getString("field"));
+    assertTrue(calls.isEmpty());
+
+    JSONObject ran = handle(new JSONObject().put("mode", "run").put("name", "complete")
+        .put("params", a).put("confirm", first.getString("confirm")), scripted(done()));
+    assertFalse(ran.optBoolean("isError", false), ran.toString());
+    assertEquals("INV-A", calls.get(0).getString("id"));
+  }
+
+  @Test
+  @DisplayName("plan:true shows a reversible flow; plan with confirm, a needless confirm and a non-boolean plan are refused")
+  void planFlagRules() throws Exception {
+    JSONObject plan = bodyOf(handle(exec(bpStep("Acme")).put("plan", true), scripted()));
+    assertFalse(plan.getBoolean("ran"));
+    assertFalse(plan.has("confirm"));
+
+    JSONObject both = handle(exec(bpStep("Acme"), actionStep("c", "$ref:bp")).put("plan", true)
+        .put("confirm", "x"), scripted());
+    assertEquals("confirm", bodyOf(both).getString("field"));
+
+    JSONObject needless = handle(exec(bpStep("Acme")).put("confirm", "x"), scripted());
+    assertEquals("confirm", bodyOf(needless).getString("field"));
+
+    JSONObject notBoolean = handle(exec(bpStep("Acme")).put("plan", "yes"), scripted());
+    assertEquals("plan", bodyOf(notBoolean).getString("field"));
+
+    for (JSONObject refused : List.of(both, needless, notBoolean)) {
+      assertTrue(refused.getBoolean("isError"));
+    }
+    assertTrue(calls.isEmpty());
+  }
+
+  @Test
+  @DisplayName("a step the checker refuses stops the call before anything runs, naming the step")
+  void checkerRefusalNamesTheStep() throws Exception {
+    McpStepsPlan.StepChecker checker = (tool, args) -> {
+      if ("etendo_update".equals(tool)) {
+        throw new SecurityException("requires scope 'etendo:write'");
+      }
+    };
+    JSONObject result = new McpRoutineTool(store, () -> caller, scripted(created("BP1")),
+        checker).handle(exec(bpStep("Acme"),
+        step("rename", "etendo_update", new JSONObject().put("spec", "contacts")
+            .put("id", "$ref:bp"))));
+
+    assertTrue(result.getBoolean("isError"));
+    assertTrue(bodyOf(result).getString("detail").contains("'rename'"));
+    assertTrue(calls.isEmpty());
+  }
+
+  @Test
+  @DisplayName("the document PDF and a report are accepted as step tools")
+  void pdfAndReportAreStepTools() throws Exception {
+    JSONObject result = handle(exec(
+        step("pdf", "etendo_get_document_pdf", new JSONObject().put("spec", "sales-invoice")
+            .put("id", "INV1")),
+        step("report", "etendo_report", new JSONObject().put("spec", "sales-report"))),
+        scripted(done(), done()));
+
+    assertFalse(result.optBoolean("isError", false), result.toString());
+    assertEquals(List.of("etendo_get_document_pdf", "commit", "etendo_report", "commit"), events);
+  }
+
+  @Test
+  @DisplayName("save, update and describe keep a step's forEach and when")
+  void savedRoutineKeepsForEachAndWhen() throws Exception {
+    JSONObject guarded = step("lines", "etendo_create", new JSONObject().put("spec", "x")
+        .put("fields", new JSONObject().put("product", "$item")))
+        .put("forEach", new JSONArray().put("P1").put("P2"))
+        .put("when", new JSONObject().put("$item", new JSONObject().put("contains", "P")));
+    assertFalse(save("lines", null, guarded).optBoolean("isError", false));
+    JSONObject updated = handle(new JSONObject().put("mode", "update").put("name", "lines")
+        .put("steps", new JSONArray().put(new JSONObject(guarded.toString())
+            .put("forEach", new JSONArray().put("P3")))), scripted());
+    assertFalse(updated.optBoolean("isError", false), updated.toString());
+
+    JSONObject described = bodyOf(handle(new JSONObject().put("mode", "describe")
+        .put("name", "lines"), scripted()));
+    String text = described.toString();
+    assertTrue(text.contains("\"forEach\""), text);
+    assertTrue(text.contains("P3"), text);
+    assertTrue(text.contains("\"when\""), text);
+  }
+
+  @Test
+  @DisplayName("a literal forEach longer than the maximum is refused before anything runs")
+  void tooLongForEachRefused() throws Exception {
+    JSONArray items = new JSONArray();
+    for (int i = 0; i <= McpRoutineSteps.MAX_FOR_EACH_ITEMS; i++) {
+      items.put("P" + i);
+    }
+    JSONObject result = handle(exec(step("get", "etendo_get", new JSONObject()
+        .put("spec", "product").put("id", "$item")).put("forEach", items)), scripted());
+
+    assertTrue(result.getBoolean("isError"));
+    assertTrue(bodyOf(result).getString("detail").contains("Nothing was run"));
+    assertTrue(calls.isEmpty());
+  }
+
+  @Test
+  @DisplayName("the forEach help example is a real call, with its steps skipped when nothing is found")
+  void forEachHelpExampleWorksAsShown() throws Exception {
+    JSONObject found = bodyOf(handle(new JSONObject(McpRoutineHelp.EXAMPLE_FOR_EACH),
+        scripted(listOf(1, "BP1"), listOf(2, "W1", "W2"), created("INV1"), created("L1"),
+            created("L2"))));
+    assertTrue(found.getBoolean("ok"), found.toString());
+    assertEquals("INV1", found.getJSONObject("result").getString("invoiceId"));
+    assertEquals("[\"L1\",\"L2\"]", found.getJSONObject("result").getJSONArray("lineIds")
+        .toString());
+    assertEquals("INV1", calls.get(3).getString("parentId"));
+    assertEquals("W2", calls.get(4).getJSONObject("fields").getString("product"));
+
+    calls.clear();
+    JSONObject none = handle(new JSONObject(McpRoutineHelp.EXAMPLE_FOR_EACH),
+        scripted(listOf(0), listOf(2, "W1", "W2")));
+    assertFalse(none.optBoolean("isError", false), none.toString());
+    assertEquals(2, calls.size(), "invoice and lines are skipped");
   }
 
   /** The routine tables, in memory, scoped by client and user like the JDBC store. */

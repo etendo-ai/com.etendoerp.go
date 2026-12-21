@@ -43,9 +43,13 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.dal.core.OBContext;
+import org.openbravo.model.common.geography.Country;
 import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 
+import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
+import com.etendoerp.psd2.bank.integration.data.FinaccConnection;
+import com.etendoerp.psd2.bank.integration.utils.SaltEdgeAccountLinkHelper;
 
 /**
  * Unit tests for the bank connection actions of {@code financial-account/account}
@@ -53,10 +57,13 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  * endpoint is stubbed: the tests read the exact context and body it would receive. Every action
  * is also gated on the role's access to the endpoint's report spec ({@code hasEndpointAccess}, a
  * spied seam granted by default here): POST access for the writes ({@code disconnectBank},
- * {@code deleteBankConnection}, {@code syncBank}), GET access for {@code bankSyncStatus}.
+ * {@code deleteBankConnection}, {@code syncBank}), GET access for {@code bankSyncStatus}. The
+ * {@code bankConnectionGuide} read and the {@code guide} an MCP {@code syncBank} carries when the
+ * account has no live bank connection are covered in their own nested classes.
  *
  * @covers com.etendoerp.go.schemaforge.FinancialAccountBankConnectionActions
  * @covers com.etendoerp.go.schemaforge.FinancialAccountBankConnectionEndpoint
+ * @covers com.etendoerp.go.schemaforge.BankConnectionState
  */
 // Test methods live in the @Nested inner classes below; S2187 only inspects the outer class.
 @SuppressWarnings("java:S2187")
@@ -117,11 +124,11 @@ class FinancialAccountBankConnectionActionsTest {
   class Contracts {
 
     @Test
-    @DisplayName("four actions in order, no parameters; only bankSyncStatus is a read")
+    @DisplayName("five actions in order, no parameters; bankSyncStatus and bankConnectionGuide are reads")
     void declared() {
       Map<String, NeoActionContract> c = FinancialAccountBankConnectionActions.actionContracts();
-      assertEquals(List.of("disconnectBank", "deleteBankConnection", "syncBank", "bankSyncStatus"),
-          new ArrayList<>(c.keySet()));
+      assertEquals(List.of("disconnectBank", "deleteBankConnection", "syncBank", "bankSyncStatus",
+          "bankConnectionGuide"), new ArrayList<>(c.keySet()));
       for (NeoActionContract contract : c.values()) {
         assertTrue(contract.getParams().isEmpty());
       }
@@ -129,6 +136,7 @@ class FinancialAccountBankConnectionActionsTest {
       assertTrue(c.get("deleteBankConnection").isMutating());
       assertTrue(c.get("syncBank").isMutating());
       assertFalse(c.get("bankSyncStatus").isMutating());
+      assertFalse(c.get("bankConnectionGuide").isMutating());
     }
 
     @Test
@@ -481,6 +489,350 @@ class FinancialAccountBankConnectionActionsTest {
       assertEquals(404,
           actions.handle(ctx("bankSyncStatus", "OTHER", "POST", true)).getHttpStatus());
       assertTrue(calls.isEmpty());
+    }
+  }
+
+  @Nested
+  @DisplayName("bank connection guide")
+  class Guide {
+
+    private MockedStatic<PublicUrlResolver> urls;
+
+    @BeforeEach
+    void openUrls() {
+      urls = mockStatic(PublicUrlResolver.class, Mockito.CALLS_REAL_METHODS);
+      urls.when(PublicUrlResolver::resolveConfiguredAppBaseUrl).thenReturn("https://app.test/");
+    }
+
+    @AfterEach
+    void closeUrls() {
+      urls.close();
+    }
+
+    /** Makes the account the actions load an account with the given connection data. */
+    private FIN_FinancialAccount loaded(String type, String status, String saltEdgeId) {
+      return loadedIn(type, status, saltEdgeId, "ES");
+    }
+
+    /** Same, with the account's country ISO code ({@code null}: no country). */
+    private FIN_FinancialAccount loadedIn(String type, String status, String saltEdgeId,
+        String iso) {
+      FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+      if (iso != null) {
+        Country country = mock(Country.class);
+        when(country.getISOCountryCode()).thenReturn(iso);
+        when(account.getCountry()).thenReturn(country);
+      }
+      when(account.getId()).thenReturn(ACCOUNT);
+      when(account.getName()).thenReturn("Main");
+      when(account.getType()).thenReturn(type);
+      when(account.getPSD2ConnectionStatus()).thenReturn(status);
+      when(account.getPSD2SaltEdgeAccountID()).thenReturn(saltEdgeId);
+      ownershipMock.when(() -> TenantOwnership.loadOwned(FIN_FinancialAccount.class, ACCOUNT))
+          .thenReturn(account);
+      return account;
+    }
+
+    private JSONObject data(NeoResponse response) throws Exception {
+      assertEquals(200, response.getHttpStatus());
+      return response.getBody().getJSONObject("response").getJSONObject("data");
+    }
+
+    private JSONObject guideOfAccount(String type, String status, String saltEdgeId)
+        throws Exception {
+      loaded(type, status, saltEdgeId);
+      return data(actions.handle(ctx("bankConnectionGuide", ACCOUNT, "POST", true)));
+    }
+
+    private void assertAnswer(JSONObject d, BankConnectionState state) throws Exception {
+      assertEquals(state.name(), d.getString("state"));
+      assertEquals(state.getCode(), d.getString("code"));
+      assertEquals("Main", d.getString("accountName"));
+      assertEquals(state.message("Main", null), d.getString("message"));
+      assertEquals(state.nextStep(null), d.getString("nextStep"));
+      assertEquals("bank connection", d.getString("docsTopic"));
+      assertFalse(d.getBoolean("agentCanConnect"));
+      assertFalse(d.getBoolean("bankPaymentByAgent"));
+      assertEquals("https://app.test/financial-account", d.getString("windowUrl"));
+      assertTrue(calls.isEmpty(), "the guide never calls the endpoint");
+    }
+
+    @Test
+    @DisplayName("a never-connected account answers NOT_CONNECTED with its guide")
+    void notConnected() throws Exception {
+      assertAnswer(guideOfAccount("B", null, null), BankConnectionState.NOT_CONNECTED);
+    }
+
+    @Test
+    @DisplayName("a disconnected account that keeps its bank link answers DISCONNECTED_RECONNECTABLE")
+    void disconnectedReconnectable() throws Exception {
+      assertAnswer(guideOfAccount("B", "DC", "SE-1"),
+          BankConnectionState.DISCONNECTED_RECONNECTABLE);
+    }
+
+    @Test
+    @DisplayName("a cash account answers CASH")
+    void cash() throws Exception {
+      assertAnswer(guideOfAccount("C", null, null), BankConnectionState.CASH);
+    }
+
+    @Test
+    @DisplayName("a connected account with a fresh connection answers CONNECTED")
+    void connected() throws Exception {
+      FIN_FinancialAccount account = loaded("B", "CO", "SE-1");
+      FinaccConnection connection = mock(FinaccConnection.class);
+      try (MockedStatic<SaltEdgeAccountLinkHelper> link =
+          mockStatic(SaltEdgeAccountLinkHelper.class)) {
+        link.when(() -> SaltEdgeAccountLinkHelper.getActiveConnectionForFinAcc(account))
+            .thenReturn(connection);
+        link.when(() -> SaltEdgeAccountLinkHelper.isConnectionStale(connection)).thenReturn(false);
+
+        assertAnswer(data(actions.handle(ctx("bankConnectionGuide", ACCOUNT, "POST", true))),
+            BankConnectionState.CONNECTED);
+      }
+    }
+
+    @Test
+    @DisplayName("a connected account with a stale connection answers REAUTHORIZE_REQUIRED")
+    void reauthorize() throws Exception {
+      FIN_FinancialAccount account = loaded("B", "CO", "SE-1");
+      FinaccConnection connection = mock(FinaccConnection.class);
+      try (MockedStatic<SaltEdgeAccountLinkHelper> link =
+          mockStatic(SaltEdgeAccountLinkHelper.class)) {
+        link.when(() -> SaltEdgeAccountLinkHelper.getActiveConnectionForFinAcc(account))
+            .thenReturn(connection);
+        link.when(() -> SaltEdgeAccountLinkHelper.isConnectionStale(connection)).thenReturn(true);
+
+        assertAnswer(data(actions.handle(ctx("bankConnectionGuide", ACCOUNT, "POST", true))),
+            BankConnectionState.REAUTHORIZE_REQUIRED);
+      }
+    }
+
+    @Test
+    @DisplayName("a never-connected account outside Spain answers CONNECTION_NOT_AVAILABLE_COUNTRY")
+    void notAvailableForTheCountry() throws Exception {
+      loadedIn("B", null, null, "US");
+
+      JSONObject d = data(actions.handle(ctx("bankConnectionGuide", ACCOUNT, "POST", true)));
+
+      assertAnswer(d, BankConnectionState.CONNECTION_NOT_AVAILABLE_COUNTRY);
+      assertEquals("BANK_CONNECTION_NOT_AVAILABLE_COUNTRY", d.getString("code"));
+      assertTrue(d.getString("message").contains("Main"), d.getString("message"));
+      assertTrue(d.getString("message").contains("Spain"), d.getString("message"));
+      assertTrue(d.getString("nextStep").contains("Country"), d.getString("nextStep"));
+    }
+
+    @Test
+    @DisplayName("a never-connected account with no country answers the same, one in Spain is NOT_CONNECTED")
+    void noCountryAndSpain() throws Exception {
+      loadedIn("B", null, null, null);
+      assertEquals("CONNECTION_NOT_AVAILABLE_COUNTRY", data(actions.handle(
+          ctx("bankConnectionGuide", ACCOUNT, "POST", true))).getString("state"));
+
+      loadedIn("B", null, null, " es ");
+      assertEquals("NOT_CONNECTED", data(actions.handle(
+          ctx("bankConnectionGuide", ACCOUNT, "POST", true))).getString("state"));
+    }
+
+    @Test
+    @DisplayName("a connected account with no active connection answers UNVERIFIED, not reconnect")
+    void unverified() throws Exception {
+      FIN_FinancialAccount account = loaded("B", "CO", "SE-1");
+      try (MockedStatic<SaltEdgeAccountLinkHelper> link =
+          mockStatic(SaltEdgeAccountLinkHelper.class)) {
+        link.when(() -> SaltEdgeAccountLinkHelper.getActiveConnectionForFinAcc(account))
+            .thenReturn(null);
+
+        JSONObject d = data(actions.handle(ctx("bankConnectionGuide", ACCOUNT, "POST", true)));
+
+        assertAnswer(d, BankConnectionState.UNVERIFIED);
+        assertEquals("BANK_CONNECTION_UNVERIFIED", d.getString("code"));
+        assertTrue(d.getString("message").contains("Main"), d.getString("message"));
+        assertFalse(d.getString("nextStep").contains("Reconectar"), d.getString("nextStep"));
+        assertFalse(d.getString("nextStep").contains("Reconnect"), d.getString("nextStep"));
+      }
+    }
+
+    @Test
+    @DisplayName("windowUrl is left out when the instance has no public Etendo address")
+    void noWindowUrlWithoutAnAppBaseUrl() throws Exception {
+      urls.when(PublicUrlResolver::resolveConfiguredAppBaseUrl).thenReturn(null);
+
+      JSONObject d = guideOfAccount("B", null, null);
+
+      assertFalse(d.has("windowUrl"));
+      assertEquals("NOT_CONNECTED", d.getString("state"));
+      assertEquals("bank connection", d.getString("docsTopic"));
+    }
+
+    @Test
+    @DisplayName("without GET access to the endpoint spec it is 403 and reads nothing")
+    void needsReadAccess() {
+      doReturn(false).when(actions).hasEndpointAccess(false);
+
+      NeoResponse r = actions.handle(ctx("bankConnectionGuide", ACCOUNT, "POST", true));
+
+      assertEquals(403, r.getHttpStatus());
+      verify(actions).hasEndpointAccess(false);
+      verify(actions, never()).hasEndpointAccess(true);
+      assertTrue(calls.isEmpty());
+    }
+
+    @Test
+    @DisplayName("an unknown or foreign account is 404")
+    void unknownAccount() {
+      NeoResponse r = actions.handle(ctx("bankConnectionGuide", "OTHER", "POST", true));
+
+      assertEquals(404, r.getHttpStatus());
+      assertTrue(r.getBody().toString().contains("Financial account not found"));
+    }
+
+    @Test
+    @DisplayName("the description names every state and the nothing-invented rule")
+    void describesTheStates() {
+      String d = FinancialAccountBankConnectionActions.actionContracts()
+          .get("bankConnectionGuide").getDescription();
+      for (BankConnectionState state : BankConnectionState.values()) {
+        assertTrue(d.contains(state.name()), d);
+        assertTrue(d.contains(state.getCode()), d);
+      }
+      assertTrue(d.contains("never invent"), d);
+      assertNotNull(FinancialAccountBankConnectionActions.actionContracts()
+          .get("bankConnectionGuide").getIdDescription());
+    }
+  }
+
+  @Nested
+  @DisplayName("syncBank guide")
+  class SyncGuide {
+
+    private MockedStatic<PublicUrlResolver> urls;
+
+    @BeforeEach
+    void openUrls() {
+      urls = mockStatic(PublicUrlResolver.class, Mockito.CALLS_REAL_METHODS);
+      urls.when(PublicUrlResolver::resolveConfiguredAppBaseUrl).thenReturn("https://app.test");
+    }
+
+    @AfterEach
+    void closeUrls() {
+      urls.close();
+    }
+
+    private void endpointSays(String code) throws Exception {
+      JSONObject data = new JSONObject().put("status", "ERROR").put("message", "nope");
+      if (code != null) {
+        data.put("code", code);
+      }
+      endpointAnswer = NeoResponse.ok(new JSONObject().put("response",
+          new JSONObject().put("data", data)));
+    }
+
+    private JSONObject sync(boolean mcp) {
+      NeoResponse r = actions.handle(ctx("syncBank", ACCOUNT, "POST", mcp));
+      assertEquals(200, r.getHttpStatus());
+      try {
+        return r.getBody().getJSONObject("response").getJSONObject("data");
+      } catch (Exception e) {
+        throw new AssertionError(e);
+      }
+    }
+
+    private void accountOf(String type, String status, String saltEdgeId) {
+      accountIn(type, status, saltEdgeId, "ES");
+    }
+
+    private void accountIn(String type, String status, String saltEdgeId, String iso) {
+      FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+      if (iso != null) {
+        Country country = mock(Country.class);
+        when(country.getISOCountryCode()).thenReturn(iso);
+        when(account.getCountry()).thenReturn(country);
+      }
+      when(account.getId()).thenReturn(ACCOUNT);
+      when(account.getName()).thenReturn("Main");
+      when(account.getType()).thenReturn(type);
+      when(account.getPSD2ConnectionStatus()).thenReturn(status);
+      when(account.getPSD2SaltEdgeAccountID()).thenReturn(saltEdgeId);
+      ownershipMock.when(() -> TenantOwnership.loadOwned(FIN_FinancialAccount.class, ACCOUNT))
+          .thenReturn(account);
+    }
+
+    @Test
+    @DisplayName("an MCP sync refused for a missing connection carries the guide of each state")
+    void mcpCarriesTheGuide() throws Exception {
+      Object[][] cases = {
+          {"BANK_NOT_CONNECTED", "B", null, null, "NOT_CONNECTED"},
+          {"BANK_DISCONNECTED_RECONNECTABLE", "B", "DC", "SE-1", "DISCONNECTED_RECONNECTABLE"},
+          {"BANK_NOT_APPLICABLE_CASH", "C", null, null, "CASH"},
+          {"BANK_CONNECTION_NOT_AVAILABLE_COUNTRY", "B", null, null,
+              "CONNECTION_NOT_AVAILABLE_COUNTRY"}};
+      for (Object[] c : cases) {
+        endpointSays((String) c[0]);
+        accountIn((String) c[1], (String) c[2], (String) c[3],
+            "BANK_CONNECTION_NOT_AVAILABLE_COUNTRY".equals(c[0]) ? "US" : "ES");
+
+        JSONObject data = sync(true);
+
+        JSONObject guide = data.getJSONObject("guide");
+        assertEquals(c[4], guide.getString("state"));
+        assertEquals("bank connection", guide.getString("docsTopic"));
+        assertFalse(guide.getBoolean("agentCanConnect"));
+        assertEquals("https://app.test/financial-account", guide.getString("windowUrl"));
+        assertEquals(BankConnectionState.valueOf((String) c[4]).nextStep(null),
+            guide.getString("nextStep"));
+        assertEquals(c[0], data.getString("code"));
+        assertEquals("nope", data.getString("message"));
+      }
+    }
+
+    @Test
+    @DisplayName("a REST sync with the same code has no guide")
+    void restHasNoGuide() throws Exception {
+      endpointSays("BANK_NOT_CONNECTED");
+      accountOf("B", null, null);
+
+      JSONObject data = sync(false);
+
+      assertFalse(data.has("guide"));
+      assertEquals("BANK_NOT_CONNECTED", data.getString("code"));
+    }
+
+    @Test
+    @DisplayName("an MCP sync with any other code, or none, has no guide")
+    void otherCodesHaveNoGuide() throws Exception {
+      accountOf("B", null, null);
+      for (String code : new String[] {"BANK_SYNC_LOCK_UNAVAILABLE", "BANK_RECONNECT_REQUIRED",
+          "BANK_REFRESH_COOLDOWN", "BANK_CONNECTION_UNVERIFIED", null}) {
+        endpointSays(code);
+
+        assertFalse(sync(true).has("guide"), String.valueOf(code));
+      }
+    }
+
+    @Test
+    @DisplayName("the guide of a sync leaves out windowUrl when no public address is configured")
+    void guideWithoutAWindowUrl() throws Exception {
+      urls.when(PublicUrlResolver::resolveConfiguredAppBaseUrl).thenReturn(" ");
+      endpointSays("BANK_NOT_CONNECTED");
+      accountOf("B", null, null);
+
+      JSONObject guide = sync(true).getJSONObject("guide");
+
+      assertFalse(guide.has("windowUrl"));
+      assertEquals("NOT_CONNECTED", guide.getString("state"));
+    }
+
+    @Test
+    @DisplayName("the syncBank description tells the agent about the three codes and the guide")
+    void syncDescribesTheGuide() {
+      String d = FinancialAccountBankConnectionActions.actionContracts().get("syncBank")
+          .getDescription();
+      assertTrue(d.contains("BANK_NOT_CONNECTED"), d);
+      assertTrue(d.contains("BANK_DISCONNECTED_RECONNECTABLE"), d);
+      assertTrue(d.contains("BANK_NOT_APPLICABLE_CASH"), d);
+      assertTrue(d.contains("BANK_CONNECTION_NOT_AVAILABLE_COUNTRY"), d);
+      assertTrue(d.contains("bankConnectionGuide"), d);
     }
   }
 

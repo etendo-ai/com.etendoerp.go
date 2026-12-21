@@ -204,17 +204,14 @@
       "testSpecs": {
         "unit": [
           {
-            "path": "src-test/src/com/etendoerp/go/rest/EnvironmentDetailsTest.java",
-            "expected": true
+            "path": "src-test/src/com/etendoerp/go/rest/EnvironmentDetailsTest.java"
           },
           {
             "path": "src-test/src/com/etendoerp/go/rest/EtendoGoJwtServletTest.java",
-            "expected": true,
             "note": "Shared spec; covers the ?details=true branch of GET /environments."
           },
           {
             "path": "src-test/src/com/etendoerp/go/rest/CompanyInvitationServiceTest.java",
-            "expected": true,
             "note": "Shared spec; covers the invitation-origin fields."
           }
         ],
@@ -330,8 +327,8 @@
             "path": "src-test/src/com/etendoerp/go/schemaforge/webhooks/SFWindowAccessMapTest.java"
           },
           {
-            "path": "src-test/src/com/etendoerp/go/rest/EtendoGoJwtServletCoverageTest.java",
-            "note": "Shared spec; covers validateStructuredAddressBlock/Length gating. Not EtendoGoJwtServletTest.java -- that file is unrelated to this flag."
+            "path": "src-test/src/com/etendoerp/go/rest/EtendoGoJwtServletOnboardingPreflightTest.java",
+            "note": "Shared spec; covers validateStructuredAddressBlock/Length gating. Split out of EtendoGoJwtServletCoverageTest (ETP-6383); not EtendoGoJwtServletTest.java -- that file is unrelated to this flag."
           },
           {
             "path": "src-test/src/com/etendoerp/go/mcp/McpSchemaFieldBuilderTest.java"
@@ -545,7 +542,7 @@
             "note": "Shared spec: flag-off and Warehouse-never-consults-flag cases."
           },
           {
-            "path": "src-test/src/com/etendoerp/go/schemaforge/SFWindowAccessMapTest.java",
+            "path": "src-test/src/com/etendoerp/go/schemaforge/webhooks/SFWindowAccessMapTest.java",
             "note": "Shared spec: productMovements capability cases."
           }
         ],
@@ -581,9 +578,8 @@
       "testSpecs": {
         "unit": [
           {
-            "path": "src-test/src/com/etendoerp/go/schemaforge/BankBounceSuggestionsFlagTest.java",
-            "expected": true,
-            "note": "Covered (ETP-5581 part 1): the ETGO_ACCOUNT email reaches the provider context through the real GoFeatureFlags into a capturing provider, as targeting key and as Email/email attributes, with the account resolved for real by GoAccountResolver over mocked OBContext/OBDal; a targeted account reads true and a non-targeted one false; no OBContext, no user, no account, a null email, a failed account query or a failure reading the user read false and hand the provider no identity; unset, non-boolean and failing provider read false; the key is bank-bounce-suggestions."
+            "path": "src-test/src/com/etendoerp/go/schemaforge/AccountTargetedFlagTest.java",
+            "note": "Merged into AccountTargetedFlagTest (ETP-6383), which runs the same cases on every account-targeted flag reader. Covered (ETP-5581 part 1): the ETGO_ACCOUNT email reaches the provider context through the real GoFeatureFlags into a capturing provider, as targeting key and as Email/email attributes, with the account resolved for real by GoAccountResolver over mocked OBContext/OBDal; a targeted account reads true and a non-targeted one false; no OBContext, no user, no account, a null email, a failed account query or a failure reading the user read false and hand the provider no identity; unset, non-boolean and failing provider read false; the key is bank-bounce-suggestions."
           },
           {
             "path": "src-test/src/com/etendoerp/go/schemaforge/BankBounceDetectorTest.java",
@@ -652,9 +648,8 @@
       "testSpecs": {
         "unit": [
           {
-            "path": "src-test/src/com/etendoerp/go/schemaforge/Psd2ImportSettingsFlagTest.java",
-            "expected": true,
-            "note": "Covered (New, copied from the bank-bounce-suggestions gate test): the ETGO_ACCOUNT email reaches the provider context as targeting key and Email/email attributes; a targeted account reads on, another reads off; no OBContext, no user, no account, a null email or a failed lookup read off and hand the provider no identity; unset, non-boolean and failing provider read off."
+            "path": "src-test/src/com/etendoerp/go/schemaforge/AccountTargetedFlagTest.java",
+            "note": "Merged into AccountTargetedFlagTest (ETP-6383), which runs the same cases on every account-targeted flag reader. Covered (New, copied from the bank-bounce-suggestions gate test): the ETGO_ACCOUNT email reaches the provider context as targeting key and Email/email attributes; a targeted account reads on, another reads off; no OBContext, no user, no account, a null email or a failed lookup read off and hand the provider no identity; unset, non-boolean and failing provider read off."
           },
           {
             "path": "src-test/src/com/etendoerp/go/schemaforge/FinancialAccountBankConnectionHandlerLinkTest.java",
@@ -734,7 +729,7 @@
           },
           {
             "path": "src-test/src/com/etendoerp/go/schemaforge/FinancialAccountRemittanceProvisioningIntegrationTest.java",
-            "note": "WeldBaseTest on the F&B sample client through the real NEO REST dispatch of financial-account/account (the @NeoExtension FinancialAccountHandler, via the shared NeoRestTestClient), caller-owned transaction so nothing commits, rolled back; the flag is the only stub (SepaRemittancesFlag.isEnabled() static mock). Green on 2026-11-12: a Bank account created with the flag on is linked to the CORE and SCT methods and each link passes Classic's checkPMSetup rule for its direction (allowed, deferred, executed A through a process); a Cash account created the same way gets none. A Bank account holding a real REM remittance in PE refuses PATCH {type:C} with 422 ETGO_RemittanceAccountTypeChangeBlocked and stays B; once the remittance is AN the same PATCH (with the updated value read through NEO) changes it to C, deactivates only the remittance links (kept, inactive; a link to another payment method stays active) and PATCH back to B does not reactivate them. The deactivation now runs in the post-hook, once the update succeeded: a type change through MCP etendo_update deactivates the remittance links too (another payment method stays active), and aRefusedTypeChangeLeavesTheRemittanceLinksActive — a single-request PATCH {type:C} refused by the generic write (no updated -> 400, stale -> 409) — leaves the account Bank with its links active (green 2026-11-12, 4/4). The /sws/neo/batch variant cannot be built: batch operations are create-only."
+            "note": "WeldBaseTest on the F&B sample client through the real NEO REST dispatch of financial-account/account (the @NeoExtension FinancialAccountHandler, via the shared NeoRestTestClient), caller-owned transaction so nothing commits, rolled back; the flag is the only stub (SepaRemittancesFlag.isEnabled() static mock). Green on 2026-11-12: a Bank account created with the flag on is linked to the CORE and SCT methods and each link passes Classic's checkPMSetup rule for its direction (allowed, deferred, executed A through a process); a Cash account created the same way gets none. A Bank account holding a real REM remittance in PE refuses PATCH {type:C} with 422 ETGO_RemittanceAccountTypeChangeBlocked and stays B; once the remittance is AN the same PATCH (with the updated value read through NEO) changes it to C, deactivates only the remittance links (kept, inactive; a link to another payment method stays active) and PATCH back to B does not reactivate them. The deactivation now runs in the post-hook, once the update succeeded: a type change through MCP etendo_update deactivates the remittance links too (another payment method stays active), and aRefusedTypeChangeLeavesTheRemittanceLinksActive — a single-request PATCH {type:C} refused by the generic write (no updated -> 400, stale -> 409) — leaves the account Bank with its links active (green 2026-11-12, 4/4). The /sws/neo/batch variant cannot be built: batch operations are create-only. ETP-6634 (extended): reactivating a remittance-method link on a Cash account is refused by RemittanceMethodLinkObserver during an UPDATE flush exactly once, the session's flush mode untouched and the connection still answering after rollbackAndClose."
           },
           {
             "path": "src-test/src/com/etendoerp/go/schemaforge/ContactSepaMandateIntegrationTest.java",
@@ -854,13 +849,11 @@
     },
     {
       "id": "mcp-routines",
-      "flagKey": "mcp-routines",
+      "contribution": true,
       "symbols": [
-        "FLAG_MCP_ROUTINES",
-        "ETGO_FLAG_MCP_ROUTINES",
-        "etendo.go.flags.mcp-routines",
-        "McpRoutinesFlag",
-        "routinesDisabled"
+        "etendo_routine",
+        "McpRoutineTool",
+        "TOOL_NEO_ROUTINE"
       ],
       "paths": [
         "src/com/etendoerp/go/mcp/McpRoutineTool.java",
@@ -869,32 +862,17 @@
         "src/com/etendoerp/go/mcp/McpRoutineHelp.java",
         "src/com/etendoerp/go/mcp/McpRoutineStore.java",
         "src/com/etendoerp/go/mcp/McpRoutineJdbcStore.java",
-        "src/com/etendoerp/go/mcp/McpRoutinesFlag.java",
         "src-db/database/model/tables/ETGO_MCP_ROUTINE.xml",
         "src-db/database/model/tables/ETGO_MCP_ROUTINE_VERSION.xml",
-        "src-db/database/model/tables/ETGO_MCP_ROUTINE_EXEC.xml"
-      ]
-    },
-    {
-      "id": "mcp-batch-steps",
-      "flagKey": "mcp-batch-steps",
-      "symbols": [
-        "FLAG_MCP_BATCH_STEPS",
-        "ETGO_FLAG_MCP_BATCH_STEPS",
-        "etendo.go.flags.mcp-batch-steps",
-        "McpBatchStepsFlag"
-      ],
-      "paths": [
-        "src/com/etendoerp/go/mcp/McpBatchSteps.java",
+        "src-db/database/model/tables/ETGO_MCP_ROUTINE_EXEC.xml",
+        "src/com/etendoerp/go/mcp/McpStepsPlan.java",
         "src/com/etendoerp/go/mcp/McpStepConditions.java",
-        "src/com/etendoerp/go/mcp/McpBatchStepsFlag.java",
-        "src/com/etendoerp/go/mcp/McpBatchStepsSchema.java",
         "src/com/etendoerp/go/mcp/McpStepReferences.java"
       ]
     },
     {
       "id": "onboarding-tenant-pool",
-      "flagKey": "onboarding-tenant-pool"
+      "contribution": true
     },
     {
       "id": "sii-import-dua",
@@ -1124,6 +1102,280 @@
       }
     },
     {
+      "id": "support-roadmap-tool",
+      "flagKey": "support-roadmap-tool",
+      "symbols": [
+        "FLAG_SUPPORT_ROADMAP_TOOL",
+        "ETGO_FLAG_SUPPORT_ROADMAP_TOOL",
+        "etendo.go.flags.support-roadmap-tool",
+        "supportRoadmapTool",
+        "CAPABILITY_SUPPORT_ROADMAP_TOOL",
+        "SupportRoadmap",
+        "SupportRoadmapEndpoint",
+        "KIND_SUGGESTION",
+        "KIND_BUG",
+        "SupportBffAuth"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportRoadmap.java",
+        "src/com/etendoerp/go/support/SupportRoadmapMatcher.java",
+        "src/com/etendoerp/go/support/SupportRoadmapEndpoint.java",
+        "src/com/etendoerp/go/support/SupportBffAuth.java",
+        "src/com/etendoerp/go/support/SupportDiagnosticsEndpoint.java",
+        "src/com/etendoerp/go/support/SupportEscalationEndpoint.java",
+        "src/com/etendoerp/go/support/SupportJiraEscalation.java",
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportBffAuthTest.java",
+            "expected": true,
+            "note": "The shared secret that keeps the endpoint for the AI BFF: exact, constant-time match; none configured matches nothing."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportRoadmapTest.java",
+            "expected": true,
+            "note": "Topic matching (the 10-12 financial accounts / ARS case), plain-language statuses, generic project fields, paging past 100 items, related open issues and open pull requests of the org (an open pull request reads en desarrollo; no number, link or repository leaves), not found and unavailable answers."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "The roadmap tool needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "POST /sws/support/roadmap (404 with the flag off, 429, 400, fail-soft), the supportRoadmapTool capability, skipRoadmap of /diagnostics, and the suggestion and bug kinds of the escalation (refused with the flag off; with it on they open the ticket but do NOT hand the chat to a person, person and system_failure still do)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportJiraEscalationTest.java",
+            "expected": true,
+            "note": "suggestion opens a support-type ticket and bug a Bug-type one, both tagged."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-answer-quality",
+      "flagKey": "support-answer-quality",
+      "symbols": [
+        "FLAG_SUPPORT_ANSWER_QUALITY",
+        "ETGO_FLAG_SUPPORT_ANSWER_QUALITY",
+        "etendo.go.flags.support-answer-quality",
+        "supportAnswerQuality",
+        "CAPABILITY_SUPPORT_ANSWER_QUALITY"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "The capability is published by GET /sws/support/capabilities as the core resolves it (explicit false when off)."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-turn-logging",
+      "flagKey": "support-turn-logging",
+      "symbols": [
+        "FLAG_SUPPORT_TURN_LOGGING",
+        "ETGO_FLAG_SUPPORT_TURN_LOGGING",
+        "etendo.go.flags.support-turn-logging",
+        "supportTurnLogging",
+        "CAPABILITY_SUPPORT_TURN_LOGGING"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "The capability is published by GET /sws/support/capabilities as the core resolves it (explicit false when off)."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-jira-create-verify",
+      "flagKey": "support-jira-create-verify",
+      "symbols": [
+        "FLAG_SUPPORT_JIRA_CREATE_VERIFY",
+        "ETGO_FLAG_SUPPORT_JIRA_CREATE_VERIFY",
+        "etendo.go.flags.support-jira-create-verify",
+        "supportJiraCreateVerify",
+        "createVerify",
+        "recoverByReference",
+        "SupportEscalationJob"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportJiraEscalation.java",
+        "src/com/etendoerp/go/support/SupportEscalationEndpoint.java",
+        "src/com/etendoerp/go/support/SupportEscalationJob.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportJiraEscalationTest.java",
+            "expected": true,
+            "note": "A create that times out, fails in transport or answers 5xx is looked up by its unique reference (retries, budget, refused search); found is a success, not found a failure; a 4xx is not searched; flag off: old 8 s wait, no reference, no search."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "Accepted at once (202 pending, no Jira call on the request), background job: ticket + system message with the key per kind, timeout then found by reference (no duplicate), retry looks before creating, all attempts fail: one failure message and a late retry, repeat returns the same request id, Jira not configured is still a 503, flag off is synchronous and never dedupes."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-strong-model",
+      "flagKey": "support-strong-model",
+      "symbols": [
+        "FLAG_SUPPORT_STRONG_MODEL",
+        "ETGO_FLAG_SUPPORT_STRONG_MODEL",
+        "etendo.go.flags.support-strong-model",
+        "supportStrongModel",
+        "CAPABILITY_SUPPORT_STRONG_MODEL"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "The capability is published by GET /sws/support/capabilities as the core resolves it (explicit false when off)."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-code-search",
+      "flagKey": "support-code-search",
+      "symbols": [
+        "FLAG_SUPPORT_CODE_SEARCH",
+        "ETGO_FLAG_SUPPORT_CODE_SEARCH",
+        "etendo.go.flags.support-code-search",
+        "supportCodeSearch",
+        "CAPABILITY_SUPPORT_CODE_SEARCH",
+        "SupportCodeSearch",
+        "SupportCodeSearchEndpoint",
+        "SupportBffAuth"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportCodeSearch.java",
+        "src/com/etendoerp/go/support/SupportCodeSearchEndpoint.java",
+        "src/com/etendoerp/go/support/SupportBffAuth.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java",
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportBffAuthTest.java",
+            "expected": true,
+            "note": "The shared secret that keeps the endpoint for the AI BFF: exact, constant-time match; none configured matches nothing."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportCodeSearchTest.java",
+            "expected": true,
+            "note": "Org-restricted query, five results at most, credentials and secret-looking files masked, unavailable on 401/403/422 and failures."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "POST /sws/support/code-search: 404 with the flag off, 429, 400, fail-soft; the supportCodeSearch capability."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-user-features",
+      "flagKey": "support-user-features",
+      "symbols": [
+        "FLAG_SUPPORT_USER_FEATURES",
+        "ETGO_FLAG_SUPPORT_USER_FEATURES",
+        "etendo.go.flags.support-user-features",
+        "supportUserFeatures",
+        "CAPABILITY_SUPPORT_USER_FEATURES",
+        "SupportUserFeatures",
+        "SupportFeaturesEndpoint",
+        "product-features.json",
+        "enabledForUser"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportUserFeatures.java",
+        "src/com/etendoerp/go/support/SupportFeaturesEndpoint.java",
+        "src/com/etendoerp/go/support/product-features.json",
+        "src/com/etendoerp/go/support/SupportRoadmapEndpoint.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java",
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportUserFeaturesTest.java",
+            "expected": true,
+            "note": "The catalogue (every FLAG_ constant is a product flag or internal), the state per account, roadmap items matched to flags by Jira key then by a strict name match."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "POST /sws/support/features: 404 with the flag off, 403 without the BFF secret, 429; the roadmap items carry flag and enabledForUser only with the flag; the supportUserFeatures capability."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
       "id": "support-ticket-on-escalation-only",
       "flagKey": "support-ticket-on-escalation-only",
       "symbols": [
@@ -1236,7 +1488,16 @@
         "ETGO_CustomFieldsInvalidRecordRequest",
         "ETGO_CustomFieldDefinitionInUse",
         "valueCount",
-        "CustomFieldLock"
+        "CustomFieldLock",
+        "ETGO_CustomFieldMandatory",
+        "ETGO_CustomFieldMandatoryMissing",
+        "ETGO_CustomFieldMandatoryListNeedsOption",
+        "CustomFieldsCompletionGuard",
+        "completionButton",
+        "CustomFieldValuesPayload",
+        "CustomFieldsWriteContributor",
+        "ETGO_CustomFieldCodeLocked",
+        "ETGO_CustomFieldCodeInvalid"
       ],
       "paths": [
         "src/com/etendoerp/go/attributes/AttributeDefinitionEventHandler.java",
@@ -1254,13 +1515,18 @@
         "src/com/etendoerp/go/attributes/AttributeValueInput.java",
         "src/com/etendoerp/go/attributes/ConfigurableAttributeRules.java",
         "src/com/etendoerp/go/attributes/CustomFieldLock.java",
+        "src/com/etendoerp/go/attributes/CustomFieldMandatory.java",
         "src/com/etendoerp/go/attributes/CustomFieldRecordCleanup.java",
         "src/com/etendoerp/go/attributes/CustomFieldTargets.java",
+        "src/com/etendoerp/go/attributes/CustomFieldValueClearing.java",
+        "src/com/etendoerp/go/attributes/CustomFieldsCompletionGuard.java",
         "src/com/etendoerp/go/attributes/CustomFieldsFlag.java",
         "src/com/etendoerp/go/attributes/CustomFieldsListContributor.java",
         "src/com/etendoerp/go/schemaforge/handlers/AttributeDefinitionReadHandler.java",
+        "src/com/etendoerp/go/schemaforge/handlers/AttributeEnumOptionHandler.java",
         "src/com/etendoerp/go/schemaforge/handlers/AttributeValueHandler.java",
-        "src/com/etendoerp/go/schemaforge/handlers/AttributeEnumOptionHandler.java"
+        "src/com/etendoerp/go/attributes/CustomFieldValuesPayload.java",
+        "src/com/etendoerp/go/attributes/CustomFieldsWriteContributor.java"
       ],
       "testSpecs": {
         "unit": [
@@ -1278,7 +1544,7 @@
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeRecordValuesTest.java",
-            "note": "ETP-6588, tester-go: per-record read and write (AttributeRecordValues, AttributeRecordTarget, AttributeValueInput). Missing parameters answer 400; a window outside the allowlist 400 (read) / 422 (write); no window access 403; a missing, other-tenant or unreadable record the same 404; a record of the table outside the window 422; editable decided by the lock rule of the record's window: a document out of draft 422 ETGO_CustomFieldRecordNotEditable, a processed record of a window without draft 422 ETGO_CustomFieldRecordProcessed; an unknown or other-tenant key 422 custom_field_unknown with error.field; an inactive definition 422; null deletes, omitted keys are untouched; the per-type conversion of T/N/D/L; an event-handler refusal names its key and rolls back. Without it a regression in the contract ETP-6584 freezes goes unnoticed."
+            "note": "ETP-6588, tester-go: per-record read and write (AttributeRecordValues, AttributeRecordTarget, AttributeValueInput). Missing parameters answer 400; a window outside the allowlist 400 (read) / 422 (write); no window access 403; a missing, other-tenant or unreadable record the same 404; a record of the table outside the window 422; editable decided by the lock rule of the record's window: a document out of draft 422 ETGO_CustomFieldRecordNotEditable, a processed record of a window without draft 422 ETGO_CustomFieldRecordProcessed; an unknown or other-tenant key 422 custom_field_unknown with error.field; an inactive definition 422; null deletes, omitted keys are untouched; the per-type conversion of T/N/D/L; an event-handler refusal names its key and rolls back. Without it a regression in the contract ETP-6584 freezes goes unnoticed. ETP-6693 (developer, red-green): null on an active mandatory field 422 ETGO_CustomFieldMandatory naming it; a write leaving one without a value refused naming the first; satisfied by a stored active value or by the write; an inactive value does not count, an inactive mandatory definition is not required."
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/CustomFieldRecordCleanupTest.java",
@@ -1314,19 +1580,45 @@
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/ProductAttributeValueRulesIntegrationTest.java",
-            "note": "PoC (ETP-5977), integration: value persistence rules."
+            "note": "PoC (ETP-5977), integration: value persistence rules. ETP-6634 (extended): three refusals raised by a DAL observer during an UPDATE flush (a list marked mandatory without options, an updated value refused by the value handler, the last option of a mandatory list deactivated) are worded exactly once (no nested flush fires the observer again), leave the session's flush mode unchanged and leave a connection that answers after rollbackAndClose. Without it a refusal could again recurse until StackOverflowError and break the pooled connection."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/CustomFieldsCompletionGuardTest.java",
+            "note": "ETP-6693, tester-go: declines with the flag off, on a docAction other than CO, on a button other than the window's declared completion button, on a NONE window, on a record outside the window's header-tab clause and on a record its lock rule already closed; refuses DOCUMENT CO and the PROCESSED completion button when an active mandatory field has no active value, listing every missing name and the first id in error.field; a window whose clause has @tokens@ is skipped. Without it a regression lets an incomplete document be completed, or blocks a void/reactivation."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/CustomFieldValueClearingTest.java",
+            "note": "ETP-6693, tester-go: DELETE and active=false (false, \"false\", \"N\") of an active value of an active mandatory field answer 422 ETGO_CustomFieldMandatory with the definition id in error.field; another client's or unreadable-org value, an orphan, a value of a locked record, an inactive value or a non-mandatory/inactive definition answer null so the default handling keeps its own answer."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/AttributeOptionEventHandlerTest.java",
+            "note": "ETP-6693, tester-go (extend the existing class; AttributeDefinitionEventHandlerTest and AttributeValueEventHandlerTest likewise): the last active option of an active mandatory list cannot be deactivated or deleted (ETGO_CustomFieldMandatoryListNeedsOption) unless its definition is being deleted (cascade); a list cannot become mandatory without an active option (create, false->true, reactivation, type change to L); a value of an active mandatory field cannot be deleted or deactivated (ETGO_CustomFieldMandatory) after the tenant and lock checks, an orphan or inactive value can."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/NeoRecordProcessGuardsTest.java",
+            "note": "ETP-6693: the generic record-process guard runner. The first refusal wins and the rest are not asked; no guard or no refusal lets the process run; the default methods decline; a refusal is a 422 business_rule in the procedure envelope, with error.field only when the guard names one; an inactive guard is never asked and the record is never read; on the DB procedure path only the DocAction procedure (request docAction, or the process of the DocAction/Processing button column) is checked, on the stored or the requested value, a non-DocAction procedure on a draft is not; a guard that throws fails the process instead of being swallowed. Without it the guard silently stops running, or blocks lines updates on every draft."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/SalesInvoiceHeaderHandlerTest.java",
+            "note": "ETP-6693 (extended): a completion refused by a record-process guard (refuseIfRecordProcessGuarded) returns before the total discount and the completion run. Without it a refused completion would leave the pre-completion writes behind."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/PurchaseInvoiceHeaderHandlerTest.java",
+            "note": "ETP-6693 (extended): same as SalesInvoiceHeaderHandlerTest on the purchase invoice: a completion refused by a record-process guard returns before the total discount and the completion run."
           }
         ]
       },
+      "$deferredItemsClosedComment": "CLOSED 2026-12-21 by ETP-6832 — `attr-filters-not-in-distinct` (kind: precondition) is closed, not deleted quietly: the REST `?_distinct=<field>` value fetch now applies the custom-field filter. `NeoCrudHandler#handleDistinctFetch` ANDs every `NeoListContributor#distinctNarrowing`; `CustomFieldsListContributor#distinctNarrowing` runs the toggle point `CustomFieldsFlag#refusalForListParameters` and returns the same `exists` predicate and binds the list page uses (`AttributeListQuery#distinctNarrowing` → `AttributeListHql`, values bound as parameters, ETP-6712). `AttributeListRequest#refusal` refuses attribute params on `_summary` only. The SPA keeps `attrFilters` in `buildDistinctQuery` (useEntity.js, schema_forge `75fcee03b`). Code commit `b39f3d22d`; evidence: `ProductAttributeQueryIntegrationTest#theRestDistinctFetchAppliesAttributeFilters` (a filter that excludes the sample returns no value, one that includes it returns the sample) and `useEntity.filterComposition.vitest.jsx` (keeps attrFilters in buildDistinctQuery).",
       "deferredItems": [
         {
-          "id": "mandatory-not-enforced",
-          "kind": "precondition",
-          "note": "A definition can be marked mandatory, but nothing enforces it: no write path (record save, record completion, the per-record write of ETP-6588, the single-value endpoint, batch) checks it, so a field shown as required can be left empty. Therefore the setting misleads the admins who configure it, and the feature cannot be shown publicly: this blocks the alpha rollout (ETP-6592). Needs validation on record save and on document completion, decided per window structure, not per entity.",
+          "id": "mandatory-not-enforced-system-generated",
+          "kind": "open",
+          "note": "ETP-6693 enforces mandatory custom fields on value writes and on completion through the three record-process call sites (NeoProcessService DocAction procedures, the invoice completion, button processes). Documents generated and completed by other documents (CreateDraftInvoiceHandler, CreatePurchaseInvoiceHandler, ReturnInvoiceSupport, InvoiceInboxConfirmWork) and payments registered or confirmed from an invoice (PaymentRegistrationService, PaymentDraftEditService#confirmDraftPayment) call none of them, on purpose for the generated ones. Therefore those records can reach a completed state with a mandatory custom field empty, and once completed their fields lock (DOCUMENT/PROCESSED), so the gap cannot be fixed afterwards from the app. Decide per path whether it stays exempt or gets the guard.",
           "refs": [
-            "docs/product-attributes.md — 'One record's custom fields (ETP-6588)'",
-            "ETGOAttrDef mandatory (ETGO_ATTR_DEF.ISMANDATORY)",
-            "ETP-6592"
+            "docs/product-attributes.md — 'Completion guard'",
+            "CustomFieldsCompletionGuard",
+            "NeoRecordProcessGuards",
+            "ETP-6693"
           ]
         },
         {
@@ -1338,8 +1630,121 @@
             "docs/product-attributes.md — 'Data model and limitations'",
             "ProductAttributeValueRulesIntegrationTest#aDirectSqlDeleteDoesNotCascadeThroughPolymorphicRecordId"
           ]
+        },
+        {
+          "id": "attr-filters-not-in-aggregates",
+          "kind": "precondition",
+          "note": "ETP-6591 (decision D3, Román 2026-12-14): NeoListAggregateQuery rebuilds the filtered set from the remembered DAL params, which carry no attribute filter, and _summary with attribute parameters stays refused. Therefore a statusBar / listKpiCards total or a grid summary shown next to a list filtered by a custom field covers the list WITHOUT that filter, silently, and a _summary request answers 400. Components (one trigger, one decision: aggregates must see the attribute filter): (1) NeoListAggregateQuery#groupBy, (2) the _summary refusal. Promote a component to its own item if it is scheduled alone. Fix before custom fields are opened to external users (ETP-6592); first list which opted-in windows show totals.",
+          "refs": [
+            "NeoListAggregateQuery",
+            "AttributeListRequest#refusal",
+            "ETP-6591"
+          ]
+        },
+        {
+          "id": "server-export-attr-filters-unverified",
+          "kind": "precondition",
+          "note": "ETP-6591: the file export of the list (export=csv|xlsx, the list toolbar's Export) streams the list GET response (NeoCsvExportService#tryExport, NeoXlsxExportWriter), so it carries the attribute filter and sort; the attribute page returns as many rows as the export asks (importConfig.limit.maxRows, default 5000) up to a ceiling of 10000 (the SPA's MAX_REPORT_ROWS). Sentinel verified live on 2026-12-14 that both formats honour attrFilters and attrSortDef. What remains is the SPA list print (ReportDrawer, PDF/Excel/CSV through jsreport): by its code, fetchAllRecords requests /<entity>?_sortBy=... with no criteria and no attribute parameter, ListView hands it no custom-field column and falls back to the window's default sort when the list is sorted by a custom field. Therefore a print from a list filtered by a custom field contains the rows the user filtered out, with nothing on the page saying so (the print ignores every list filter the same way, which predates custom fields). Not verified live. Decide and fix before custom fields are opened to external users (ETP-6592): make the print send the list query (buildListQuery), or record the unfiltered print as accepted.",
+          "refs": [
+            "ReportDrawer#fetchAllRecords (schema_forge, tools/app-shell)",
+            "ListView — ReportDrawer props",
+            "NeoCsvExportService#tryExport",
+            "ETP-6591"
+          ]
+        },
+        {
+          "id": "list-attribute-sorts-by-key",
+          "kind": "precondition",
+          "note": "ETP-6591 (decision S1, Román 2026-12-14): AttributeListHql sorts a list attribute by textValue, which holds the option KEY (option.value), while the grid shows the option LABEL. Therefore, when keys differ from labels, sorting a list custom-field column gives an order that looks random to the user. Fix before custom fields are opened to external users (ETP-6592): sort by the option label (join the enum option row) or by the option's sequence.",
+          "refs": [
+            "AttributeListHql#valueColumn (the sort column; named sortColumn before ETP-6591)",
+            "ETP-6591"
+          ]
+        },
+        {
+          "id": "public-api-flag-per-key-owner",
+          "kind": "precondition",
+          "note": "ETP-6584 (decision 3, Román 2026-12-15): on the public API the custom-fields flag resolves for the API key OWNER's account (GoAccountResolver reads the OBContext user the key's token binds), plus the tenant. Therefore two keys of the same tenant owned by different accounts can see different shapes: one gets custom_fields in every response and may write them, the other never sees the member and gets 400 custom_fields_disabled when it sends it. Accepted for alpha. Fix before beta: evaluate the flag per tenant for public API tokens (or target the flag per tenant), so every key of a tenant sees the same contract.",
+          "refs": [
+            "CustomFieldsFlag#isEnabled",
+            "GoAccountResolver#currentAccountEmail",
+            "ETP-6584"
+          ]
+        },
+        {
+          "id": "custom-fields-version-check-race",
+          "kind": "open",
+          "note": "ETP-6584 (W4, decided by Román on 2026-12-15, accepted for V1): two concurrent custom-only PATCHes carrying the same _customFieldsVersion (the same composite ETag) both pass and the last one wins. CustomFieldValuesPayload compares the version and AttributeRecordValues.write then writes, with no lock between check and write (check-then-write). It mirrors the existing stale check on the record's `updated`, which has the same window. Fix: lock the header row (or the value rows) before comparing, e.g. SELECT ... FOR UPDATE on the record inside the write transaction.",
+          "refs": [
+            "CustomFieldValuesPayload (version check)",
+            "CustomFieldsWriteContributor#afterWrite",
+            "ETP-6584"
+          ]
         }
       ]
+    },
+    {
+      "id": "purchase-invoice-auto-matching",
+      "flagKey": "purchase-invoice-auto-matching",
+      "symbols": [
+        "FLAG_PURCHASE_INVOICE_AUTO_MATCHING",
+        "PurchaseInvoiceAutoMatchingFlag",
+        "ETGO_FLAG_PURCHASE_INVOICE_AUTO_MATCHING",
+        "etendo.go.flags.purchase-invoice-auto-matching"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/schemaforge/PurchaseInvoiceAutoMatchingFlag.java",
+        "src/com/etendoerp/go/schemaforge/InvoiceCompletionMatchingHook.java",
+        "src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingService.java",
+        "src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingPlanner.java",
+        "src/com/etendoerp/go/schemaforge/InvoiceLineSplitSupport.java",
+        "src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingReport.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/PurchaseInvoiceAutoMatchingFlagTest.java",
+            "note": "The gate: isEnabled(email, clientId) publishes the targeting key, Email, lowercase email and clientId into a capturing provider; blank email reads off; current account and tenant; no OBContext; unset, non-boolean and failing provider read false; local property arm."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingPlannerTest.java",
+            "note": "Allocation rules (exact, price tie, oldest, split, remainder, orders only without receipt candidates, shared ledger) and the non-splittable guard."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/InvoiceLineSplitSupportTest.java",
+            "note": "Cumulative amount rounding and the line numbering of the split."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingReportTest.java",
+            "note": "The per-line matching report and its flag gate (off answers an empty array)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/InvoiceCompletionMatchingHookTest.java",
+            "note": "Hook gating: complete action, purchase, draft, standard document type, flag per account."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingServiceTest.java",
+            "note": "Selection, locks and retry, write path and the splittable read, with the DAL seams overridden."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingIntegrationTest.java",
+            "note": "DB-backed matching scenarios (WeldBaseTest)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/InvoiceCompletionServiceTest.java",
+            "note": "Shared spec, extended: any non-200 completion answer rolls the transaction back (discardUnlessCompleted)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/InvoiceInboxConfirmTest.java",
+            "note": "Shared spec, extended: the confirm answer carries the per-line matching result (empty while the flag is off)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/InvoiceInboxConfirmWorkTest.java",
+            "note": "Shared spec, extended: the confirm work returns the matching result read after the commit (empty while the flag is off)."
+          }
+        ],
+        "e2e": []
+      }
     }
   ]
 }

@@ -29,14 +29,18 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
+import org.apache.logging.log4j.ThreadContext;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
+import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.openbravo.base.exception.OBSecurityException;
 import org.openbravo.dal.core.OBContext;
 
+import com.etendoerp.go.common.NeoRequestLogContext;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 
 /**
@@ -1118,6 +1122,72 @@ public class McpToolRouterTest {
     }
   }
 
+  /**
+   * The route of a dispatched call (neo_spec / neo_entity) is in the log context while the tool
+   * runs, and gone afterwards.
+   */
+  @Test
+  public void testRouteScopeIsInTheLogContextDuringTheCallAndGoneAfterwards() throws Exception {
+    McpToolRouter router = new McpToolRouter();
+    SFSpec spec = mock(SFSpec.class);
+    AtomicReference<String> specSeen = new AtomicReference<>();
+    AtomicReference<String> entitySeen = new AtomicReference<>();
+
+    try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+        MockedStatic<McpToolRouterSupport> supportMock = mockStatic(McpToolRouterSupport.class)) {
+      ctxMock.when(OBContext::setAdminMode).thenAnswer(inv -> null);
+      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(inv -> null);
+      when(spec.getSpecType()).thenReturn("W");
+      supportMock.when(() -> McpToolRouterSupport.findActiveSpecByName(SPEC_SALES_ORDER))
+          .thenReturn(spec);
+      supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "GET"))
+          .thenReturn(true);
+      supportMock.when(() -> McpToolRouterSupport.validateArgs(ArgumentMatchers.<JSONObject>any(),
+              ArgumentMatchers.<String>any()))
+          .thenAnswer(inv -> {
+            specSeen.set(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+            entitySeen.set(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
+            return null;
+          });
+
+      JSONObject args = new JSONObject().put("spec", SPEC_SALES_ORDER).put("entity", "header");
+      router.route(TOOL_NEO_LIST, args, Set.of("neo:*"));
+
+      assertEquals(SPEC_SALES_ORDER, specSeen.get());
+      assertEquals("header", entitySeen.get());
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
+    }
+  }
+
+  /** ETP-6278: a tool that throws does not leave its route on the thread. */
+  @Test
+  public void testRouteScopeIsGoneWhenTheToolThrows() throws Exception {
+    McpToolRouter router = new McpToolRouter();
+    SFSpec spec = mock(SFSpec.class);
+
+    try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+        MockedStatic<McpToolRouterSupport> supportMock = mockStatic(McpToolRouterSupport.class)) {
+      ctxMock.when(OBContext::setAdminMode).thenAnswer(inv -> null);
+      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(inv -> null);
+      when(spec.getSpecType()).thenReturn("W");
+      supportMock.when(() -> McpToolRouterSupport.findActiveSpecByName(SPEC_SALES_ORDER))
+          .thenReturn(spec);
+      supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "GET"))
+          .thenReturn(true);
+      supportMock.when(() -> McpToolRouterSupport.validateArgs(ArgumentMatchers.<JSONObject>any(),
+              ArgumentMatchers.<String>any()))
+          .thenThrow(new IllegalStateException("boom"));
+
+      JSONObject args = new JSONObject().put("spec", SPEC_SALES_ORDER).put("entity", "header");
+      JSONObject result = router.route(TOOL_NEO_LIST, args, Set.of("neo:*"));
+
+      assertNotNull(result);
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
+    }
+  }
+
   // ── route() — null args for each tool type ────────────────────────────
 
   /**
@@ -1818,6 +1888,75 @@ public class McpToolRouterTest {
     assertTrue("handleCreate no longer contains " + anchor + " — either the call was dropped or"
         + " the method was refactored and this guard needs updating", index >= 0);
     return index;
+  }
+
+  // ── etendo_list orderBy (ETP-6712) ──────────────────────────────────
+
+  /** Runs the private {@code handleList}; a refusal thrown by it is unwrapped. */
+  private static JSONObject listWith(JSONObject args) throws Exception {
+    java.lang.reflect.Method list = McpToolRouter.class.getDeclaredMethod("handleList",
+        String.class, JSONObject.class);
+    list.setAccessible(true);
+    try {
+      return (JSONObject) list.invoke(new McpToolRouter(), SPEC_SALES_ORDER, args);
+    } catch (java.lang.reflect.InvocationTargetException e) {
+      if (e.getCause() instanceof Exception) {
+        throw (Exception) e.getCause();
+      }
+      throw e;
+    }
+  }
+
+  private static JSONObject listArgs(String orderBy) throws Exception {
+    return new JSONObject().put("entity", "order").put("orderBy", orderBy);
+  }
+
+  /**
+   * An {@code orderBy} that is not a list of plain field names is a 422 on {@code orderBy}, before
+   * the spec is looked up, a read provider runs or a fetch is made. The value is not echoed.
+   */
+  @Test
+  public void testListRefusesAnOrderByThatIsNotPlainFieldNames() throws Exception {
+    for (String orderBy : new String[] { "fn(name)", "name desc nulls", "name; amount",
+        "-name, fn(amount)" }) {
+      try (MockedStatic<McpToolRouterSupport> support = mockStatic(McpToolRouterSupport.class);
+          MockedStatic<McpHookExecutor> hooks = mockStatic(McpHookExecutor.class)) {
+        try {
+          listWith(listArgs(orderBy));
+          org.junit.Assert.fail("orderBy '" + orderBy + "' must be refused");
+        } catch (McpRoutingException e) {
+          assertEquals("validation_error", e.getErrorCode());
+          assertEquals("orderBy", e.getField());
+          JSONObject envelope = new JSONObject(McpToolResponses.buildRoutingErrorBody(e,
+              TOOL_NEO_LIST));
+          assertEquals(422, envelope.getInt("status"));
+          assertEquals("orderBy", envelope.getString("field"));
+          assertFalse(envelope.toString().contains(orderBy));
+        }
+        support.verify(() -> McpToolRouterSupport.findActiveSpecByName(
+            ArgumentMatchers.anyString()), org.mockito.Mockito.never());
+        hooks.verifyNoInteractions();
+      }
+    }
+  }
+
+  /** Plain sort expressions pass the gate: the list goes on to look the spec up. */
+  @Test
+  public void testListAcceptsPlainOrderByExpressions() throws Exception {
+    for (String orderBy : new String[] { "-documentNo, amount", "name desc", "name",
+        "lines.product$_identifier ASC" }) {
+      try (MockedStatic<McpToolRouterSupport> support = mockStatic(McpToolRouterSupport.class)) {
+        support.when(() -> McpToolRouterSupport.findActiveSpecByName(ArgumentMatchers.anyString()))
+            .thenThrow(McpRoutingException.specNotFound(SPEC_SALES_ORDER));
+        try {
+          listWith(listArgs(orderBy));
+          org.junit.Assert.fail("the stubbed spec lookup must have been reached");
+        } catch (McpRoutingException e) {
+          assertEquals("the gate refused a plain orderBy '" + orderBy + "'", "spec",
+              e.getField());
+        }
+      }
+    }
   }
 
   // ── classified failures (ETP-5782) ───────────────────────────────────

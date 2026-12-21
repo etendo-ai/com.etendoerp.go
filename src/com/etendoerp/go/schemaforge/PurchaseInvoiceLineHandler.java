@@ -24,6 +24,7 @@ import java.time.format.DateTimeParseException;
 import java.util.Collections;
 import java.util.Date;
 import java.util.Map;
+import java.util.Set;
 
 import javax.servlet.http.HttpServletResponse;
 
@@ -35,6 +36,7 @@ import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.common.businesspartner.Location;
+import org.openbravo.model.common.invoice.InvoiceLine;
 import org.openbravo.model.common.plm.Product;
 
 import com.etendoerp.go.schemaforge.DefaultTaxResolver.Determination;
@@ -112,16 +114,41 @@ public class PurchaseInvoiceLineHandler extends InvoiceLineHandler {
   }
 
   /**
-   * Serves {@code defaultTax} directly. Anything else runs the parent's pre-hook first — a
-   * response from it still short-circuits — then prices and derives the amounts of a created line,
-   * or recalculates those of an updated one. The order matters: on a return invoice the parent
-   * negates the quantity, and the amounts are derived from the negated one.
+   * Withholds project and cost center from {@code etendo_schema} while the dimension is inactive
+   * for the caller (ETP-6709), as the window hides them.
+   *
+   * @return the field names to withhold
+   */
+  @Override
+  public Set<String> schemaWithheldFields() {
+    return InactiveDimensionFence.withheldFields(
+        InvoiceLine.ENTITY_NAME,
+        InactiveDimensionFence.PURCHASE_INVOICE_DOC_BASE_TYPES);
+  }
+
+  /**
+   * Serves {@code defaultTax} directly. Anything else first goes through
+   * {@link InactiveDimensionFence#checkWrite} (ETP-6709), then runs the parent's pre-hook — a
+   * response from either still short-circuits — then prices and derives the amounts of a created
+   * line, or recalculates those of an updated one. The order matters: on a return invoice the
+   * parent negates the quantity, and the amounts are derived from the negated one.
+   *
+   * @param context
+   *     the request context
+   * @return the answer of the {@code defaultTax} action, the fence's 422 or the parent's answer
    */
   @Override
   public NeoResponse handle(NeoContext context) {
     if (NeoEndpointType.ACTION.equals(context.getEndpointType())
         && ACTION_DEFAULT_TAX.equals(context.getFieldName())) {
       return defaultTax(context);
+    }
+    // ETP-6709: no value for a dimension the accounting schema has deactivated. Before the parent's
+    // pre-hook, which strips and acts on the body.
+    NeoResponse dimensionInactive = InactiveDimensionFence.checkWrite(context,
+        InactiveDimensionFence.PURCHASE_INVOICE_DOC_BASE_TYPES, "invoice");
+    if (dimensionInactive != null) {
+      return dimensionInactive;
     }
     NeoResponse response = super.handle(context);
     if (response != null) {

@@ -69,9 +69,18 @@ class InvoiceInboxMarkReviewedTest {
   private MockedStatic<OBMessageUtils> messages;
   private MockedStatic<InvoiceInboxEditGate> gate;
   private MockedStatic<InvoiceInboxReview> review;
+  private MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts;
+  private MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags;
 
   @BeforeEach
   void setUp() {
+    // The structured-address flag is pinned off: the real one is read from the local environment's
+    // properties (true on a dev machine), and this class asserts the legacy single-address rule.
+    accounts = mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+    accounts.when(com.etendoerp.go.common.GoAccountResolver::currentAccountEmail).thenReturn(null);
+    flags = mockStatic(com.etendoerp.go.featureflags.GoFeatureFlags.class);
+    flags.when(() -> com.etendoerp.go.featureflags.GoFeatureFlags.isEnabled(anyString(), any()))
+        .thenReturn(false);
     status = "PENDING_REVIEW";
     errorCode = null;
     reviewed = false;
@@ -115,6 +124,8 @@ class InvoiceInboxMarkReviewedTest {
 
   @AfterEach
   void tearDown() {
+    flags.close();
+    accounts.close();
     review.close();
     gate.close();
     messages.close();

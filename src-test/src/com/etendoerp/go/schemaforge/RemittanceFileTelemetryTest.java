@@ -22,16 +22,17 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.timeout;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
@@ -146,16 +147,17 @@ class RemittanceFileTelemetryTest {
     NeoTelemetryService service = mock(NeoTelemetryService.class);
     RemittanceFileTelemetry.setTelemetryService(service);
     AtomicReference<Map<String, Object>> sent = new AtomicReference<>();
+    CountDownLatch emitted = new CountDownLatch(1);
     doAnswer(invocation -> {
       sent.set(new java.util.LinkedHashMap<>((Map<String, Object>) invocation.getArgument(1)));
+      emitted.countDown();
       return null;
     }).when(service).emit(eq(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED), anyMap(),
         eq(CLIENT_ID));
 
     RemittanceFileTelemetry.fileDownloaded(remittance, collection, 1);
 
-    verify(service, timeout(2000)).emit(eq(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED),
-        anyMap(), eq(CLIENT_ID));
+    assertTrue(emitted.await(5, TimeUnit.SECONDS), "the event was never emitted");
     return sent.get();
   }
 
@@ -185,7 +187,7 @@ class RemittanceFileTelemetryTest {
    * thread and is the one the emitted event carries, so it has an {@code ad_user_id}.
    */
   @Test
-  void theIdentityCapturedOnTheCallingThreadIsTheOneTheEventCarries() {
+  void theIdentityCapturedOnTheCallingThreadIsTheOneTheEventCarries() throws Exception {
     NeoTelemetryService service = mock(NeoTelemetryService.class);
     RemittanceFileTelemetry.setTelemetryService(service);
     NeoTelemetryIdentity identity = new NeoTelemetryIdentity("U1", CLIENT_ID, "OWNER",
@@ -193,6 +195,7 @@ class RemittanceFileTelemetryTest {
     AtomicReference<Thread> capturedOn = new AtomicReference<>();
     AtomicReference<Thread> emittedOn = new AtomicReference<>();
     AtomicReference<NeoTelemetryIdentity> seen = new AtomicReference<>();
+    CountDownLatch emitted = new CountDownLatch(1);
     when(service.captureIdentity(CLIENT_ID, null)).thenAnswer(invocation -> {
       capturedOn.set(Thread.currentThread());
       return identity;
@@ -200,6 +203,7 @@ class RemittanceFileTelemetryTest {
     doAnswer(invocation -> {
       emittedOn.set(Thread.currentThread());
       seen.set(NeoTelemetryIdentity.handedOff());
+      emitted.countDown();
       return null;
     }).when(service).emit(eq(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED), anyMap(),
         eq(CLIENT_ID));
@@ -210,8 +214,7 @@ class RemittanceFileTelemetryTest {
 
     RemittanceFileTelemetry.fileDownloaded(remittance, true, 3);
 
-    verify(service, timeout(2000)).emit(eq(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED),
-        anyMap(), eq(CLIENT_ID));
+    assertTrue(emitted.await(5, TimeUnit.SECONDS), "the event was never emitted");
     assertSame(Thread.currentThread(), capturedOn.get());
     assertNotSame(Thread.currentThread(), emittedOn.get());
     assertSame(identity, seen.get());

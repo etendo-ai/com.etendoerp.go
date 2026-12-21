@@ -141,6 +141,13 @@ public class NeoTelemetryService {
   private static final String PROP_AI_RECOMMENDATION_ACCEPTED = "ai_recommendation_accepted";
   private static final String PROP_ADJUSTED = "adjusted";
   /**
+   * ETP-6615: seconds a confirmed invoice inbox document took, split in the machine's reading, the
+   * person's review and their sum. Doubles of one decimal, bounded to one day.
+   */
+  private static final String PROP_EXTRACTION_SECONDS = "extraction_seconds";
+  private static final String PROP_REVIEW_SECONDS = "review_seconds";
+  private static final String PROP_PROCESSING_SECONDS = "processing_seconds";
+  /**
    * Customer portal KPI property keys (ETP-6209, {@code PortalKpiTelemetry}). Shape only:
    * {@code third_party} is a keyed HMAC pseudonym of the customer (never its id or name), the rest
    * are fixed vocabularies — the document type, the link's origin, the email piece.
@@ -259,6 +266,9 @@ public class NeoTelemetryService {
       PROP_INVOICE_TYPE,
       PROP_CURRENCY_ORIGIN,
       PROP_ADJUSTED,
+      PROP_EXTRACTION_SECONDS,
+      PROP_REVIEW_SECONDS,
+      PROP_PROCESSING_SECONDS,
       PROP_THIRD_PARTY,
       PROP_ENTRY_DOC_TYPE,
       PROP_ORIGIN,
@@ -281,6 +291,8 @@ public class NeoTelemetryService {
       PROP_CORRECT_COUNT,
       PROP_CRITICAL,
       PROP_DURATION_MS,
+      // ETP-6230: when the first document was completed or posted (ISO-8601 instant).
+      "documentAt",
       "entity",
       "entityType",
       "flow",
@@ -403,12 +415,26 @@ public class NeoTelemetryService {
    * @param clientId the {@code AD_Client_ID} the event happened under, or {@code null}
    */
   public void emit(String eventName, Map<String, ?> properties, String clientId) {
+    emit(eventName, properties, clientId, null);
+  }
+
+  /**
+   * Emits a sanitized backend event dated at {@code at} instead of now (ETP-6230: an event detected
+   * after the fact carries the moment it describes).
+   *
+   * @param eventName backend event name
+   * @param properties event properties
+   * @param clientId the {@code AD_Client_ID} the event happened under, or {@code null}
+   * @param at the event's time, or {@code null} for now
+   */
+  public void emit(String eventName, Map<String, ?> properties, String clientId, Instant at) {
     if (!isBackendEvent(eventName)) {
       return;
     }
     try {
       sink.emit(new NeoTelemetryEvent(eventName, sanitizeProperties(properties),
-          Instant.now(clock), StringUtils.trimToNull(clientId), identityOf(clientId)));
+          at != null ? at : Instant.now(clock), StringUtils.trimToNull(clientId),
+          identityOf(clientId)));
     } catch (Exception e) {
       log.warn("Backend telemetry sink failed for event {}: {} {}", eventName,
           e.getClass().getSimpleName(), e.getMessage());
@@ -663,6 +689,10 @@ public class NeoTelemetryService {
     // ETP-6247: distinct invoices of one remittance.
     bounds.put(PROP_INVOICE_COUNT, new NumericBounds(0, 1000000));
     bounds.put(PROP_HTTP_STATUS, new NumericBounds(100, 599));
+    // ETP-6615: seconds of one invoice inbox document; a day is far beyond any real value.
+    bounds.put(PROP_EXTRACTION_SECONDS, new NumericBounds(0, 86400));
+    bounds.put(PROP_REVIEW_SECONDS, new NumericBounds(0, 86400));
+    bounds.put(PROP_PROCESSING_SECONDS, new NumericBounds(0, 86400));
     bounds.put("position", new NumericBounds(0, 1000000));
     bounds.put(PROP_REQ_BYTES, new NumericBounds(0, 1000000000));
     bounds.put(PROP_RESP_BYTES, new NumericBounds(0, 1000000000));

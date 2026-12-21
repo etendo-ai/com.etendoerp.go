@@ -3,7 +3,7 @@
 # Una clase de test por línea (nombre completo). Las *IntegrationTest / *DbTest son de integración;
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=financiero [-Pkind=mock|integration|all]
 
-# --- con mocks (138)
+# --- con mocks (139)
 com.etendoerp.go.schemaforge.AccountTargetedFlagTest
 com.etendoerp.go.schemaforge.AddPaymentServiceTest
 com.etendoerp.go.schemaforge.AutoMatchSupportRuleDimensionsTest
@@ -16,6 +16,7 @@ com.etendoerp.go.schemaforge.BankBounceKpiTelemetryIdentityTest
 com.etendoerp.go.schemaforge.BankBounceLineTextTest
 com.etendoerp.go.schemaforge.BankBouncePairServiceTest
 com.etendoerp.go.schemaforge.BankBouncePaymentGuardTest
+com.etendoerp.go.schemaforge.BankConnectionStateTest
 com.etendoerp.go.schemaforge.BankStatementAgentActionsContractTest
 com.etendoerp.go.schemaforge.BankStatementAgentActionsTest
 com.etendoerp.go.schemaforge.BankStatementAgentValidationTest
@@ -55,6 +56,7 @@ com.etendoerp.go.schemaforge.FinancialAccountHandlerEndpointTypeTest
 com.etendoerp.go.schemaforge.FinancialAccountHandlerProviderLogoTest
 com.etendoerp.go.schemaforge.FinancialAccountHandlerProviderTest
 com.etendoerp.go.schemaforge.FinancialAccountHandlerTest
+com.etendoerp.go.schemaforge.FinancialAccountListSummaryTest
 com.etendoerp.go.schemaforge.FinancialAccountMovementActionsTest
 com.etendoerp.go.schemaforge.FinancialAccountSupportTest
 com.etendoerp.go.schemaforge.FinancialAccountTransactionsEndpointTest
@@ -119,6 +121,7 @@ com.etendoerp.go.schemaforge.RemittanceLineAmountTest
 com.etendoerp.go.schemaforge.RemittanceLineRefreshTest
 com.etendoerp.go.schemaforge.RemittanceLinesHandlerTest
 com.etendoerp.go.schemaforge.RemittanceMethodLinkObserverTest
+com.etendoerp.go.schemaforge.RemittanceMethodPaymentGuardTest
 com.etendoerp.go.schemaforge.RemittanceNameSuggestionTest
 com.etendoerp.go.schemaforge.RemittanceProcessActionTest
 com.etendoerp.go.schemaforge.RemittanceReturnActionTest

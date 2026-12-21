@@ -685,6 +685,32 @@ class DocumentAvailabilityTest {
     }
 
     @Test
+    @DisplayName("an invoice linked to voided payments rules Reactivate out, naming them")
+    void voidedPaymentsInvoiceRulesOutReactivate() {
+      InvoiceReactivationGuard.Block voided = InvoiceReactivationGuard.Block
+          .withVoidedPayments(List.of("1000150", "1000151"));
+      try (MockedStatic<InvoiceReactivationGuard> guard = mockStatic(InvoiceReactivationGuard.class)) {
+        guard.when(() -> InvoiceReactivationGuard.computeBlock("I1")).thenReturn(voided);
+
+        assertEquals("This invoice cannot be reactivated: it has voided or returned payments "
+            + "(1000150, 1000151).",
+            InvoiceDocumentAvailability.unavailable(invoice("CO")).get("documentAction:RE"));
+      }
+    }
+
+    @Test
+    @DisplayName("an invoice already sent to TicketBAI rules Reactivate out, saying so")
+    void tbaiSentInvoiceRulesOutReactivate() {
+      try (MockedStatic<InvoiceReactivationGuard> guard = mockStatic(InvoiceReactivationGuard.class)) {
+        guard.when(() -> InvoiceReactivationGuard.computeBlock("I1"))
+            .thenReturn(InvoiceReactivationGuard.Block.tbaiSent());
+
+        assertEquals("This invoice cannot be reactivated: it has already been sent to TicketBAI.",
+            InvoiceDocumentAvailability.unavailable(invoice("CO")).get("documentAction:RE"));
+      }
+    }
+
+    @Test
     @DisplayName("an unblocked invoice, a draft, another record or a failing guard rule nothing out")
     void otherwiseNothing() {
       try (MockedStatic<InvoiceReactivationGuard> guard = mockStatic(InvoiceReactivationGuard.class)) {

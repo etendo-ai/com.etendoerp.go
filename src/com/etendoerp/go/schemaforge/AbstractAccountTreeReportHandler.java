@@ -83,7 +83,7 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
   private static final List<String> ACCOUNT_LEVELS = List.of("C", "D", "E", "S");
 
   /** The {@code SUM(...)} expression both amount columns fall back to when not comparing. */
-  private static final String NO_REFERENCE_AMOUNT = "0";
+  static final String NO_REFERENCE_AMOUNT = "0";
 
   // -------------------------------------------------------------------------
   // Hooks

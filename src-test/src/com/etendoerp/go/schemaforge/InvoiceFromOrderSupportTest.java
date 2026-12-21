@@ -97,6 +97,53 @@ public class InvoiceFromOrderSupportTest {
     assertEquals(new BigDecimal("50.00"), support.calculateLineGross(il, 2));
   }
 
+  /** A plain (non-summary) tax of {@code rate} percent, taken on the line net. */
+  private static TaxRate plainTax(String rate, long lineNo) {
+    TaxRate tax = mock(TaxRate.class);
+    when(tax.getRate()).thenReturn(new BigDecimal(rate));
+    when(tax.getBaseAmount()).thenReturn("LNA");
+    when(tax.getLineNo()).thenReturn(lineNo);
+    return tax;
+  }
+
+  /** A summary tax whose own Rate (21) is deliberately wrong: only its children may count. */
+  private static TaxRate withholdingSummary(String childRate) {
+    TaxRate vat = plainTax("21", 10L);
+    TaxRate withholding = plainTax(childRate, 20L);
+    java.util.List<TaxRate> children = Arrays.asList(vat, withholding);
+    TaxRate summary = mock(TaxRate.class);
+    when(summary.getRate()).thenReturn(new BigDecimal("21"));
+    when(summary.isSummaryLevel()).thenReturn(true);
+    when(summary.getFinancialMgmtTaxRateParentTaxRateList()).thenReturn(children);
+    return summary;
+  }
+
+  /**
+   * The gross of a line under a withholding summary tax uses the children's combined rate, never
+   * the parent's own Rate; a plain 21 % is unchanged and a positive grossUnitPrice still wins.
+   * 21 % - 15 %R: 100.00 + 6.00 = 106.00. 21 % - 24 %R: 135.00 (3 x 50, -10 %) - 4.05 = 130.95.
+   */
+  @Test
+  public void testCalculateLineGrossUsesTheSummaryTaxChildrenRate() {
+    Object[][] cases = {
+        // name, tax, grossUnitPrice, quantity, net, expected gross
+        { "21% and -15%R", withholdingSummary("-15"), BigDecimal.ZERO, "1", "100.00", "106.00" },
+        { "21% and -24%R", withholdingSummary("-24"), BigDecimal.ZERO, "3", "135.00", "130.95" },
+        { "plain 21%", plainTax("21", 10L), BigDecimal.ZERO, "1", "100.00", "121.00" },
+        { "grossUnitPrice wins over the summary rate", withholdingSummary("-15"),
+            new BigDecimal("40.00"), "3", "100.00", "120.00" },
+    };
+    InvoiceFromOrderSupport support = new InvoiceFromOrderSupport();
+    for (Object[] c : cases) {
+      InvoiceLine il = mock(InvoiceLine.class);
+      when(il.getGrossUnitPrice()).thenReturn((BigDecimal) c[2]);
+      when(il.getInvoicedQuantity()).thenReturn(new BigDecimal((String) c[3]));
+      when(il.getLineNetAmount()).thenReturn(new BigDecimal((String) c[4]));
+      when(il.getTax()).thenReturn((TaxRate) c[1]);
+      assertEquals((String) c[0], new BigDecimal((String) c[5]), support.calculateLineGross(il, 2));
+    }
+  }
+
   // ── ensureLineGrossAmounts ────────────────────────────────────────────────
 
   @Test

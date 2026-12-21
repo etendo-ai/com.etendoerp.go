@@ -41,9 +41,8 @@ import org.openbravo.scheduling.ProcessContext;
  * Schedules the "Tenant Pool Filler" process (ETP-5389) for the System client, every
  * {@value #INTERVAL_MINUTES} minutes, on application startup.
  *
- * <p>Scheduled unconditionally: the process itself reads the {@code onboarding-tenant-pool} flag
- * on every run and does nothing while it is off, so a flag flipped in ConfigCat takes effect at
- * the next run instead of at the next restart. Same idempotent shape as
+ * <p>Scheduled unconditionally: the pool is always on since the {@code onboarding-tenant-pool}
+ * flag was retired (ETP-6731), and a pool size of 0 keeps it empty. Same idempotent shape as
  * {@link StoredColumnQueueScheduleStartup}: one fixed-id System request, inserted only when no
  * active {@code SCH} request for the process exists, then registered with the live scheduler
  * (bounded wait for it to leave standby) so it fires in this boot; if that registration does not

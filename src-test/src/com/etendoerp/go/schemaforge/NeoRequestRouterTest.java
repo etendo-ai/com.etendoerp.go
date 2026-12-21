@@ -314,6 +314,7 @@ class NeoRequestRouterTest {
 
       router.handleSpecRequest(pathInfo, "GET", request, response);
 
+      csvMock.verify(() -> NeoCsvExportService.tryExport(eq(handlerResult), any(), eq(response)));
       verify(servlet).handleWithHooks(eq("agingReportHandler"), any(), eq(request), eq(response));
       verify(servlet).writeResponse(response, handlerResult);
     }

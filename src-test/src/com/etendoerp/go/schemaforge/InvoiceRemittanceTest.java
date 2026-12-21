@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -53,6 +54,7 @@ import org.openbravo.model.financialmgmt.payment.FIN_PaymentSchedule;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentScheduleDetail;
 import org.openbravo.module.remittance.Remittance;
 import org.openbravo.module.remittance.RemittanceLine;
+import org.openbravo.module.remittance.utility.RemittanceStatusUtil;
 
 import com.etendoerp.go.common.NeoCurrencyFormatConfig;
 
@@ -144,6 +146,13 @@ class InvoiceRemittanceTest {
     RemittanceLine line = mock(RemittanceLine.class);
     when(line.getRemittance()).thenReturn(remittance);
     when(lineCriteria.uniqueResult()).thenReturn(line);
+    return remittance;
+  }
+
+  /** Like {@link #remittanceLine(String, String)}, the remittance also carrying {@code status}. */
+  private Remittance remittanceLine(String id, String documentNo, String status) {
+    Remittance remittance = remittanceLine(id, documentNo);
+    when(remittance.get(RemittanceStatusUtil.PROPERTY_REMITTANCE_STATUS)).thenReturn(status);
     return remittance;
   }
 
@@ -502,13 +511,39 @@ class InvoiceRemittanceTest {
 
   // ─── paymentRefusal ────────────────────────────────────────────────────────
 
+  /** A payment registered by hand has no remittance line: never refused, whatever its status. */
   @Test
-  void paymentRefusalLetsANonRemittedPaymentThrough() {
+  void paymentRefusalLetsAManualPaymentThrough() {
+    when(lineCriteria.uniqueResult()).thenReturn(null);
+
     assertNull(InvoiceRemittance.paymentRefusal(null));
-    for (String status : List.of("RPAP", "RPR", "PPM", "RDNC", "REM_CANCEL")) {
+    for (String status : List.of("RPAP", "RPR", "PPM", "RDNC", "PWNC", "RPVOID", "REM_CANCEL")) {
       assertNull(InvoiceRemittance.paymentRefusal(payment("P1", status)), status);
     }
-    verify(dal, never()).createCriteria(RemittanceLine.class);
+  }
+
+  /** ETP-6247 CP-61: Classic refuses a payment with a remittance line at ANY status. */
+  @Test
+  void paymentRefusalRefusesACollectedOrReturnedPaymentOfARemittance() throws Exception {
+    for (String[] c : new String[][] { { "RDNC", "CT" }, { "RDNC", "CP" }, { "RPR", "PT" },
+        { "PWNC", "PP" }, { "RPVOID", "CP" }, { "REM_SENT", "SB" } }) {
+      remittanceLine("REM-1", "1000056", c[1]);
+
+      NeoResponse response = InvoiceRemittance.paymentRefusal(payment("P1", c[0]));
+
+      assertNotNull(response, c[0]);
+      assertEquals(422, response.getHttpStatus());
+      JSONObject error = error(response);
+      assertEquals(InvoiceRemittance.MSG_PAYMENT_IN_REMITTANCE,
+          error.getJSONArray("messageKeys").getString(0));
+      assertEquals("REM-1", error.getString(InvoiceRemittance.KEY_REMITTANCE_ID));
+      assertEquals("1000056", error.getString(InvoiceRemittance.KEY_REMITTANCE_DOCUMENT_NO));
+      assertEquals(c[1], error.getString(InvoiceRemittance.KEY_REMITTANCE_STATUS));
+      String label = InvoiceRemittance.remittanceStatusLabel(c[1]);
+      assertEquals(label, error.getString(InvoiceRemittance.KEY_REMITTANCE_STATUS_LABEL));
+      assertTrue(error.getString("message").contains("1000056"), error.getString("message"));
+      assertTrue(error.getString("message").contains(label), error.getString("message"));
+    }
   }
 
   @Test
@@ -536,5 +571,152 @@ class InvoiceRemittanceTest {
 
     assertTrue(error.isNull(InvoiceRemittance.KEY_REMITTANCE_ID));
     assertEquals("PAY-R1", error.getString(InvoiceRemittance.KEY_REMITTANCE_DOCUMENT_NO));
+  }
+
+  /** A REM_SENT payment with no line has no remittance status: no empty brackets, no label key. */
+  @Test
+  void paymentRefusalWithoutARemittanceStatusShowsThePaymentStatusAndNoLabel() throws Exception {
+    when(lineCriteria.uniqueResult()).thenReturn(null);
+
+    JSONObject error = error(InvoiceRemittance.paymentRefusal(payment("R1", REM_SENT)));
+
+    assertFalse(error.getString("message").contains("()"), error.getString("message"));
+    assertTrue(error.getString("message").contains(REM_SENT), error.getString("message"));
+    assertFalse(error.has(InvoiceRemittance.KEY_REMITTANCE_STATUS));
+    assertFalse(error.has(InvoiceRemittance.KEY_REMITTANCE_STATUS_LABEL));
+  }
+
+  /**
+   * The remittance fields are read in admin mode, so a role with only derived read access on
+   * REM_Remittance gets the 422, not an OBSecurityException turned into a 500 (restored on exit).
+   */
+  @Test
+  void paymentRefusalReadsTheRemittanceInAdminModeAndRestoresIt() {
+    remittanceLine("REM-1", "1000056", "CP");
+
+    assertNotNull(InvoiceRemittance.paymentRefusal(payment("P1", "RDNC")));
+
+    contextStatic.verify(() -> OBContext.setAdminMode(true), org.mockito.Mockito.atLeastOnce());
+    contextStatic.verify(OBContext::restorePreviousMode, org.mockito.Mockito.atLeastOnce());
+  }
+
+  /** Admin mode is restored on the pass-through path too. */
+  @Test
+  void paymentRefusalRestoresAdminModeWhenItLetsThePaymentThrough() {
+    when(lineCriteria.uniqueResult()).thenReturn(null);
+
+    assertNull(InvoiceRemittance.paymentRefusal(payment("P1", "RPR")));
+
+    contextStatic.verify(() -> OBContext.setAdminMode(true), org.mockito.Mockito.atLeastOnce());
+    contextStatic.verify(OBContext::restorePreviousMode, org.mockito.Mockito.atLeastOnce());
+  }
+
+  // ─── paymentRemovalRefusal ─────────────────────────────────────────────────
+
+  /** A lookup criteria of its own, so a test can tell which of the two lookups did what. */
+  @SuppressWarnings("unchecked")
+  private static OBCriteria<RemittanceLine> lookup(RemittanceLine result) {
+    OBCriteria<RemittanceLine> criteria = mock(OBCriteria.class);
+    when(criteria.add(any(Criterion.class))).thenReturn(criteria);
+    when(criteria.createAlias(anyString(), anyString())).thenReturn(criteria);
+    when(criteria.uniqueResult()).thenReturn(result);
+    return criteria;
+  }
+
+  private static RemittanceLine lineOf(String remittanceId, String documentNo) {
+    Remittance remittance = mock(Remittance.class);
+    when(remittance.getId()).thenReturn(remittanceId);
+    when(remittance.getDocumentNo()).thenReturn(documentNo);
+    RemittanceLine line = mock(RemittanceLine.class);
+    when(line.getRemittance()).thenReturn(remittance);
+    return line;
+  }
+
+  /** The first createCriteria is the by-payment lookup, the second the by-detail one. */
+  private void lookups(OBCriteria<RemittanceLine> byPayment, OBCriteria<RemittanceLine> byDetail) {
+    when(dal.createCriteria(RemittanceLine.class)).thenReturn(byPayment, byDetail);
+  }
+
+  @Test
+  void paymentRemovalRefusalKeepsTheRemittedRefusal() throws Exception {
+    remittanceLine("REM-1", "REM-0042");
+
+    NeoResponse response = InvoiceRemittance.paymentRemovalRefusal(payment("R1", REM_SENT));
+
+    assertEquals(422, response.getHttpStatus());
+    JSONObject error = error(response);
+    assertEquals(InvoiceRemittance.MSG_PAYMENT_IN_REMITTANCE,
+        error.getJSONArray("messageKeys").getString(0));
+    assertEquals("REM-0042", error.getString(InvoiceRemittance.KEY_REMITTANCE_DOCUMENT_NO));
+  }
+
+  @Test
+  void paymentRemovalRefusalRefusesAPaymentCreatedByARemittance() throws Exception {
+    OBCriteria<RemittanceLine> byPayment = lookup(lineOf("REM-1", "REM-0042"));
+    OBCriteria<RemittanceLine> byDetail = lookup(null);
+    lookups(byPayment, byDetail);
+
+    NeoResponse response = InvoiceRemittance.paymentRemovalRefusal(payment("P1", "RPR"));
+
+    assertEquals(422, response.getHttpStatus());
+    JSONObject error = error(response);
+    assertEquals("REM-1", error.getString(InvoiceRemittance.KEY_REMITTANCE_ID));
+    assertEquals("REM-0042", error.getString(InvoiceRemittance.KEY_REMITTANCE_DOCUMENT_NO));
+    verify(byPayment, never()).createAlias(anyString(), anyString());
+    verify(byDetail, never()).uniqueResult();
+  }
+
+  @Test
+  void paymentRemovalRefusalRefusesAPaymentWhoseDetailIsInARemittanceLine() throws Exception {
+    OBCriteria<RemittanceLine> byPayment = lookup(null);
+    OBCriteria<RemittanceLine> byDetail = lookup(lineOf("REM-2", "REM-0043"));
+    lookups(byPayment, byDetail);
+
+    NeoResponse response = InvoiceRemittance.paymentRemovalRefusal(payment("P1", "RPAP"));
+
+    assertEquals(422, response.getHttpStatus());
+    JSONObject error = error(response);
+    assertEquals(InvoiceRemittance.MSG_PAYMENT_IN_REMITTANCE,
+        error.getJSONArray("messageKeys").getString(0));
+    assertEquals("REM-2", error.getString(InvoiceRemittance.KEY_REMITTANCE_ID));
+    assertEquals("REM-0043", error.getString(InvoiceRemittance.KEY_REMITTANCE_DOCUMENT_NO));
+    verify(byDetail).createAlias(RemittanceLine.PROPERTY_PAYMENTSCHEDULEDETAIL, "psd");
+    verify(byDetail).createAlias("psd." + FIN_PaymentScheduleDetail.PROPERTY_PAYMENTDETAILS, "pd");
+    verify(byPayment, never()).createAlias(anyString(), anyString());
+  }
+
+  @Test
+  void paymentRemovalRefusalLetsAnUnreferencedPaymentThrough() {
+    lookups(lookup(null), lookup(null));
+
+    assertNull(InvoiceRemittance.paymentRemovalRefusal(payment("P1", "RPAP")));
+  }
+
+  @Test
+  void paymentRemovalRefusalTreatsALineWithoutRemittanceAsUnreferenced() {
+    RemittanceLine orphan = mock(RemittanceLine.class);
+    lookups(lookup(orphan), lookup(orphan));
+
+    assertNull(InvoiceRemittance.paymentRemovalRefusal(payment("P1", "RPAP")));
+  }
+
+  @Test
+  void paymentRemovalRefusalIsNullSafeAndDoesNotQuery() {
+    assertNull(InvoiceRemittance.paymentRemovalRefusal(null));
+    assertNull(InvoiceRemittance.paymentRemovalRefusal(payment(null, "RPAP")));
+    assertNull(InvoiceRemittance.remittanceReferencingDetailsOf(null));
+    assertNull(InvoiceRemittance.remittanceReferencingDetailsOf(payment(null, "RPAP")));
+    verify(dal, never()).createCriteria(RemittanceLine.class);
+  }
+
+  @Test
+  void remittanceReferencingDetailsOfReturnsTheLineRemittance() {
+    OBCriteria<RemittanceLine> byDetail = lookup(lineOf("REM-2", "REM-0043"));
+    when(dal.createCriteria(RemittanceLine.class)).thenReturn(byDetail);
+
+    Remittance remittance = InvoiceRemittance.remittanceReferencingDetailsOf(payment("P1", "RPAP"));
+
+    assertEquals("REM-2", remittance.getId());
+    verify(byDetail).setMaxResults(1);
   }
 }

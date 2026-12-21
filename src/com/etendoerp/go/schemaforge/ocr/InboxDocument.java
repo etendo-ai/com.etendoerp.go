@@ -74,6 +74,13 @@ public final class InboxDocument {
   public static final String K_PRODUCT = "product";
   public static final String K_TAX = "tax";
   public static final String K_SIMILARITY = "similarity";
+  /**
+   * Product key (ETP-6364): {@code "similar"} when the history link was made through a NEAR booked text,
+   * not an identical one (history by proximity). Absent for every other link. The MCP review renders the
+   * same key and value.
+   */
+  public static final String K_HISTORY_MATCH = "historyMatch";
+  public static final String HISTORY_MATCH_SIMILAR = "similar";
   public static final String K_RATE = "rate";
   /** Line key (ETP-6050): the discount of the line, percent 0-100; absent means 0. */
   public static final String K_DISCOUNT = "discount";
@@ -140,6 +147,15 @@ public final class InboxDocument {
    * nothing.
    */
   public static final String MATCHED_SUGGESTED = "suggested";
+  public static final String MATCHED_HISTORY = "history";
+  /** {@code matchedBy} value of a product whose name is the description's own (accents and case aside). */
+  public static final String MATCHED_EXACT = "exact";
+  /**
+   * {@code matchedBy} value of a VENDOR the matcher linked by whole-name similarity (ETP-6361): the best
+   * candidate from 70 %. Never produced for a product (those are {@code exact}, {@code suggested},
+   * {@code history} or {@code manual}).
+   */
+  public static final String MATCHED_SIMILARITY = "similarity";
 
   /** Notice code: the document carries a number already in another inbox document. */
   public static final String N_DUPLICATE_IN_INBOX = "duplicate_in_inbox";
@@ -147,6 +163,12 @@ public final class InboxDocument {
   public static final String N_DUPLICATE_CHECK_UNKNOWN = "duplicate_check_unknown";
   /** Notice code: the linked vendor has no address. */
   public static final String N_VENDOR_ADDRESS_MISSING = "vendor_address_missing";
+
+  /**
+   * Most candidate vendors the matcher keeps for an {@code ambiguous} vendor. A stored count equal to it means
+   * "at least this many" (the list shows "10+ Coincidencias", ETP-6361).
+   */
+  public static final int VENDOR_CANDIDATE_LIMIT = 10;
 
   /** Matching state: matched with certainty to an existing record. */
   public static final String S_LINKED = "linked";

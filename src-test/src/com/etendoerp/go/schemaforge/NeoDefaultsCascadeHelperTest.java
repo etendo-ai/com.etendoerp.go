@@ -3140,6 +3140,67 @@ public class NeoDefaultsCascadeHelperTest {
     }
   }
 
+  /**
+   * Runs the create/defaults cascade on a tab for which {@code lacksParent} is what
+   * {@link CalloutRequestBuilder#lacksParentRecord} answers, and returns how many callouts ran.
+   */
+  private static int cascadeCalloutRuns(boolean lacksParent, boolean triggerFields)
+      throws Exception {
+    try (MockedStatic<NeoCalloutService> calloutMock = mockStatic(NeoCalloutService.class);
+         MockedStatic<CalloutRequestBuilder> builderMock =
+             mockStatic(CalloutRequestBuilder.class);
+         MockedStatic<ModelProvider> providerMock = mockStatic(ModelProvider.class)) {
+      builderMock.when(() -> CalloutRequestBuilder.lacksParentRecord(any(), any()))
+          .thenReturn(lacksParent);
+      calloutMock.when(() -> NeoCalloutService.resolveCallout(any(), anyString()))
+          .thenReturn(new NeoCalloutService.CalloutInfo(
+              "org.openbravo.erpCommon.ad_callouts.SL_Order_Amt", "inpdiscount", "Discount"));
+      List<String> fired = new ArrayList<>();
+      calloutMock.when(() -> NeoCalloutService.executeCallout(any(), any())).thenAnswer(inv -> {
+        fired.add(((JSONObject) inv.getArgument(1)).getString("field"));
+        return calloutUpdates("unitPrice", "17.1");
+      });
+      Tab tab = triggerTab(providerMock);
+      JSONObject state = new JSONObject().put("orderedQuantity", "2").put("discount", "5");
+      if (triggerFields) {
+        NeoDefaultsCascadeHelper.executeCalloutsForTriggerFields(mock(NeoContext.class), tab,
+            state, new JSONObject(state.toString()), Collections.singletonList("discount"),
+            new HashSet<>());
+      } else {
+        NeoDefaultsCascadeHelper.executeCalloutCascade(mock(NeoContext.class), tab, state,
+            new HashSet<>());
+      }
+      return fired.size();
+    }
+  }
+
+  /**
+   * ETP-6277: a child tab whose request names no parent record must not fire its callouts —
+   * {@code SL_Order_Amt} reads the order unguarded and threw "Index 0 out of bounds".
+   */
+  @Test
+  public void cascadeOnChildTabWithoutParentRecordRunsNoCallout() throws Exception {
+    assertEquals(0, cascadeCalloutRuns(true, false));
+  }
+
+  /** ETP-6277: with a parent record the cascade runs exactly as before (no over-skipping). */
+  @Test
+  public void cascadeOnChildTabWithParentRecordRunsCallouts() throws Exception {
+    assertTrue("Both fields have a callout", cascadeCalloutRuns(false, false) >= 2);
+  }
+
+  /** ETP-6277: the trigger-field re-fire skips a parentless child tab too. */
+  @Test
+  public void triggerFieldsOnChildTabWithoutParentRecordRunsNoCallout() throws Exception {
+    assertEquals(0, cascadeCalloutRuns(true, true));
+  }
+
+  /** ETP-6277: the trigger-field re-fire still runs when a parent record (or own id) is known. */
+  @Test
+  public void triggerFieldsOnChildTabWithParentRecordRunsCallouts() throws Exception {
+    assertTrue(cascadeCalloutRuns(false, true) >= 1);
+  }
+
   /** ETP-5528: a protected field keeps the caller's value; an unprotected update still lands. */
   @Test
   public void testTriggerFieldsProtectedFieldKeepsCallerValue() throws Exception {

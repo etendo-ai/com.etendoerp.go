@@ -25,11 +25,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import org.hibernate.FlushMode;
 import org.hibernate.query.Query;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
 import org.openbravo.service.db.QueryTimeOutUtil;
+import org.openbravo.service.json.AdvancedQueryBuilder;
 import org.openbravo.service.json.DataEntityQueryService;
 import org.openbravo.service.json.DefaultJsonDataService;
 import org.openbravo.service.json.JsonConstants;
@@ -56,6 +58,11 @@ public final class NeoListAggregateQuery {
 
   /** Context attribute holding the immutable copy of the list fetch parameters. */
   static final String ATTRIBUTE = NeoListAggregateQuery.class.getName() + ".params";
+
+  /** Context attribute holding the list's {@code _sortBy}, kept apart so the aggregate's set never carries it. */
+  static final String SORT_ATTRIBUTE = NeoListAggregateQuery.class.getName() + ".sortBy";
+
+  private static final String ORDER_BY = "order by";
 
   private static final String QUERY_PROFILE = "grid";
 
@@ -96,6 +103,7 @@ public final class NeoListAggregateQuery {
     Map<String, String> copy = new LinkedHashMap<>(dalParams);
     NON_FILTER_PARAMS.forEach(copy::remove);
     context.setAttribute(ATTRIBUTE, Collections.unmodifiableMap(copy));
+    context.setAttribute(SORT_ATTRIBUTE, dalParams.get(JsonConstants.SORTBY_PARAMETER));
   }
 
   /**
@@ -111,6 +119,24 @@ public final class NeoListAggregateQuery {
     }
     Object stored = context.getAttribute(ATTRIBUTE);
     return stored instanceof Map ? new NeoListAggregateQuery((Map<String, String>) stored) : null;
+  }
+
+  /**
+   * Returns the query for this request's list GET in the list's own order: the {@link #of} params plus the
+   * {@code _sortBy} that {@link #remember} kept apart, so {@link #idsPage} orders exactly as the list would.
+   *
+   * @param context the request context
+   * @return the query, or {@code null} when this request did not go through the default list path
+   */
+  public static NeoListAggregateQuery sortedOf(NeoContext context) {
+    NeoListAggregateQuery filtered = of(context);
+    Object sortBy = filtered == null ? null : context.getAttribute(SORT_ATTRIBUTE);
+    if (!(sortBy instanceof String)) {
+      return filtered;
+    }
+    Map<String, String> sorted = new LinkedHashMap<>(filtered.params);
+    sorted.put(JsonConstants.SORTBY_PARAMETER, (String) sortBy);
+    return new NeoListAggregateQuery(Collections.unmodifiableMap(sorted));
   }
 
   /**
@@ -203,6 +229,94 @@ public final class NeoListAggregateQuery {
     Query<Object> query = obq.createQuery(Object.class);
     QueryTimeOutUtil.getInstance().setQueryTimeOut(query, QUERY_PROFILE);
     return query.list().stream().map(String::valueOf).collect(Collectors.toList());
+  }
+
+  /**
+   * One page of record ids of the filtered set narrowed by an extra predicate, in the order of the extra
+   * leading expressions followed by the list's own order (core's {@code _sortBy} order, which always ends in
+   * the id). Every fragment is a server-side constant on {@code e}; request values travel in
+   * {@code extraParams}, whose names must not start with core's {@code alias_} nor be one of OBQuery's
+   * {@code _dal_*} names (its readable client/organization filters): either would overwrite a core value.
+   * Needs core's alias mode
+   * ({@code _use_alias}, always set by the REST list path) so the main alias is {@code e}. Read only: the session
+   * is not flushed.
+   *
+   * @param extraJoin a join placed after core's own joins (it may reference {@code e}), or {@code null}
+   * @param extraPredicate an HQL predicate ANDed onto the filters, or {@code null}
+   * @param extraParams the named parameters of the join, the predicate and the order, or {@code null}
+   * @param leadingOrder order-by expressions placed before the list's own order, or {@code null}
+   * @param firstResult zero-based offset of the page
+   * @param maxResults maximum ids to return
+   * @return the ids of the page, in order
+   */
+  public List<String> idsPage(String extraJoin, String extraPredicate, Map<String, Object> extraParams,
+      String leadingOrder, int firstResult, int maxResults) {
+    DataEntityQueryService service = createService();
+    String coreOrder = service.getQueryBuilder().getOrderByClause().trim();
+    if (coreOrder.startsWith(ORDER_BY)) {
+      coreOrder = coreOrder.substring(ORDER_BY.length()).trim();
+    }
+    String order = joinNonBlank(leadingOrder, coreOrder);
+    OBQuery<BaseOBObject> obq = narrowed(service, extraJoin, extraPredicate, extraParams,
+        order.isEmpty() ? "" : " " + ORDER_BY + " " + order);
+    obq.setSelectClause(JsonConstants.MAIN_ALIAS + ".id");
+    obq.setFirstResult(firstResult);
+    obq.setMaxResult(maxResults);
+    Query<Object> query = obq.createQuery(Object.class);
+    query.setHibernateFlushMode(FlushMode.MANUAL);
+    QueryTimeOutUtil.getInstance().setQueryTimeOut(query, QUERY_PROFILE);
+    return query.list().stream().map(String::valueOf).collect(Collectors.toList());
+  }
+
+  /**
+   * Number of records of the filtered set narrowed by an extra predicate, the count of {@link #idsPage}
+   * without its join (the join must not change the number of rows). Read only: the session is not flushed.
+   *
+   * @param extraPredicate an HQL predicate ANDed onto the filters, or {@code null}
+   * @param extraParams the named parameters of the predicate, or {@code null}; same naming rule as
+   *     {@link #idsPage}: never {@code alias_*} nor {@code _dal_*}
+   * @return the total
+   */
+  public long count(String extraPredicate, Map<String, Object> extraParams) {
+    OBQuery<BaseOBObject> obq = narrowed(createService(), null, extraPredicate, extraParams, "");
+    obq.setSelectClause("count(" + JsonConstants.MAIN_ALIAS + ".id)");
+    Query<Long> query = obq.createQuery(Long.class);
+    query.setHibernateFlushMode(FlushMode.MANUAL);
+    QueryTimeOutUtil.getInstance().setQueryTimeOut(query, QUERY_PROFILE);
+    return query.uniqueResult();
+  }
+
+  /** Core's joins, the extra join, core's where plus the extra predicate, then {@code orderBy}. */
+  private static OBQuery<BaseOBObject> narrowed(DataEntityQueryService service, String extraJoin,
+      String extraPredicate, Map<String, Object> extraParams, String orderBy) {
+    AdvancedQueryBuilder builder = service.getQueryBuilder();
+    StringBuilder hql = new StringBuilder(builder.getJoinClause());
+    if (extraJoin != null && !extraJoin.isBlank()) {
+      hql.append(' ').append(extraJoin).append(' ');
+    }
+    String where = builder.getWhereClause();
+    hql.append(where);
+    if (extraPredicate != null && !extraPredicate.isBlank()) {
+      hql.append(where.isBlank() ? " where " : " and ").append('(').append(extraPredicate).append(')');
+    }
+    hql.append(orderBy);
+    OBQuery<BaseOBObject> obq = buildQuery(service, hql.toString());
+    if (extraParams != null && !extraParams.isEmpty()) {
+      Map<String, Object> named = new LinkedHashMap<>();
+      if (obq.getNamedParameters() != null) {
+        named.putAll(obq.getNamedParameters());
+      }
+      named.putAll(extraParams);
+      obq.setNamedParameters(named);
+    }
+    return obq;
+  }
+
+  private static String joinNonBlank(String first, String second) {
+    if (first == null || first.isBlank()) {
+      return second == null ? "" : second;
+    }
+    return second == null || second.isBlank() ? first : first + ", " + second;
   }
 
   /**

@@ -18,6 +18,7 @@
 package com.etendoerp.go.attributes;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -26,21 +27,29 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import org.hibernate.FlushMode;
 import org.hibernate.query.NativeQuery;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+import org.mockito.invocation.InvocationOnMock;
 import org.openbravo.base.provider.OBProvider;
 import org.openbravo.dal.core.DalUtil;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.access.Role;
 import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.plm.ProductCategory;
 import org.openbravo.base.weld.test.WeldBaseTest;
 
 import com.etendoerp.go.schemaforge.MessageKeyedException;
+import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
+import com.etendoerp.go.schemaforge.data.ETGOAttrDefOption;
 import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
 
 /**
@@ -60,7 +69,14 @@ import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
  * @covers com.etendoerp.go.attributes.AttributeValueEventHandler
  * @covers com.etendoerp.go.attributes.CustomFieldTargets
  * @covers com.etendoerp.go.attributes.AttributeDefinitionEventHandler
+ * <p>ETP-6634: a refusal raised by a DAL observer during an UPDATE flush must be worded without a nested flush.
+ * Each such case counts how many times the refusal was worded (the observer runs once per flush) and checks the
+ * thread's connection still answers after {@code rollbackAndClose}.
+ *
  * @covers com.etendoerp.go.attributes.ConfigurableAttributeRules
+ * @covers com.etendoerp.go.attributes.AttributeOptionEventHandler
+ * @covers com.etendoerp.go.schemaforge.NeoMessageText
+ * @covers com.etendoerp.go.schemaforge.MessageKeyedException
  */
 public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
 
@@ -100,6 +116,7 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
       draftedOrders.clear();
       exec("delete from etgo_attr_record_value where record_id in (select m_product_id from m_product where value like '" + MARK + "%')");
       exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + MARK + "%')");
+      exec("delete from etgo_attr_def_option where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + MARK + "%')");
       exec("delete from etgo_attr_def where value like '" + MARK + "%'");
       exec("delete from m_product where value like '" + MARK + "%'");
       exec("delete from m_product_category where value like '" + MARK + "%'");
@@ -337,6 +354,42 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     commit(); // saving a product without its mandatory value succeeds: informational in the POC
   }
 
+  // ---- ETP-6634: a refusal during an UPDATE flush fires the observer once and leaves the connection usable ----
+
+  @Test
+  public void markingAListWithoutOptionsMandatoryIsRefusedOnceAndTheConnectionSurvives() {
+    String list = newDefinition("l", ConfigurableAttributeRules.TYPE_ENUM);
+    commit();
+    ETGOAttrDef def = OBDal.getInstance().get(ETGOAttrDef.class, list);
+    def.setMandatory(true);
+
+    assertRefusedOnceThenConnectionSurvives(ConfigurableAttributeRules.MSG_MANDATORY_LIST_NEEDS_OPTION);
+  }
+
+  @Test
+  public void anUpdatedValueRefusedByTheValueHandlerIsRefusedOnceAndTheConnectionSurvives() {
+    String product = newProduct("P20", catWine);
+    String value = newValue(product, defText, "red", null);
+    commit();
+    ETGOAttrRecordValue stored = OBDal.getInstance().get(ETGOAttrRecordValue.class, value);
+    stored.setTextValue(null);
+    stored.setNumberValue(BigDecimal.ONE);
+
+    assertRefusedOnceThenConnectionSurvives(ConfigurableAttributeRules.MSG_VALUE_TYPE_MISMATCH);
+  }
+
+  @Test
+  public void deactivatingTheLastOptionOfAMandatoryListIsRefusedOnceAndTheConnectionSurvives() {
+    String list = newDefinition("lo", ConfigurableAttributeRules.TYPE_ENUM);
+    String option = newOption(list, "only");
+    commit();
+    OBDal.getInstance().get(ETGOAttrDef.class, list).setMandatory(true);
+    commit();
+    OBDal.getInstance().get(ETGOAttrDefOption.class, option).setActive(false);
+
+    assertRefusedOnceThenConnectionSurvives(ConfigurableAttributeRules.MSG_MANDATORY_LIST_NEEDS_OPTION);
+  }
+
   // ---- helpers ----
 
   private String newCategory(String value) {
@@ -361,6 +414,52 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     d.setMandatory(false);
     OBDal.getInstance().save(d);
     return d.getId();
+  }
+
+  private String newOption(String definitionId, String key) {
+    ETGOAttrDefOption option = OBProvider.getInstance().get(ETGOAttrDefOption.class);
+    option.setAttributeDefinition(OBDal.getInstance().get(ETGOAttrDef.class, definitionId));
+    option.setValue(key);
+    option.setName(key);
+    OBDal.getInstance().save(option);
+    OBDal.getInstance().flush();
+    return option.getId();
+  }
+
+  /**
+   * Flushes the changes the test left pending and expects one refusal keyed {@code key}, worded exactly once (the
+   * observer ran once, no nested flush ran it again), the session's flush mode unchanged, and, after
+   * {@code rollbackAndClose}, a connection that answers {@code select 1} and a DAL read that finds a fixture.
+   */
+  private void assertRefusedOnceThenConnectionSurvives(String key) {
+    AtomicInteger wordings = new AtomicInteger();
+    FlushMode before = OBDal.getInstance().getSession().getHibernateFlushMode();
+    try (MockedStatic<NeoMessageText> ignored = Mockito.mockStatic(NeoMessageText.class, invocation -> {
+      if (isWordingOf(invocation, key)) {
+        wordings.incrementAndGet();
+      }
+      return invocation.callRealMethod();
+    })) {
+      try {
+        OBDal.getInstance().flush();
+        fail("expected a rejection keyed " + key);
+      } catch (RuntimeException e) {
+        assertEquals(messageChain(e), key, keyOf(e));
+      }
+    }
+    assertEquals("the refusal is worded once: the observer fired once", 1, wordings.get());
+    assertEquals(before, OBDal.getInstance().getSession().getHibernateFlushMode());
+
+    OBDal.getInstance().rollbackAndClose();
+    asClientA();
+    assertEquals(1L, count("select 1"));
+    assertNotNull(OBDal.getInstance().get(ETGOAttrDef.class, defText));
+  }
+
+  /** {@code NeoMessageText.text(key, language, args...)}, the one overload every wording ends in. */
+  private static boolean isWordingOf(InvocationOnMock invocation, String key) {
+    return "text".equals(invocation.getMethod().getName()) && invocation.getMethod().getParameterCount() == 3
+        && key.equals(invocation.getArgument(0));
   }
 
   private String newProduct(String code, String category) {
@@ -429,9 +528,19 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     OBContext.setAdminMode(false);
   }
 
+  /**
+   * Client B, whose role (QA Testing Admin) is not a client admin in the sample data. Only an administrator writes
+   * custom field definitions (ETP-6865), so the session's role is detached and flagged client admin in memory only:
+   * it is never flushed, and the next {@code setOBContext} reloads it from the database.
+   */
   private static void asClientB() {
     OBContext.setOBContext(USER, ROLE_B, CLIENT_B, ORG_B);
     OBContext.setAdminMode(false);
+    Role role = OBContext.getOBContext().getRole();
+    if (OBDal.getInstance().getSession().contains(role)) {
+      OBDal.getInstance().getSession().evict(role);
+    }
+    role.setClientAdmin(true);
   }
 
   private void commit() {

@@ -116,7 +116,7 @@ shape minus `declarationData`/`csv`/etc:
 |---|---|---|---|
 | (none — plain `sendError`, no JSON body) | `400` | `id` query param missing/blank | Not a `buildFailureJson` shape — a bare `sendError`, matches the sibling entities' convention |
 | (none — plain `sendError`, no JSON body) | `404` | `id` doesn't resolve to a declaration belonging to the current client/org (`belongsTo`) | Same as above — no JSON body |
-| `INVALID_BOX_INPUT` | `400` | The request carries box [112] `303FUEL_ADVANCE_PAYMENT` that is not a number, is negative, or is greater than zero in a period that cannot carry it — a quarter (`T1`–`T4`) or a monthly January (`01`) — for an exercise of 2026 on (`Fiscal303SubmissionSupport.normalizeFuelAdvancePayment`, ETP-5716) | Checked while the file is generated, before any AEAT call; `GET /fiscal303/generate` answers the same case with a plain `400`. See "Box [112]" below |
+| `INVALID_BOX_INPUT` | `400` | The request carries box [112] `303FUEL_ADVANCE_PAYMENT` that is not a number, is negative, or is greater than zero in a period that cannot carry it — a quarter (`T1`–`T4`), or before 2027 a monthly January (`01`) — for an exercise of 2026 on (`Fiscal303SubmissionSupport.normalizeFuelAdvancePayment`, ETP-5716/ETP-6871); or, for an exercise of 2027 on with `Cancel_Modify_Debit=Y`, a box (A) `PreviousPeriodResult` / (B) `PreviousDirectDebitsAmount` that is not a number or outside the signed Lon-17 range (`normalizeRectifyingDebitAmounts`, ETP-6871) | Checked while the file is generated, before any AEAT call; `GET /fiscal303/generate` answers the same case with a plain `400`. See "Box [112]" and "Boxes (A) and (B)" below |
 | `MISSING_PRESENTER` | `400` | Either `presenterNif` or `presenterName` is blank, production or test mode | Since DIR-04 (ETP-5716) test mode triggers it too: a validation run with a blank presenter used to answer `200`. Checked after the production-only `ALREADY_SUBMITTED` guard, before any AEAT call |
 | (none — plain `sendError`, no JSON body) | `409` | The corrective/ordinaria consistency rule is violated — see "Corrective/ordinaria consistency guard" below | Checked for BOTH `testMode` values (unlike every other row in this table, which is production-only) — a test-mode filing of an inconsistent declaration is just as wrong a state to validate as a production one |
 | `NO_CERTIFICATE` | `409` | Production and `AEAT303SubmissionService.hasOrgCertificate(org)` is false | Checked **before** constructing `AEAT303SubmissionService` for the actual submission — session-cert upload is NOT supported by this endpoint (see below). The `errors` text is `ETGO_FiscalSubmitNoCertificate` in the request language (`NeoMessageText`, ETP-6158; was a hardcoded English sentence) — see neo-headless.md §4.17 |
@@ -177,6 +177,35 @@ zero reaches it for a quarter or January anyway). The screen locks the cell for 
 screen applies it like [70]/[109]); the 390 preload reads it from `manualOverrides`
 (`aeat-390-endpoints.md`, "303 → 390 mapping"). Tests: `Fiscal303SubmitHandlerTest`
 (`*Box112*`, `testNormalizeFuelAdvancePayment_*`), classic `AEAT303Report2026Test`.
+
+**2027 design (DR303e27, ETP-6871).** Page 1 position 130 Nota 8 now reads "0 = Para los periodos
+1T, 2T, 3T y 4T": a monthly January carries [112] like 02–12. `isFuelAdvancePaymentPeriod(period,
+year)` accepts `01` from `FUEL_ADVANCE_PAYMENT_JANUARY_FIRST_YEAR` (2027) on, for both
+`normalizeFuelAdvancePayment` and the 390 preload; quarters keep the `400`. Position 130 is
+written by classic `AEAT303Report2027#generatePage1`; GO neither computes nor checks it.
+
+### Boxes (A) and (B) — rectificativa that cancels its direct debits (2027 design, ETP-6871)
+
+DR303e27 page 3 adds two signed amounts (`N`, Lon 17) read by classic `AEAT303Report2027` only
+when the direct-debit cancellation mark is `X` (`Cancel_Modify_Debit=Y`); otherwise it writes
+zeros:
+
+- (A) `PreviousPeriodResult` — resultado a ingresar de la autoliquidación anterior del mismo
+  periodo ([69] − [112] de la anterior);
+- (B) `PreviousDirectDebitsAmount` — importe de todas las domiciliaciones anteriores no anuladas
+  previamente.
+
+The frontend sends them (`applyIdentParams`, `fiscal-models.md` "Rectificativa boxes (A) and
+(B)"); they reach `inputParams` through the generic `mergeAeatRequestParams`. Then
+`normalizeRectifyingDebitAmounts` drops both for an exercise before 2027
+(`RECTIFYING_DEBIT_AMOUNTS_FIRST_YEAR`) or without the mark, drops a blank one (classic reads it
+as zero), and otherwise normalises each to cents with a dot or answers `400`
+(`INVALID_BOX_INPUT`) when it is not a number or does not fit (15 integer digits, 14 when
+negative). The cross-check "[70] = A − B" stays in classic, which throws
+`@AEAT303_RectifyingResult_Mismatch@`; the dispatch translates it through `AD_MESSAGE`
+(`AbstractFiscalHandler#userMessage` on `/generate`, `NeoMessageTranslator.safeParseTranslation` in
+`SUBMISSION_FAILED` on `/submit`), and the screen blocks the mismatch before the request. Tests:
+`Fiscal303SubmitHandlerTest` (`testNormalizeRectifyingDebitAmounts_*`).
 
 ## Reuse pattern: direct import, not reflection
 

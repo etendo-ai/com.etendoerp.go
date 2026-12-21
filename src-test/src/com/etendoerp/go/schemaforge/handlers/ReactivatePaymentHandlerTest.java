@@ -69,6 +69,7 @@ import org.openbravo.model.financialmgmt.payment.FIN_BankStatementLine;
 import org.openbravo.model.financialmgmt.payment.FIN_FinaccTransaction;
 import org.openbravo.model.financialmgmt.payment.FIN_Payment;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentDetail;
+import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentProposal;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentPropDetail;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentSchedule;
@@ -76,16 +77,20 @@ import org.openbravo.model.financialmgmt.payment.FIN_PaymentScheduleDetail;
 import org.openbravo.model.financialmgmt.payment.FIN_Reconciliation;
 import org.openbravo.module.remittance.Remittance;
 import org.openbravo.module.remittance.RemittanceLine;
+import org.openbravo.module.remittance.utility.RemittanceStatusUtil;
 
 import com.etendoerp.go.schemaforge.InvoiceRemittance;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.PisDeferredPaymentService;
+import com.etendoerp.go.schemaforge.RemittanceMethodPaymentGuard;
+import com.etendoerp.go.schemaforge.RemittanceMethodTestSupport;
 import com.etendoerp.go.schemaforge.ReconciliationHandler;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.util.NeoButtonActionHelper;
 import com.etendoerp.payment.removal.util.PaymentRemovalUtil;
+import com.etendoerp.psd2.bank.integration.data.PisPayment;
 
 /**
  * Unit tests for {@link ReactivatePaymentHandler}.
@@ -113,6 +118,46 @@ public class ReactivatePaymentHandlerTest {
   @After
   public void clearContextAfter() {
     OBContext.setOBContext((OBContext) null);
+  }
+
+  /**
+   * The payment has no bank-transfer attempts ({@code PSD2_PIS_PAYMENT}): a Compras payment paid by
+   * transfer does, and {@code handleRemove} detaches them before deleting the payment (ETP-6247).
+   * Also stubs {@link #stubNoRemittanceLines}, which Eliminar needs since ETP-6658.
+   */
+  @SuppressWarnings("unchecked")
+  private static void stubNoBankTransferAttempts(OBDal dal) {
+    stubNoRemittanceLines(dal);
+    OBCriteria<PisPayment> none = mock(OBCriteria.class);
+    when(dal.createCriteria(PisPayment.class)).thenReturn(none);
+    when(none.add(any(Criterion.class))).thenReturn(none);
+    when(none.list()).thenReturn(new ArrayList<>());
+    stubNoRemittanceLine(dal);
+  }
+
+  /**
+   * No remittance line references any payment (ETP-6247 CP-61: {@code paymentRefusal} now looks the
+   * line up for every payment, whatever its status), so the action proceeds as for a manual one.
+   */
+  @SuppressWarnings("unchecked")
+  private static void stubNoRemittanceLine(OBDal dal) {
+    OBCriteria<RemittanceLine> noLine = mock(OBCriteria.class);
+    when(dal.createCriteria(RemittanceLine.class)).thenReturn(noLine);
+    when(noLine.add(any(Criterion.class))).thenReturn(noLine);
+    when(noLine.uniqueResult()).thenReturn(null);
+  }
+
+  /**
+   * No remittance line references the payment, by itself or through its schedule details: Eliminar
+   * runs two {@code RemittanceLine} lookups, so the criteria answers {@code null} on every call.
+   */
+  @SuppressWarnings("unchecked")
+  private static void stubNoRemittanceLines(OBDal dal) {
+    OBCriteria<RemittanceLine> none = mock(OBCriteria.class);
+    when(dal.createCriteria(RemittanceLine.class)).thenReturn(none);
+    when(none.add(any(Criterion.class))).thenReturn(none);
+    when(none.createAlias(anyString(), anyString())).thenReturn(none);
+    when(none.uniqueResult()).thenReturn(null);
   }
 
   private static NeoContext getCtx(String recordId, String method) {
@@ -281,12 +326,14 @@ public class ReactivatePaymentHandlerTest {
 
     Set<String> affectedInvoiceIds = new HashSet<>(Collections.singletonList("inv-1"));
 
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<FIN_AddPayment> addPaymentMock = Mockito.mockStatic(FIN_AddPayment.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-1")).thenReturn(payment);
 
@@ -335,11 +382,13 @@ public class ReactivatePaymentHandlerTest {
     when(reactivatedPayment.isProcessed()).thenReturn(false);
     when(reactivatedPayment.getFINPaymentDetailList()).thenReturn(new ArrayList<>());
 
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       // First load returns the still-processed payment; the post-reactivate re-fetch returns a
       // fresh (already-reactivated) instance — exactly what a real Hibernate session would
@@ -386,10 +435,12 @@ public class ReactivatePaymentHandlerTest {
     when(payment.getFINPaymentDetailList()).thenReturn(new ArrayList<>(List.of(detail)));
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-proposal")).thenReturn(payment);
 
@@ -430,12 +481,14 @@ public class ReactivatePaymentHandlerTest {
 
     Set<String> noAffectedInvoices = Collections.emptySet();
 
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<FIN_AddPayment> addPaymentMock = Mockito.mockStatic(FIN_AddPayment.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-2")).thenReturn(payment);
 
@@ -487,12 +540,14 @@ public class ReactivatePaymentHandlerTest {
 
     Set<String> affectedInvoiceIds = new HashSet<>(List.of("inv-1", "inv-2"));
 
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<FIN_AddPayment> addPaymentMock = Mockito.mockStatic(FIN_AddPayment.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-multi")).thenReturn(payment);
 
@@ -542,11 +597,13 @@ public class ReactivatePaymentHandlerTest {
     List<FIN_PaymentDetail> detailList = new ArrayList<>(List.of(detail));
     when(payment.getFINPaymentDetailList()).thenReturn(detailList);
 
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-unproc-proposal")).thenReturn(payment);
       removalUtilMock.when(() -> PaymentRemovalUtil.collectAffectedInvoiceIds(payment))
@@ -583,11 +640,13 @@ public class ReactivatePaymentHandlerTest {
     List<FIN_PaymentDetail> detailList = new ArrayList<>(List.of(detail));
     when(payment.getFINPaymentDetailList()).thenReturn(detailList);
 
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-null-proposal")).thenReturn(payment);
       removalUtilMock.when(() -> PaymentRemovalUtil.collectAffectedInvoiceIds(payment))
@@ -632,10 +691,12 @@ public class ReactivatePaymentHandlerTest {
         .thenReturn(new ArrayList<>(List.of(detail1, detail2)));
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-second-blocked")).thenReturn(payment);
 
@@ -660,11 +721,13 @@ public class ReactivatePaymentHandlerTest {
     FIN_Payment payment = mock(FIN_Payment.class);
     when(payment.getFINPaymentDetailList()).thenReturn(Collections.emptyList());
 
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-3")).thenReturn(payment);
 
@@ -695,6 +758,7 @@ public class ReactivatePaymentHandlerTest {
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-4")).thenReturn(payment);
       removalUtilMock.when(() -> PaymentRemovalUtil.collectAffectedInvoiceIds(payment))
@@ -722,6 +786,7 @@ public class ReactivatePaymentHandlerTest {
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-5")).thenReturn(payment);
       removalUtilMock.when(() -> PaymentRemovalUtil.collectAffectedInvoiceIds(payment))
@@ -746,6 +811,7 @@ public class ReactivatePaymentHandlerTest {
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "missing")).thenReturn(null);
 
@@ -798,12 +864,14 @@ public class ReactivatePaymentHandlerTest {
     when(draftPayment.getFINPaymentDetailList())
         .thenReturn(new ArrayList<>(List.of(detail)));
 
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<FIN_AddPayment> addPaymentMock = Mockito.mockStatic(FIN_AddPayment.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-draft")).thenReturn(draftPayment);
       removalUtilMock.when(() -> PaymentRemovalUtil.collectAffectedInvoiceIds(draftPayment))
@@ -856,12 +924,14 @@ public class ReactivatePaymentHandlerTest {
 
     Set<String> affectedInvoiceIds = new HashSet<>(Collections.singletonList("inv-draft"));
 
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<FIN_AddPayment> addPaymentMock = Mockito.mockStatic(FIN_AddPayment.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-draft-2")).thenReturn(draftPayment);
       // Deliberately non-empty: the recompute must be skipped because the payment was a draft, NOT
@@ -903,12 +973,14 @@ public class ReactivatePaymentHandlerTest {
 
     Set<String> affectedInvoiceIds = new HashSet<>(Collections.singletonList("inv-processed"));
 
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<FIN_AddPayment> addPaymentMock = Mockito.mockStatic(FIN_AddPayment.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-processed-applied"))
           .thenReturn(processedPayment, reactivatedPayment);
@@ -952,12 +1024,14 @@ public class ReactivatePaymentHandlerTest {
 
     Set<String> affectedInvoiceIds = new HashSet<>(Collections.singletonList("inv-flag-order"));
 
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<FIN_AddPayment> addPaymentMock = Mockito.mockStatic(FIN_AddPayment.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-flag-order")).thenReturn(payment);
       removalUtilMock.when(() -> PaymentRemovalUtil.collectAffectedInvoiceIds(payment))
@@ -990,12 +1064,14 @@ public class ReactivatePaymentHandlerTest {
     FIN_PaymentDetail detail = mockDetailWith(new ArrayList<>(List.of(creditScheduleDetail)));
     when(draftPayment.getFINPaymentDetailList()).thenReturn(new ArrayList<>(List.of(detail)));
 
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<FIN_AddPayment> addPaymentMock = Mockito.mockStatic(FIN_AddPayment.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-credit")).thenReturn(draftPayment);
       removalUtilMock.when(() -> PaymentRemovalUtil.collectAffectedInvoiceIds(draftPayment))
@@ -1034,12 +1110,14 @@ public class ReactivatePaymentHandlerTest {
     List<FIN_PaymentDetail> detailList = new ArrayList<>(List.of(detail));
     when(draftPayment.getFINPaymentDetailList()).thenReturn(detailList);
 
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<FIN_AddPayment> addPaymentMock = Mockito.mockStatic(FIN_AddPayment.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-order-invariant")).thenReturn(draftPayment);
       removalUtilMock.when(() -> PaymentRemovalUtil.collectAffectedInvoiceIds(draftPayment))
@@ -1317,6 +1395,7 @@ public class ReactivatePaymentHandlerTest {
   public void resolveFinancialTransactionIdReturnsNullWhenPaymentNotFound() {
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "missing")).thenReturn(null);
 
@@ -1335,6 +1414,7 @@ public class ReactivatePaymentHandlerTest {
   public void resolveFinancialTransactionIdReturnsNullWhenNoTransactionLinked() {
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       FIN_Payment payment = mock(FIN_Payment.class);
       when(dal.get(FIN_Payment.class, "pay-1")).thenReturn(payment);
@@ -1357,6 +1437,7 @@ public class ReactivatePaymentHandlerTest {
   public void resolveFinancialTransactionIdReturnsIdWhenLinked() {
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       FIN_Payment payment = mock(FIN_Payment.class);
       when(dal.get(FIN_Payment.class, "pay-1")).thenReturn(payment);
@@ -1543,8 +1624,10 @@ public class ReactivatePaymentHandlerTest {
   private static NeoResponse runRemove(NeoContext ctx, FIN_Payment payment,
       Set<String> withTransfer, MockedStatic<PaymentRemovalUtil> removal,
       MockedStatic<PisDeferredPaymentService> pis) {
-    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class)) {
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, payment.getId())).thenReturn(payment);
       pis.when(() -> PisDeferredPaymentService.paymentsWithBankTransfer(Mockito.anyCollection()))
@@ -1619,20 +1702,31 @@ public class ReactivatePaymentHandlerTest {
     }
   }
 
-  /** REST keeps its behaviour: the SPA withholds the button, the handler does not gate it. */
+  /**
+   * REST keeps its behaviour for a void payment (the SPA withholds the button, the handler does not
+   * gate it), but the bank-transfer lock applies on every channel (review W1, ETP-6247).
+   */
   @Test
-  public void restRemoveIsNotGatedOnVoidOrLockedPayment() throws Exception {
-    FIN_Payment payment = processedPayment("pay-void", "RPVOID");
+  public void restRemoveIsNotGatedOnVoidButIsOnALockedTransfer() throws Exception {
+    FIN_Payment voided = processedPayment("pay-void", "RPVOID");
     try (MockedStatic<PaymentRemovalUtil> removal = Mockito.mockStatic(PaymentRemovalUtil.class);
         MockedStatic<PisDeferredPaymentService> pis = Mockito.mockStatic(
             PisDeferredPaymentService.class, Mockito.CALLS_REAL_METHODS)) {
-      NeoResponse result = runRemove(removeActionCtx("pay-void"), payment, Set.of("pay-void"),
+      NeoResponse result = runRemove(removeActionCtx("pay-void"), voided, Set.of(),
           removal, pis);
 
       assertEquals(200, result.getHttpStatus());
-      removal.verify(() -> PaymentRemovalUtil.remove(payment));
-      pis.verify(() -> PisDeferredPaymentService.paymentsWithBankTransfer(
-          Mockito.anyCollection()), never());
+      removal.verify(() -> PaymentRemovalUtil.remove(voided));
+    }
+    FIN_Payment locked = processedPayment("pay-lock", "RPPC");
+    try (MockedStatic<PaymentRemovalUtil> removal = Mockito.mockStatic(PaymentRemovalUtil.class);
+        MockedStatic<PisDeferredPaymentService> pis = Mockito.mockStatic(
+            PisDeferredPaymentService.class, Mockito.CALLS_REAL_METHODS)) {
+      NeoResponse result = runRemove(removeActionCtx("pay-lock"), locked, Set.of("pay-lock"),
+          removal, pis);
+
+      assertEquals(422, result.getHttpStatus());
+      removal.verifyNoInteractions();
     }
   }
 
@@ -1742,8 +1836,7 @@ public class ReactivatePaymentHandlerTest {
         MockedStatic<ModelProvider> models = Mockito.mockStatic(ModelProvider.class);
         MockedStatic<PaymentRemovalUtil> removal = Mockito.mockStatic(PaymentRemovalUtil.class);
         MockedStatic<PisDeferredPaymentService> pis = Mockito.mockStatic(
-            PisDeferredPaymentService.class, Mockito.CALLS_REAL_METHODS);
-        MockedStatic<OBContext> ctx = Mockito.mockStatic(OBContext.class)) {
+            PisDeferredPaymentService.class, Mockito.CALLS_REAL_METHODS)) {
       stubButton(buttons, models, "em_etpr_remove_payment", "eTPRRemovePayment");
 
       NeoResponse result = runRemove(buttonCtx("em_etpr_remove_payment", "pay-void", true),
@@ -1754,6 +1847,195 @@ public class ReactivatePaymentHandlerTest {
       removal.verifyNoInteractions();
       buttons.verify(() -> NeoButtonActionHelper.executeButtonActionCore(Mockito.any(),
           anyString(), anyString(), Mockito.any()), never());
+    }
+  }
+
+  // ── ETP-6247 (CP-54): a remittance method is only generated by a remittance ──
+
+  /**
+   * Confirms (action {@code P}) an own payment whose method is {@code methodId}, with the remittance
+   * lookup answering {@code remittanceIds}; returns the answer and whether Core was reached.
+   */
+  private static NeoResponse confirmWithMethod(String methodId, boolean returnMethod,
+      boolean isReceipt, Set<String> remittanceIds, boolean[] reachedCore) {
+    FIN_PaymentMethod method = mock(FIN_PaymentMethod.class);
+    when(method.getId()).thenReturn(methodId);
+    when(method.isEtarIsreturn()).thenReturn(returnMethod);
+    FIN_Payment payment = mock(FIN_Payment.class);
+    when(payment.getStatus()).thenReturn("RPAP");
+    when(payment.getPaymentMethod()).thenReturn(method);
+    when(payment.isReceipt()).thenReturn(isReceipt);
+    try (MockedStatic<NeoButtonActionHelper> buttons =
+             Mockito.mockStatic(NeoButtonActionHelper.class,
+        inv -> "propertyNameOf".equals(inv.getMethod().getName()) ? inv.callRealMethod()
+            : Mockito.RETURNS_DEFAULTS.answer(inv));
+        MockedStatic<ModelProvider> models = Mockito.mockStatic(ModelProvider.class);
+        MockedStatic<OBDal> dal = Mockito.mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctx = Mockito.mockStatic(OBContext.class)) {
+      stubButton(buttons, models, "EM_APRM_Process_Payment", "aPRMProcessPayment");
+      OBDal instance = mock(OBDal.class);
+      dal.when(OBDal::getInstance).thenReturn(instance);
+      when(instance.get(FIN_Payment.class, "pay-1")).thenReturn(payment);
+      RemittanceMethodTestSupport.stub(instance, remittanceIds);
+      buttons.when(() -> NeoButtonActionHelper.executeButtonActionCore(Mockito.any(),
+          anyString(), anyString(), Mockito.any())).thenReturn(NeoResponse.ok(new JSONObject()));
+
+      NeoResponse result = new ReactivatePaymentHandler()
+          .handle(buttonCtx("EM_APRM_Process_Payment", "pay-1", true));
+
+      try {
+        buttons.verify(() -> NeoButtonActionHelper.executeButtonActionCore(Mockito.any(),
+            anyString(), anyString(), Mockito.any()), never());
+        reachedCore[0] = false;
+      } catch (AssertionError e) {
+        reachedCore[0] = true;
+      }
+      return result;
+    }
+  }
+
+  /** CP-54 repro: confirming a receipt with a remittance method stranded it "awaiting execution". */
+  @Test
+  public void confirmRefusesAReceiptWithARemittanceMethod() throws JSONException {
+    boolean[] reachedCore = new boolean[1];
+
+    NeoResponse result = confirmWithMethod("pm-sepa", false, true, Set.of("pm-sepa"), reachedCore);
+
+    assertEquals(422, result.getHttpStatus());
+    assertEquals(RemittanceMethodPaymentGuard.MSG_RECEIPT_REMITTANCE_METHOD,
+        result.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+    assertFalse("Core must not be reached", reachedCore[0]);
+  }
+
+  @Test
+  public void confirmRefusesAPaymentWithTheReturnMethodWithThePaymentKey() throws JSONException {
+    boolean[] reachedCore = new boolean[1];
+
+    NeoResponse result = confirmWithMethod("pm-return", true, false, Set.of(), reachedCore);
+
+    assertEquals(422, result.getHttpStatus());
+    assertEquals(RemittanceMethodPaymentGuard.MSG_PAYMENT_REMITTANCE_METHOD,
+        result.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+    assertFalse("Core must not be reached", reachedCore[0]);
+  }
+
+  @Test
+  public void confirmStillWorksForAPlainMethod() {
+    boolean[] reachedCore = new boolean[1];
+
+    NeoResponse result = confirmWithMethod("pm-cash", false, true, Set.of("pm-sepa"), reachedCore);
+
+    assertEquals(200, result.getHttpStatus());
+    assertTrue("a plain method must reach Core", reachedCore[0]);
+  }
+
+  // ── ETP-6247: removing a reactivated payment-out (500 "Payment removal failed") ──
+
+  /**
+   * Repro: a Compras payment paid by bank transfer keeps its {@code PSD2_PIS_PAYMENT} attempts,
+   * which reference the payment through a foreign key with no cascade. Deleting the payment while
+   * one was attached raised the constraint violation (the 500); the attempts are detached first and
+   * kept as the audit trail. Payment-in never has them, which is why only payment-out failed.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void removeDetachesTheRejectedBankTransferAttemptsOfAPaymentOutBeforeDeletingIt()
+      throws Exception {
+    FIN_Payment payment = processedPayment("pay-out-1", "ETGOERR");
+    PisPayment rejected = attempt(payment, "failed");
+    PisPayment retried = attempt(payment, "failed");
+
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<PaymentRemovalUtil> removalUtilMock =
+             Mockito.mockStatic(PaymentRemovalUtil.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(FIN_Payment.class, "pay-out-1")).thenReturn(payment);
+      stubNoRemittanceLines(dal);
+      OBCriteria<PisPayment> attempts = mock(OBCriteria.class);
+      when(dal.createCriteria(PisPayment.class)).thenReturn(attempts);
+      when(attempts.add(any(Criterion.class))).thenReturn(attempts);
+      when(attempts.list()).thenReturn(new ArrayList<>(List.of(rejected, retried)));
+      stubNoRemittanceLine(dal);
+      removalUtilMock.when(() -> PaymentRemovalUtil.collectAffectedInvoiceIds(payment))
+          .thenReturn(Collections.emptySet());
+
+      NeoResponse result =
+          new ReactivatePaymentHandler().handle(actionCtx("eTPRRemovePayment", "pay-out-1"));
+
+      assertEquals(200, result.getHttpStatus());
+      org.mockito.InOrder order = Mockito.inOrder(rejected, retried, dal);
+      order.verify(rejected).setPayment(null);
+      order.verify(retried).setPayment(null);
+      order.verify(dal, Mockito.atLeastOnce()).flush();
+      removalUtilMock.verify(() -> PaymentRemovalUtil.remove(payment));
+    }
+  }
+
+  private static PisPayment attempt(FIN_Payment payment, String status) {
+    PisPayment attempt = mock(PisPayment.class);
+    when(attempt.getPayment()).thenReturn(payment);
+    when(attempt.getStatus()).thenReturn(status);
+    return attempt;
+  }
+
+  /**
+   * Review W1: Eliminar on a payment whose bank transfer is live or executed is refused on EVERY
+   * channel, REST included — the foreign key must not be the last defence of a payment the bank
+   * may already have paid. Nothing is reactivated, detached or removed.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void restRemoveRefusesAPaymentWithAnExecutedOrLiveBankTransfer() throws Exception {
+    for (String transferStatus : new String[] {"executed", "settled", "authorized", "authorizing"}) {
+      FIN_Payment payment = processedPayment("pay-pis", "RPPC");
+      PisPayment live = attempt(payment, transferStatus);
+      try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+           MockedStatic<PaymentRemovalUtil> removalUtilMock =
+               Mockito.mockStatic(PaymentRemovalUtil.class)) {
+        OBDal dal = mock(OBDal.class);
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        when(dal.get(FIN_Payment.class, "pay-pis")).thenReturn(payment);
+        stubNoRemittanceLines(dal);
+        OBCriteria<PisPayment> attempts = mock(OBCriteria.class);
+        when(dal.createCriteria(PisPayment.class)).thenReturn(attempts);
+        when(attempts.add(any(Criterion.class))).thenReturn(attempts);
+        when(attempts.list()).thenReturn(new ArrayList<>(List.of(live)));
+        stubNoRemittanceLine(dal);
+
+        NeoResponse result = new ReactivatePaymentHandler()
+            .handle(actionCtx("eTPRRemovePayment", "pay-pis"));
+
+        assertEquals(transferStatus, 422, result.getHttpStatus());
+        assertTrue(errorMessage(result).contains("pisLocked"));
+        Mockito.verify(live, never()).setPayment(any());
+        removalUtilMock.verifyNoInteractions();
+      }
+    }
+  }
+
+  /** An attempt that is not undone is never detached, even if the payment itself is removable. */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void detachLeavesAttemptsThatAreNotUndoneAttached() {
+    FIN_Payment payment = processedPayment("pay-x", "ETGOERR");
+    PisPayment failed = attempt(payment, "failed");
+    PisPayment executed = attempt(payment, "executed");
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      OBCriteria<PisPayment> attempts = mock(OBCriteria.class);
+      when(dal.createCriteria(PisPayment.class)).thenReturn(attempts);
+      when(attempts.add(any(Criterion.class))).thenReturn(attempts);
+      when(attempts.list()).thenReturn(new ArrayList<>(List.of(failed, executed)));
+
+      ReactivatePaymentHandler.detachBankTransferAttempts(payment);
+
+      Mockito.verify(failed).setPayment(null);
+      Mockito.verify(executed, never()).setPayment(any());
     }
   }
 
@@ -1837,6 +2119,7 @@ public class ReactivatePaymentHandlerTest {
     when(sc.dal.getConnection()).thenReturn(sc.conn);
     when(sc.dal.getSession()).thenReturn(sc.session);
     when(sc.conn.setSavepoint()).thenReturn(sc.savepoint);
+    stubNoRemittanceLine(sc.dal);
 
     when(sc.payment.getId()).thenReturn(ETP5547_PAYMENT);
     // ETP-5558: the handler re-checks the payment is the tenant's before reactivating it.
@@ -2057,21 +2340,34 @@ public class ReactivatePaymentHandlerTest {
    * Runs {@code ctx} on an own payment in {@code status}; a remittance line points at it. The
    * caller keeps the button-action and removal mocks open, so it can verify nothing was delegated.
    */
-  @SuppressWarnings("unchecked")
   private static NeoResponse runOnPaymentInStatus(NeoContext ctx, String status,
       OBDal[] dalOut) {
+    return runOnPayment(ctx, status, "CP", true, dalOut);
+  }
+
+  /**
+   * {@link #runOnPaymentInStatus} generalized: the remittance line points at the payment only when
+   * {@code inRemittance} (a payment registered by hand has none), and the remittance is in
+   * {@code remittanceStatus}.
+   */
+  @SuppressWarnings("unchecked")
+  private static NeoResponse runOnPayment(NeoContext ctx, String status, String remittanceStatus,
+      boolean inRemittance, OBDal[] dalOut) {
     FIN_Payment payment = processedPayment(REMITTED_PAYMENT, status);
     Remittance remittance = mock(Remittance.class);
     when(remittance.getId()).thenReturn("rem-1");
     when(remittance.getDocumentNo()).thenReturn("REM-0042");
+    when(remittance.get(RemittanceStatusUtil.PROPERTY_REMITTANCE_STATUS))
+        .thenReturn(remittanceStatus);
     RemittanceLine line = mock(RemittanceLine.class);
     when(line.getRemittance()).thenReturn(remittance);
     OBCriteria<RemittanceLine> lineCrit = mock(OBCriteria.class);
     when(lineCrit.add(any(Criterion.class))).thenReturn(lineCrit);
-    when(lineCrit.uniqueResult()).thenReturn(line);
+    when(lineCrit.uniqueResult()).thenReturn(inRemittance ? line : null);
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class)) {
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       dalOut[0] = dal;
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, REMITTED_PAYMENT)).thenReturn(payment);
@@ -2089,6 +2385,11 @@ public class ReactivatePaymentHandlerTest {
     assertEquals("rem-1", error.getString(InvoiceRemittance.KEY_REMITTANCE_ID));
     assertEquals("REM-0042", error.getString(InvoiceRemittance.KEY_REMITTANCE_DOCUMENT_NO));
     assertTrue(error.getString("message").contains("REM-0042"));
+    // The status travels as a code and as its name, the second argument of the text.
+    assertEquals("CP", error.getString(InvoiceRemittance.KEY_REMITTANCE_STATUS));
+    String label = InvoiceRemittance.remittanceStatusLabel("CP");
+    assertEquals(label, error.getString(InvoiceRemittance.KEY_REMITTANCE_STATUS_LABEL));
+    assertTrue(error.getString("message").contains(label));
   }
 
   @Test
@@ -2152,6 +2453,7 @@ public class ReactivatePaymentHandlerTest {
         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class)) {
       OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-missing")).thenReturn(null);
 
@@ -2169,8 +2471,9 @@ public class ReactivatePaymentHandlerTest {
     }
   }
 
+  /** A payment registered by hand has no remittance line: Reactivate still delegates to Core. */
   @Test
-  public void reactivateOfANonRemittedPaymentStillDelegates() throws Exception {
+  public void reactivateOfAManualPaymentStillDelegates() throws Exception {
     OBDal[] dal = new OBDal[1];
     try (MockedStatic<NeoButtonActionHelper> buttons =
              Mockito.mockStatic(NeoButtonActionHelper.class);
@@ -2178,13 +2481,58 @@ public class ReactivatePaymentHandlerTest {
       buttons.when(() -> NeoButtonActionHelper.executeButtonActionCore(any(), anyString(),
           anyString(), any())).thenReturn(NeoResponse.ok(new JSONObject()));
 
-      NeoResponse result = runOnPaymentInStatus(actionCtx(REACTIVATE_ACTION, REMITTED_PAYMENT),
-          "RPR", dal);
+      NeoResponse result = runOnPayment(actionCtx(REACTIVATE_ACTION, REMITTED_PAYMENT), "RPR",
+          "CP", false, dal);
 
       assertEquals(200, result.getHttpStatus());
       buttons.verify(() -> NeoButtonActionHelper.executeButtonActionCore(any(),
           Mockito.eq(REMITTED_PAYMENT), Mockito.eq(REACTIVATE_ACTION), any()));
-      // The remittance is only looked up for a REM_SENT payment.
+      verify(dal[0]).createCriteria(RemittanceLine.class);
+    }
+  }
+
+  /**
+   * ETP-6247 CP-61 / etendo-ai#335: a collected or paid payment of a remittance is refused at any
+   * status, as Classic's {@code REM_PaymentInRemittance} does; nothing is delegated or written.
+   */
+  @Test
+  public void reactivateRefusesACollectedPaymentOfARemittance() throws Exception {
+    for (String[] c : new String[][] { { "RDNC", "CP" }, { "RPR", "CT" }, { "PWNC", "PP" },
+        { "PPM", "PT" } }) {
+      OBDal[] dal = new OBDal[1];
+      try (MockedStatic<NeoButtonActionHelper> buttons =
+               Mockito.mockStatic(NeoButtonActionHelper.class);
+          MockedStatic<FIN_Utility> util = Mockito.mockStatic(FIN_Utility.class)) {
+        NeoResponse result = runOnPayment(actionCtx(REACTIVATE_ACTION, REMITTED_PAYMENT), c[0],
+            c[1], true, dal);
+
+        assertNotNull(c[0], result);
+        assertEquals(422, result.getHttpStatus());
+        JSONObject error = result.getBody().getJSONObject("error");
+        assertEquals(InvoiceRemittance.MSG_PAYMENT_IN_REMITTANCE,
+            error.getJSONArray("messageKeys").getString(0));
+        assertEquals("rem-1", error.getString(InvoiceRemittance.KEY_REMITTANCE_ID));
+        assertEquals(c[1], error.getString(InvoiceRemittance.KEY_REMITTANCE_STATUS));
+        buttons.verify(() -> NeoButtonActionHelper.executeButtonActionCore(any(), anyString(),
+            anyString(), any()), never());
+        verify(dal[0], never()).save(any());
+      }
+    }
+  }
+
+  /** A voided payment that also has a line keeps the voided refusal: it goes first. */
+  @Test
+  public void aVoidedPaymentOfARemittanceKeepsTheVoidedRefusal() throws Exception {
+    OBDal[] dal = new OBDal[1];
+    try (MockedStatic<NeoButtonActionHelper> buttons =
+             Mockito.mockStatic(NeoButtonActionHelper.class);
+        MockedStatic<FIN_Utility> util = Mockito.mockStatic(FIN_Utility.class)) {
+      NeoResponse result = runOnPayment(actionCtx(REACTIVATE_ACTION, REMITTED_PAYMENT), "RPVOID",
+          "CP", true, dal);
+
+      assertEquals(422, result.getHttpStatus());
+      assertEquals(ReactivatePaymentHandler.MSG_PAYMENT_VOID_NOT_REACTIVABLE,
+          result.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
       verify(dal[0], never()).createCriteria(RemittanceLine.class);
     }
   }
@@ -2213,6 +2561,100 @@ public class ReactivatePaymentHandlerTest {
       assertRefusedAsInRemittance(result);
       removal.verifyNoInteractions();
       pis.verifyNoInteractions();
+    }
+  }
+
+  // ── ETP-6658: Eliminar refuses a payment a remittance line references ──
+
+  /** A criteria whose {@code uniqueResult()} is {@code line}; it records which aliases it got. */
+  @SuppressWarnings("unchecked")
+  private static OBCriteria<RemittanceLine> lineLookup(RemittanceLine line) {
+    OBCriteria<RemittanceLine> crit = mock(OBCriteria.class);
+    when(crit.add(any(Criterion.class))).thenReturn(crit);
+    when(crit.createAlias(anyString(), anyString())).thenReturn(crit);
+    when(crit.uniqueResult()).thenReturn(line);
+    return crit;
+  }
+
+  private static RemittanceLine remittanceLine() {
+    Remittance remittance = mock(Remittance.class);
+    when(remittance.getId()).thenReturn("rem-1");
+    when(remittance.getDocumentNo()).thenReturn("REM-0042");
+    // The refusal also names the remittance status (ETP-6247), the code assertRefusedAsInRemittance reads.
+    when(remittance.get(RemittanceStatusUtil.PROPERTY_REMITTANCE_STATUS)).thenReturn("CP");
+    RemittanceLine line = mock(RemittanceLine.class);
+    when(line.getRemittance()).thenReturn(remittance);
+    return line;
+  }
+
+  /**
+   * Runs {@code ctx} on a processed payment in {@code status}; the by-payment lookup answers
+   * {@code byPayment} and the by-detail one {@code byDetail}, in the order Eliminar asks them.
+   */
+  private static NeoResponse runWithLookups(NeoContext ctx, String status,
+      OBCriteria<RemittanceLine> byPayment, OBCriteria<RemittanceLine> byDetail) {
+    FIN_Payment payment = processedPayment(REMITTED_PAYMENT, status);
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class)) {
+      OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(FIN_Payment.class, REMITTED_PAYMENT)).thenReturn(payment);
+      when(dal.createCriteria(RemittanceLine.class)).thenReturn(byPayment, byDetail);
+      return new ReactivatePaymentHandler().handle(ctx);
+    }
+  }
+
+  /**
+   * Regression (ETP-6658): the payment is not REM_SENT, but a remittance line points at one of its
+   * schedule details. Before the fix the flow went on, reactivated it, and failed deleting the
+   * detail on {@code REM_REMLINE_FINPAYSCHDET} with a 500 showing raw SQL.
+   */
+  @Test
+  public void handleRemoveRefusesPaymentWhoseScheduleDetailIsInARemittanceLine()
+      throws Exception {
+    OBCriteria<RemittanceLine> byPayment = lineLookup(null);
+    OBCriteria<RemittanceLine> byDetail = lineLookup(remittanceLine());
+    try (MockedStatic<PaymentRemovalUtil> removal = Mockito.mockStatic(PaymentRemovalUtil.class)) {
+      NeoResponse result = runWithLookups(removeActionCtx(REMITTED_PAYMENT), "RPR", byPayment,
+          byDetail);
+
+      assertRefusedAsInRemittance(result);
+      removal.verifyNoInteractions();
+      verify(byDetail).createAlias("paymentScheduleDetail", "psd");
+      verify(byDetail).createAlias("psd.paymentDetails", "pd");
+      verify(byPayment, never()).createAlias(anyString(), anyString());
+    }
+  }
+
+  @Test
+  public void handleRemoveRefusesAPaymentCreatedByACollectedRemittance() throws Exception {
+    OBCriteria<RemittanceLine> byPayment = lineLookup(remittanceLine());
+    OBCriteria<RemittanceLine> byDetail = lineLookup(null);
+    try (MockedStatic<PaymentRemovalUtil> removal = Mockito.mockStatic(PaymentRemovalUtil.class)) {
+      NeoResponse result = runWithLookups(removeActionCtx(REMITTED_PAYMENT), "RPR", byPayment,
+          byDetail);
+
+      assertRefusedAsInRemittance(result);
+      removal.verifyNoInteractions();
+      verify(byPayment, never()).createAlias(anyString(), anyString());
+    }
+  }
+
+  @Test
+  public void mcpRemoveRefusesPaymentWhoseScheduleDetailIsInARemittanceLine() throws Exception {
+    OBCriteria<RemittanceLine> byPayment = lineLookup(null);
+    OBCriteria<RemittanceLine> byDetail = lineLookup(remittanceLine());
+    try (MockedStatic<PaymentRemovalUtil> removal = Mockito.mockStatic(PaymentRemovalUtil.class);
+        MockedStatic<PisDeferredPaymentService> pis =
+            Mockito.mockStatic(PisDeferredPaymentService.class)) {
+      NeoResponse result = runWithLookups(mcpRemoveCtx(REMITTED_PAYMENT), "RPR", byPayment,
+          byDetail);
+
+      assertRefusedAsInRemittance(result);
+      removal.verifyNoInteractions();
+      pis.verifyNoInteractions();
+      verify(byDetail).createAlias("paymentScheduleDetail", "psd");
     }
   }
 

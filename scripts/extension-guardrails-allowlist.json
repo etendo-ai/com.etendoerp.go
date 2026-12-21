@@ -1,7 +1,5 @@
 {
   "legacyHandlers": [
-    "AgingPayableReportHandler",
-    "AgingReportHandler",
     "AmortizationHeaderHandler",
     "AmortizationLineHandler",
     "AssetsHandler",
@@ -9,7 +7,6 @@
     "BankStatementEntityHandler",
     "BusinessPartnerCategoryAccountingHandler",
     "CashCloseHandler",
-    "ChartOfAccountsHandler",
     "ContactsBpStatsHandler",
     "ContactsBpTrendHandler",
     "CorrectInvoiceHandler",
@@ -26,7 +23,6 @@
     "FactAcctHandler",
     "FinancialAccountAccountingHandler",
     "FinancialAccountTransactionsHandler",
-    "GeneralLedgerConfigurationHandler",
     "GeneralLedgerReportHandler",
     "GlJournalHeaderHandler",
     "GoodsMovementLineHandler",
@@ -38,7 +34,6 @@
     "InternalConsumptionLineHandler",
     "InventoryHandler",
     "InventoryLineHandler",
-    "InventoryStockReportHandler",
     "InvoiceExchangeRateHandler",
     "InvoiceLineHandler",
     "JournalEntriesReportHandler",

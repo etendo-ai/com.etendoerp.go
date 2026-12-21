@@ -56,6 +56,7 @@ import com.etendoerp.go.rest.SignupAccountService;
  * PATCH  /accounts/{id}                      move the expiry of the account's demo (ETP-6223)
  * POST   /accounts/{id}/login-link           a fresh one-time login link, optionally mailed
  * POST   /accounts/{id}/retry                run a failed environment creation again
+ * POST   /accounts/{id}/demo/replace         replace the account's demo with a new one (ETP-6861)
  * GET    /groups                             the account groups (ETP-6223)
  * POST   /groups                             create a group
  * GET    /groups/{key}/accounts              the members of a group
@@ -93,13 +94,15 @@ public class SignupApiServlet extends HttpBaseServlet {
   static final String PATH_ACCOUNTS = "/accounts";
   /** {@code /accounts/{id}} and {@code /accounts/{id}/<action>}; ids are Etendo UUIDs. */
   private static final Pattern ACCOUNT_PATH = Pattern.compile("^/accounts/([0-9A-Fa-f]{32})"
-      + "(/login-link|/retry|/environments|/access-pass|/access-grants/([0-9A-Fa-f]{32}))?$");
+      + "(/login-link|/retry|/demo/replace|/environments|/access-pass"
+      + "|/access-grants/([0-9A-Fa-f]{32}))?$");
   static final String PATH_GROUPS = "/groups";
   /** {@code /groups/{key}/accounts} and {@code /groups/{key}/accounts/{accountId}}. */
   private static final Pattern GROUP_ACCOUNTS_PATH =
       Pattern.compile("^/groups/([a-z0-9][a-z0-9_-]{0,59})/accounts(?:/([0-9A-Fa-f]{32}))?$");
   private static final String ACTION_LOGIN_LINK = "/login-link";
   private static final String ACTION_RETRY = "/retry";
+  private static final String ACTION_REPLACE_DEMO = "/demo/replace";
   private static final String ACTION_ENVIRONMENTS = "/environments";
   private static final String ACTION_ACCESS_PASS = "/access-pass";
   private static final String ACTION_ACCESS_GRANTS = "/access-grants/";
@@ -214,12 +217,13 @@ public class SignupApiServlet extends HttpBaseServlet {
       routeGroupAccounts(method, groupAccounts.group(1), groupAccounts.group(2), response);
       return;
     }
-    routeAccount(method, path, request, response);
+    routeAccount(method, path, channel, request, response);
   }
 
   /** The calls under {@code /accounts/{id}}. */
-  private void routeAccount(String method, String path, HttpServletRequest request,
-      HttpServletResponse response) throws IOException, SignupException, JSONException {
+  private void routeAccount(String method, String path, String channel,
+      HttpServletRequest request, HttpServletResponse response)
+      throws IOException, SignupException, JSONException {
     Matcher account = ACCOUNT_PATH.matcher(path);
     if (!account.matches()) {
       throw new SignupException(HttpServletResponse.SC_NOT_FOUND, CODE_NOT_FOUND, null,
@@ -241,6 +245,10 @@ public class SignupApiServlet extends HttpBaseServlet {
     } else if (ACTION_RETRY.equals(action)) {
       requireMethod(METHOD_POST, method);
       handleRetry(accountId, response);
+    } else if (ACTION_REPLACE_DEMO.equals(action)) {
+      requireMethod(METHOD_POST, method);
+      writeJson(response, HttpServletResponse.SC_ACCEPTED, SignupDemoReplacement.replace(channel,
+          accountId, readOptionalBody(request), signups, registration, this::runAsSystem));
     }
   }
 

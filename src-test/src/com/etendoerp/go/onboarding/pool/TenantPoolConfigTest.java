@@ -80,17 +80,5 @@ public class TenantPoolConfigTest {
     try (MockedStatic<GoRuntimeProperties> props = poolSizeUnset()) {
       assertEquals(TenantPoolConfig.DEFAULT_SIZE, TenantPoolConfig.poolSize());
     }
-    String property = "etendo.go.flags.onboarding-tenant-pool";
-    String previous = System.getProperty(property);
-    try {
-      System.setProperty(property, "false");
-      assertFalse(TenantPoolConfig.isEnabled(null));
-    } finally {
-      if (previous == null) {
-        System.clearProperty(property);
-      } else {
-        System.setProperty(property, previous);
-      }
-    }
   }
 }

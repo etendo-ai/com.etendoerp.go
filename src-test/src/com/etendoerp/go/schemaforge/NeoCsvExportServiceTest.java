@@ -385,8 +385,8 @@ class NeoCsvExportServiceTest {
     assertTrue(handled);
     String csv = cap.csv();
     // Header uses the labels; rows use the values, with ISO date → dd-MM-yyyy.
-    assertTrue(csv.contains("\"Document No.\",\"Import Date\",\"Note\""), csv);
-    assertTrue(csv.contains("\"BS-001\",\"10-06-2026\""), csv);
+    assertTrue(csv.contains("\"Document No.\";\"Import Date\";\"Note\""), csv);
+    assertTrue(csv.contains("\"BS-001\";\"10-06-2026\""), csv);
     // RFC 4180: inner quotes doubled, comma kept inside the quoted field.
     assertTrue(csv.contains("\"a,b\"\"c\""), csv);
 
@@ -451,7 +451,7 @@ class NeoCsvExportServiceTest {
 
     assertTrue(handled);
     String csv = cap.csv();
-    assertTrue(csv.contains("\"Doc\",\"Name\""), csv);
+    assertTrue(csv.contains("\"Doc\";\"Name\""), csv);
     // Only the header line (plus the leading BOM); no data rows.
     assertFalse(csv.replace("﻿", "").trim().contains("\n"), csv);
   }
@@ -658,9 +658,9 @@ class NeoCsvExportServiceTest {
     assertTrue(handled);
     verify(cap.response).setContentType(contains("text/csv"));
     String csv = cap.csv();
-    assertTrue(csv.contains("\"nombre comercial *\",\"cif/nif *\""), csv);
-    assertTrue(csv.contains("\"Blanquiceleste S.A.\",\"232323\""), csv);
-    assertTrue(csv.contains("\"Juan Perez\",\"K01927367\""), csv);
+    assertTrue(csv.contains("\"nombre comercial *\";\"cif/nif *\""), csv);
+    assertTrue(csv.contains("\"Blanquiceleste S.A.\";\"232323\""), csv);
+    assertTrue(csv.contains("\"Juan Perez\";\"K01927367\""), csv);
   }
 
   // A column whose key is absent from the row is what carries Contacts' ten contact-scoped
@@ -675,8 +675,8 @@ class NeoCsvExportServiceTest {
 
     assertTrue(handled);
     String csv = cap.csv();
-    assertTrue(csv.contains("\"nombre comercial\",\"ciudad\",\"pais\""), csv);
-    assertTrue(csv.contains("\"Blanquiceleste S.A.\",\"\",\"\""), csv);
+    assertTrue(csv.contains("\"nombre comercial\";\"ciudad\";\"pais\""), csv);
+    assertTrue(csv.contains("\"Blanquiceleste S.A.\";\"\";\"\""), csv);
   }
 
   // FK columns are exported through their `$_identifier` companion, which is a flat key on the
@@ -732,8 +732,8 @@ class NeoCsvExportServiceTest {
 
     assertTrue(handled);
     String csv = cap.csv();
-    assertTrue(csv.contains("\"Empresa\",\"NIF\""), csv);
-    assertTrue(csv.contains("\"Persona\",\"Otro documento probatorio\""), csv);
+    assertTrue(csv.contains("\"Empresa\";\"NIF\""), csv);
+    assertTrue(csv.contains("\"Persona\";\"Otro documento probatorio\""), csv);
     assertFalse(csv.contains("\"false\""), csv);
     assertFalse(csv.contains("\"6\""), csv);
   }
@@ -757,7 +757,7 @@ class NeoCsvExportServiceTest {
     assertTrue(handled);
     String csv = cap.csv();
     // 'R' has no entry in the supplied map, so it is written as-is rather than blanked.
-    assertTrue(csv.contains("\"R\",\"Tornillo\",\"\""), csv);
+    assertTrue(csv.contains("\"R\";\"Tornillo\";\"\""), csv);
     assertFalse(csv.contains("NO"), csv);
   }
 
@@ -792,5 +792,99 @@ class NeoCsvExportServiceTest {
     assertTrue(handled);
     assertTrue(cap.csv().contains("\"S\""), cap.csv());
     assertFalse(cap.csv().contains("Servicio"), cap.csv());
+  }
+
+  // ── numbers always use ";" and "," (ETP-6719) ─────────────────────────────────
+
+  private static final String BOM = "\uFEFF";
+
+  private static String csvFor(String columns, String value) throws Exception {
+    CapturingResponse cap = new CapturingResponse();
+    JSONArray rows = new JSONArray().put(new JSONObject().put("id", "b1").put("amt", value)
+        .put("name", "Acme"));
+    NeoCsvExportService.tryExport(flatEnvelope(rows),
+        params("export", "csv", "columns", columns), cap.response);
+    return cap.csv();
+  }
+
+  @Test
+  void writesANegativeAmountUnquotedWithSemicolonAndCommaRegardlessOfAnyLocale()
+      throws Exception {
+    String csv = csvFor("amt:Importe:amount|name:Nombre", "-57.27");
+
+    assertEquals(BOM + "\"Importe\";\"Nombre\"\r\n-57,27;\"Acme\"\r\n", csv);
+  }
+
+  @Test
+  void stillNeutralizesATextValueInAnAmountColumn() throws Exception {
+    String csv = csvFor("amt:Importe:amount", "=SUM(A1)");
+
+    assertTrue(csv.endsWith("\r\n\"'=SUM(A1)\"\r\n"), csv);
+  }
+
+  @Test
+  void stillNeutralizesANumberInAColumnWithNoNumericType() throws Exception {
+    String csv = csvFor("amt:Importe", "-57.27");
+
+    assertTrue(csv.endsWith("\r\n\"'-57.27\"\r\n"), csv);
+  }
+
+  @Test
+  void writesAnExponentAmountAsAPlainNumber() throws Exception {
+    assertTrue(csvFor("amt:Importe:amount", "1.0E7").endsWith("\r\n10000000\r\n"));
+  }
+
+  @Test
+  void keepsThePhoneColumnQuotedWhileTheAmountIsNumeric() throws Exception {
+    CapturingResponse cap = new CapturingResponse();
+    JSONArray rows = new JSONArray().put(new JSONObject().put("id", "b1")
+        .put("etgoPhone", "+34 910 565 400").put("amt", "1234.5"));
+
+    NeoCsvExportService.tryExport(flatEnvelope(rows),
+        params("export", "csv", "columns", "etgoPhone:Phone|amt:Importe:amount"),
+        cap.response);
+
+    assertTrue(cap.csv().endsWith("\r\n\"+34910565400\";1234,5\r\n"), cap.csv());
+  }
+
+  @Test
+  void writesAnAmountColumnAsNumericCellsWithOneSharedFormat() throws Exception {
+    CapturingBinaryResponse cap = new CapturingBinaryResponse();
+    JSONArray rows = new JSONArray()
+        .put(new JSONObject().put("id", "b1").put("amt", "-57.27").put("name", "Acme")
+            .put("postal", "08018"))
+        .put(new JSONObject().put("id", "b2").put("amt", "1.0E7").put("name", "=SUM(A1)")
+            .put("postal", "08019"));
+
+    NeoCsvExportService.tryExport(flatEnvelope(rows),
+        params("export", "xlsx", "columns", "amt:Importe:amount|name:Nombre|postal:CP"),
+        cap.response);
+
+    try (Workbook wb = new XSSFWorkbook(new ByteArrayInputStream(cap.out.toByteArray()))) {
+      Sheet sheet = wb.getSheetAt(0);
+      Cell first = sheet.getRow(1).getCell(0);
+      Cell second = sheet.getRow(2).getCell(0);
+      assertEquals(CellType.NUMERIC, first.getCellType());
+      assertEquals(-57.27, first.getNumericCellValue(), 0.0);
+      assertEquals(1.0E7, second.getNumericCellValue(), 0.0);
+      assertEquals("#,##0.00##", first.getCellStyle().getDataFormatString());
+      assertEquals(first.getCellStyle().getIndex(), second.getCellStyle().getIndex());
+      assertEquals(CellType.STRING, sheet.getRow(1).getCell(1).getCellType());
+      assertEquals(CellType.STRING, sheet.getRow(2).getCell(1).getCellType());
+      assertEquals("=SUM(A1)", sheet.getRow(2).getCell(1).getStringCellValue());
+      assertEquals(CellType.STRING, sheet.getRow(1).getCell(2).getCellType());
+      assertEquals("08018", sheet.getRow(1).getCell(2).getStringCellValue());
+    }
+  }
+
+  @Test
+  void writesATextValueTypedAsAmountAsAStringCellInXlsx() throws Exception {
+    CapturingBinaryResponse cap = new CapturingBinaryResponse();
+    JSONArray rows = new JSONArray().put(new JSONObject().put("id", "b1").put("amt", "=SUM(A1)"));
+
+    NeoCsvExportService.tryExport(flatEnvelope(rows),
+        params("export", "xlsx", "columns", "amt:Importe:amount"), cap.response);
+
+    assertEquals(CellType.STRING, cap.cellTypes(1).get(0));
   }
 }
