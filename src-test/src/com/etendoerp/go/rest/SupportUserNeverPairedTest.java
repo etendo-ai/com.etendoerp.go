@@ -62,7 +62,8 @@ class SupportUserNeverPairedTest {
     OBDal obDal = mock(OBDal.class);
     when(obDal.get(User.class, support.getId())).thenReturn(support);
     when(obDal.get(User.class, regular.getId())).thenReturn(regular);
-    try (MockedStatic<OBDal> dal = mockStatic(OBDal.class)) {
+    try (MockedStatic<OBDal> dal = mockStatic(OBDal.class);
+        MockedStatic<EtendoGoJwtDalHelper> dalHelper = mockStatic(EtendoGoJwtDalHelper.class)) {
       dal.when(OBDal::getInstance).thenReturn(obDal);
       assertFalse(EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(EMAIL, support.getId()));
       assertTrue(EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(EMAIL, regular.getId()));

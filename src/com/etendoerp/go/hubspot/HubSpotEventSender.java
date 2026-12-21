@@ -115,6 +115,7 @@ class HubSpotEventSender {
 
   // A path of the HubSpot API, appended to the configurable base URL (java:S1075 does not apply).
   private static final String DEALS_PATH = "/crm/v3/objects/deals"; // NOSONAR
+  private static final String COMPANIES_PATH = "/crm/v3/objects/companies"; // NOSONAR
   private static final String PROPERTIES_QUERY = "?properties=";
   private static final String DEAL_STAGE = "dealstage";
   private static final String PLAN = "etendo_plan";
@@ -225,6 +226,8 @@ class HubSpotEventSender {
         case HubSpotOutboxStore.CANCEL_REVERTED:
         case HubSpotOutboxStore.CANCELED:
           return sendBillingEvent(event);
+        case HubSpotOutboxStore.COMPANY_RENAMED:
+          return sendCompanyRenamed(event);
         default:
           return Outcome.skipped("Unknown event type " + event.eventType());
       }
@@ -668,6 +671,49 @@ class HubSpotEventSender {
     return idOf(call("POST", DEALS_PATH, new JSONObject()
         .put(PROPERTIES, deal)
         .put(ASSOCIATIONS, associations)));
+  }
+
+  /**
+   * ETP-6733 — a renamed company: its deal takes the new name, and so does its HubSpot company
+   * while it still bears the old one (a company shared by several productives, named after
+   * another, keeps its name). A booked demo's deal is marketing's and keeps its name. An
+   * environment without a deal yet waits for its demo's, which may still be on its way.
+   */
+  private Outcome sendCompanyRenamed(PendingEvent event) throws CallFailed, JSONException {
+    JSONObject payload = payloadOf(event);
+    String newName = StringUtils.trimToNull(payload.optString(HubSpotOutbox.FIELD_COMPANY_NAME,
+        ""));
+    if (newName == null || event.environmentId() == null) {
+      return Outcome.skipped("The rename carries no company name or environment");
+    }
+    Optional<EnvironmentDeal> deal = store.findDealOfEnvironment(event.accountId(),
+        event.environmentId());
+    if (deal.isEmpty()) {
+      return HubSpotOutboxStore.STATUS_PENDING.equals(store.findStatus(event.accountId(),
+          HubSpotOutboxStore.DEMO_READY))
+              ? Outcome.retry("The demo's deal is not created yet")
+              : Outcome.skipped("Environment " + event.environmentId() + " has no deal");
+    }
+    String dealId = deal.get().dealId();
+    if (!deal.get().owned()) {
+      return Outcome.skipped("Deal " + dealId + " is marketing's: its name is kept");
+    }
+    updateDeal(dealId, new JSONObject().put(DEAL_NAME, newName + DEAL_SUFFIX));
+    String previousName = StringUtils.trimToNull(payload.optString(
+        HubSpotOutbox.FIELD_PREVIOUS_NAME, ""));
+    String companyId = dealCompany(dealId);
+    if (companyId != null && previousName != null) {
+      String companyPath = COMPANIES_PATH + "/" + encode(companyId);
+      JSONObject company = call("GET", companyPath + PROPERTIES_QUERY + "name", null);
+      JSONObject properties = company.optJSONObject(PROPERTIES);
+      String current = properties == null || properties.isNull("name") ? null
+          : StringUtils.trimToNull(properties.optString("name", ""));
+      if (previousName.equalsIgnoreCase(current)) {
+        call("PATCH", companyPath, new JSONObject().put(PROPERTIES,
+            new JSONObject().put("name", newName)));
+      }
+    }
+    return Outcome.sent(dealId);
   }
 
   /** The company of a deal, best effort like {@link HubSpotCompanies}. */

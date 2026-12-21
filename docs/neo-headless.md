@@ -4983,6 +4983,7 @@ GET /sws/neo/systemroletemplates
 GET /sws/neo/debuginvitationbypass?Action=forceAccept&Email=<email>       (dev/QA only — §8g)
 GET /sws/neo/debuginvitationbypass?Action=forceStatus&Email=<email>&Status=<status>  (dev/QA only — §8g)
 GET /sws/neo/resendinvitation?AdUserId=<id>                               (§8h)
+GET /sws/neo/revokeinvitation?AdUserId=<id>                               (§8h, ETP-6733)
 GET /sws/neo/promoteuserrole?UserId=<id>&Mode=promote|demote              (§8i)
 GET /sws/neo/documentemailhistory?recordId=<id>[&specName=<spec>]         (§8j)
 GET /sws/neo/acctprocessmonitor[?Limit=<n>][&Action=trigger]              (§8k)
@@ -14898,6 +14899,21 @@ inventing a new shape for this one webhook). See that repo's `docs/generated-cus
 "Resend invitation" section.
 
 ---
+
+### 8h.1 Revoke Invitation (SFRevokeInvitation Webhook, ETP-6733)
+
+`SFRevokeInvitation` (`GET /sws/neo/revokeinvitation?AdUserId=<id>`, NEO pseudo-spec bridge only, same
+admin/client-admin gate as `SFResendInvitation`) backs "Anular invitación" on the `user` detail header.
+Behind the `company-actions` flag (`CompanyActionsFlag`, per account): off, it answers 403
+`feature_disabled` and a `REVOKED` invitation is not resendable.
+`CompanyInvitationService#revokeInvitation` scopes the user to the caller's client (404 `USER_NOT_FOUND`
+otherwise), refuses the owner (409 `OWNER_NOT_REVOCABLE`) and a latest invitation that is no longer
+unanswered (409 `INVITATION_NOT_REVOCABLE` for `ACCEPTED`/`DECLINED`/`LEFT`/`REVOKED`), then sets every
+`PENDING`/`SENT`/`DELIVERY_FAILED`/`EXPIRED` invitation of that `AD_User` to `REVOKED` and switches the user
+off, in one commit. The seat is freed (`TenantSeatCounter` counts neither inactive users nor revoked-only
+ones). `resendInvitation` accepts a `REVOKED` latest invitation once the user is active again, and runs
+`SeatQuotaGuard#refusalForNewSeat` first (403 `QUOTA_EXCEEDED`, 500 `QUOTA_CHECK_FAILED` fail closed),
+since reactivating a revoked-only user passed the reactivation check without taking a seat.
 
 ## 8i. Promote/Demote User Role (SFPromoteUserRole Webhook, ETP-5019)
 

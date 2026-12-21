@@ -1757,6 +1757,36 @@
         ],
         "e2e": []
       }
+    },
+    {
+      "id": "company-actions",
+      "flagKey": "company-actions",
+      "symbols": [
+        "FLAG_COMPANY_ACTIONS",
+        "ETGO_FLAG_COMPANY_ACTIONS",
+        "etendo.go.flags.company-actions",
+        "CompanyActionsFlag",
+        "refuseWithoutCompanyActions"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/rest/CompanyActionsFlag.java",
+        "src/com/etendoerp/go/rest/CompanyMembershipService.java",
+        "src/com/etendoerp/go/schemaforge/webhooks/SFRevokeInvitation.java"
+      ],
+      "$gatingComment": "ETP-6733. ONE evaluator, CompanyActionsFlag, per request and per account (FeatureFlagContext.forAccount of the ETGO_ACCOUNT email; no account or a failed lookup reads OFF). GATED with 403 feature_disabled: POST /sws/go/company-invitations/mine/accept|decline and /sws/go/companies/rename|leave (EtendoGoJwtServlet.refuseWithoutCompanyActions), the revokeinvitation webhook (CompanyInvitationService.revokeInvitation); the resend of a REVOKED invitation answers INVITATION_NOT_RESENDABLE while off. NOT gated (fixes): an unaccepted invitee is not a member (EtendoGoJwtDalHelper.HQL_USER_IS_MEMBER), the userCount seat rule, and HubSpot not reporting an invitee without a company of its own as a lead. COMPANY_RENAMED is only enqueued by the gated rename.",
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/AccountTargetedFlagTest.java",
+            "note": "CompanyActionsFlag added to the shared per-account reader cases."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/rest/CompanyInvitationServiceTest.java",
+            "expected": true,
+            "note": "Revoke refused with the flag off (403 feature_disabled, nothing written); resend of a REVOKED invitation refused off, reissued on."
+          }
+        ]
+      }
     }
   ]
 }

@@ -474,6 +474,48 @@ class EtendoGoJwtDalHelperTest {
       verify(query).setFilterOnReadableClients(false);
       verify(query).setFilterOnReadableOrganization(false);
     }
+
+    @Test
+    @DisplayName("leaves out users whose invitation is not accepted (ETP-6733)")
+    void leavesOutUnacceptedInvitees() {
+      ArgumentCaptor<String> hql = ArgumentCaptor.forClass(String.class);
+      when(obDal.createQuery(eq(User.class), hql.capture())).thenReturn(query);
+      when(query.list()).thenReturn(Collections.emptyList());
+
+      EtendoGoJwtDalHelper.findEnvironmentUsersByAccountEmail("user@test.com");
+
+      assertTrue(hql.getValue().contains(EtendoGoJwtDalHelper.HQL_USER_IS_MEMBER));
+    }
+  }
+
+  @Nested
+  @DisplayName("isUnacceptedInvitee")
+  class IsUnacceptedInvitee {
+
+    @Mock private OBQuery<User> query;
+
+    @Test
+    @DisplayName("is true when the user matches the not-a-member query")
+    void trueWhenQueryFindsTheUser() {
+      ArgumentCaptor<String> hql = ArgumentCaptor.forClass(String.class);
+      when(obDal.createQuery(eq(User.class), hql.capture())).thenReturn(query);
+      when(query.list()).thenReturn(Collections.singletonList(mock(User.class)));
+
+      assertTrue(EtendoGoJwtDalHelper.isUnacceptedInvitee("user-1"));
+      assertTrue(hql.getValue().contains("not " + EtendoGoJwtDalHelper.HQL_USER_IS_MEMBER));
+      verify(query).setNamedParameter("userId", "user-1");
+      verify(query).setFilterOnReadableClients(false);
+      verify(query).setFilterOnReadableOrganization(false);
+    }
+
+    @Test
+    @DisplayName("is false when the user is a member")
+    void falseWhenQueryFindsNothing() {
+      when(obDal.createQuery(eq(User.class), anyString())).thenReturn(query);
+      when(query.list()).thenReturn(Collections.emptyList());
+
+      assertFalse(EtendoGoJwtDalHelper.isUnacceptedInvitee("user-1"));
+    }
   }
 
   /**

@@ -197,6 +197,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled` — a write carrying a reference gets the preflight's 422 `REFERENCE_NOT_ALLOWED` first, see its section —, `capabilities.customFields` false; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `dynamic-tax-report` | `etendo.go.flags.dynamic-tax-report` | `ETGO_FLAG_DYNAMIC_TAX_REPORT` | absent ⇒ **`false`** (Tax Report as before ETP-6618: no `data.view`, no view parameters, `bpNameType` declared; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `mcp-routines` | `etendo.go.flags.mcp-routines` | `ETGO_FLAG_MCP_ROUTINES` | absent ⇒ **`false`** (`etendo_routine` neither listed nor routed: the MCP as before ETP-6236; per account on a hosted arm only; TTL 2026-12-01) — see its section below |
+| `company-actions` | `etendo.go.flags.company-actions` | `ETGO_FLAG_COMPANY_ACTIONS` | absent ⇒ **`false`** (invitations accepted from the email link only; no in-app accept/decline, rename, leave or revoke: each answers 403 `feature_disabled`; per account on a hosted arm; TTL 2027-03-31, placeholder) — see its section below |
 | `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
 | `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
 | `support-ticket-on-escalation-only` | `etendo.go.flags.support-ticket-on-escalation-only` | `ETGO_FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY` | absent ⇒ **`false`** (ValerIA opens a ticket on the first answered turn, as before). Placeholder TTL 2027-03-31 |
@@ -1155,6 +1156,30 @@ changes no Tax Report behaviour, and this one changes no Finance report. Full an
 `TaxReportFlag` and `FLAG_DYNAMIC_TAX_REPORT`, the `bpNameType` branch of `reportParameters()` and
 `capabilities.dynamicTaxReport` (after the SPA stops reading it).
 
+
+### `company-actions` (ETP-6733) — per account, off by default, shared with the SPA
+
+Gates **answering invitations and acting on a company from the app**. Positive polarity: `true` =
+the in-app actions. Default and every failure = `false`, the product before ETP-6733 (an invitation
+is accepted from its email link). One evaluator, `CompanyActionsFlag` (`com.etendoerp.go.rest`):
+`FeatureFlagContext.forAccount(<ETGO_ACCOUNT email>)` — the authenticated account on `/sws/go`, the
+request user's account (`GoAccountResolver.currentAccountEmail()`) on the NEO webhook. Write
+Datadog rules on the lowercase `email` attribute. Locally `etendo.go.flags.company-actions=true` /
+`ETGO_FLAG_COMPANY_ACTIONS=true` (Tomcat restart). The SPA evaluates the same key
+(`COMPANY_ACTIONS` in `flag-keys.js`) to show the actions; both ends must be targeted alike.
+
+**What it gates** (off, each answers `403` with `error.code = feature_disabled`):
+- `POST /sws/go/company-invitations/mine/accept` and `/mine/decline`;
+- `POST /sws/go/companies/rename` and `/companies/leave` (so no `COMPANY_RENAMED` reaches the
+  HubSpot outbox either);
+- `GET /sws/neo/revokeinvitation` (`CompanyInvitationService#revokeInvitation`);
+- the resend of a `REVOKED` invitation, which answers its pre-ETP-6733 400
+  `INVITATION_NOT_RESENDABLE`.
+
+**Not gated**, because they are fixes rather than features: an invitee is not a member of the
+company until the invitation is `ACCEPTED` (`EtendoGoJwtDalHelper.HQL_USER_IS_MEMBER`), the
+`userCount` of "Mis empresas" follows the seat rule (`TenantSeatCounter.SEAT_CONDITION`), and an
+invitee without a company of its own is not reported to HubSpot as a lead.
 ### `mcp-routines` (ETP-6236) — backend-only, per account, off by default
 
 > Registry entry `mcp-routines` in `etendo_schema_forge` `flags-registry.json`. The only evaluator is

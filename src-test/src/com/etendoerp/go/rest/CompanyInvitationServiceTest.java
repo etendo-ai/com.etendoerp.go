@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -33,6 +34,7 @@ import static org.mockito.Mockito.when;
 
 import java.util.Date;
 import java.util.List;
+import java.util.Optional;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.DisplayName;
@@ -48,6 +50,10 @@ import org.openbravo.model.common.enterprise.Organization;
 
 import com.etendoerp.go.schemaforge.data.Account;
 import com.etendoerp.go.schemaforge.data.Invitation;
+import com.etendoerp.go.schemaforge.util.OwnerSupport;
+import com.etendoerp.go.supportaccess.SupportAccessGuard;
+import com.etendoerp.go.usage.quota.QuotaEvaluation;
+import com.etendoerp.go.usage.quota.SeatQuotaGuard;
 
 /**
  * Unit tests for {@link CompanyInvitationService}.
@@ -912,11 +918,13 @@ class CompanyInvitationServiceTest {
   }
 
   @Test
-  @DisplayName("resendInvitation rejects a REVOKED invitation — must not be silently resurrected")
+  @DisplayName("resendInvitation rejects a REVOKED invitation with the company-actions flag off")
   void testResendInvitationRejectsRevoked() throws Exception {
-    JSONObject response = runResendInvitationWithExistingStatus("REVOKED", null);
-    assertTrue(response.optBoolean("error"));
-    assertEquals("INVITATION_NOT_RESENDABLE", response.optString("code"));
+    try (MockedStatic<CompanyActionsFlag> flag = companyActions(false)) {
+      JSONObject response = runResendInvitationWithExistingStatus("REVOKED", null);
+      assertTrue(response.optBoolean("error"));
+      assertEquals("INVITATION_NOT_RESENDABLE", response.optString("code"));
+    }
   }
 
   @Test
@@ -1014,6 +1022,7 @@ class CompanyInvitationServiceTest {
     User user = mock(User.class);
     when(user.getClient()).thenReturn(client);
     when(user.getEmail()).thenReturn("user@example.com");
+    when(user.isActive()).thenReturn(true);
 
     Invitation freshInvitation = mock(Invitation.class);
     when(freshInvitation.getEmail()).thenReturn("user@example.com");
@@ -1054,4 +1063,448 @@ class CompanyInvitationServiceTest {
     assertEquals("NO_INVITATION_TO_RESEND", response.optString("code"));
   }
 
+  // ─── ETP-6733: answering an invitation from "Mis empresas" ────────────────────
+
+  private static final String INVITEE_EMAIL = "invitee@example.com";
+  private static final String INVITATION_ID = "invitation-1";
+
+  @Test
+  @DisplayName("in-app answers require an authenticated account and an invitation id")
+  void inAppAnswersRejectMissingAccountOrId() throws Exception {
+    CompanyInvitationService service = new CompanyInvitationService();
+    Account account = inviteeAccount();
+
+    assertEquals("AUTHENTICATION_REQUIRED",
+        service.acceptInvitationForAccount(INVITATION_ID, null).optString("code"));
+    assertEquals("AUTHENTICATION_REQUIRED",
+        service.declineInvitationForAccount(INVITATION_ID, null).optString("code"));
+    assertEquals("MISSING_INVITATION_ID",
+        service.acceptInvitationForAccount(" ", account).optString("code"));
+    assertEquals("MISSING_INVITATION_ID",
+        service.declineInvitationForAccount("", account).optString("code"));
+  }
+
+  @Test
+  @DisplayName("the support account cannot answer an invitation in app")
+  void inAppAnswersRejectSupportAccount() throws Exception {
+    Account account = inviteeAccount();
+    try (MockedStatic<SupportAccessGuard> guard = mockStatic(SupportAccessGuard.class)) {
+      guard.when(() -> SupportAccessGuard.isSupportAccount(account)).thenReturn(true);
+
+      JSONObject response = new CompanyInvitationService()
+          .declineInvitationForAccount(INVITATION_ID, account);
+
+      assertEquals(403, response.optInt("httpStatus"));
+    }
+  }
+
+  @Test
+  @DisplayName("someone else's invitation answers 404, exactly like a missing one")
+  void inAppAnswersHideOtherAccountsInvitations() throws Exception {
+    Invitation invitation = openInvitation("SENT");
+    when(invitation.getEmail()).thenReturn("someone-else@example.com");
+
+    JSONObject accept = runAnswer(invitation, true, inviteeAccount());
+    JSONObject decline = runAnswer(null, false, inviteeAccount());
+
+    assertEquals("INVITATION_NOT_FOUND", accept.optString("code"));
+    assertEquals(404, accept.optInt("httpStatus"));
+    assertEquals("INVITATION_NOT_FOUND", decline.optString("code"));
+    verify(invitation, never()).setStatus(anyString());
+  }
+
+  @Test
+  @DisplayName("accepting in app by id accepts the caller's open invitation")
+  void acceptInvitationForAccountAcceptsById() throws Exception {
+    Invitation invitation = openInvitation("SENT");
+    User user = mock(User.class);
+    when(user.isActive()).thenReturn(true);
+    when(invitation.getUser()).thenReturn(user);
+    Account account = inviteeAccount();
+
+    JSONObject response = runAnswer(invitation, true, account);
+
+    assertFalse(response.optBoolean("error"));
+    assertEquals("Acme", response.getString("clientName"));
+    verify(invitation).setEtgoAccount(account);
+    verify(invitation).setStatus("ACCEPTED");
+  }
+
+  @Test
+  @DisplayName("a declined invitation can no longer be accepted")
+  void acceptInvitationForAccountRefusesDeclined() throws Exception {
+    Invitation invitation = openInvitation("DECLINED");
+
+    JSONObject response = runAnswer(invitation, true, inviteeAccount());
+
+    assertEquals("EXPIRED_TOKEN", response.optString("code"));
+    verify(invitation, never()).setStatus(anyString());
+  }
+
+  @Test
+  @DisplayName("declining marks the invitation DECLINED and deactivates its never-used user")
+  void declineInvitationForAccountDeactivatesUser() throws Exception {
+    Invitation invitation = openInvitation("SENT");
+    User user = mock(User.class);
+    when(user.getId()).thenReturn("user-1");
+    when(user.isActive()).thenReturn(true);
+    when(invitation.getUser()).thenReturn(user);
+
+    JSONObject response = runAnswer(invitation, false, inviteeAccount());
+
+    assertFalse(response.optBoolean("error"));
+    assertEquals("Acme", response.getString("clientName"));
+    verify(invitation).setStatus("DECLINED");
+    verify(user).setActive(false);
+  }
+
+  @Test
+  @DisplayName("declining never deactivates the owner nor a user that already joined")
+  void declineInvitationForAccountKeepsOwnerAndJoinedUsers() throws Exception {
+    Invitation ownerInvitation = openInvitation("SENT");
+    User owner = mock(User.class);
+    when(owner.getId()).thenReturn("owner-1");
+    when(owner.isActive()).thenReturn(true);
+    when(ownerInvitation.getUser()).thenReturn(owner);
+
+    Invitation joinedInvitation = openInvitation("SENT");
+    User joined = mock(User.class);
+    when(joined.getId()).thenReturn("joined-1");
+    when(joined.isActive()).thenReturn(true);
+    when(joinedInvitation.getUser()).thenReturn(joined);
+
+    runAnswer(ownerInvitation, false, inviteeAccount(), "owner-1", null);
+    runAnswer(joinedInvitation, false, inviteeAccount(), null, "joined-1");
+
+    verify(ownerInvitation).setStatus("DECLINED");
+    verify(joinedInvitation).setStatus("DECLINED");
+    verify(owner, never()).setActive(false);
+    verify(joined, never()).setActive(false);
+  }
+
+  @Test
+  @DisplayName("declining twice succeeds without writing again")
+  void declineInvitationForAccountIsIdempotent() throws Exception {
+    Invitation invitation = openInvitation("DECLINED");
+
+    JSONObject response = runAnswer(invitation, false, inviteeAccount());
+
+    assertFalse(response.optBoolean("error"));
+    verify(invitation, never()).setStatus(anyString());
+  }
+
+  @Test
+  @DisplayName("an accepted, revoked or expired invitation cannot be declined")
+  void declineInvitationForAccountRefusesClosedInvitations() throws Exception {
+    Invitation accepted = openInvitation("ACCEPTED");
+    Invitation revoked = openInvitation("REVOKED");
+    Invitation expired = openInvitation("SENT");
+    when(expired.getExpiresAt()).thenReturn(new Date(System.currentTimeMillis() - 1000));
+
+    assertEquals("INVITATION_ALREADY_ACCEPTED",
+        runAnswer(accepted, false, inviteeAccount()).optString("code"));
+    assertEquals("INVITATION_CLOSED",
+        runAnswer(revoked, false, inviteeAccount()).optString("code"));
+    assertEquals("INVITATION_CLOSED",
+        runAnswer(expired, false, inviteeAccount()).optString("code"));
+    verify(accepted, never()).setStatus(anyString());
+    verify(revoked, never()).setStatus(anyString());
+    verify(expired, never()).setStatus(anyString());
+  }
+
+  @Test
+  @DisplayName("an invitation link that was declined resolves as closed")
+  void resolveInvitationTreatsDeclinedAsClosed() throws Exception {
+    Invitation invitation = openInvitation("DECLINED");
+    try (MockedStatic<OBContext> obContextMock = mockStatic(OBContext.class);
+        MockedStatic<CompanyInvitationDalHelper> dalHelperMock =
+            mockStatic(CompanyInvitationDalHelper.class)) {
+      dalHelperMock.when(() -> CompanyInvitationDalHelper.findInvitationByTokenHash(anyString()))
+          .thenReturn(invitation);
+
+      JSONObject response = new CompanyInvitationService().resolveInvitation("invitation-token");
+
+      assertEquals("EXPIRED_TOKEN", response.optString("code"));
+    }
+  }
+
+  @Test
+  @DisplayName("resendInvitation reissues a DECLINED invitation once the user is active again")
+  void resendInvitationReissuesDeclinedInvitationForActiveUser() throws Exception {
+    Invitation latest = invitationWith("DECLINED", null);
+
+    JSONObject response = runResendInvitationSuccess(latest);
+
+    assertFalse(response.optBoolean("error"));
+    verify(latest, never()).setStatus(anyString());
+    assertEquals("SENT", response.getJSONObject("invitation").getString("status"));
+  }
+
+  @Test
+  @DisplayName("resendInvitation asks to activate the user first after a decline")
+  void resendInvitationRefusesDeclinedInvitationForInactiveUser() throws Exception {
+    JSONObject response = runResendInvitationWithExistingStatus("DECLINED", null);
+
+    assertEquals("INVITED_USER_INACTIVE", response.optString("code"));
+    assertEquals(409, response.optInt("httpStatus"));
+  }
+
+  @Test
+  @DisplayName("resendInvitation asks to activate the user first after they left the company")
+  void resendInvitationRefusesLeftInvitationForInactiveUser() throws Exception {
+    JSONObject response = runResendInvitationWithExistingStatus("LEFT", null);
+
+    assertEquals("INVITED_USER_INACTIVE", response.optString("code"));
+    assertEquals(409, response.optInt("httpStatus"));
+  }
+
+  @Test
+  @DisplayName("resendInvitation reissues a LEFT invitation once the user is active again")
+  void resendInvitationReissuesLeftInvitationForActiveUser() throws Exception {
+    Invitation latest = invitationWith("LEFT", null);
+
+    JSONObject response = runResendInvitationSuccess(latest);
+
+    assertFalse(response.optBoolean("error"));
+    assertEquals("SENT", response.getJSONObject("invitation").getString("status"));
+  }
+
+  @Test
+  @DisplayName("resendInvitation asks to activate a user whose invitation was revoked first")
+  void resendInvitationRefusesRevokedInvitationForInactiveUser() throws Exception {
+    try (MockedStatic<CompanyActionsFlag> flag = companyActions(true)) {
+      JSONObject response = runResendInvitationWithExistingStatus("REVOKED", null);
+
+      assertEquals("INVITED_USER_INACTIVE", response.optString("code"));
+      assertEquals(409, response.optInt("httpStatus"));
+    }
+  }
+
+  @Test
+  @DisplayName("resendInvitation checks the seats before reissuing a revoked invitation")
+  void resendInvitationOfRevokedInvitationIsRefusedWithoutAFreeSeat() throws Exception {
+    try (MockedStatic<CompanyActionsFlag> flag = companyActions(true);
+        MockedStatic<SeatQuotaGuard> seats = mockStatic(SeatQuotaGuard.class)) {
+      seats.when(() -> SeatQuotaGuard.refusalForNewSeat("client-1"))
+          .thenReturn(Optional.of(mock(QuotaEvaluation.class)));
+
+      JSONObject response = runResendInvitationSuccess(invitationWith("REVOKED", null));
+
+      assertEquals("QUOTA_EXCEEDED", response.optString("code"));
+      assertEquals(403, response.optInt("httpStatus"));
+    }
+  }
+
+  @Test
+  @DisplayName("resendInvitation reissues a revoked invitation when a seat is free")
+  void resendInvitationReissuesRevokedInvitationWithAFreeSeat() throws Exception {
+    try (MockedStatic<CompanyActionsFlag> flag = companyActions(true);
+        MockedStatic<SeatQuotaGuard> seats = mockStatic(SeatQuotaGuard.class)) {
+      seats.when(() -> SeatQuotaGuard.refusalForNewSeat("client-1")).thenReturn(Optional.empty());
+
+      JSONObject response = runResendInvitationSuccess(invitationWith("REVOKED", null));
+
+      assertFalse(response.optBoolean("error"));
+      assertEquals("SENT", response.getJSONObject("invitation").getString("status"));
+    }
+  }
+
+  @Test
+  @DisplayName("revokeInvitation revokes every unanswered invitation and switches the user off")
+  void revokeInvitationRevokesOpenInvitationsAndDeactivatesTheUser() throws Exception {
+    Invitation sent = invitationWith("SENT", null);
+    Invitation expired = invitationWith("EXPIRED", null);
+    Invitation accepted = invitationWith("ACCEPTED", null);
+    RevokeFixture fixture = new RevokeFixture(sent, List.of(sent, expired, accepted));
+
+    JSONObject response = fixture.run(false);
+
+    assertEquals("success", response.getString("status"));
+    assertEquals("REVOKED", response.getJSONObject("invitation").getString("status"));
+    verify(sent).setStatus("REVOKED");
+    verify(expired).setStatus("REVOKED");
+    verify(accepted, never()).setStatus(anyString());
+    verify(fixture.user).setActive(false);
+    verify(fixture.dal).commitAndClose();
+  }
+
+  @Test
+  @DisplayName("revokeInvitation refuses an invitation the invitee already accepted")
+  void revokeInvitationRefusesAnAcceptedInvitation() throws Exception {
+    Invitation accepted = invitationWith("ACCEPTED", null);
+    RevokeFixture fixture = new RevokeFixture(accepted, List.of(accepted));
+
+    JSONObject response = fixture.run(false);
+
+    assertEquals("INVITATION_NOT_REVOCABLE", response.optString("code"));
+    assertEquals(409, response.optInt("httpStatus"));
+    verify(fixture.user, never()).setActive(anyBoolean());
+    verify(fixture.dal, never()).commitAndClose();
+  }
+
+  @Test
+  @DisplayName("revokeInvitation never touches the owner")
+  void revokeInvitationRefusesTheOwner() throws Exception {
+    Invitation sent = invitationWith("SENT", null);
+    RevokeFixture fixture = new RevokeFixture(sent, List.of(sent));
+
+    JSONObject response = fixture.run(true);
+
+    assertEquals("OWNER_NOT_REVOCABLE", response.optString("code"));
+    verify(fixture.user, never()).setActive(anyBoolean());
+  }
+
+  @Test
+  @DisplayName("revokeInvitation answers 404 for a user of another company")
+  void revokeInvitationRefusesAUserOfAnotherCompany() throws Exception {
+    Invitation sent = invitationWith("SENT", null);
+    RevokeFixture fixture = new RevokeFixture(sent, List.of(sent));
+    Client other = mock(Client.class);
+    when(other.getId()).thenReturn("client-2");
+    when(fixture.user.getClient()).thenReturn(other);
+
+    JSONObject response = fixture.run(false);
+
+    assertEquals("USER_NOT_FOUND", response.optString("code"));
+    assertEquals(404, response.optInt("httpStatus"));
+    verify(sent, never()).setStatus(anyString());
+  }
+
+  @Test
+  @DisplayName("revokeInvitation is refused with the company-actions flag off")
+  void revokeInvitationIsRefusedWithTheFlagOff() throws Exception {
+    Invitation sent = invitationWith("SENT", null);
+    RevokeFixture fixture = new RevokeFixture(sent, List.of(sent));
+    fixture.companyActions = false;
+
+    JSONObject response = fixture.run(false);
+
+    assertEquals(CompanyActionsFlag.CODE_FEATURE_DISABLED, response.optString("code"));
+    assertEquals(403, response.optInt("httpStatus"));
+    verify(sent, never()).setStatus(anyString());
+    verify(fixture.user, never()).setActive(anyBoolean());
+    verify(fixture.dal, never()).commitAndClose();
+  }
+
+  /** The {@code company-actions} flag forced to {@code enabled} for the calling account. */
+  private static MockedStatic<CompanyActionsFlag> companyActions(boolean enabled) {
+    MockedStatic<CompanyActionsFlag> flag = mockStatic(CompanyActionsFlag.class);
+    flag.when(CompanyActionsFlag::isEnabledForCurrentUser).thenReturn(enabled);
+    return flag;
+  }
+
+  /** A client-1 admin revoking the invitation of user-1 (user@example.com). */
+  private static final class RevokeFixture {
+    private boolean companyActions = true;
+    private final Invitation latest;
+    private final List<Invitation> ofUser;
+    private final User user = mock(User.class);
+    private final OBDal dal = mock(OBDal.class);
+    private final OBContext obContext = mock(OBContext.class);
+
+    RevokeFixture(Invitation latest, List<Invitation> ofUser) {
+      this.latest = latest;
+      this.ofUser = ofUser;
+      Client client = mock(Client.class);
+      when(client.getId()).thenReturn("client-1");
+      when(obContext.getCurrentClient()).thenReturn(client);
+      when(user.getClient()).thenReturn(client);
+      when(user.getEmail()).thenReturn("User@Example.com");
+      when(dal.get(User.class, "user-1")).thenReturn(user);
+    }
+
+    JSONObject run(boolean owner) throws Exception {
+      try (MockedStatic<CompanyActionsFlag> flag = companyActions(companyActions);
+          MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+          MockedStatic<OwnerSupport> ownerMock = mockStatic(OwnerSupport.class);
+          MockedStatic<CompanyInvitationDalHelper> dalHelperMock =
+              mockStatic(CompanyInvitationDalHelper.class)) {
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        ownerMock.when(() -> OwnerSupport.isOwner("user-1")).thenReturn(owner);
+        dalHelperMock.when(() -> CompanyInvitationDalHelper.findLatestInvitation("client-1",
+            "user@example.com")).thenReturn(latest);
+        dalHelperMock.when(() -> CompanyInvitationDalHelper.existsInvitationForUser("client-1",
+            "user-1")).thenReturn(true);
+        dalHelperMock.when(() -> CompanyInvitationDalHelper.findInvitationsForUser("client-1",
+            "user-1")).thenReturn(ofUser);
+
+        return new CompanyInvitationService().revokeInvitation(obContext, "user-1");
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("an invitation link of a member who left resolves as closed")
+  void resolveInvitationTreatsLeftAsClosed() throws Exception {
+    Invitation invitation = openInvitation("LEFT");
+    try (MockedStatic<OBContext> obContextMock = mockStatic(OBContext.class);
+        MockedStatic<CompanyInvitationDalHelper> dalHelperMock =
+            mockStatic(CompanyInvitationDalHelper.class)) {
+      dalHelperMock.when(() -> CompanyInvitationDalHelper.findInvitationByTokenHash(anyString()))
+          .thenReturn(invitation);
+
+      JSONObject response = new CompanyInvitationService().resolveInvitation("invitation-token");
+
+      assertEquals("EXPIRED_TOKEN", response.optString("code"));
+    }
+  }
+
+  private static Account inviteeAccount() {
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn("account-1");
+    when(account.getEmail()).thenReturn(INVITEE_EMAIL);
+    return account;
+  }
+
+  private static Invitation openInvitation(String status) {
+    Invitation invitation = mock(Invitation.class);
+    when(invitation.getId()).thenReturn(INVITATION_ID);
+    when(invitation.isActive()).thenReturn(true);
+    when(invitation.getStatus()).thenReturn(status);
+    when(invitation.getExpiresAt()).thenReturn(new Date(System.currentTimeMillis() + 86_400_000L));
+    when(invitation.getEmail()).thenReturn(INVITEE_EMAIL);
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn("client-1");
+    when(client.getName()).thenReturn("Acme");
+    when(invitation.getClient()).thenReturn(client);
+    return invitation;
+  }
+
+  private JSONObject runAnswer(Invitation invitation, boolean accept, Account account)
+      throws Exception {
+    return runAnswer(invitation, accept, account, null, null);
+  }
+
+  /**
+   * Runs an in-app answer with {@code invitation} as what the id resolves to ({@code null}: no
+   * row). {@code ownerUserId} is reported as the company owner; {@code joinedUserId} as a user
+   * with an earlier accepted invitation.
+   */
+  private JSONObject runAnswer(Invitation invitation, boolean accept, Account account,
+      String ownerUserId, String joinedUserId) throws Exception {
+    OBDal dal = mock(OBDal.class);
+    when(dal.get(Invitation.class, INVITATION_ID)).thenReturn(invitation);
+    try (MockedStatic<OBContext> obContextMock = mockStatic(OBContext.class);
+        MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+        MockedStatic<OwnerSupport> ownerMock = mockStatic(OwnerSupport.class);
+        MockedStatic<CompanyInvitationDalHelper> dalHelperMock =
+            mockStatic(CompanyInvitationDalHelper.class);
+        MockedStatic<EtendoGoJwtDalHelper> jwtHelperMock =
+            mockStatic(EtendoGoJwtDalHelper.class)) {
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      if (ownerUserId != null) {
+        ownerMock.when(() -> OwnerSupport.isOwner(ownerUserId)).thenReturn(true);
+      }
+      if (joinedUserId != null) {
+        dalHelperMock.when(() -> CompanyInvitationDalHelper.existsAcceptedInvitation("client-1",
+            joinedUserId, INVITEE_EMAIL)).thenReturn(true);
+      }
+      jwtHelperMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail(INVITEE_EMAIL))
+          .thenReturn(account);
+
+      CompanyInvitationService service = new CompanyInvitationService();
+      return accept ? service.acceptInvitationForAccount(INVITATION_ID, account)
+          : service.declineInvitationForAccount(INVITATION_ID, account);
+    }
+  }
 }

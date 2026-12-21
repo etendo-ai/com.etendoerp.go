@@ -598,6 +598,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       new EnvironmentAccessGuard(() -> tenantEnvironmentLifecycleService);
   StripeCustomerPortalService stripeCustomerPortalService = new StripeCustomerPortalService();
   CompanyInvitationService companyInvitationService;
+  /** ETP-6733 — rename and leave from "Mis empresas". */
+  CompanyMembershipService companyMembershipService = new CompanyMembershipService();
   private final TransactionalAuthEmailSender authEmailSender;
   private final AccountRegistrationService accountRegistration;
   /** ETP-6081: the terms and conditions shown at registration and recorded on new accounts. */
@@ -933,6 +935,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       handleCompanyInvitationCreate(request, response);
     } else if (isPath(path, "/company-invitations/accept")) {
       handleCompanyInvitationAccept(request, response);
+    } else if (isPath(path, "/company-invitations/mine/accept")) {
+      handleCompanyInvitationAnswer(request, response, true);
+    } else if (isPath(path, "/company-invitations/mine/decline")) {
+      handleCompanyInvitationAnswer(request, response, false);
+    } else if (isPath(path, "/companies/rename")) {
+      handleCompanyMembershipAction(request, response, true);
+    } else if (isPath(path, "/companies/leave")) {
+      handleCompanyMembershipAction(request, response, false);
     } else if (isPath(path, "/company-invitations/register-and-accept")) {
       handleCompanyInvitationRegisterAndAccept(request, response);
     } else {
@@ -2913,6 +2923,109 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       }
       writeResponse(response, HttpServletResponse.SC_OK, result);
     });
+  }
+
+  /**
+   * ETP-6733 — answers, from "Mis empresas", an invitation addressed to the signed-in account.
+   *
+   * <pre>
+   * POST /sws/go/company-invitations/mine/accept   Body: { "invitationId": "..." }
+   * POST /sws/go/company-invitations/mine/decline  Body: { "invitationId": "..." }
+   * </pre>
+   *
+   * <p>Authenticated like its siblings (session cookie with its CSRF proof, or a bearer token). The
+   * invitation is named by id because the list cannot return the raw token of the email link.
+   */
+  private void handleCompanyInvitationAnswer(HttpServletRequest request,
+      HttpServletResponse response, boolean accept) throws IOException {
+    JSONObject body;
+    try {
+      body = readJsonBody(request);
+    } catch (JSONException e) {
+      writeError(response, HttpServletResponse.SC_BAD_REQUEST, CODE_INVALID_REQUEST,
+          INVALID_JSON_BODY, INVALID_JSON_BODY);
+      return;
+    }
+    String invitationId = body.optString("invitationId", "").trim();
+    String operation = accept ? "accept company invitation in app"
+        : "decline company invitation";
+    String fallbackMessage = accept ? "Could not accept invitation" : "Could not decline invitation";
+    runWithAuthenticatedAccount(request, response, operation, account -> {
+      if (refuseWithoutCompanyActions(response, account)) {
+        return;
+      }
+      JSONObject result = accept
+          ? companyInvitationService.acceptInvitationForAccount(invitationId, account)
+          : companyInvitationService.declineInvitationForAccount(invitationId, account);
+      if (result.optBoolean(FIELD_ERROR, false)) {
+        int httpStatus = result.optInt(FIELD_HTTP_STATUS, HttpServletResponse.SC_BAD_REQUEST);
+        writeError(response, httpStatus, result.optString(FIELD_CODE, CODE_INVITATION_ERROR),
+            result.optString(FIELD_MESSAGE, fallbackMessage),
+            result.optString(FIELD_MESSAGE, fallbackMessage));
+        return;
+      }
+      writeResponse(response, HttpServletResponse.SC_OK, result);
+    });
+  }
+
+  /**
+   * ETP-6733 — the per-company actions of "Mis empresas".
+   *
+   * <pre>
+   * POST /sws/go/companies/rename  Body: { "clientId": "...", "name": "..." }   (owner only)
+   * POST /sws/go/companies/leave   Body: { "clientId": "..." }                  (never the owner)
+   * </pre>
+   *
+   * <p>Authenticated like the invitation answers (session cookie with its CSRF proof, or a bearer
+   * token). See {@link CompanyMembershipService} for the rules and error codes.
+   */
+  private void handleCompanyMembershipAction(HttpServletRequest request,
+      HttpServletResponse response, boolean rename) throws IOException {
+    JSONObject body;
+    try {
+      body = readJsonBody(request);
+    } catch (JSONException e) {
+      writeError(response, HttpServletResponse.SC_BAD_REQUEST, CODE_INVALID_REQUEST,
+          INVALID_JSON_BODY, INVALID_JSON_BODY);
+      return;
+    }
+    String clientId = body.optString(FIELD_CLIENT_ID, "").trim();
+    String name = body.optString("name", "");
+    String operation = rename ? "rename company" : "leave company";
+    String fallbackMessage = rename ? "Could not rename the company" : "Could not leave the company";
+    runWithAuthenticatedAccount(request, response, operation, account -> {
+      if (refuseWithoutCompanyActions(response, account)) {
+        return;
+      }
+      JSONObject result = rename
+          ? companyMembershipService.renameCompany(clientId, name, account)
+          : companyMembershipService.leaveCompany(clientId, account);
+      if (result.optBoolean(FIELD_ERROR, false)) {
+        int httpStatus = result.optInt(FIELD_HTTP_STATUS, HttpServletResponse.SC_BAD_REQUEST);
+        writeError(response, httpStatus, result.optString(FIELD_CODE, CODE_INVALID_REQUEST),
+            result.optString(FIELD_MESSAGE, fallbackMessage),
+            result.optString(FIELD_MESSAGE, fallbackMessage));
+        return;
+      }
+      writeResponse(response, HttpServletResponse.SC_OK, result);
+    });
+  }
+
+  /**
+   * ETP-6733 — the {@code company-actions} gate of the in-app invitation answers and company
+   * actions: with the flag off for the caller's account they answer {@code 403}
+   * {@value CompanyActionsFlag#CODE_FEATURE_DISABLED}, as if they did not exist yet.
+   *
+   * @return {@code true} when the request was refused and nothing else must be written
+   */
+  private boolean refuseWithoutCompanyActions(HttpServletResponse response, Account account)
+      throws IOException {
+    if (CompanyActionsFlag.isEnabledFor(account == null ? null : account.getEmail())) {
+      return false;
+    }
+    writeError(response, HttpServletResponse.SC_FORBIDDEN, CompanyActionsFlag.CODE_FEATURE_DISABLED,
+        CompanyActionsFlag.MESSAGE_DISABLED, CompanyActionsFlag.MESSAGE_DISABLED);
+    return true;
   }
 
   /**

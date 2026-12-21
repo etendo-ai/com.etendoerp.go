@@ -25,12 +25,14 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Savepoint;
 import java.time.Instant;
@@ -147,6 +149,7 @@ class HubSpotOutboxTest {
     PreparedStatement statement = mock(PreparedStatement.class);
     when(connection.prepareStatement(HubSpotOutbox.ENQUEUE_SQL)).thenReturn(statement);
     when(statement.executeUpdate()).thenThrow(new SQLException("relation does not exist"));
+    givenInvitee(connection, false);
     Session session = mock(Session.class);
     doAnswer(invocation -> {
       invocation.<Work>getArgument(0).execute(connection);
@@ -164,6 +167,100 @@ class HubSpotOutboxTest {
     }
     verify(session).flush();
     verify(connection).rollback(savepoint);
+  }
+
+  /** ETP-6733: the invitee check {@code accountCreated} runs before it enqueues anything. */
+  private static PreparedStatement givenInvitee(Connection connection, boolean invitee)
+      throws SQLException {
+    PreparedStatement check = mock(PreparedStatement.class);
+    ResultSet rows = mock(ResultSet.class);
+    when(rows.next()).thenReturn(invitee);
+    when(rows.getString(1)).thenReturn(invitee ? "1" : null);
+    when(check.executeQuery()).thenReturn(rows);
+    when(connection.prepareStatement(HubSpotOutbox.INVITEE_WITHOUT_COMPANY_SQL))
+        .thenReturn(check);
+    return check;
+  }
+
+  private static OBDal dalRunning(Connection connection) {
+    Session session = mock(Session.class);
+    doAnswer(invocation -> {
+      invocation.<Work>getArgument(0).execute(connection);
+      return null;
+    }).when(session).doWork(any());
+    OBDal dal = mock(OBDal.class);
+    when(dal.getSession()).thenReturn(session);
+    return dal;
+  }
+
+  @Test
+  void anAccountThatJoinedByInvitationAndOwnsNoCompanyIsNotALead() throws Exception {
+    Connection connection = mock(Connection.class);
+    PreparedStatement check = givenInvitee(connection, true);
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn("A1");
+    when(account.getEmail()).thenReturn(" Ana@Empresa.es ");
+
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class)) {
+      obDal.when(OBDal::getInstance).thenReturn(dalRunning(connection));
+
+      HubSpotOutbox.accountCreated(account);
+    }
+    verify(check).setString(1, "Ana@Empresa.es");
+    verify(check).setString(2, "Ana@Empresa.es");
+    verify(connection, never()).prepareStatement(HubSpotOutbox.ENQUEUE_SQL);
+  }
+
+  @Test
+  void anAccountThatIsNoInviteeIsReportedAsALead() throws Exception {
+    Connection connection = mock(Connection.class);
+    givenInvitee(connection, false);
+    PreparedStatement enqueue = mock(PreparedStatement.class);
+    when(connection.prepareStatement(HubSpotOutbox.ENQUEUE_SQL)).thenReturn(enqueue);
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn("A1");
+    when(account.getEmail()).thenReturn("ana@empresa.es");
+
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class)) {
+      obDal.when(OBDal::getInstance).thenReturn(dalRunning(connection));
+
+      HubSpotOutbox.accountCreated(account);
+    }
+    // The sign-up form and the account's event.
+    verify(enqueue, org.mockito.Mockito.times(2)).executeUpdate();
+  }
+
+  @Test
+  void aRenameIsRecordedForItsEnvironmentWithBothNames() throws Exception {
+    Connection connection = mock(Connection.class);
+    PreparedStatement enqueue = mock(PreparedStatement.class);
+    when(connection.prepareStatement(HubSpotOutbox.ENQUEUE_SQL)).thenReturn(enqueue);
+
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class)) {
+      obDal.when(OBDal::getInstance).thenReturn(dalRunning(connection));
+
+      HubSpotOutbox.companyRenamed("A1", "C1", "Acme", " Acme Labs ");
+    }
+    verify(enqueue).setString(1, "A1");
+    verify(enqueue).setString(2, "COMPANY_RENAMED");
+    verify(enqueue).setString(org.mockito.ArgumentMatchers.eq(3),
+        org.mockito.ArgumentMatchers.startsWith("C1@"));
+    verify(enqueue).setString(4, "C1");
+    org.mockito.ArgumentCaptor<String> payload = org.mockito.ArgumentCaptor.forClass(String.class);
+    verify(enqueue).setString(org.mockito.ArgumentMatchers.eq(5), payload.capture());
+    JSONObject sent = new JSONObject(payload.getValue());
+    assertEquals("Acme Labs", sent.getString("companyName"));
+    assertEquals("Acme", sent.getString("previousName"));
+  }
+
+  @Test
+  void aRenameWithoutAccountOrNameRecordsNothing() {
+    try (MockedStatic<OBDal> dal = mockStatic(OBDal.class)) {
+      HubSpotOutbox.companyRenamed(null, "C1", "Acme", "Acme Labs");
+      HubSpotOutbox.companyRenamed("A1", "C1", "Acme", " ");
+
+      dal.verifyNoInteractions();
+    }
   }
 
   @Test
