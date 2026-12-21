@@ -97,6 +97,31 @@ class Fiscal303SubmissionSupport {
   /** The canonical monthly period codes that can carry box [112]: {@code 02}-{@code 12}. */
   private static final Pattern FUEL_ADVANCE_PAYMENT_PERIOD =
       Pattern.compile("0[2-9]|1[0-2]");
+  /**
+   * First design (exercise) year whose 303 lets a monthly January carry box [112] (DR303e27 page 1
+   * position 130 Nota 8: "0 = Para los periodos 1T, 2T, 3T y 4T", no longer "y 01").
+   */
+  static final int FUEL_ADVANCE_PAYMENT_JANUARY_FIRST_YEAR = 2027;
+  /** The monthly January period code. */
+  private static final String MONTHLY_JANUARY = "01";
+
+  /**
+   * Input key of box (A) of the 2027 design, page 3: "resultado a ingresar de la anterior
+   * autoliquidación ... del mismo periodo ([69] - [112] de la anterior)" (classic
+   * {@code AEAT303Report2027.PREVIOUS_PERIOD_RESULT}; frontend {@code RECTIFYING_DEBIT_AMOUNT_FIELDS}).
+   */
+  static final String PREVIOUS_PERIOD_RESULT = "PreviousPeriodResult";
+  /**
+   * Input key of box (B) of the 2027 design, page 3: "importe de todas las domiciliaciones
+   * anteriores no anuladas previamente" (classic {@code AEAT303Report2027.PREVIOUS_DIRECT_DEBITS_AMOUNT}).
+   */
+  static final String PREVIOUS_DIRECT_DEBITS_AMOUNT = "PreviousDirectDebitsAmount";
+  /** First design (exercise) year whose 303 has boxes (A) and (B) (DR303e27). */
+  static final int RECTIFYING_DEBIT_AMOUNTS_FIRST_YEAR = 2027;
+  /** The request flag of the direct-debit cancellation mark (read by classic as "Y"). */
+  static final String CANCEL_MODIFY_DEBIT = "Cancel_Modify_Debit";
+  /** Integer digits a signed Lon-17 amount ({@code N 17}, 2 decimals) holds when positive. */
+  private static final int SIGNED_AMOUNT_MAX_INTEGER_DIGITS = 15;
 
   /** A box input the request carries that the 303 cannot take (a clean 400, not a 500). */
   static final class InvalidBoxInputException extends IllegalArgumentException {
@@ -191,6 +216,7 @@ class Fiscal303SubmissionSupport {
     inputParams.put("ToPublicTreasury", "100");
     mergeAeatRequestParams(inputParams, request);
     normalizeFuelAdvancePayment(inputParams, year, period);
+    normalizeRectifyingDebitAmounts(inputParams, year);
 
     OBTL_TaxReport_I report = (OBTL_TaxReport_I)
         Class.forName(className).getDeclaredConstructor().newInstance();
@@ -212,6 +238,20 @@ class Fiscal303SubmissionSupport {
   }
 
   /**
+   * {@link #isFuelAdvancePaymentPeriod(String)} for the design of {@code year}: from 2027
+   * ({@link #FUEL_ADVANCE_PAYMENT_JANUARY_FIRST_YEAR}) a monthly January ({@code "01"}) can carry
+   * box [112] too; a quarter never can.
+   *
+   * @param period the declared period ({@code "T1".."T4"} or {@code "01".."12"})
+   * @param year   the exercise, which selects the 303 design
+   * @return {@code true} for {@code "02".."12"}, and for {@code "01"} from 2027
+   */
+  static boolean isFuelAdvancePaymentPeriod(String period, int year) {
+    return isFuelAdvancePaymentPeriod(period)
+        || (year >= FUEL_ADVANCE_PAYMENT_JANUARY_FIRST_YEAR && MONTHLY_JANUARY.equals(period));
+  }
+
+  /**
    * Box [112] ({@link #FUEL_ADVANCE_PAYMENT}) only exists from the 2026 design on: for an earlier
    * exercise the input is dropped (classic's report of those years never reads it, so the screen
    * and the file stay equal). From 2026 on it must be a non-negative amount (the box is unsigned
@@ -221,7 +261,9 @@ class Fiscal303SubmissionSupport {
    * (DR303e26v101 page 3 [112] Nota 2 "Sólo para periodo 02 y siguientes"; page 1 position 130
    * Nota 8 "0 = Para los periodos 1T, 2T, 3T, 4T y 01"), so a quarter ({@code T1}-{@code T4}) or a
    * monthly January ({@code "01"}) cannot carry it: a zero is dropped like a blank, and an amount
-   * is rejected rather than silently discarded (classic throws for it too).
+   * is rejected rather than silently discarded (classic throws for it too). From the 2027 design
+   * on (DR303e27, ETP-6871) the January exception is gone: only a quarter cannot carry it, see
+   * {@link #isFuelAdvancePaymentPeriod(String, int)}.
    *
    * @param inputParams the classic input params; modified in place
    * @param year        the exercise, which selects the 303 design (tax report {@code AEAT303_*_<year>})
@@ -251,16 +293,67 @@ class Fiscal303SubmissionSupport {
           "Modelo 303 box [112] (" + FUEL_ADVANCE_PAYMENT + ") cannot be negative: " + raw);
     }
     BigDecimal cents = amount.setScale(2, RoundingMode.HALF_UP);
-    if (!isFuelAdvancePaymentPeriod(period)) {
+    if (!isFuelAdvancePaymentPeriod(period, year)) {
       if (cents.signum() > 0) {
+        String availability = year >= FUEL_ADVANCE_PAYMENT_JANUARY_FIRST_YEAR
+            ? "monthly declarations"
+            : "monthly declarations from period 02";
         throw new InvalidBoxInputException("Modelo 303 box [112] (" + FUEL_ADVANCE_PAYMENT
-            + ") is available only to monthly declarations from period 02: period " + period
+            + ") is available only to " + availability + ": period " + period
             + " cannot carry it: " + raw);
       }
       inputParams.remove(FUEL_ADVANCE_PAYMENT);
       return;
     }
     inputParams.put(FUEL_ADVANCE_PAYMENT, cents.toPlainString());
+  }
+
+  /**
+   * Boxes (A) {@link #PREVIOUS_PERIOD_RESULT} and (B) {@link #PREVIOUS_DIRECT_DEBITS_AMOUNT} only
+   * exist from the 2027 design on, and only for a declaration that marks the direct-debit
+   * cancellation ({@link #CANCEL_MODIFY_DEBIT} = Y): anywhere else they are dropped (classic writes
+   * zeros there and never reads them, so the screen and the file stay equal). Where they apply each
+   * must be a signed amount ({@code N 17} in DR303e27: 15 integer digits, 14 when negative, 2
+   * decimals), normalised to cents with a dot; a blank one is dropped (classic reads it as zero).
+   * The cross-check [70] = A - B stays in classic ({@code @AEAT303_RectifyingResult_Mismatch@},
+   * translated by the dispatch's {@code userMessage}); the frontend checks it first.
+   *
+   * @param inputParams the classic input params; modified in place
+   * @param year        the exercise, which selects the 303 design
+   * @throws InvalidBoxInputException when an applicable amount is not a number or does not fit
+   */
+  static void normalizeRectifyingDebitAmounts(Map<String, String> inputParams, int year) {
+    boolean applies = year >= RECTIFYING_DEBIT_AMOUNTS_FIRST_YEAR
+        && "Y".equalsIgnoreCase(StringUtils.trimToEmpty(inputParams.get(CANCEL_MODIFY_DEBIT)));
+    for (String key : List.of(PREVIOUS_PERIOD_RESULT, PREVIOUS_DIRECT_DEBITS_AMOUNT)) {
+      String raw = inputParams.get(key);
+      if (raw == null) {
+        continue;
+      }
+      if (!applies || StringUtils.isBlank(raw)) {
+        inputParams.remove(key);
+        continue;
+      }
+      inputParams.put(key, signedCents(key, raw).toPlainString());
+    }
+  }
+
+  /** {@code raw} as a signed Lon-17 amount rounded to cents, or a 400 when it is not one. */
+  private static BigDecimal signedCents(String key, String raw) {
+    BigDecimal cents;
+    try {
+      cents = new BigDecimal(raw.trim().replace(',', '.')).setScale(2, RoundingMode.HALF_UP);
+    } catch (NumberFormatException e) {
+      throw new InvalidBoxInputException("Invalid amount for Modelo 303 (" + key + "): " + raw);
+    }
+    int maxIntegerDigits = cents.signum() < 0
+        ? SIGNED_AMOUNT_MAX_INTEGER_DIGITS - 1
+        : SIGNED_AMOUNT_MAX_INTEGER_DIGITS;
+    if (cents.abs().toBigInteger().toString().length() > maxIntegerDigits) {
+      throw new InvalidBoxInputException(
+          "Amount out of the AEAT range for Modelo 303 (" + key + "): " + raw);
+    }
+    return cents;
   }
 
   /**
