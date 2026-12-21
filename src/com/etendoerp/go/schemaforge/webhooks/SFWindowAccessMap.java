@@ -375,6 +375,8 @@ public class SFWindowAccessMap extends BaseWebhookService {
     capabilities.put(CURRENCY_CONVERSION_V2, CurrencyConversionV2Flag.isEnabledFor(accountEmail));
 
     // ETP-6587 — same account, same reasoning; CustomFieldsFlag never throws (false on any error).
+    // ETP-6831 — stays per user even when the request carries a PublicApiCaller: the public API
+    // resolves the flag for the tenant owner, so never rely on this capability for API keys.
     capabilities.put(CUSTOM_FIELDS, CustomFieldsFlag.isEnabledFor(accountEmail));
 
     // ETP-6618 — same account, same reasoning; TaxReportFlag never throws (false on any error).
