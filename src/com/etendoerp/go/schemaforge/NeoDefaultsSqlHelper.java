@@ -181,7 +181,7 @@ final class NeoDefaultsSqlHelper {
     try {
       sp = conn.setSavepoint();
     } catch (SQLException | RuntimeException e) {
-      log.debug("Could not create a savepoint, running without one: {}", e.getMessage());
+      log.debug("Could not create a savepoint, running without one", e);
     }
     if (sp == null) {
       return work.run(conn);
@@ -198,6 +198,7 @@ final class NeoDefaultsSqlHelper {
     } catch (SQLException | RuntimeException e) {
       // The work swallowed a failed statement inside (e.g. the tenant guard lookup): the
       // transaction is aborted, restore it.
+      log.debug("Could not release the defaults savepoint, rolling back to it", e);
       rollbackTo(conn, sp);
     }
     return result;
@@ -207,7 +208,7 @@ final class NeoDefaultsSqlHelper {
     try {
       conn.rollback(sp);
     } catch (SQLException | RuntimeException e) {
-      log.warn("Could not roll back to the defaults savepoint: {}", e.getMessage());
+      log.warn("Could not roll back to the defaults savepoint", e);
     }
   }
 
