@@ -580,7 +580,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
    */
   @Test
   public void theRestDistinctFetchNarrowsByTheSearchAndTheAttributeFilterTogether() throws Exception {
-    String tenFilter = textFilter("equals", "t1-40005");
+    String tenFilter = textFilter("iEquals", "t1-40005");
 
     JSONArray both = distinctSearchKeys(marker.toLowerCase() + "_match_", tenFilter);
     assertEquals(both.toString(), 1, both.length());
@@ -592,7 +592,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
     // The search matches the MATCH products, but none carries this value.
     JSONArray filterExcludes = distinctSearchKeys(marker.toLowerCase() + "_match_",
-        textFilter("equals", "absent"));
+        textFilter("iEquals", "absent"));
     assertEquals(filterExcludes.toString(), 0, filterExcludes.length());
   }
 
@@ -616,11 +616,11 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     asClientA();
     String search = marker.toLowerCase() + "_";
 
-    JSONArray exact = distinctSearchKeys(search, textFilter("equals", hostile));
+    JSONArray exact = distinctSearchKeys(search, textFilter("iEquals", hostile));
     assertEquals(exact.toString(), 1, exact.length());
     assertTrue(exact.toString(), exact.toString().contains(marker + "_QUOTE"));
 
-    JSONArray injected = distinctSearchKeys(search, textFilter("equals", "x' or 1=1 --"));
+    JSONArray injected = distinctSearchKeys(search, textFilter("iEquals", "x' or 1=1 --"));
     assertEquals(injected.toString(), 0, injected.length());
 
     JSONArray percentOnly = distinctSearchKeys(search, textFilter("iContains", "0% s"));
@@ -643,7 +643,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
     Map<String, String> query = new HashMap<>();
     query.put("_distinct", "searchKey");
-    query.put("attrFilters", textFilter(inactive, "equals", "anything"));
+    query.put("attrFilters", textFilter(inactive, "iEquals", "anything"));
 
     RestCall call = restList(query);
 
