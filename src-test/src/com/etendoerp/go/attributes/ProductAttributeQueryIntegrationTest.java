@@ -525,18 +525,35 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     assertEquals(expected, call.ids());
   }
 
-  /** A {@code _summary} fetch never reads the attribute parameters, so it is still refused rather than ignored. */
+  /**
+   * ETP-6833: a {@code _summary} fetch applies the attribute filter as the list does (it used to answer 400
+   * {@code custom_fields_with_list_criteria}): the summary covers only the rows the custom-field filter keeps.
+   */
   @Test
-  public void aSummaryFetchWithAttributeParametersIsStillRefusedOnTheRestListPath() throws Exception {
+  public void theRestSummaryFetchAppliesAttributeFilters() throws Exception {
     Map<String, String> query = new HashMap<>();
-    query.put("attrSortDef", defNumber);
     query.put("_summary", "{\"name\":\"count\"}");
+    query.put("criteria", new JSONObject().put("_constructor", "AdvancedCriteria").put("operator", "and")
+        .put("criteria", new JSONArray().put(new JSONObject().put("fieldName", "name")
+            .put("operator", "equals").put("value", marker + "_SAMPLE")))
+        .toString());
+    // The sample product's value of defNumber is 4: this filter leaves no row.
+    query.put("attrFilters", "[{\"definitionId\":\"" + defNumber
+        + "\",\"operator\":\"between\",\"start\":100,\"end\":110}]");
 
     RestCall call = restList(query);
 
-    assertEquals(call.body(), 400, call.response.getHttpStatus());
-    assertEquals(AttributeListRequest.CODE_WITH_LIST_CRITERIA,
-        call.response.getBody().getJSONObject("error").getString("code"));
+    assertEquals(call.body(), 200, call.response.getHttpStatus());
+    assertEquals(call.body(), 0L, call.page().getJSONArray("data").getJSONObject(0).getLong("name"));
+
+    // A filter that matches the sample (4 is within 3..5) counts it.
+    query.put("attrFilters", "[{\"definitionId\":\"" + defNumber
+        + "\",\"operator\":\"between\",\"start\":3,\"end\":5}]");
+
+    RestCall matching = restList(query);
+
+    assertEquals(matching.body(), 200, matching.response.getHttpStatus());
+    assertEquals(matching.body(), 1L, matching.page().getJSONArray("data").getJSONObject(0).getLong("name"));
   }
 
   /**

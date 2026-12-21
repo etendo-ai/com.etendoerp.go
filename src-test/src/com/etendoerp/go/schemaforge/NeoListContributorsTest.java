@@ -135,32 +135,32 @@ public class NeoListContributorsTest {
   }
 
   @Test
-  public void distinctNarrowingWithoutContributorsIsNone() {
-    NeoListNarrowing narrowing = NeoListContributors.distinctNarrowing(List.of(), CONTEXT);
+  public void listNarrowingWithoutContributorsIsNone() {
+    NeoListNarrowing narrowing = NeoListContributors.listNarrowing(List.of(), CONTEXT);
 
     assertSame(NeoListNarrowing.none(), narrowing);
   }
 
   @Test
-  public void distinctNarrowingOfOneContributorIsItsOwn() {
+  public void listNarrowingOfOneContributorIsItsOwn() {
     NeoListNarrowing own = NeoListNarrowing.of("e.a = :a", Map.of("a", 1));
     NeoListContributor contributor = mock(NeoListContributor.class);
-    when(contributor.distinctNarrowing(CONTEXT)).thenReturn(own);
+    when(contributor.listNarrowing(CONTEXT)).thenReturn(own);
 
-    NeoListNarrowing narrowing = NeoListContributors.distinctNarrowing(List.of(contributor), CONTEXT);
+    NeoListNarrowing narrowing = NeoListContributors.listNarrowing(List.of(contributor), CONTEXT);
 
     assertSame(own, narrowing);
   }
 
   @Test
-  public void distinctNarrowingOfTwoContributorsIsTheirAnd() {
+  public void listNarrowingOfTwoContributorsIsTheirAnd() {
     NeoListContributor first = mock(NeoListContributor.class);
     NeoListContributor second = mock(NeoListContributor.class);
     NeoListContributor declines = new NeoListContributor() { };
-    when(first.distinctNarrowing(CONTEXT)).thenReturn(NeoListNarrowing.of("e.a = :a", Map.of("a", 1)));
-    when(second.distinctNarrowing(CONTEXT)).thenReturn(NeoListNarrowing.of("e.b = :b", Map.of("b", 2)));
+    when(first.listNarrowing(CONTEXT)).thenReturn(NeoListNarrowing.of("e.a = :a", Map.of("a", 1)));
+    when(second.listNarrowing(CONTEXT)).thenReturn(NeoListNarrowing.of("e.b = :b", Map.of("b", 2)));
 
-    NeoListNarrowing narrowing = NeoListContributors.distinctNarrowing(List.of(first, declines, second), CONTEXT);
+    NeoListNarrowing narrowing = NeoListContributors.listNarrowing(List.of(first, declines, second), CONTEXT);
 
     assertEquals("(e.a = :a) and (e.b = :b)", narrowing.getPredicate());
     assertEquals(Map.of("a", 1, "b", 2), narrowing.getParams());
@@ -170,17 +170,17 @@ public class NeoListContributorsTest {
   public void aContributorRefusalPropagatesFromDistinctNarrowing() {
     NeoResponse refusal = NeoResponse.error(400, "no");
     NeoListContributor refuses = mock(NeoListContributor.class);
-    when(refuses.distinctNarrowing(CONTEXT)).thenThrow(new NeoRefusalException(refusal, "KEY"));
+    when(refuses.listNarrowing(CONTEXT)).thenThrow(new NeoRefusalException(refusal, "KEY"));
 
     NeoRefusalException thrown = thrown(NeoRefusalException.class,
-        () -> NeoListContributors.distinctNarrowing(List.of(refuses), CONTEXT));
+        () -> NeoListContributors.listNarrowing(List.of(refuses), CONTEXT));
 
     assertSame(refusal, thrown.getResponse());
   }
 
   @Test
   public void theDefaultDistinctNarrowingIsNone() {
-    assertSame(NeoListNarrowing.none(), new NeoListContributor() { }.distinctNarrowing(CONTEXT));
+    assertSame(NeoListNarrowing.none(), new NeoListContributor() { }.listNarrowing(CONTEXT));
   }
 
   private static <T extends Throwable> T thrown(Class<T> type, Runnable action) {

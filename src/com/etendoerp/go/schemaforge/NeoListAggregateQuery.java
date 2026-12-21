@@ -25,6 +25,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
+import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.FlushMode;
 import org.hibernate.query.Query;
 import org.openbravo.base.structure.BaseOBObject;
@@ -53,6 +56,12 @@ import org.openbravo.service.json.JsonConstants;
  * requests, which never need an aggregate; a customization's {@code afterHandle} reads them back with {@link #of} and
  * calls {@link #groupBy}. REST single and batch go through that path; MCP lists do not, so
  * {@link #of} is {@code null} there and nothing is aggregated.
+ *
+ * <p>List contributors (ETP-6833): a parameter a {@link NeoListContributor} narrows the list page by (a custom-field
+ * filter) is not a DAL param, so {@link #groupBy} ANDs every contributor's {@link NeoListContributor#listNarrowing}
+ * onto the remembered set, and a {@code _summary} fetch a contributor narrows is served by {@link #summaryResponse}
+ * instead of core. The narrowing is a server-side constant predicate whose values travel as named parameters
+ * (ETP-6712); nothing from the request is concatenated.
  */
 public final class NeoListAggregateQuery {
 
@@ -73,8 +82,12 @@ public final class NeoListAggregateQuery {
 
   private final Map<String, String> params;
 
-  private NeoListAggregateQuery(Map<String, String> params) {
+  /** The list read the params were remembered from, whose contributors narrow {@link #groupBy}; {@code null} for none. */
+  private final NeoContext context;
+
+  private NeoListAggregateQuery(Map<String, String> params, NeoContext context) {
     this.params = params;
+    this.context = context;
   }
 
   /**
@@ -86,7 +99,7 @@ public final class NeoListAggregateQuery {
    * @return the query over those params
    */
   static NeoListAggregateQuery forParams(Map<String, String> dalParams) {
-    return new NeoListAggregateQuery(Collections.unmodifiableMap(new LinkedHashMap<>(dalParams)));
+    return new NeoListAggregateQuery(Collections.unmodifiableMap(new LinkedHashMap<>(dalParams)), null);
   }
 
   /**
@@ -118,7 +131,7 @@ public final class NeoListAggregateQuery {
       return null;
     }
     Object stored = context.getAttribute(ATTRIBUTE);
-    return stored instanceof Map ? new NeoListAggregateQuery((Map<String, String>) stored) : null;
+    return stored instanceof Map ? new NeoListAggregateQuery((Map<String, String>) stored, context) : null;
   }
 
   /**
@@ -136,7 +149,7 @@ public final class NeoListAggregateQuery {
     }
     Map<String, String> sorted = new LinkedHashMap<>(filtered.params);
     sorted.put(JsonConstants.SORTBY_PARAMETER, (String) sortBy);
-    return new NeoListAggregateQuery(Collections.unmodifiableMap(sorted));
+    return new NeoListAggregateQuery(Collections.unmodifiableMap(sorted), filtered.context);
   }
 
   /**
@@ -150,14 +163,18 @@ public final class NeoListAggregateQuery {
 
   /**
    * Runs {@code select <selectClause> from <entity> as e <filters> group by <groupByClause>} over
-   * the filtered set.
+   * the filtered set, narrowed by the list contributors' {@link NeoListContributor#listNarrowing} (ETP-6833) so a
+   * total covers exactly the rows the list returns.
    *
    * @param selectClause server-side constant select expressions, aliased on {@code e}
    * @param groupByClause server-side constant group-by expressions
    * @return one {@code Object[]} per group, in select order
+   * @throws NeoRefusalException when a contributor refuses a parameter it owns
    */
   public List<Object[]> groupBy(String selectClause, String groupByClause) {
-    OBQuery<BaseOBObject> obq = buildQuery();
+    NeoListNarrowing narrowing = contributorsNarrowing();
+    OBQuery<BaseOBObject> obq = narrowed(createService(), null, narrowing.getPredicate(),
+        narrowing.getParams(), "");
     obq.setSelectClause(selectClause);
 
     String hql = obq.createQuery(Object[].class).getQueryString() + " group by " + groupByClause;
@@ -165,6 +182,48 @@ public final class NeoListAggregateQuery {
     bind(query, obq.getNamedParameters());
     QueryTimeOutUtil.getInstance().setQueryTimeOut(query, QUERY_PROFILE);
     return query.list();
+  }
+
+  /**
+   * The core-shaped response of a {@code _summary} fetch (ETP-6833) over the filtered set narrowed by
+   * {@code narrowing}: core's own select clause (the {@code _summary} functions, validated by
+   * {@link NeoQueryParamGuard}) over core's joins and where clause plus the narrowing predicate, whose values are bound
+   * as named parameters. The body is the one {@code DefaultJsonDataService#fetch} answers for a summary: one data row
+   * keyed by the summary fields, flagged {@code isGridSummary}.
+   *
+   * @param narrowing the narrowing a list contributor adds; {@link NeoListNarrowing#none()} is core's own summary
+   * @return the response JSON, as a string
+   * @throws JSONException when the body cannot be built
+   */
+  public String summaryResponse(NeoListNarrowing narrowing) throws JSONException {
+    DataEntityQueryService service = createService();
+    OBQuery<BaseOBObject> obq = narrowed(service, null, narrowing.getPredicate(), narrowing.getParams(), "");
+    obq.setSelectClause(service.getQueryBuilder().getSelectClause());
+    List<String> fields = service.getSummaryFields();
+    JSONObject row = new JSONObject();
+    if (fields.size() == 1) {
+      Query<Object> query = obq.createQuery(Object.class);
+      QueryTimeOutUtil.getInstance().setQueryTimeOut(query, QUERY_PROFILE);
+      row.put(fields.get(0), query.uniqueResult());
+    } else if (!fields.isEmpty()) {
+      Query<Object[]> query = obq.createQuery(Object[].class);
+      QueryTimeOutUtil.getInstance().setQueryTimeOut(query, QUERY_PROFILE);
+      Object[] values = query.uniqueResult();
+      for (int i = 0; values != null && i < values.length && i < fields.size(); i++) {
+        row.put(fields.get(i), values[i]);
+      }
+    }
+    row.put("isGridSummary", true);
+
+    JSONObject response = new JSONObject();
+    response.put(JsonConstants.RESPONSE_DATA, new JSONArray(Collections.singleton(row)));
+    response.put(JsonConstants.RESPONSE_STATUS, JsonConstants.RPCREQUEST_STATUS_SUCCESS);
+    response.put(JsonConstants.RESPONSE_STARTROW, 0);
+    response.put(JsonConstants.RESPONSE_ENDROW, 1);
+    response.put(JsonConstants.RESPONSE_TOTALROWS, 1);
+    JSONObject result = new JSONObject();
+    result.put(JsonConstants.RESPONSE_RESPONSE, response);
+    return result.toString();
   }
 
   /**
@@ -326,6 +385,11 @@ public final class NeoListAggregateQuery {
    */
   public int count() {
     return buildQuery().count();
+  }
+
+  /** Every list contributor's narrowing of the remembered list read, or none when there is no such read. */
+  private NeoListNarrowing contributorsNarrowing() {
+    return context == null ? NeoListNarrowing.none() : NeoListContributors.listNarrowing(context);
   }
 
   private DataEntityQueryService createService() {

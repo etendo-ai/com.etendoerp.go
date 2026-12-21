@@ -138,9 +138,9 @@ public final class CustomFieldsFlag {
    * <p>With the flag on, the parameters are accepted only on the header list of a window that
    * accepts custom fields ({@link CustomFieldTargets#refusalUnlessHeaderRequest}), never on a read by
    * id ({@link AttributeListRequest#refusalWithRecordId}: {@code ?id=} or the path id), and only when
-   * they are consistent ({@link AttributeListRequest#refusal}): an orphan parameter, or an attribute
-   * parameter on a {@code _summary} fetch, is refused rather than ignored. A {@code _distinct} value fetch runs this
-   * check from {@code CustomFieldsListContributor#distinctNarrowing} and then applies the filter (ETP-6832).</p>
+   * they are consistent ({@link AttributeListRequest#refusal}): an orphan parameter is refused rather than ignored.
+   * A {@code _distinct} value fetch (ETP-6832), a {@code _summary} fetch and the whole-set aggregates of a list
+   * (ETP-6833) run this check from {@code CustomFieldsListContributor#listNarrowing} and then apply the filter.</p>
    *
    * @return {@link #featureDisabled()} when the request carries an attribute list parameter and the
    *     flag is off, the window refusal when the list is not an allowed window's header, otherwise

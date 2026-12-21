@@ -1319,7 +1319,7 @@ class NeoCrudHandler {
    * view. The caller drops the filtered field's own condition to keep its alternatives listed.
    *
    * <p>ETP-6832: the {@link NeoListContributor}s narrow it as they narrow the list page
-   * ({@link NeoListContributor#distinctNarrowing}), so a custom-field filter narrows the values too.
+   * ({@link NeoListContributor#listNarrowing}), so a custom-field filter narrows the values too.
    *
    * @param context the request context, from which the params and the customization are resolved
    */
@@ -1392,7 +1392,7 @@ class NeoCrudHandler {
       // ETP-6832: a list contributor that narrows the list page by its own parameters (custom-field
       // filters) narrows the values too; a parameter it refuses is answered below as is.
       NeoListNarrowing narrowing = NeoListNarrowing.of(searchPredicate, searchParams)
-          .and(NeoListContributors.distinctNarrowing(context));
+          .and(NeoListContributors.listNarrowing(context));
       // fetch one extra row to detect hasMore
       List<Object> results = NeoListAggregateQuery.forParams(params)
           .distinctValues(projection, narrowing.getPredicate(),
