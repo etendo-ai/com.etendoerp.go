@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -3741,6 +3742,102 @@ class NeoCrudHandlerTest {
         assertEquals("CO", data.getJSONObject(0).getString("id"));
         assertFalse(response.getBoolean("hasMore"));
         verify(query).distinctValues(eq("e.documentStatus"), eq(null), eq(null), eq(0), eq(51));
+      }
+    }
+
+    @Test
+    @DisplayName("ETP-6832: a contributor refusal on the _distinct path is answered as is, not as a 500")
+    void aContributorRefusalOnTheDistinctPathIsAnsweredAsIs() throws Exception {
+      Tab adTab = distinctTab("C_Order");
+      Map<String, String> params = new HashMap<>();
+      params.put("_distinct", "documentStatus");
+      NeoContext context = buildContext("GET", null, adTab, mock(SFEntity.class), null, params);
+      NeoResponse refusal = NeoResponse.error(403, "feature off");
+
+      try (MockedStatic<ModelProvider> mpMock = Mockito.mockStatic(ModelProvider.class);
+           MockedStatic<NeoExtensionDispatcher> dispatcher =
+               Mockito.mockStatic(NeoExtensionDispatcher.class);
+           MockedStatic<NeoListContributors> contributors =
+               Mockito.mockStatic(NeoListContributors.class);
+           MockedStatic<NeoListAggregateQuery> agg =
+               Mockito.mockStatic(NeoListAggregateQuery.class)) {
+        dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(null);
+        ModelProvider mp = mock(ModelProvider.class);
+        mpMock.when(ModelProvider::getInstance).thenReturn(mp);
+        stubProperty(mp, "C_Order", "documentStatus", true);
+        contributors.when(() -> NeoListContributors.distinctNarrowing(any(NeoContext.class)))
+            .thenThrow(new NeoRefusalException(refusal, "KEY"));
+
+        NeoResponse result = invokeDistinctFetch(adTab, params, context);
+
+        assertSame(refusal, result);
+        assertEquals(403, result.getHttpStatus());
+        agg.verify(() -> NeoListAggregateQuery.forParams(any()), never());
+      }
+    }
+
+    @Test
+    @DisplayName("ETP-6832: the search predicate and the contributors' narrowing are ANDed, their binds merged")
+    void theSearchPredicateAndTheNarrowingAreCombined() throws Exception {
+      Tab adTab = distinctTab("C_Order");
+      Map<String, String> params = new HashMap<>();
+      params.put("_distinct", "documentStatus");
+      params.put("_distinctSearch", "Co");
+      NeoContext context = buildContext("GET", null, adTab, mock(SFEntity.class), null, params);
+
+      try (MockedStatic<ModelProvider> mpMock = Mockito.mockStatic(ModelProvider.class);
+           MockedStatic<NeoExtensionDispatcher> dispatcher =
+               Mockito.mockStatic(NeoExtensionDispatcher.class);
+           MockedStatic<NeoListContributors> contributors =
+               Mockito.mockStatic(NeoListContributors.class);
+           MockedStatic<NeoListAggregateQuery> agg =
+               Mockito.mockStatic(NeoListAggregateQuery.class)) {
+        dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(null);
+        ModelProvider mp = mock(ModelProvider.class);
+        mpMock.when(ModelProvider::getInstance).thenReturn(mp);
+        stubProperty(mp, "C_Order", "documentStatus", true);
+        NeoListAggregateQuery query = stubQuery(agg, newParamsCaptor(), Arrays.asList("CO"));
+        contributors.when(() -> NeoListContributors.distinctNarrowing(any(NeoContext.class)))
+            .thenReturn(NeoListNarrowing.of("exists (narrow :attrBind)", Map.of("attrBind", "v")));
+
+        NeoResponse result = invokeDistinctFetch(adTab, params, context);
+
+        assertEquals(200, result.getHttpStatus());
+        ArgumentCaptor<String> predicate = ArgumentCaptor.forClass(String.class);
+        verify(query).distinctValues(eq("e.documentStatus"), predicate.capture(),
+            eq(Map.of("search", "%co%", "attrBind", "v")), eq(0), eq(51));
+        assertTrue(predicate.getValue().contains("e.documentStatus"), predicate.getValue());
+        assertTrue(predicate.getValue().endsWith(") and (exists (narrow :attrBind))"), predicate.getValue());
+      }
+    }
+
+    @Test
+    @DisplayName("ETP-6832: the narrowing alone reaches the query when there is no search")
+    void theNarrowingAloneReachesTheQuery() throws Exception {
+      Tab adTab = distinctTab("C_Order");
+      Map<String, String> params = new HashMap<>();
+      params.put("_distinct", "documentStatus");
+      NeoContext context = buildContext("GET", null, adTab, mock(SFEntity.class), null, params);
+
+      try (MockedStatic<ModelProvider> mpMock = Mockito.mockStatic(ModelProvider.class);
+           MockedStatic<NeoExtensionDispatcher> dispatcher =
+               Mockito.mockStatic(NeoExtensionDispatcher.class);
+           MockedStatic<NeoListContributors> contributors =
+               Mockito.mockStatic(NeoListContributors.class);
+           MockedStatic<NeoListAggregateQuery> agg =
+               Mockito.mockStatic(NeoListAggregateQuery.class)) {
+        dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(null);
+        ModelProvider mp = mock(ModelProvider.class);
+        mpMock.when(ModelProvider::getInstance).thenReturn(mp);
+        stubProperty(mp, "C_Order", "documentStatus", true);
+        NeoListAggregateQuery query = stubQuery(agg, newParamsCaptor(), Arrays.asList("CO"));
+        contributors.when(() -> NeoListContributors.distinctNarrowing(any(NeoContext.class)))
+            .thenReturn(NeoListNarrowing.of("exists (narrow :attrBind)", Map.of("attrBind", "v")));
+
+        invokeDistinctFetch(adTab, params, context);
+
+        verify(query).distinctValues(eq("e.documentStatus"), eq("exists (narrow :attrBind)"),
+            eq(Map.of("attrBind", "v")), eq(0), eq(51));
       }
     }
 

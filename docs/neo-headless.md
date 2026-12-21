@@ -1890,6 +1890,8 @@ The service resolves `@param@` placeholders in OBUISEL HQL where clauses: `@AD_O
 
 **A rule variable compared with a Yes/No column is bound as a Boolean (ETP-6541).** Since ETP-6021 the HQL route binds rule variables as `:valParamN`. Hibernate types a parameter from the property it is compared with, so `M_PriceList.issopricelist = @isSOTrx@` bound as the String `"Y"` failed with `ClassCastException`: every `/defaults` of an order or invoice lost its price-list fallback, and so did the MCP lookups by name, which call the selector without a source entity (that is what keeps them off core `ComboTableData`). `SelectorValidationResolver.coerceBooleanParams` now binds `"Y"`/`"N"`/`"true"`/`"false"` as `Boolean` when every use of the parameter is a plain comparison with a boolean property of the target entity; any other value or property stays a bound String, so ETP-6021 still holds. Joined paths and `IN` lists are not coerced. Covered by `SelectorValidationResolverTest` › `BooleanParameterBinding` and `NeoSelectorServiceValuePagingIntegrationTest`. The selector error log now carries the exception text on its first line, because Datadog only receives that line.
 
+**The document-type reference override is plain HQL (ETP-6262).** `ReferenceOverrideSelectorPolicy` adds, for reference `22F546D49D3A48E1B2B4F50446A8DE58` (C_DocType_Trx: `C_DocTypeTarget_ID` of orders and invoices, `C_DocType_ID` of shipments/receipts), the filter `(e.documentCategory NOT IN ('ARI','API') OR e.return = false)`, which hides the auto-generated "Reversed Sales/Purchase Invoice" types (ETP-4299). It was written ``e.`return` ``, and backticks are not HQL: every query on that reference, from the MCP lookups by name and `/defaults` (the callers without a source entity), failed with `QueryException: unexpected char: '`'` and answered 500 (`Error querying selector by column ...` in Datadog). `return` is an ordinary property name in HQL. The override applies to the HQL route only; whether the core `ComboTableData` route should hide those types too is a separate decision (follow-up: Document type selector offers reversed invoice types on the core combo route). Covered by `ReferenceOverrideSelectorPolicyTest` and `NeoSelectorServiceValuePagingIntegrationTest` (document type cases).
+
 **Internal package split:**
 
 | Layer | Package / classes | Notes |
@@ -9711,6 +9713,14 @@ period close or the accounting entries these two actions created or dropped. The
 refused; a failing Classic close restores the periods it closed, but nothing restores them after
 a later batch failure.
 
+**Divide-up entry of the year close (ETP-6405).** When the accounting schema has a retained-earnings
+account (`C_AcctSchema_GL.RetainedEarning_Acct`; the GOClient onboarding sets account 120, existing
+tenants get it from data-fix `R64-retained-earning-acct`), Classic's `CreateRegFactAcct` also posts a
+divide-up entry (`FactAcctType = 'D'`, dated the year end) that moves the regularized result from the
+income-summary account (129) to it, and the next year's opening carries it on that account.
+`DropRegFactAcct` (undo) removes it with the rest. Undo does not reopen the periods the close closed,
+as in Classic.
+
 **Declared divergence: Stock report, SQL contract vs `InventoryStockReportHandler` / MCP (ETP-6417).**
 The interactive Stock report (`inventory-stock-report` on the dynamic report engine, `dynamic-reports`
 flag) is answered by the Node engine from the `sql` block of its contract, not by this module. The MCP
@@ -12069,6 +12079,7 @@ A list response carries one page, so a total drawn next to it covers the loaded 
   - `_distinctSearch=<text>`: case-insensitive contains match on the value (or on the FK target's identifier), ANDed with the filters.
   - `_startRow/_endRow`: page window, capped at 200 values per page; one extra row is read to compute `hasMore`.
   - `criteria`: same format as the list; passes through `isCriteriaWithinLimits`. An old client that sends none gets the unfiltered values as before.
+  - List contributor parameters (ETP-6832): every `NeoListContributor#distinctNarrowing` ANDs its predicate onto the same set, so a parameter that narrows the list page (`attrFilters` / `attrFilterDef`, custom fields) narrows the values too. The predicate is a server-side constant and every request value is a named bind (ETP-6712). The fetch skips the hook pipeline, so a contributor runs its own toggle point there: a parameter it refuses is answered as is (custom fields: the same 403/400 the list gives). REST single only: no other channel serves `_distinct`, so there is no divergence to declare.
   - `_distinct`, `_distinctSearch`, `_sortBy`, `_orderBy` and `id` are stripped before core builds the query (`_distinct` would flip core into FK sub-entity mode, sort adds joins, `id` makes core read one record). Because `id` turns the request into a read by id for `NeoReadPredicates.forRestListGet`, `buildDistinctFilterParams` resolves the `REST_SINGLE` read predicate explicitly in that case: sending `&id=` never widens the values offered. Results are ordered ascending and exclude null values.
 - **A page in the list's own order, narrowed further (ETP-6591).** `remember` keeps the list's `_sortBy` apart (in its own context attribute), so the aggregate's set never carries it; `NeoListAggregateQuery.sortedOf(context)` returns the query over the same params plus that `_sortBy`. Its `idsPage(extraJoin, extraPredicate, extraParams, leadingOrder, first, max)` reads one page of ids as `core's joins + extraJoin + core's where AND (extraPredicate) order by leadingOrder, <core's _sortBy order, which always ends in the id>`, and `count(extraPredicate, extraParams)` the total over the same where without the extra join (the caller guarantees the join never multiplies rows). Both run with `FlushMode.MANUAL`. The fragments are server-side constants on `e`; request values go in `extraParams`, whose names must not start with core's `alias_` nor be OBQuery's `_dal_*` names (either would overwrite a core value). Implementer: the custom-field list filter/sort (`AttributeListQuery`, see `product-attributes.md`), which adds attribute `exists` clauses and a left join on the sorted value row.
 - **Channels.** REST single and REST batch only. MCP lists never go through `handleDefault`, so `of(context)` is `null` there and their responses do not grow.
@@ -13617,7 +13628,12 @@ added a second, MCP-reachable way to run it. **Drift risk:** each is now a dual 
 ETP-6065 (Classic year-close semantics): `generate_report_trial_balance` takes `includeClosingEntries`
 (default false: movements exclude O/R/C entries; true counts O/R/C inside the range, those dated
 `dateTo` included), and `generate_balance_sheet` counts R/C entries only when dated before each end
-date in force; both mirror `report-contract.json`. `generate_report_general_ledger` lists every entry type.
+date in force; both mirror `report-contract.json`. ETP-6405: `generate_balance_sheet` puts the
+not-yet-regularized result of earlier fiscal years on the schema's retained-earnings account
+(`C_AcctSchema_GL.RetainedEarning_Acct`, 120) and keeps only the year of `yearId` on the income-summary
+account (129); without that account both stay on 129. Divide-up entries (`FactAcctType = 'D'`) count
+like R/C. Amounts only: the contract's `result_scope` / `result_from` columns feed the SPA's explanation
+panel and are not returned by the tool. `generate_report_general_ledger` lists every entry type.
 `report-trial-balance` additionally ports `report-grouping.js`'s row-folding post-processing (as
 `TrialBalanceFolding`); `report-journal-entries` nests its own flat SQL result into one object per
 journal entry via `JournalEntriesGrouping` — a shape this handler defines for the MCP response
