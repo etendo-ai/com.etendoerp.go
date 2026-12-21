@@ -47,8 +47,8 @@ import com.etendoerp.webhookevents.services.BaseWebhookService;
  * real access boundary; {@link CompanyInvitationService#resendInvitation} additionally scopes the
  * target user to the caller's own client server-side.</p>
  *
- * <p><b>Endpoint:</b> {@code GET /sws/neo/resendinvitation?AdUserId=...} (a write action reached
- * as {@code GET} with query parameters — the same convention every other Etendo-GO-authored
+ * <p><b>Endpoint:</b> {@code POST /sws/neo/resendinvitation?AdUserId=...} (a write action reached
+ * as {@code POST} (ETP-6777: never GET, so the session Origin/CSRF check applies) with query parameters — the same convention every other Etendo-GO-authored
  * configuration webhook already uses, e.g. {@code SFAssignUserRoles}).</p>
  *
  * <pre>{@code
