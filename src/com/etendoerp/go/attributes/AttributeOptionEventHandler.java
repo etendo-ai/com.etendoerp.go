@@ -69,6 +69,7 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
         || !AttributeTenantWriteGuard.ownerIsReadable(event)) {
       return; // another tenant's row is refused by the guard alone, neutrally
     }
+    CustomFieldsAdminGate.requireAdmin();
     ETGOAttrDefOption option = (ETGOAttrDefOption) event.getTargetInstance();
     rejectIfUsed(option.getAttributeDefinition(), option.getValue());
     if (Boolean.TRUE.equals(option.isActive()) && !isBeingDeleted(option.getAttributeDefinition())) {
@@ -83,6 +84,7 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
     if (update && !AttributeTenantWriteGuard.ownerIsReadable(event)) {
       return; // another tenant's row: only the guard's neutral "Record not found" may answer, never a rule below
     }
+    CustomFieldsAdminGate.requireAdmin();
     ETGOAttrDefOption option = (ETGOAttrDefOption) event.getTargetInstance();
     ETGOAttrDef definition = (ETGOAttrDef) event.getCurrentState(
         option.getEntity().getProperty(ETGOAttrDefOption.PROPERTY_ATTRIBUTEDEFINITION));

@@ -457,6 +457,48 @@ class InvoiceInboxReprocessMergeTest {
         .getString("name"));
   }
 
+  private static JSONObject similarHistory(String id) throws JSONException {
+    return new JSONObject().put("state", "linked").put("id", id).put("matchedBy", "history")
+        .put("historyMatch", "similar");
+  }
+
+  @Test
+  @DisplayName("ETP-6364: an automatic near-history product nobody edited takes the new reading's product whole; no stale historyMatch leaks, a new one is carried intact")
+  void anAutomaticSimilarHistoryProductFollowsTheNewReading() throws Exception {
+    JSONObject current = baseline();
+    current.getJSONArray("lines").getJSONObject(0).put("product", similarHistory("OLD0"));
+    current.getJSONArray("lines").getJSONObject(1).put("product", similarHistory("OLD1"));
+    JSONObject fresh = fresh();
+    fresh.getJSONArray("lines").getJSONObject(1).put("product", similarHistory("NEW1"));
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(current,
+        baseline(), fresh);
+
+    JSONObject identical = lineOf(result, 0).getJSONObject("product");
+    assertEquals("P0", identical.getString("id"));
+    assertFalse(identical.has("historyMatch"));
+    JSONObject near = lineOf(result, 1).getJSONObject("product");
+    assertEquals(similarHistory("NEW1").toString(), near.toString());
+    assertFalse(result.anyEdit());
+  }
+
+  @Test
+  @DisplayName("ETP-6364: a manual product is carried exactly as stored (extra keys and all), and a near-history one the user did not touch is not an edit")
+  void aManualProductIsCarriedUntouched() throws Exception {
+    JSONObject manual = new JSONObject().put("state", "linked").put("id", "PX")
+        .put("name", "Mine").put("matchedBy", "manual")
+        .put("candidates", new JSONArray().put(new JSONObject().put("id", "P3")));
+    JSONObject current = baseline();
+    current.getJSONArray("lines").getJSONObject(0).put("product", new JSONObject(manual.toString()));
+    current.getJSONArray("lines").getJSONObject(1).put("product", similarHistory("OLD1"));
+
+    InvoiceInboxReprocessMerge.Result result = merge(current);
+
+    assertEquals(manual.toString(), lineOf(result, 0).getJSONObject("product").toString());
+    assertFalse(lineOf(result, 1).getJSONObject("product").has("historyMatch"));
+    assertTrue(result.anyEdit());
+  }
+
   @Test
   @DisplayName("a line the user removed stays removed")
   void aRemovedLineStaysRemoved() throws Exception {

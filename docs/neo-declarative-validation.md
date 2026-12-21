@@ -28,6 +28,14 @@ sections unusable. A wrongly typed known key makes the section unusable: it is s
 (never half-applied). An unknown `format` is not enforced (logged once). The rules are read in admin
 mode, since `ETGO_SF_FIELD` is system-level metadata.
 
+A constraint is enforced only once it is in this module's `ETGO_SF_FIELD.xml`: a contract change
+reaches NEO through `npx sf-push-neo <spec>` followed by `./gradlew export.database`, and the XML diff
+is committed here. Until then the contract shows the constraint and NEO ignores it (ETP-6817: sales
+order, quotation and purchase order lines accepted a discount of 150). schema_forge's
+`make check-neo-validation-drift` compares each contract field's `validation` with the exported one;
+it runs in the Offline Regen Check workflow of both repos, fails for the windows in its
+`ENFORCED_SPECS` list and only reports the rest.
+
 The parsed rules are cached per entity in `McpConfigCache` (key `validationRules:<entity id>`) and
 dropped by `McpConfigInvalidationObserver` when the entity or any of its fields is saved, plus the
 cache's own freshness ceiling for changes that bypass the DAL.

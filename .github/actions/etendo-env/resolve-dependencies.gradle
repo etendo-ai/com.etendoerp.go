@@ -1,0 +1,15 @@
+def classpaths = ~/(?i).*(compileClasspath|runtimeClasspath|annotationProcessor)|jacocoAgent|jacocoAnt|antClasspath|codegen|provided(Compile|Runtime)/
+
+allprojects {
+    tasks.register('resolveAllDependencies') {
+        doLast {
+            project.configurations.findAll { it.canBeResolved && it.name ==~ classpaths }.each { configuration ->
+                try {
+                    configuration.resolve()
+                } catch (Exception e) {
+                    logger.warn("${project.path}:${configuration.name} not resolved: ${e.message?.readLines()?.first()}")
+                }
+            }
+        }
+    }
+}

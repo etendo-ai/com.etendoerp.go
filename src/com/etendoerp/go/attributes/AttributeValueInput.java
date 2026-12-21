@@ -19,6 +19,7 @@ package com.etendoerp.go.attributes;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.List;
 
 import com.etendoerp.go.schemaforge.NeoErrorClassifier;
 
@@ -31,12 +32,18 @@ import com.etendoerp.go.schemaforge.NeoErrorClassifier;
 final class AttributeValueInput {
 
   /**
-   * A refused input: the {@code error.code} and the message key to answer it with.
+   * A refused input: the {@code error.code}, the message key to answer it with and the values of its placeholders.
    *
-   * @param code       {@code invalid_value} for a malformed number or date, {@code business_rule} otherwise
+   * @param code       {@code invalid_value} for a malformed number or date or a text too long, {@code business_rule}
+   *                   otherwise
    * @param messageKey the {@code neo_hints} key
+   * @param args       the placeholder values of the message, in order; empty when it has none
    */
-  record Refusal(String code, String messageKey) {
+  record Refusal(String code, String messageKey, List<Object> args) {
+
+    Refusal(String code, String messageKey) {
+      this(code, messageKey, List.of());
+    }
   }
 
   private AttributeValueInput() {
@@ -45,11 +52,12 @@ final class AttributeValueInput {
   /**
    * The typed value of a non-null JSON value.
    *
-   * @param dataType the definition's data type code
-   * @param raw      the JSON value, never {@code null} nor {@code JSONObject.NULL}
+   * @param dataType  the definition's data type code
+   * @param raw       the JSON value, never {@code null} nor {@code JSONObject.NULL}
+   * @param fieldName the field name a refusal that names the field shows (a text too long)
    * @return a {@code String}, {@code BigDecimal} or {@code LocalDate}, or a {@link Refusal}
    */
-  static Object typed(String dataType, Object raw) {
+  static Object typed(String dataType, Object raw, String fieldName) {
     if (ConfigurableAttributeRules.TYPE_NUMBER.equals(dataType)) {
       return number(raw);
     }
@@ -57,7 +65,7 @@ final class AttributeValueInput {
       return date(raw);
     }
     if (ConfigurableAttributeRules.TYPE_TEXT.equals(dataType) || ConfigurableAttributeRules.TYPE_ENUM.equals(dataType)) {
-      return text(raw);
+      return text(raw, fieldName);
     }
     return new Refusal(NeoErrorClassifier.CODE_BUSINESS_RULE, ConfigurableAttributeRules.MSG_UNSUPPORTED_TYPE);
   }
@@ -76,12 +84,18 @@ final class AttributeValueInput {
     return LocalDate.parse(((String) raw).substring(0, 10));
   }
 
-  private static Object text(Object raw) {
+  private static Object text(Object raw, String fieldName) {
     if (!(raw instanceof String)) {
       return new Refusal(NeoErrorClassifier.CODE_BUSINESS_RULE, ConfigurableAttributeRules.MSG_VALUE_TYPE_MISMATCH);
     }
     if (((String) raw).isBlank()) {
       return new Refusal(NeoErrorClassifier.CODE_BUSINESS_RULE, ConfigurableAttributeRules.MSG_VALUE_EMPTY);
+    }
+    // ETP-6747: before the DAL, whose own length check answers a raw 500 that echoes the value.
+    int maxLength = ConfigurableAttributeRules.textValueMaxLength();
+    String tooLong = ConfigurableAttributeRules.checkTextLength(raw, maxLength);
+    if (tooLong != null) {
+      return new Refusal(NeoErrorClassifier.CODE_INVALID_VALUE, tooLong, List.of(String.valueOf(fieldName), maxLength));
     }
     return raw;
   }

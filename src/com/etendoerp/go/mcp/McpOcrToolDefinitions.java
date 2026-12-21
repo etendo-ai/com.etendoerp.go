@@ -65,7 +65,9 @@ final class McpOcrToolDefinitions {
       + "or apply the number/date without the user's explicit OK, and create the invoice with "
       + "etendo_batch only after they confirmed the whole summary. Once the user has chosen or "
       + "created the vendor, call this tool again with vendor_id: the address, duplicates and "
-      + "taxes are recomputed for that vendor from the cached reading. The vendor is matched by "
+      + "taxes are recomputed for that vendor from the cached reading, and a product the vendor "
+      + "already bought with the same printed text comes back auto_matched (matchedBy history), "
+      + "provisional (basedOnSuggestedVendor) while the vendor is only an exact-name suggestion. The vendor is matched by "
       + "name only. No totals are compared. If it answers ocr_unavailable (503) nothing happened: "
       + "tell the user and retry later. Requires write access to the document's window.";
 
@@ -116,7 +118,7 @@ final class McpOcrToolDefinitions {
         + McpConstants.TOOL_NEO_REQUEST_UPLOAD + " (purpose:'" + McpConstants.PURPOSE_INVOICE_EXTRACTION
         + "'), after the file was uploaded."));
     props.put(McpOcrTools.PARAM_VENDOR_ID, stringProp("Optional. The vendor the USER chose or "
-        + "created: the review is recomputed for it (address, duplicates, taxes) without reading "
+        + "created: the review is recomputed for it (address, duplicates, taxes, products) without reading "
         + "the document again."));
     return new McpToolDefinition(McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT,
         EXTRACT_DESCRIPTION, buildObjectSchema(props,

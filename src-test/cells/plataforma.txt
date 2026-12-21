@@ -5,6 +5,7 @@
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=plataforma [-Pkind=mock|integration|all]
 
 # --- con mocks (731)
+com.etendoerp.go.attributes.CustomFieldsListContributorTest
 com.etendoerp.go.mcp.McpListSortCallSiteTest
 com.etendoerp.go.mcp.McpSortResolverTest
 com.etendoerp.go.mcp.McpStepConditionsTest
@@ -14,6 +15,7 @@ com.etendoerp.go.attributes.AttributeListRequestTest
 com.etendoerp.go.attributes.AttributeOptionEventHandlerTest
 com.etendoerp.go.attributes.ConfigurableAttributeRulesTest
 com.etendoerp.go.attributes.CustomFieldTargetsTest
+com.etendoerp.go.attributes.CustomFieldsAdminGateTest
 com.etendoerp.go.attributes.CustomFieldsFlagTest
 com.etendoerp.go.attributes.AttributeValueEventHandlerTest
 com.etendoerp.go.attributes.AttributeValueInputTest
@@ -69,6 +71,7 @@ com.etendoerp.go.hubspot.HubSpotSyncProcessTest
 com.etendoerp.go.hubspot.HubSpotSyncServiceTest
 com.etendoerp.go.hubspot.HubSpotValuesTest
 com.etendoerp.go.hubspot.StripeSubscriptionEventsTest
+com.etendoerp.go.inboundmail.SesReceiptTest
 com.etendoerp.go.llm.LlmDeciderTest
 com.etendoerp.go.mcp.Context7DocsClientTest
 com.etendoerp.go.mcp.McpActionBatchTest
@@ -458,6 +461,7 @@ com.etendoerp.go.schemaforge.NeoHintsTest
 com.etendoerp.go.schemaforge.NeoHookDispatcherTest
 com.etendoerp.go.schemaforge.NeoListAggregateQueryTest
 com.etendoerp.go.schemaforge.NeoListContributorsTest
+com.etendoerp.go.schemaforge.NeoListNarrowingTest
 com.etendoerp.go.schemaforge.NeoMessageTextTest
 com.etendoerp.go.schemaforge.NeoRecordProcessGuardsTest
 com.etendoerp.go.schemaforge.NeoOpenAPIEndpointTest
@@ -501,6 +505,7 @@ com.etendoerp.go.schemaforge.NeoSessionAccountIdentityTest
 com.etendoerp.go.schemaforge.NeoSessionBrandingUpdatedTest
 com.etendoerp.go.schemaforge.NeoSimSearchEndpointTest
 com.etendoerp.go.schemaforge.NeoSingleFieldDefaultTest
+com.etendoerp.go.schemaforge.NeoSlowRequestDetailTest
 com.etendoerp.go.schemaforge.NeoStagedAttachmentTest
 com.etendoerp.go.schemaforge.NeoStagedDocumentsTest
 com.etendoerp.go.schemaforge.NeoSubEndpointDispatcherTest
@@ -691,6 +696,7 @@ com.etendoerp.go.support.SupportJiraWebhookHandlerTest
 com.etendoerp.go.support.SupportRegexRewritesTest
 com.etendoerp.go.support.SupportRoadmapTest
 com.etendoerp.go.support.SupportUserFeaturesTest
+com.etendoerp.go.supportaccess.JdbcSupportAccessStoreTest
 com.etendoerp.go.supportaccess.SupportAccessGuardTest
 com.etendoerp.go.supportaccess.SupportAccessServiceTest
 com.etendoerp.go.supportaccess.SupportHandoffServiceTest
@@ -754,6 +760,7 @@ com.etendoerp.go.attributes.ProductAttributeQueryIntegrationTest
 com.etendoerp.go.attributes.ProductAttributeValueRulesIntegrationTest
 com.etendoerp.go.attributes.AttributeRecordValuesIntegrationTest
 com.etendoerp.go.hubspot.DalHubSpotOutboxStoreIntegrationTest
+com.etendoerp.go.inboundmail.InboundMailStoreIntegrationTest
 com.etendoerp.go.mcp.McpPropertyPathFilterIntegrationTest
 com.etendoerp.go.mcp.NeoWidgetMcpIntegrationTest
 com.etendoerp.go.modulescript.EnsureSiiExemptionCausesScriptIntegrationTest

@@ -537,6 +537,82 @@ class ReportSelectorsServletTest {
     }
 
     @Test
+    @DisplayName("product-stockable: known type with ids lookup; stockable branch OR stock history, org scope on the stockable branch only")
+    void productStockableBuildsBranchedSql() throws Exception {
+      configureAuthenticatedGet("product-stockable");
+      when(request.getParameter("warehouseIds")).thenReturn("AA11BB22");
+      when(request.getParameter("selectedOrgId")).thenReturn("AABB1122CCDD3344");
+      when(request.getParameter("categoryIds")).thenReturn("CA11BB22");
+      when(request.getParameter("ids")).thenReturn("DD11EE22");
+      when(obContext.getReadableOrganizations()).thenReturn(new String[]{ "A1B2C3" });
+
+      servlet.doGet(request, response);
+
+      verify(response).setStatus(HttpServletResponse.SC_OK);
+      verify(response, never()).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+      ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+      verify(session, times(2)).createNativeQuery(sql.capture());
+      for (String q : sql.getAllValues()) {
+        int split = q.indexOf(") OR (EXISTS (SELECT 1 FROM m_storage_detail sd");
+        assertTrue(split > 0, q);
+        String stockable = q.substring(0, split);
+        String history = q.substring(split);
+        assertTrue(stockable.contains("(m_product.isstocked = 'Y' AND m_product.producttype = 'I'"), q);
+        assertTrue(stockable.contains("m_product.ad_org_id IN (:roleOrgIds)"), q);
+        assertTrue(stockable.contains("ad_isorgincluded(m_product.ad_org_id, :selectedOrgId, m_product.ad_client_id)"), q);
+        assertFalse(history.contains("m_product.ad_org_id"), q);
+        assertTrue(history.contains("l.m_warehouse_id IN (:warehouseIds)"), q);
+        assertTrue(history.contains("l.ad_org_id IN (:roleOrgIds)"), q);
+        assertTrue(history.contains("m_product.m_product_category_id IN (:categoryIds)"), q);
+        assertTrue(history.contains("m_product_id IN (:ids)"), q);
+      }
+      verify(dataQuery).setParameterList("ids", Arrays.asList("DD11EE22"));
+    }
+
+    @Test
+    @DisplayName("product-stockable without scope filters: the history branch is the plain m_storage_detail EXISTS")
+    void productStockableWithoutScopeFilters() throws Exception {
+      configureAuthenticatedGet("product-stockable");
+      when(obContext.getReadableOrganizations()).thenReturn(new String[0]);
+
+      servlet.doGet(request, response);
+
+      ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+      verify(session, times(2)).createNativeQuery(sql.capture());
+      for (String q : sql.getAllValues()) {
+        assertTrue(q.contains(" AND ((m_product.isstocked = 'Y' AND m_product.producttype = 'I') OR "
+            + "EXISTS (SELECT 1 FROM m_storage_detail sd WHERE sd.m_product_id = m_product.m_product_id))"), q);
+      }
+    }
+
+    @Test
+    @DisplayName("product SQL is pinned after the helper extraction: warehouse, org tree, role org, category, in that order")
+    void productSqlIsUnchangedByTheHelperExtraction() throws Exception {
+      configureAuthenticatedGet("product");
+      when(request.getParameter("warehouseIds")).thenReturn("AA11BB22");
+      when(request.getParameter("selectedOrgId")).thenReturn("AABB1122CCDD3344");
+      when(request.getParameter("categoryIds")).thenReturn("CA11BB22");
+      when(obContext.getReadableOrganizations()).thenReturn(new String[]{ "A1B2C3" });
+
+      servlet.doGet(request, response);
+
+      ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+      verify(session, times(2)).createNativeQuery(sql.capture());
+      String stock = "EXISTS (SELECT 1 FROM m_storage_detail sd JOIN m_locator l ON l.m_locator_id = sd.m_locator_id"
+          + " WHERE sd.m_product_id = m_product.m_product_id AND ";
+      assertEquals("SELECT COUNT(*) FROM m_product WHERE isactive='Y' AND ad_client_id = :clientId"
+          + " AND (name ILIKE :search OR value ILIKE :search)"
+          + " AND NOT EXISTS (SELECT 1 FROM m_product_category mpc"
+          + " WHERE mpc.m_product_category_id = m_product.m_product_category_id"
+          + " AND mpc.em_etgo_issystemcategory = 'Y')"
+          + " AND " + stock + "l.m_warehouse_id IN (:warehouseIds))"
+          + " AND " + stock + "(ad_isorgincluded(l.ad_org_id, :selectedOrgId, m_product.ad_client_id) <> -1"
+          + " OR ad_isorgincluded(:selectedOrgId, l.ad_org_id, m_product.ad_client_id) <> -1))"
+          + " AND " + stock + "l.ad_org_id IN (:roleOrgIds))"
+          + " AND m_product.m_product_category_id IN (:categoryIds)", sql.getAllValues().get(0));
+    }
+
+    @Test
     @DisplayName("warehouse query with selectedOrgId scopes by the warehouse's own org, not ad_org_warehouse")
     void warehouseWithOrgFilter() throws Exception {
       configureAuthenticatedGet("warehouse");

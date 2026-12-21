@@ -56,6 +56,7 @@ com.etendoerp.go.schemaforge.FinancialAccountHandlerEndpointTypeTest
 com.etendoerp.go.schemaforge.FinancialAccountHandlerProviderLogoTest
 com.etendoerp.go.schemaforge.FinancialAccountHandlerProviderTest
 com.etendoerp.go.schemaforge.FinancialAccountHandlerTest
+com.etendoerp.go.schemaforge.FinancialAccountListSummaryTest
 com.etendoerp.go.schemaforge.FinancialAccountMovementActionsTest
 com.etendoerp.go.schemaforge.FinancialAccountSupportTest
 com.etendoerp.go.schemaforge.FinancialAccountTransactionsEndpointTest

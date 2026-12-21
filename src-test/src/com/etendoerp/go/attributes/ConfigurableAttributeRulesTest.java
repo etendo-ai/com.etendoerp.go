@@ -151,4 +151,32 @@ public class ConfigurableAttributeRulesTest {
     assertNull(ConfigurableAttributeRules.checkValueInput(-0.000123456789, null));
     assertNull(ConfigurableAttributeRules.checkValueInput(7, null));
   }
+
+  /** ETP-6747: the DAL refused a longer text with a raw 500; the rule counts as the DAL does. */
+  @Test
+  public void aTextLongerThanTheLimitIsRefusedAndOneOfTheLimitFits() {
+    assertEquals(ConfigurableAttributeRules.MSG_VALUE_TOO_LONG,
+        ConfigurableAttributeRules.checkTextLength("x".repeat(2001), 2000));
+    assertNull(ConfigurableAttributeRules.checkTextLength("x".repeat(2000), 2000));
+    assertNull(ConfigurableAttributeRules.checkTextLength("", 2000));
+    assertNull(ConfigurableAttributeRules.checkTextLength(null, 2000));
+    assertNull(ConfigurableAttributeRules.checkTextLength(123456, 3));
+  }
+
+  @Test
+  public void theTextLimitIsTheFieldLengthOfTheModelColumn() {
+    org.openbravo.base.model.Property property = org.mockito.Mockito.mock(org.openbravo.base.model.Property.class);
+    org.mockito.Mockito.when(property.getFieldLength()).thenReturn(2000);
+    org.openbravo.base.model.Entity entity = org.mockito.Mockito.mock(org.openbravo.base.model.Entity.class);
+    org.mockito.Mockito.when(entity.getProperty("textValue")).thenReturn(property);
+    org.openbravo.base.model.ModelProvider provider = org.mockito.Mockito.mock(
+        org.openbravo.base.model.ModelProvider.class);
+    org.mockito.Mockito.when(provider.getEntity("ETGO_Attr_Record_Value")).thenReturn(entity);
+    try (org.mockito.MockedStatic<org.openbravo.base.model.ModelProvider> model = org.mockito.Mockito.mockStatic(
+        org.openbravo.base.model.ModelProvider.class)) {
+      model.when(org.openbravo.base.model.ModelProvider::getInstance).thenReturn(provider);
+
+      assertEquals(2000, ConfigurableAttributeRules.textValueMaxLength());
+    }
+  }
 }

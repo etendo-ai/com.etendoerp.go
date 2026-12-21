@@ -157,6 +157,7 @@ public interface SupportAccessStore {
    * Closes as {@link SupportEndReason#REVOKED} every open access of the operator, or of every
    * operator when {@code operatorUserId} is {@code null}, and revokes the sessions of the accesses
    * this call closed (same reason and {@code now}), so a lost role takes effect on the next request.
+   * When the call closed none, no session is touched.
    *
    * @param operatorUserId the operator's {@code AD_User_ID}; {@code null} for all operators
    * @param endedByUserId  who caused it

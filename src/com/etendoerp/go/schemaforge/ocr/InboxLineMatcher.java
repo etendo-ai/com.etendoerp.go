@@ -22,6 +22,8 @@ import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_DESCRIPTION;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_DISCOUNT;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_ID;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_INDEX;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.HISTORY_MATCH_SIMILAR;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_HISTORY_MATCH;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_MATCHED_BY;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_NAME;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_NEW;
@@ -52,14 +54,11 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
-import java.util.stream.Collectors;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
-import com.etendoerp.go.schemaforge.ocr.OcrLookups.Candidate;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Tax;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
@@ -132,15 +131,11 @@ public final class InboxLineMatcher {
    */
   public static List<JSONObject> resolveProducts(OcrLookups lookups, String vendorId,
       List<String> descriptions) throws JSONException {
-    List<List<Candidate>> candidates = lookups.productCandidates(descriptions,
-        InboxProductRanking.SEARCH_CANDIDATES);
-    Optional<List<List<HistoryProduct>>> results = lookups.productHistory(vendorId, descriptions);
-    List<List<HistoryProduct>> history = results.orElseGet(List::of);
+    InboxProductDecision.Batch batch = InboxProductDecision.decideAll(lookups, vendorId,
+        lookups.productHistory(vendorId, descriptions), descriptions);
     List<JSONObject> products = new ArrayList<>();
-    for (int i = 0; i < descriptions.size(); i++) {
-      List<Candidate> forLine = i < candidates.size() ? candidates.get(i) : List.of();
-      List<HistoryProduct> booked = i < history.size() ? history.get(i) : List.of();
-      products.add(product(descriptions.get(i), forLine, booked, results.isPresent()));
+    for (InboxProductDecision decision : batch.decisions()) {
+      products.add(product(decision));
     }
     return products;
   }
@@ -223,61 +218,64 @@ public final class InboxLineMatcher {
   }
 
   /**
-   * The product of one line (ETP-6361). The vendor's history comes first (exactly one booked product
-   * is linked, {@code matchedBy: history}); then {@link InboxProductRanking}: a unique same-name
-   * product is {@code linked} {@code exact}; the best candidate from 70 % of whole-string similarity
-   * is {@code linked} {@code suggested}, chosen for the user (its {@code similarity} is on the line
-   * and on every candidate); the best from 50 % to under 70 % is {@code ambiguous}: candidates listed,
-   * nothing chosen; nothing from 50 % is {@code new}. There is no link by similarity alone.
+   * The product of one line (ETP-6361), rendered from the decision the inbox shares with the MCP
+   * review ({@link InboxProductDecision}). The vendor's history comes first (exactly one booked
+   * product is linked, {@code matchedBy: history}); then {@link InboxProductRanking}: a unique
+   * same-name product is {@code linked} {@code exact}; the best candidate from 70 % of whole-string
+   * similarity is {@code linked} {@code suggested}, chosen for the user (its {@code similarity} is on
+   * the line and on every candidate); the best from 50 % to under 70 % is {@code ambiguous}:
+   * candidates listed, nothing chosen; below 50 %, the one product a single edit away is
+   * {@code linked} {@code suggested} with no similarity (ETP-6364), else {@code new}. There is no link by
+   * similarity alone.
    */
-  private static JSONObject product(String description, List<Candidate> candidates,
-      List<HistoryProduct> history, boolean memoryConfigured) throws JSONException {
-    List<HistoryProduct> booked = history.stream().filter(h -> h.id() != null)
-        .collect(Collectors.toList());
-    InboxProductRanking.Outcome outcome = InboxProductRanking.classify(description, candidates,
-        memoryConfigured);
+  private static JSONObject product(InboxProductDecision decision) throws JSONException {
     JSONObject out = new JSONObject();
-    JSONArray listed = candidatesOf(outcome.ranked());
-    if (booked.size() == 1) {
-      return out.put(K_STATE, S_LINKED).put(K_ID, booked.get(0).id())
-          .put(K_NAME, booked.get(0).name()).put(K_MATCHED_BY, MATCHED_HISTORY)
-          .put(K_CANDIDATES, listed);
-    }
-    switch (outcome.kind()) {
+    JSONArray listed = candidatesOf(decision.ranked());
+    switch (decision.kind()) {
+      case HISTORY:
+        return linked(out, decision, MATCHED_HISTORY).put(K_CANDIDATES, listed);
+      case HISTORY_SIMILAR:
+        // ETP-6364: a near history text links like an identical one (matchedBy history) and adds the
+        // additive key historyMatch: "similar", so the review can say "similar to previous purchases".
+        // Identical history carries no key (byte-identical JSON).
+        return linked(out, decision, MATCHED_HISTORY).put(K_HISTORY_MATCH, HISTORY_MATCH_SIMILAR)
+            .put(K_CANDIDATES, listed);
       case EXACT:
-        out.put(K_STATE, S_LINKED).put(K_ID, outcome.chosen().candidate().id())
-            .put(K_NAME, outcome.chosen().candidate().name()).put(K_MATCHED_BY, MATCHED_EXACT);
-        break;
+        return linked(out, decision, MATCHED_EXACT).put(K_CANDIDATES, listed);
       case SUGGESTED:
         // ETP-6051: the best of several doubtful candidates is chosen for the user, so the line is
         // complete and the review shows it collapsed; the candidates stay to pick another one.
-        out.put(K_STATE, S_LINKED).put(K_ID, outcome.chosen().candidate().id())
-            .put(K_NAME, outcome.chosen().candidate().name())
-            .put(K_MATCHED_BY, MATCHED_SUGGESTED)
-            .put(K_SIMILARITY, outcome.chosen().similarity().doubleValue());
-        break;
+        return linked(out, decision, MATCHED_SUGGESTED)
+            .put(K_SIMILARITY, decision.chosenSimilarity().doubleValue())
+            .put(K_CANDIDATES, listed);
       case DOUBTFUL:
-        out.put(K_STATE, S_AMBIGUOUS).put(K_ID, JSONObject.NULL)
-            .put(K_SIMILARITY, outcome.ranked().get(0).similarity().doubleValue());
-        break;
+        return out.put(K_STATE, S_AMBIGUOUS).put(K_ID, JSONObject.NULL)
+            .put(K_SIMILARITY, decision.ranked().get(0).similarity().doubleValue())
+            .put(K_CANDIDATES, listed);
+      case TYPO:
+        // ETP-6364: one edit away from the description, preselected like a suggestion but WITHOUT a
+        // similarity (the review then shows the plain "Chosen by Copilot" label). The chosen product is
+        // the only candidate, with no similarity either, so the user can see and replace it.
+        return linked(out, decision, MATCHED_SUGGESTED).put(K_CANDIDATES,
+            new JSONArray().put(new JSONObject().put(K_ID, decision.chosen().id())
+                .put(K_NAME, decision.chosen().name())));
+      case HISTORY_CHOICE:
+        // No candidate from the floor up: several booked products are a choice.
+        JSONArray booked = new JSONArray();
+        for (HistoryProduct past : decision.alternatives()) {
+          booked.put(new JSONObject().put(K_ID, past.id()).put(K_NAME, past.name()));
+        }
+        return out.put(K_STATE, S_AMBIGUOUS).put(K_ID, JSONObject.NULL).put(K_CANDIDATES, booked);
       default:
-        return none(history, out);
+        return out.put(K_STATE, S_NEW).put(K_ID, JSONObject.NULL)
+            .put(K_CANDIDATES, new JSONArray());
     }
-    return out.put(K_CANDIDATES, listed);
   }
 
-  /** No candidate from the floor up: several booked products are a choice, otherwise a new product. */
-  private static JSONObject none(List<HistoryProduct> history, JSONObject out)
+  private static JSONObject linked(JSONObject out, InboxProductDecision decision, String matchedBy)
       throws JSONException {
-    if (history.size() > 1) {
-      JSONArray listed = new JSONArray();
-      for (HistoryProduct past : history) {
-        listed.put(new JSONObject().put(K_ID, past.id()).put(K_NAME, past.name()));
-      }
-      return out.put(K_STATE, S_AMBIGUOUS).put(K_ID, JSONObject.NULL).put(K_CANDIDATES, listed);
-    }
-    return out.put(K_STATE, S_NEW).put(K_ID, JSONObject.NULL)
-        .put(K_CANDIDATES, new JSONArray());
+    return out.put(K_STATE, S_LINKED).put(K_ID, decision.chosen().id())
+        .put(K_NAME, decision.chosen().name()).put(K_MATCHED_BY, matchedBy);
   }
 
   /** The kept candidates, each with its whole-string similarity as a number (0 to 100, two decimals). */

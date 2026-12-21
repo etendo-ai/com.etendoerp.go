@@ -57,6 +57,9 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
+import org.openbravo.base.model.Entity;
+import org.openbravo.base.model.ModelProvider;
+import org.openbravo.base.model.Property;
 import org.openbravo.base.provider.OBProvider;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.core.OBContext;
@@ -106,6 +109,10 @@ public class AttributeRecordValuesTest {
   private MockedStatic<NeoAccessHelper> access;
   private MockedStatic<NeoMessageText> messages;
   private MockedStatic<OBProvider> providerStatic;
+  private MockedStatic<ModelProvider> modelProvider;
+
+  /** The length of ETGO_ATTR_RECORD_VALUE.VALUE_TEXT, as the model reports it. */
+  private static final int TEXT_COLUMN_LENGTH = 2000;
 
   private OBDal dal;
   private final Query<ETGOAttrDef> windowQuery = query();
@@ -231,6 +238,15 @@ public class AttributeRecordValuesTest {
     });
     providerStatic = mockStatic(OBProvider.class);
     providerStatic.when(OBProvider::getInstance).thenReturn(provider);
+
+    Property textColumn = mock(Property.class);
+    when(textColumn.getFieldLength()).thenReturn(TEXT_COLUMN_LENGTH);
+    Entity valueEntity = mock(Entity.class);
+    when(valueEntity.getProperty(ETGOAttrRecordValue.PROPERTY_TEXTVALUE)).thenReturn(textColumn);
+    ModelProvider model = mock(ModelProvider.class);
+    when(model.getEntity(ETGOAttrRecordValue.ENTITY_NAME)).thenReturn(valueEntity);
+    modelProvider = mockStatic(ModelProvider.class);
+    modelProvider.when(ModelProvider::getInstance).thenReturn(model);
   }
 
   @After
@@ -242,6 +258,7 @@ public class AttributeRecordValuesTest {
     access.close();
     resolver.close();
     providerStatic.close();
+    modelProvider.close();
   }
 
   // --- fixtures ----------------------------------------------------------------------------------
@@ -679,6 +696,37 @@ public class AttributeRecordValuesTest {
       assertEquals(c[0], error(response).getString("field"));
     }
     assertNothingWritten();
+  }
+
+  /**
+   * ETP-6747: a text longer than the value column reached the DAL, whose length check answered a raw 500
+   * ("ETGO_Attr_Record_Value.textValue: Value too long"). It is refused first, naming the field and the limit.
+   */
+  @Test
+  public void aTextOrListLongerThanTheValueColumnIsInvalidValueNamingTheField() throws Exception {
+    typedDefinitions();
+    String tooLong = "x".repeat(TEXT_COLUMN_LENGTH + 1);
+
+    for (String key : new String[] { TEXT_DEF, LIST_DEF }) {
+      NeoResponse response = AttributeRecordValues.write(write(new JSONObject().put(key, tooLong)));
+
+      assertError(response, 422, "invalid_value", ConfigurableAttributeRules.MSG_VALUE_TOO_LONG);
+      assertEquals(key, error(response).getString("field"));
+      messages.verify(() -> NeoMessageText.text(ConfigurableAttributeRules.MSG_VALUE_TOO_LONG,
+          new Object[] { "name " + key, TEXT_COLUMN_LENGTH }));
+    }
+    assertNothingWritten();
+  }
+
+  @Test
+  public void aTextOfExactlyTheColumnLengthIsWritten() throws Exception {
+    typedDefinitions();
+    String longest = "x".repeat(TEXT_COLUMN_LENGTH);
+
+    NeoResponse response = AttributeRecordValues.write(write(new JSONObject().put(TEXT_DEF, longest)));
+
+    assertEquals(200, response.getHttpStatus());
+    verify(created.get(0)).setTextValue(longest);
   }
 
   @Test

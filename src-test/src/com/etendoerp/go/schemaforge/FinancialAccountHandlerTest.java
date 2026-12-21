@@ -2769,6 +2769,128 @@ public class FinancialAccountHandlerTest {
     }
   }
 
+  /** Builds one whole-set summary group (a currency of the filtered set). */
+  private static FinancialAccountListSummary.Group group(String currencyId, String iso,
+      String balance, long pendingAccounts) {
+    return new FinancialAccountListSummary.Group(currencyId, iso, new BigDecimal(balance),
+        pendingAccounts);
+  }
+
+  /**
+   * With the grouped whole-set query available, the {@code summary} covers every account of the
+   * filtered set even though the page carries a single row: the total is converted, {@code
+   * byCurrency} keeps the raw per-currency sums and {@code accountsWithPending} adds up the
+   * groups' pending-account counts.
+   */
+  @Test
+  public void testAfterHandleGetCrudSummaryCoversWholeFilteredSetNotThePage() throws Exception {
+    NeoContext ctx = getCrudContext(new JSONArray().put(new JSONObject().put("id", ACC_ID)));
+    FinancialAccountsPageHandler.AccountRow onPage =
+        accountRow(ACC_ID, "10.00", EUR_ID, "EUR", true);
+
+    try (MockedStatic<OBContext> obContext = mockSessionContext()) {
+      FinancialAccountsPageHandler loaders =
+          stubLoaders(Arrays.asList(onPage), Collections.emptyMap(), Collections.emptySet());
+      doReturn(new BigDecimal("0.9")).when(loaders).lookupRate(USD_ID, EUR_ID);
+      doReturn(Arrays.asList(group(EUR_ID, "EUR", "1000.00", 2), group(USD_ID, "USD", "250.00", 1)))
+          .when(handler).loadSummaryGroups(ctx);
+
+      NeoResponse out = handler.afterHandle(ctx);
+
+      assertEquals(200, out.getHttpStatus());
+      JSONObject summary = out.getBody().getJSONObject("response").getJSONObject("summary");
+      // 1000 EUR + 250 USD * 0.9 = 1225.00, not the page's 10.00.
+      assertEquals(0, new BigDecimal("1225.00")
+          .compareTo(new BigDecimal(summary.getString("totalBalance"))));
+      assertTrue(summary.getBoolean("totalBalanceApproximate"));
+      JSONArray byCurrency = summary.getJSONArray("byCurrency");
+      assertEquals(2, byCurrency.length());
+      assertEquals("EUR", byCurrency.getJSONObject(0).getString("currencyIso"));
+      assertEquals(0, new BigDecimal("1000.00")
+          .compareTo(new BigDecimal(byCurrency.getJSONObject(0).getString("total"))));
+      assertEquals("USD", byCurrency.getJSONObject(1).getString("currencyIso"));
+      assertEquals(0, new BigDecimal("250.00")
+          .compareTo(new BigDecimal(byCurrency.getJSONObject(1).getString("total"))));
+      assertEquals(3, summary.getJSONObject("pending").getInt("accountsWithPending"));
+    }
+  }
+
+  /**
+   * The whole-set path follows the list's filter literally: a group made only of archived
+   * balances (the user picked Estado = Archivada) is part of the summary, it is not filtered
+   * by an active-only guard as the page-based fallback does.
+   */
+  @Test
+  public void testAfterHandleGetCrudSummaryIncludesGroupOfArchivedBalances() throws Exception {
+    NeoContext ctx = getCrudContext(new JSONArray().put(new JSONObject().put("id", "acc-archived")));
+    FinancialAccountsPageHandler.AccountRow archived =
+        accountRow("acc-archived", "999.00", EUR_ID, "EUR", false);
+    archived.active = false;
+
+    try (MockedStatic<OBContext> obContext = mockSessionContext()) {
+      stubLoaders(Arrays.asList(archived), Collections.emptyMap(), Collections.emptySet());
+      doReturn(Arrays.asList(group(EUR_ID, "EUR", "999.00", 0))).when(handler)
+          .loadSummaryGroups(ctx);
+
+      NeoResponse out = handler.afterHandle(ctx);
+
+      JSONObject summary = out.getBody().getJSONObject("response").getJSONObject("summary");
+      assertEquals(0, new BigDecimal("999.00")
+          .compareTo(new BigDecimal(summary.getString("totalBalance"))));
+      assertEquals(1, summary.getJSONArray("byCurrency").length());
+    }
+  }
+
+  /**
+   * When the request did not go through the default list path (the seam answers {@code null},
+   * MCP), the summary falls back to the rows of the page and archived rows are skipped.
+   */
+  @Test
+  public void testAfterHandleGetCrudSummaryFallsBackToPageRowsWhenNoGroups() throws Exception {
+    NeoContext ctx = getCrudContext(new JSONArray()
+        .put(new JSONObject().put("id", ACC_ID))
+        .put(new JSONObject().put("id", "acc-archived")));
+    FinancialAccountsPageHandler.AccountRow active = accountRow(ACC_ID, "100.00", EUR_ID, "EUR", true);
+    FinancialAccountsPageHandler.AccountRow archived =
+        accountRow("acc-archived", "999.00", EUR_ID, "EUR", false);
+    archived.active = false;
+
+    try (MockedStatic<OBContext> obContext = mockSessionContext()) {
+      stubLoaders(Arrays.asList(active, archived), Collections.emptyMap(), Collections.emptySet());
+      doReturn(null).when(handler).loadSummaryGroups(ctx);
+
+      NeoResponse out = handler.afterHandle(ctx);
+
+      JSONObject summary = out.getBody().getJSONObject("response").getJSONObject("summary");
+      assertEquals(0, new BigDecimal("100.00")
+          .compareTo(new BigDecimal(summary.getString("totalBalance"))));
+    }
+  }
+
+  /**
+   * A failing grouped query must not fail the list: the rows are still enriched, the response is
+   * a 200 and the {@code summary} key is simply absent.
+   */
+  @Test
+  public void testAfterHandleGetCrudGroupedQueryFailureKeepsRowsAndOmitsSummary() throws Exception {
+    NeoContext ctx = getCrudContext(new JSONArray().put(new JSONObject().put("id", ACC_ID)));
+    FinancialAccountsPageHandler.AccountRow row = accountRow(ACC_ID, "100.00", EUR_ID, "EUR", true);
+
+    try (MockedStatic<OBContext> obContext = mockSessionContext()) {
+      stubLoaders(Arrays.asList(row), Collections.emptyMap(), Collections.singleton(ACC_ID));
+      doThrow(new IllegalStateException("boom")).when(handler).loadSummaryGroups(ctx);
+
+      NeoResponse out = handler.afterHandle(ctx);
+
+      assertEquals(200, out.getHttpStatus());
+      JSONObject envelope = out.getBody().getJSONObject("response");
+      assertFalse("no summary when the grouped query fails", envelope.has("summary"));
+      JSONObject first = envelope.getJSONArray("data").getJSONObject(0);
+      assertTrue("rows are still enriched", first.getBoolean("hasTransactions"));
+      assertEquals("EUR", first.getString("currencyIso"));
+    }
+  }
+
   /**
    * A row with no {@code id} cannot be correlated with the loaders, so it keeps the
    * historical contract — {@code hasTransactions} is always present, defaulting to

@@ -699,6 +699,18 @@ class DocumentAvailabilityTest {
     }
 
     @Test
+    @DisplayName("an invoice already sent to TicketBAI rules Reactivate out, saying so")
+    void tbaiSentInvoiceRulesOutReactivate() {
+      try (MockedStatic<InvoiceReactivationGuard> guard = mockStatic(InvoiceReactivationGuard.class)) {
+        guard.when(() -> InvoiceReactivationGuard.computeBlock("I1"))
+            .thenReturn(InvoiceReactivationGuard.Block.tbaiSent());
+
+        assertEquals("This invoice cannot be reactivated: it has already been sent to TicketBAI.",
+            InvoiceDocumentAvailability.unavailable(invoice("CO")).get("documentAction:RE"));
+      }
+    }
+
+    @Test
     @DisplayName("an unblocked invoice, a draft, another record or a failing guard rule nothing out")
     void otherwiseNothing() {
       try (MockedStatic<InvoiceReactivationGuard> guard = mockStatic(InvoiceReactivationGuard.class)) {
