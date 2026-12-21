@@ -77,6 +77,7 @@ import org.openbravo.dal.core.DalUtil;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
+import org.openbravo.model.common.order.Order;
 import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.plm.ProductCategory;
 
@@ -752,6 +753,47 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     assertEquals(0L, groupedCount(Map.of("attrFilters", textFilter("iEquals", "x' or 1=1 --"))));
   }
 
+  /**
+   * ETP-6833, the acceptance path end to end: a real Sales Order list GET with a custom-field filter answers
+   * {@code listTotals} over the filtered orders only (row count and grand total), not over the whole list.
+   */
+  @Test
+  public void aSalesOrderListGetWithAttrFiltersTotalsOnlyTheFilteredOrders() throws Exception {
+    String definition = newDefinitionForSpec("sales-order", "so_text", "T");
+    OBDal.getInstance().flush();
+    JSONObject all = restList("sales-order", new HashMap<>(), null).page().getJSONObject("listTotals");
+    String orgIso = all.getString("orgCurrencyIso");
+    OBQuery<Order> draftOrders = OBDal.getInstance().createQuery(Order.class,
+        "as o where o.salesTransaction = true and o.documentStatus = 'DR' and o.processed = false"
+            + " and o.currency.iSOCode = :iso and coalesce(o.etgoTotalDiscount, 0) = 0"
+            + " and o.grandTotalAmount > 0 order by o.id");
+    draftOrders.setNamedParameter("iso", orgIso);
+    draftOrders.setMaxResult(2);
+    List<Order> orders = draftOrders.list();
+    assertEquals("client A needs two draft sales orders in the organization currency", 2, orders.size());
+    Order kept = orders.get(0);
+    newValue(kept.getId(), definition, marker + "_KEEP", null);
+    newValue(orders.get(1).getId(), definition, marker + "_OTHER", null);
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+    BigDecimal keptTotal = OBDal.getInstance().get(Order.class, kept.getId()).getGrandTotalAmount();
+
+    Map<String, String> filtered = new HashMap<>();
+    filtered.put("attrFilters", textFilter(definition, "iEquals", marker + "_KEEP"));
+    RestCall call = restList("sales-order", filtered, null);
+
+    assertEquals(call.body(), 200, call.response.getHttpStatus());
+    JSONObject totals = call.page().getJSONObject("listTotals");
+    assertEquals(call.body(), 1L, totals.getLong("rowCount"));
+    assertEquals(0, keptTotal.compareTo(
+        new BigDecimal(totals.getJSONObject("columns").getJSONObject("grandTotalAmount").get("amount").toString())));
+    assertEquals(call.ids(), List.of(kept.getId()));
+    // The same GET without the filter totals the whole list, so the filtered totals are not just the page.
+    JSONObject unfiltered = restList("sales-order", new HashMap<>(), null).page().getJSONObject("listTotals");
+    assertTrue(unfiltered.toString(), unfiltered.getLong("rowCount") > 1L);
+  }
+
   /** The count of the list's whole set for these query params, as {@code listTotals} asks it. */
   private static long groupedCount(Map<String, String> query) {
     Map<String, String> params = new HashMap<>(query);
@@ -834,7 +876,12 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   /** {@link #restList(Map)} with an id in the path ({@code /product/<entity>/<recordId>}), or none when null. */
   private static RestCall restList(Map<String, String> query, String recordId) throws Exception {
-    SFSpec spec = CustomFieldTargets.spec("product");
+    return restList("product", query, recordId);
+  }
+
+  /** {@link #restList(Map, String)} over the header list of any allowed window. */
+  private static RestCall restList(String specName, Map<String, String> query, String recordId) throws Exception {
+    SFSpec spec = CustomFieldTargets.spec(specName);
     SFEntity header = CustomFieldTargets.header(spec);
     Class<?> crudType = Class.forName("com.etendoerp.go.schemaforge.NeoCrudHandler");
     Class<?> supportType = Class.forName("com.etendoerp.go.schemaforge.NeoServletSupport");
@@ -873,7 +920,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     entityCrud.setAccessible(true);
     try (MockedStatic<CustomFieldsFlag> flag = mockStatic(CustomFieldsFlag.class, CALLS_REAL_METHODS)) {
       flag.when(CustomFieldsFlag::isEnabled).thenReturn(true);
-      invoke(entityCrud, handler.get(), spec, path.newInstance("product", header.getName(), recordId), "GET",
+      invoke(entityCrud, handler.get(), spec, path.newInstance(specName, header.getName(), recordId), "GET",
           mock(HttpServletRequest.class), mock(HttpServletResponse.class));
     }
     call.hooksCalled = hooksCalled.get();

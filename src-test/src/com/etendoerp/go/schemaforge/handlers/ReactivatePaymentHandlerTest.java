@@ -82,6 +82,7 @@ import org.openbravo.module.remittance.utility.RemittanceStatusUtil;
 import com.etendoerp.go.schemaforge.InvoiceRemittance;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
+import com.etendoerp.go.schemaforge.NeoRefusalException;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.PisDeferredPaymentService;
 import com.etendoerp.go.schemaforge.RemittanceMethodPaymentGuard;
@@ -1234,6 +1235,24 @@ public class ReactivatePaymentHandlerTest {
     ctx.setPreviousResult(NeoResponse.ok(body));
     ReactivatePaymentHandler handler = spy(new ReactivatePaymentHandler());
     Mockito.doThrow(new IllegalStateException("boom")).when(handler)
+        .loadSummaryGroups(any(NeoContext.class));
+
+    NeoResponse result = handler.afterHandle(ctx);
+
+    assertNotNull(result);
+    JSONObject response = result.getBody().getJSONObject("response");
+    assertFalse(response.has("summary"));
+    assertTrue(response.getJSONArray("data").getJSONObject(0).has("pisLocked"));
+  }
+
+  /** ETP-6833: a contributor refusal inside the grouped query leaves no summary and the list still answers. */
+  @Test
+  public void afterHandleOmitsTheSummaryWhenAContributorRefusesInsideTheGroupedQuery() throws JSONException {
+    JSONObject body = singleRecordBody("pay-1");
+    NeoContext ctx = getCtx(null, "GET");
+    ctx.setPreviousResult(NeoResponse.ok(body));
+    ReactivatePaymentHandler handler = spy(new ReactivatePaymentHandler());
+    Mockito.doThrow(new NeoRefusalException(NeoResponse.error(400, "refused"), "KEY")).when(handler)
         .loadSummaryGroups(any(NeoContext.class));
 
     NeoResponse result = handler.afterHandle(ctx);
