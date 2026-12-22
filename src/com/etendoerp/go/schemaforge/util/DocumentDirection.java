@@ -35,6 +35,8 @@ public final class DocumentDirection {
   }
 
   /**
+   * Tells whether the records of a tab carry their own sales or purchase direction.
+   *
    * @param tab the tab written or queried, may be {@code null}
    * @return {@code true} when the tab's table has an active {@code IsSOTrx} column
    */
