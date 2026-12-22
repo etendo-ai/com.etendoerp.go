@@ -34,6 +34,7 @@ import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionRequestBuilder;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionResult;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionService;
+import org.openbravo.module.taxreportlauncher.Exception.OBTL_Exception;
 
 import com.etendoerp.go.schemaforge.data.FiscalDecl;
 import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
@@ -292,6 +293,15 @@ class Fiscal390SubmissionSupport {
       failure.put("missingPeriods", incomplete.missingPeriodsJson());
       FiscalAeatSubmissionSupport.writeJson(response, IncompleteFiscalYearException.HTTP_STATUS,
           failure);
+      return;
+    }
+    OBTL_Exception validation = FiscalDispatchErrors.findValidation(e);
+    if (validation != null) {
+      AbstractFiscalHandler.log.warn("390 submission (decl=" + declId + ") rejected: "
+          + FiscalDispatchErrors.describe(validation));
+      FiscalAeatSubmissionSupport.writeJson(response, FiscalDispatchErrors.SC_VALIDATION,
+          FiscalAeatSubmissionSupport.failureJson(testMode, ERR_SUBMISSION_FAILED,
+              translatedMessage(validation)));
       return;
     }
     AbstractFiscalHandler.log.error(

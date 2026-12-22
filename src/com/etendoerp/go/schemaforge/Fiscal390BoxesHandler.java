@@ -386,6 +386,12 @@ class Fiscal390BoxesHandler extends AbstractFiscalHandler {
             helper.calculateAmounts(org, acctSchema, parameter, taxes, periods, factory);
         return new BigDecimal[] { nonNull(r.getBI()), nonNull(r.getCuota()) };
       }
+
+      @Override
+      public boolean hasAmounts(TaxReportParameter parameter, TaxRate tax) {
+        BigDecimal[] own = amounts(parameter, List.of(tax));
+        return own[0].signum() != 0 || own[1].signum() != 0;
+      }
     };
   }
 

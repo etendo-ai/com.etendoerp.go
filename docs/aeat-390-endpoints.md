@@ -38,6 +38,7 @@ Declarations use `model: "390"`, `period: "0A"`.
 | `409 DUPLICATE_ORDINARY` | `POST /declarations` of a 2nd ordinary 390 for the same org/year — see below |
 | `422 INCOMPLETE_FISCAL_YEAR` | the exercise has no period for some month 1–12 in the fiscal calendar (`boxes`, `sources`, `generate`; see "Annual period") — body `{ error: { status: 422, code, message, year, missingPeriods: [1..12] } }` |
 | `422` | a classic report validation (translated AD message, e.g. missing main IAE activity) |
+| `422` | `generate` / `generate-validated` / `submit` (in its own error shape) when a tax with amounts has no box in the 390, i.e. a `NO_BOX` warning with a `rate`; the message names the taxes. Refused before calling classic, which has no setter for that rate and aborts. `boxes`, `sources` and `validate` keep working |
 | `500` | no 390 tax report up to the year, any other failure |
 
 ## Annual period
@@ -134,7 +135,7 @@ input set.
   "mode":    "liquidation | territory",
   "taxReport": { "searchKey": "AEAT390_2025_Y", "layoutYear": 2025, "fallback": true },
   "inputs":  { "LIQANUAL_VAT_IMPORT": "40" },
-  "warnings": [ { "code": "UNSUPPORTED_RATE | NO_BOX", "parameter": "VAT_PURCHASE_NORMAL", "rate": "3.00" } ],
+  "warnings": [ { "code": "UNSUPPORTED_RATE | NO_BOX", "parameter": "VAT_PURCHASE_NORMAL", "rate": "3.00", "taxes": "names, NO_BOX with a rate only" } ],
   "invoiceBoxes": [ 3, 4, 5, 6, 33, 34, 99 ]
 }
 ```
@@ -693,7 +694,7 @@ file, or the AEAT rejects it; otherwise it is a **warning**.
 | `INACTIVE_TAX_WITH_OPERATIONS` `{tax, invoices}` | warn | an inactive `C_Tax` linked to this report by `OBTL_Tax_Parameter` with posted invoices in the exercise: classic `get390TaxesOrderByRate` reads active taxes only, so they are silently left out | — |
 | `NAME_TRUNCATED` `{field, limit, label?}` | warn | `AEAT390String` cuts: razón social 37, first name / each surname 15, natural-person representative 37 (only with a NIF), legal representative 36 (first 3 by line, `label` = NIF). Measured on what the file keeps (upper case, accents folded, `[^A-Z0-9. ]` dropped) | organization `identity` / `modelo390` |
 | `BOX98_WITH_96_97` | warn | AEAT instructions: [98] empty when [96] or [97] has an amount | box [98] |
-| `NO_BOX` `{parameter, rate}` | warn | calculator warning: a figure the form has no box for (kept in the totals) | — |
+| `NO_BOX` `{parameter, rate}` | warn | calculator warning: a figure the form has no box for (kept in the totals). With a `rate` the file is refused too (422, see "Errors"); without one classic still generates it | — |
 
 The SII-active warning stays on the catalog activation (not repeated as an incident).
 

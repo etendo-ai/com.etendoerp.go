@@ -74,6 +74,7 @@ import org.openbravo.model.ad.utility.Attachment;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionResult;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionService;
+import org.openbravo.module.taxreportlauncher.Exception.OBTL_Exception;
 
 import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.schemaforge.FiscalAeatValidationOutcome.Outcome;
@@ -384,6 +385,21 @@ public class Fiscal390SubmissionSupportTest {
         java.util.Collections.emptyList());
     verify(obDal).commitAndClose();
     verify(attachManager, never()).upload(any(), anyString(), anyString(), anyString(), any());
+  }
+
+  /** ETP-6933: a file refused by a validation is a 422 with its text, and nothing reaches the AEAT. */
+  @Test
+  public void testRefusedFileIsAnswered422AndNeverSent() throws Exception {
+    when(generateSupport.generateContent(eq("org1"), eq(2026), anyMap()))
+        .thenThrow(new OBTL_Exception("Modelo 390", "Tax at 0% has no box"));
+    StringWriter out = new StringWriter();
+    HttpServletResponse resp = response(out);
+
+    JSONObject json = submit(PRODUCTION_BODY, resp, out);
+
+    verify(resp).setStatus(422);
+    assertEquals("Tax at 0% has no box", json.getJSONArray("errors").getString(0));
+    verify(service, never()).submitProduction(any());
   }
 
   /** A transport failure is a 502 SUBMISSION_FAILED and the declaration is untouched. */

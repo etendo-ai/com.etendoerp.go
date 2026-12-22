@@ -279,6 +279,40 @@ public class Fiscal390BoxesCalculatorTest {
     assertBox(r, 49, "1");
   }
 
+  /** The taxes without box of a computation, read from the warnings as the payload carries them. */
+  private static java.util.Set<String> withoutBox(FakeEngine e) {
+    org.codehaus.jettison.json.JSONArray warnings = new org.codehaus.jettison.json.JSONArray();
+    for (Map<String, String> w : Fiscal390BoxesCalculator.compute(e, inputs()).warnings) {
+      warnings.put(new org.codehaus.jettison.json.JSONObject(w));
+    }
+    return Fiscal390BoxesCalculator.taxesWithoutBox(warnings);
+  }
+
+  /**
+   * ETP-6933: only a tax with amounts at a rate without box stops the file. A zero amount, the
+   * rates with a box and a base-only element without box (classic still writes that file) do not.
+   */
+  @Test
+  public void testTaxesWithoutBoxAreOnlyTheOnesClassicAbortsOn() {
+    FakeEngine allowed = new FakeEngine();
+    Param p = allowed.add(Fiscal390BoxesCalculator.VAT_PURCHASE, "VAT_PURCHASE_NORMAL",
+        "OpInterioresBienesServiciosCorrientes", true, true);
+    tax(p, "0", "0", "0");
+    tax(p, "21", "100", "21");
+    Param baseOnly = allowed.add(Fiscal390BoxesCalculator.VOLUME_OPERATIONS, "V",
+        "OpRegEspBienesUsados", false, false);
+    tax(baseOnly, "21", "50", "0");
+    assertEquals(Collections.emptySet(), withoutBox(allowed));
+
+    FakeEngine refused = new FakeEngine();
+    p = refused.add(Fiscal390BoxesCalculator.VAT_PURCHASE, "VAT_PURCHASE_NORMAL",
+        "OpInterioresBienesServiciosCorrientes", true, true);
+    tax(p, "0", "100", "0");
+    when(p.taxes.get(0).getName()).thenReturn("Tax at 0%");
+    tax(p, "21", "100", "21");
+    assertEquals(Collections.singleton("Tax at 0%"), withoutBox(refused));
+  }
+
   /** Zero-amount rates and parameters with no taxes produce no box. */
   @Test
   public void testZeroAmountsAndEmptyParametersAreSkipped() {
