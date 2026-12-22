@@ -19,10 +19,8 @@ package com.etendoerp.go.schemaforge;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -76,7 +74,7 @@ import com.etendoerp.go.schemaforge.util.NeoTrl;
  * a lookup that fails is logged (class name only, never document text) and answers "nothing found" or
  * "unknown".</p>
  */
-public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLookups {
+public final class PurchaseInvoiceOcrLookups extends PurchaseInvoiceVendorAddressLookups {
 
   /** The name the OCR configuration uses to bind a document type to these lookups. */
   public static final String RESOLVER = "purchase-invoice";
@@ -576,38 +574,6 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
     return first == null || StringUtils.isBlank(first.optString(KEY_ID, ""))
         ? new Address(AddressState.MISSING, null)
         : new Address(AddressState.PRESENT, first.optString(KEY_ID));
-  }
-
-  @Override
-  public boolean vendorOrganizationWritable(String vendorId) {
-    return InvoiceInboxVendorAddressRefresh.vendorWritable(vendorId);
-  }
-
-  @Override
-  public boolean vendorHasActiveLocation(String vendorId) {
-    if (StringUtils.isBlank(vendorId)) {
-      return true;
-    }
-    try {
-      OBQuery<Location> query = OBDal.getInstance().createQuery(Location.class,
-          "as l where l.businessPartner.id = :vendor and l.active = true"
-              + " and l.client.id in (:clients) and l.organization.id in (:orgs)");
-      query.setNamedParameter("vendor", vendorId);
-      query.setNamedParameter("clients", Arrays.asList(
-          OBContext.getOBContext().getReadableClients()));
-      // the same organization visibility as vendorAddress (the invoice header's selector: the readable
-      // organizations of the user plus "*"): a location the user cannot see must not be reported as
-      // an existing address that is merely not bill-to (ETP-6843)
-      Set<String> orgs = new LinkedHashSet<>(Arrays.asList(
-          OBContext.getOBContext().getReadableOrganizations()));
-      orgs.add("0");
-      query.setNamedParameter("orgs", orgs);
-      query.setMaxResult(1);
-      return !query.list().isEmpty();
-    } catch (RuntimeException e) {
-      log.warn("OCR vendor locations lookup failed: {}", e.getClass().getSimpleName());
-      return true;
-    }
   }
 
   @Override

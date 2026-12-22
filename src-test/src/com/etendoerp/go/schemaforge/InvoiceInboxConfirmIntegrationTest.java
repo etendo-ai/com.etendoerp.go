@@ -436,15 +436,15 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     String product = "Edited vendor item " + marker;
     String vendorId = vendorOf(firstOfTheSupplier(newVendor(), product, "EDV-A"));
     String idB = twin("EDV-B", newVendor().put(USER_CREATED, true), product);
-    String before = tokenOf(idB);
-    Thread.sleep(25);
+    String tokenBefore = tokenOf(idB);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(2);
 
     NeoResponse refused = InvoiceInboxConfirm.confirm(idB, null);
 
     assertEquals(refused.getBody().toString(), 409, refused.getHttpStatus());
     JSONObject error = refused.getBody().getJSONObject(ERROR);
     assertEquals("vendor_exists", error.getString(CODE));
-    assertNotEquals("the token moved with the stored link", before, error.getString("updated"));
+    assertNotEquals("the token moved with the stored link", tokenBefore, error.getString("updated"));
     assertEquals(tokenOf(idB), error.getString("updated"));
     assertTrue(error.getJSONObject("vendor").getBoolean("linked"));
     assertEquals("the vendor the first document created has its address", "PRESENT",
@@ -832,7 +832,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     String idB = twin("RDYNA-B", withoutPrintedAddress(newVendor()),
         "Ready no address item " + marker);
     markReady(idB);
-    Thread.sleep(25);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(2);
 
     NeoResponse refused = InvoiceInboxConfirm.confirm(idB, null);
 
@@ -853,7 +853,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     String number = "DUPTOK-1";
     JSONObject first = firstOfTheSupplier(newVendor(), "Duplicate token item " + marker, number);
     String idB = twin(number, newVendor(), "Other token item " + marker);
-    Thread.sleep(25);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(2);
 
     NeoResponse refused = InvoiceInboxConfirm.confirm(idB, null);
 
@@ -892,7 +892,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     IncomingDocument row = OBDal.getInstance().get(IncomingDocument.class, id);
     String documentBefore = row.getCurrentData();
     String tokenBefore = tokenOf(id);
-    Thread.sleep(25);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(2);
 
     InvoiceInboxApply.Corrected none = InvoiceInboxApply.applyCorrection(row, edit -> {
     });

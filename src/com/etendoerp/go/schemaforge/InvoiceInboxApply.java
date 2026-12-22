@@ -357,10 +357,16 @@ final class InvoiceInboxApply {
     if (OP_SET_HEADER.equals(op.optString(KEY_OP))) {
       InvoiceInboxPaymentTerms.validateShape(op);
     }
-    if (OP_NEW_VENDOR.equals(op.optString(KEY_OP)) && op.has(KEY_FIELDS)) {
+    validateVendorFieldsOf(op);
+  }
+
+  /** The {@code fields} of {@code newVendor} (optional) and {@code linkedVendorAddress} (required). */
+  private static void validateVendorFieldsOf(JSONObject op) {
+    String name = op.optString(KEY_OP);
+    if (OP_NEW_VENDOR.equals(name) && op.has(KEY_FIELDS)) {
       validateVendorFields(op.opt(KEY_FIELDS), VENDOR_FIELDS);
     }
-    if (OP_LINKED_VENDOR_ADDRESS.equals(op.optString(KEY_OP))) {
+    if (OP_LINKED_VENDOR_ADDRESS.equals(name)) {
       // the fields are the whole point of this operation: required, unlike newVendor's
       validateVendorFields(op.opt(KEY_FIELDS), ADDRESS_FIELDS);
     }
@@ -407,6 +413,12 @@ final class InvoiceInboxApply {
   /** What a correction does to the working copy of a document: the body of an edit. */
   @FunctionalInterface
   interface Correction {
+    /**
+     * Applies the correction to the working copy.
+     *
+     * @param edit the working copy of the document
+     * @throws JSONException when the document cannot be rewritten
+     */
     void apply(Edit edit) throws JSONException;
   }
 

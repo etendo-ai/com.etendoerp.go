@@ -258,6 +258,7 @@ public class InvoiceInboxConfirmRaceIntegrationTest extends WeldBaseTest {
    */
   private NeoResponse[] confirmTogetherWithoutDeadlock(String idA, String idB) throws Exception {
     long deadlocksBefore = deadlocks();
+    long commitsBefore = commits();
     long logBefore = pgLogDeadlockLines();
     CountDownLatch go = new CountDownLatch(1);
     ExecutorService pool = Executors.newFixedThreadPool(2);
@@ -269,8 +270,9 @@ public class InvoiceInboxConfirmRaceIntegrationTest extends WeldBaseTest {
       NeoResponse answerB = b.get(120, TimeUnit.SECONDS);
       assertEquals(answerA.getBody().toString(), 200, answerA.getHttpStatus());
       assertEquals(answerB.getBody().toString(), 200, answerB.getHttpStatus());
-      // the statistics are reported by the backends with a short delay
-      Thread.sleep(2500);
+      // the statistics are reported by the backends with a short delay: wait until the commits of both
+      // confirmations show in them (every counter of a backend is reported together), up to a bound
+      InvoiceInboxCommittedFixtures.awaitCondition(() -> commits() >= commitsBefore + 2, 10_000);
       assertEquals("PostgreSQL reported a deadlock", deadlocksBefore, deadlocks());
       assertEquals("the PostgreSQL log has a new deadlock", logBefore, pgLogDeadlockLines());
       return new NeoResponse[] { answerA, answerB };
@@ -294,6 +296,22 @@ public class InvoiceInboxConfirmRaceIntegrationTest extends WeldBaseTest {
               "SELECT c_bpartner_location_id FROM c_invoice WHERE c_invoice_id = :id",
               column("c_invoice_id", id)));
     }
+  }
+
+  /** The transactions PostgreSQL has counted as committed for this database (read in a fresh transaction). */
+  private long commits() {
+    OBDal.getInstance().rollbackAndClose();
+    long value = Long.parseLong(InvoiceInboxCommittedFixtures.plain(
+        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()"));
+    OBDal.getInstance().rollbackAndClose();
+    return value;
+  }
+
+  /** Whether a backend of this database is waiting for a lock somebody else holds. */
+  private static boolean aBackendWaitsForALock() {
+    return Long.parseLong(InvoiceInboxCommittedFixtures.plain(
+        "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database"
+            + " WHERE NOT l.granted AND d.datname = current_database()")) > 0;
   }
 
   /** The deadlocks PostgreSQL has counted for this database (read in a fresh transaction). */
@@ -370,11 +388,13 @@ public class InvoiceInboxConfirmRaceIntegrationTest extends WeldBaseTest {
         MockedStatic<InvoiceInboxTiming> timing = Mockito.mockStatic(InvoiceInboxTiming.class,
             inv -> "freezeAtConfirm".equals(inv.getMethod().getName())
                 ? InvoiceInboxTiming.Times.NONE : inv.callRealMethod())) {
-      // the real completion commits what the unit wrote; the pause keeps the holder of the locks
-      // inside its transaction while the other confirmation is asking for them
+      // the real completion commits what the unit wrote; the wait keeps the holder of the locks inside
+      // its transaction until the other confirmation is really waiting for them (a bound passes when
+      // nobody ever needs them)
       completion.when(() -> InvoiceCompletionService.completeInvoiceOrThrow(anyString(), any()))
           .thenAnswer(inv -> {
-            Thread.sleep(1500);
+            InvoiceInboxCommittedFixtures.awaitCondition(
+                InvoiceInboxConfirmRaceIntegrationTest::aBackendWaitsForALock, 2_000);
             OBDal.getInstance().commitAndClose();
             return null;
           });

@@ -180,7 +180,7 @@ final class InvoiceInboxConfirmWork {
     }
 
     /** Records what the confirmation linked to existing records (ETP-6843); returns this. */
-    Done linkedAtConfirm(JSONObject linked) {
+    Done withLinked(JSONObject linked) {
       this.linkedAtConfirm = linked;
       return this;
     }

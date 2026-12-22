@@ -198,19 +198,13 @@ public final class AddressLineSplitter {
    * backwards, once.
    */
   private static Parts kilometreMarker(String line) {
-    int pos = line.length();
-    int digitsEnd = pos;
-    while (pos > 0 && isAsciiDigit(line.charAt(pos - 1))) {
-      pos--;
-    }
+    int digitsEnd = line.length();
+    int pos = skipDigitsBack(line, digitsEnd);
     if (pos == digitsEnd) {
       return null;
     }
     if (pos > 1 && isDecimalMark(line.charAt(pos - 1)) && isAsciiDigit(line.charAt(pos - 2))) {
-      pos--;
-      while (pos > 0 && isAsciiDigit(line.charAt(pos - 1))) {
-        pos--;
-      }
+      pos = skipDigitsBack(line, pos - 1);
     }
     while (pos > 0 && (line.charAt(pos - 1) == ' ' || line.charAt(pos - 1) == '\t')) {
       pos--;
@@ -218,14 +212,25 @@ public final class AddressLineSplitter {
     if (pos > 0 && line.charAt(pos - 1) == '.') {
       pos--;
     }
-    if (pos < 2 || !line.regionMatches(true, pos - 2, "km", 0, 2)) {
-      return null;
+    return endsWithKmWord(line, pos) ? new Parts(line, "", "") : null;
+  }
+
+  /** The index where the run of ASCII digits that ends at {@code end} starts. */
+  private static int skipDigitsBack(String line, int end) {
+    int pos = end;
+    while (pos > 0 && isAsciiDigit(line.charAt(pos - 1))) {
+      pos--;
     }
-    int kmStart = pos - 2;
-    if (kmStart > 0 && !isGapChar(line.charAt(kmStart - 1))) {
-      return null;
+    return pos;
+  }
+
+  /** Whether {@code km} (any case) ends at {@code end} and is a whole word: nothing or a gap before it. */
+  private static boolean endsWithKmWord(String line, int end) {
+    if (end < 2 || !line.regionMatches(true, end - 2, "km", 0, 2)) {
+      return false;
     }
-    return new Parts(line, "", "");
+    int kmStart = end - 2;
+    return kmStart == 0 || isGapChar(line.charAt(kmStart - 1));
   }
 
   // ── Street[,] Number ─────────────────────────────────────────────────────────────────────────

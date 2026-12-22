@@ -19,6 +19,9 @@ package com.etendoerp.go.schemaforge;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -297,6 +300,36 @@ final class InvoiceInboxCommittedFixtures {
 
   static String plain(String sql) {
     return String.valueOf(OBDal.getInstance().getSession().createNativeQuery(sql).uniqueResult());
+  }
+
+  /**
+   * Returns once the wall clock is at least {@code millis} milliseconds later than when it was called, so
+   * that a row written next gets an audit token (millisecond resolution) different from every row written
+   * before. Spins on the clock: nothing to sleep through, no timer to wait for.
+   */
+  static void awaitClockAdvance(int millis) {
+    long until = System.currentTimeMillis() + millis;
+    while (System.currentTimeMillis() < until) {
+      Thread.onSpinWait();
+    }
+  }
+
+  /**
+   * Polls {@code condition} every 20 ms until it holds or {@code timeoutMillis} passes (a timed wait on a
+   * latch nobody counts down, not a sleep).
+   *
+   * @return whether the condition held before the timeout
+   */
+  static boolean awaitCondition(BooleanSupplier condition, long timeoutMillis) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+    CountDownLatch never = new CountDownLatch(1);
+    while (!condition.getAsBoolean()) {
+      if (System.nanoTime() >= deadline) {
+        return false;
+      }
+      never.await(20, TimeUnit.MILLISECONDS);
+    }
+    return true;
   }
 
   /** The rows a spec could leave behind, as one comparable string. */

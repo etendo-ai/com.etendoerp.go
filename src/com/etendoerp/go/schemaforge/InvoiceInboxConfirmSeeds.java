@@ -206,20 +206,38 @@ final class InvoiceInboxConfirmSeeds {
     return relaxedCountryId(printed, countries);
   }
 
+  /** The connectors after a country word, longest first, the empty one last; declared BEFORE the prefixes that use it. */
+  private static final List<String> COUNTRY_CONNECTORS = List.of(" de la", " de los", " de las",
+      " del", " de", "");
+
   /**
    * The leading words that dress a country's name on a document without being part of it: "República
    * [Federal|Oriental|Bolivariana|Islámica] [de|del|de la|de los|de las]", "Rep.", "Republic of [the]",
    * "Reino de...", "Kingdom of [the]". Matched on the folded text (lower case, no accents); "República
    * Argentina" has no connector, so it is optional. The twin of {@code COUNTRY_PREFIX} of the SPA
-   * ({@code invoiceInboxCountry.js}), which is the reference: keep both in step. Bounded alternatives, no
-   * nested quantifier: linear on any input.
+   * ({@code invoiceInboxCountry.js}), which is the reference: keep both in step. Every candidate ends with
+   * the blank that must follow it and they are listed in the order the SPA's regular expression prefers
+   * them (a longer variant first, the bare word last); the first one the key starts with wins.
    */
-  private static final java.util.regex.Pattern COUNTRY_PREFIX = java.util.regex.Pattern.compile(
-      "^(?:republica(?: (?:federal|oriental|bolivariana|islamica))?(?: (?:de la|de los|de las|del|de))?"
-          + "|rep\\.?(?: (?:de la|de los|de las|del|de))?"
-          + "|republic of(?: the)?"
-          + "|reino (?:de la|de los|de las|del|de)"
-          + "|kingdom of(?: the)?) ");
+  private static final List<String> COUNTRY_PREFIXES = countryPrefixes();
+
+  private static List<String> countryPrefixes() {
+    List<String> out = new ArrayList<>();
+    for (String lead : List.of("republica federal", "republica oriental", "republica bolivariana",
+        "republica islamica", "republica", "rep.", "rep")) {
+      for (String connector : COUNTRY_CONNECTORS) {
+        out.add(lead + connector + " ");
+      }
+    }
+    out.add("republic of the ");
+    out.add("republic of ");
+    for (String connector : COUNTRY_CONNECTORS.subList(0, COUNTRY_CONNECTORS.size() - 1)) {
+      out.add("reino" + connector + " "); // the connector is required here
+    }
+    out.add("kingdom of the ");
+    out.add("kingdom of ");
+    return List.copyOf(out);
+  }
 
   /** Names whose prefix-stripped form is ANOTHER country: "Republic of China" is Taiwan, stripped it would read China. */
   private static final Set<String> NEVER_STRIPPED = Set.of("republica de china", "republic of china",
@@ -283,12 +301,13 @@ final class InvoiceInboxConfirmSeeds {
     if (NEVER_STRIPPED.contains(key)) {
       return null;
     }
-    java.util.regex.Matcher matcher = COUNTRY_PREFIX.matcher(key);
-    if (!matcher.find()) {
-      return null;
+    for (String prefix : COUNTRY_PREFIXES) {
+      if (key.startsWith(prefix)) {
+        String rest = key.substring(prefix.length()).trim();
+        return rest.isEmpty() ? null : rest;
+      }
     }
-    String rest = key.substring(matcher.end()).trim();
-    return rest.isEmpty() ? null : rest;
+    return null;
   }
 
   /**

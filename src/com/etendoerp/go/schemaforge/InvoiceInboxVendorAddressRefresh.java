@@ -129,6 +129,11 @@ final class InvoiceInboxVendorAddressRefresh {
     }
   }
 
+  /** The lookups as given, an empty one for a caller that passes none (the callers are tolerant, never null-throwing). */
+  private static Optional<OcrLookups> orEmpty(Optional<OcrLookups> lookups) {
+    return Objects.requireNonNullElse(lookups, Optional.empty());
+  }
+
   /**
    * The vendor's address read now.
    *
@@ -137,7 +142,7 @@ final class InvoiceInboxVendorAddressRefresh {
    * @return the address; {@code UNKNOWN} when it cannot be read (no lookups, no vendor id, a failure)
    */
   static OcrLookups.Address live(String vendorId, Optional<OcrLookups> lookups) {
-    if (StringUtils.isBlank(vendorId) || lookups == null || lookups.isEmpty()) {
+    if (StringUtils.isBlank(vendorId) || orEmpty(lookups).isEmpty()) {
       return UNKNOWN;
     }
     try {
@@ -159,7 +164,7 @@ final class InvoiceInboxVendorAddressRefresh {
    * nothing is created) when it cannot be asked.
    */
   static boolean hasActiveLocation(String vendorId, Optional<OcrLookups> lookups) {
-    if (StringUtils.isBlank(vendorId) || lookups == null || lookups.isEmpty()) {
+    if (StringUtils.isBlank(vendorId) || orEmpty(lookups).isEmpty()) {
       return true;
     }
     try {
@@ -202,7 +207,7 @@ final class InvoiceInboxVendorAddressRefresh {
    * lookups, in admin mode). {@code false} when it cannot be asked: nothing is offered.
    */
   static boolean creatable(String vendorId, Optional<OcrLookups> lookups) {
-    if (StringUtils.isBlank(vendorId) || lookups == null || lookups.isEmpty()) {
+    if (StringUtils.isBlank(vendorId) || orEmpty(lookups).isEmpty()) {
       return false;
     }
     try {
@@ -336,7 +341,7 @@ final class InvoiceInboxVendorAddressRefresh {
       return;
     }
     try {
-      InboxTaxIdKey.seed(lookups == null ? null : lookups.orElse(null), extracted);
+      InboxTaxIdKey.seed(orEmpty(lookups).orElse(null), extracted);
     } catch (JSONException | RuntimeException e) {
       log.warn("Invoice inbox tax id key overlay failed: {}", e.getClass().getSimpleName());
     }

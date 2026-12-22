@@ -311,7 +311,7 @@ public class InvoiceInboxLinkedAddressIntegrationTest extends WeldBaseTest {
     insertAddress(vendorId, marker);
     String id = row("PENDING_REVIEW", false, linked(vendorId, "MISSING", null));
     String token = tokenOf(id);
-    Thread.sleep(25);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(2);
 
     NeoResponse answer = apply(id, token, new JSONObject().put("op", "setHeader")
         .put("documentNo", "EDIT-2"));
@@ -331,7 +331,7 @@ public class InvoiceInboxLinkedAddressIntegrationTest extends WeldBaseTest {
     insertAddress(vendorId, marker);
     String id = row("PENDING_REVIEW", false, linked(vendorId, "MISSING", null));
     String token = tokenOf(id);
-    Thread.sleep(25);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(2);
 
     NeoResponse answer = apply(id, token, new JSONObject().put("op", "selectVendor")
         .put(ID, vendorId));
@@ -350,7 +350,7 @@ public class InvoiceInboxLinkedAddressIntegrationTest extends WeldBaseTest {
     String id = row("PENDING_REVIEW", false, linked(vendorId, "MISSING", null));
     apply(id, tokenOf(id), new JSONObject().put("op", "selectVendor").put(ID, vendorId));
     Snapshot stored = snapshot(id);
-    Thread.sleep(25);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(2);
 
     NeoResponse answer = apply(id, tokenOf(id), new JSONObject().put("op", "selectVendor")
         .put(ID, vendorId));
@@ -384,7 +384,7 @@ public class InvoiceInboxLinkedAddressIntegrationTest extends WeldBaseTest {
     insertAddress(vendorId, marker);
     String id = row("PENDING_REVIEW", false, linked(vendorId, "MISSING", null));
     String token = tokenOf(id);
-    Thread.sleep(25);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(2);
 
     NeoResponse answer = InvoiceInboxMarkReviewed.markReviewed(id,
         new JSONObject().put(UPDATED, token));
@@ -466,7 +466,7 @@ public class InvoiceInboxLinkedAddressIntegrationTest extends WeldBaseTest {
     String id = row("PENDING_REVIEW", false, linked(vendorId, "MISSING", null));
     long locations = count("c_location");
     String token = tokenOf(id);
-    Thread.sleep(25);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(2);
 
     NeoResponse answer = addressOp(id, token, new JSONObject().put("address", "Calle Nueva 5")
         .put("city", "Huesca"));
@@ -491,7 +491,7 @@ public class InvoiceInboxLinkedAddressIntegrationTest extends WeldBaseTest {
         .put("city", "Zaragoza"));
     String id = row("PENDING_REVIEW", false, block);
     Snapshot stored = snapshot(id);
-    Thread.sleep(25);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(2);
 
     NeoResponse answer = addressOp(id, tokenOf(id), new JSONObject().put("address", "Calle Mayor 1")
         .put("city", "Zaragoza"));

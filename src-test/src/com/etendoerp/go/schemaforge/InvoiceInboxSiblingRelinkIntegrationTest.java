@@ -139,7 +139,7 @@ public class InvoiceInboxSiblingRelinkIntegrationTest extends WeldBaseTest {
     List<String> all = List.of(pending, ready, error);
     List<String> tokens = tokens(all);
     commit();
-    Thread.sleep(25);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(2);
 
     InvoiceInboxSiblingRelink.afterConfirm(confirmed, CLIENT_ID, vendorId);
 
@@ -200,7 +200,7 @@ public class InvoiceInboxSiblingRelinkIntegrationTest extends WeldBaseTest {
     List<String> documents = columns(untouched, "current_data");
     List<String> tokens = tokens(untouched);
     commit();
-    Thread.sleep(25);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(2);
 
     InvoiceInboxSiblingRelink.afterConfirm(confirmed, CLIENT_ID, vendorId);
 
@@ -212,7 +212,7 @@ public class InvoiceInboxSiblingRelinkIntegrationTest extends WeldBaseTest {
 
   @Test
   public void withoutACreatedVendorNothingIsTouched() throws Exception {
-    String vendorId = vendor();
+    vendor();
     String confirmed = confirmedRow();
     String sibling = sibling(STATUS_PENDING, taxId, false, newVendorBlock(), "Idle " + marker);
     List<String> ids = List.of(sibling, confirmed);
@@ -277,7 +277,7 @@ public class InvoiceInboxSiblingRelinkIntegrationTest extends WeldBaseTest {
         + " current_data = :data WHERE etgo_incoming_document_id = :id")
         .setParameter("data", "{not json").setParameter(ID, broken).executeUpdate();
     commit();
-    Thread.sleep(25);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(2);
     String good = sibling(STATUS_PENDING, taxId, false, newVendorBlock(), "Good " + marker);
     String alsoGood = sibling("READY", taxId, false, newVendorBlock(), "Also good " + marker);
     commit();
@@ -560,7 +560,7 @@ public class InvoiceInboxSiblingRelinkIntegrationTest extends WeldBaseTest {
     String id = InvoiceInboxCommittedFixtures.row(clientId, orgId, status,
         marker + "-" + (++counter) + ".pdf", taxIdColumn, adjusted, reviewed, current,
         InvoiceInboxCommittedFixtures.extraction(printed));
-    Thread.sleep(3);
+    InvoiceInboxCommittedFixtures.awaitClockAdvance(3);
     return id;
   }
 

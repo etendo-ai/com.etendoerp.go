@@ -107,6 +107,7 @@ final class InvoiceInboxConfirm {
    * another document had created meanwhile: {@code {vendor: boolean, products: n}}.
    */
   static final String KEY_LINKED_AT_CONFIRM = "linkedAtConfirm";
+  private static final String KEY_ERROR = "error";
 
   private InvoiceInboxConfirm() {
   }
@@ -195,7 +196,7 @@ final class InvoiceInboxConfirm {
         shareSeconds(shareMs, startedNanos));
     InvoiceInboxTelemetry.documentConfirmed(done.adjusted, clientId, times);
     if (rematch.linkedAnything()) {
-      done = done.linkedAtConfirm(rematch.toJson());
+      done = done.withLinked(rematch.toJson());
     }
     // ETP-6843: the pending documents of the same new supplier now have a vendor to link to
     InvoiceInboxSiblingRelink.afterConfirm(rowId, clientId, done.vendorId);
@@ -210,7 +211,7 @@ final class InvoiceInboxConfirm {
    */
   private static NeoResponse withStoredToken(NeoResponse refusal, IncomingDocument row)
       throws JSONException {
-    JSONObject error = refusal.getBody() == null ? null : refusal.getBody().optJSONObject("error");
+    JSONObject error = refusal.getBody() == null ? null : refusal.getBody().optJSONObject(KEY_ERROR);
     if (error != null && !error.has(KEY_UPDATED)) {
       error.put(KEY_UPDATED, NeoDateFormat.toAuditToken(row.getUpdated()))
           .put(InvoiceInboxEditGate.KEY_DOCUMENT_STATUS, row.getStatus());
@@ -241,14 +242,14 @@ final class InvoiceInboxConfirm {
 
   /** The AD message keys of an error response ({@code error.messageKeys}); empty when none. */
   private static List<String> messageKeysOf(NeoResponse response) {
-    JSONObject error = response.getBody() == null ? null : response.getBody().optJSONObject("error");
+    JSONObject error = response.getBody() == null ? null : response.getBody().optJSONObject(KEY_ERROR);
     return InvoiceInboxFailureDetail.messageKeysOf(
         error == null ? null : error.optJSONArray("messageKeys"));
   }
 
   /** The English message of an error response, empty when it has none. */
   private static String messageOf(NeoResponse response) {
-    JSONObject error = response.getBody() == null ? null : response.getBody().optJSONObject("error");
+    JSONObject error = response.getBody() == null ? null : response.getBody().optJSONObject(KEY_ERROR);
     return error == null ? "" : error.optString("message", "");
   }
 
