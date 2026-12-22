@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import java.util.List;
+import java.util.function.Predicate;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -33,6 +34,7 @@ import com.etendoerp.go.schemaforge.data.IncomingDocument;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFField;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.ocr.PaymentMethodResolver;
 
 /**
  * The payment term the purchase invoice header would show by default (ETP-6360): what the
@@ -50,7 +52,10 @@ final class InvoiceInboxHeaderTermDefault {
   private static final String SPEC = "purchase-invoice";
   private static final String ENTITY = "Header";
   private static final String COLUMN = "C_PaymentTerm_ID";
+  private static final String METHOD_COLUMN = "FIN_Paymentmethod_ID";
   private static final String ORGANIZATION = "organization";
+  /** Combo options read when the first one is not usable. */
+  private static final int COMBO_SCAN = 200;
 
   private InvoiceInboxHeaderTermDefault() {
   }
@@ -63,27 +68,57 @@ final class InvoiceInboxHeaderTermDefault {
    * @return the term id, or {@code null} when the header shows none (or it cannot be resolved)
    */
   static String termId(IncomingDocument row) {
-    if (row.getOrganization() == null) {
+    return row.getOrganization() == null ? null
+        : fieldDefault(row.getOrganization().getId(), COLUMN);
+  }
+
+  /**
+   * The id of the payment method the purchase invoice header defaults give a record of the
+   * organization (ETP-6890); same chain as {@link #termId}, for the method column.
+   *
+   * @param organizationId the organization of the document
+   * @return the first usable method id (active, can pay, of the client and organization tree), or
+   *         {@code null} when there is none (or it cannot be resolved)
+   */
+  static String methodId(String organizationId) {
+    if (organizationId == null) {
       return null;
     }
+    String client = OBContext.getOBContext().getCurrentClient().getId();
+    return fieldDefault(organizationId, METHOD_COLUMN,
+        id -> PaymentMethodResolver.usable(client, organizationId, id) != null);
+  }
+
+  private static String fieldDefault(String organizationId, String column) {
+    return fieldDefault(organizationId, column, null);
+  }
+
+  /**
+   * The header default of one column. With an {@code accept} rule the value is the endpoint's own
+   * when accepted, else the first combo option that is: the options are filtered BEFORE the first
+   * is taken, so one unusable option sorting first does not hide the usable ones.
+   */
+  private static String fieldDefault(String organizationId, String column,
+      Predicate<String> accept) {
     OBContext.setAdminMode(true);
     try {
       SFSpec spec = NeoServletSupport.findSpec(SPEC);
       SFEntity entity = spec == null ? null : header(spec.getId());
-      SFField field = entity == null ? null : paymentTermField(entity.getId());
+      SFField field = entity == null ? null : headerField(entity.getId(), column);
       if (field == null || entity.getADTab() == null) {
         return null;
       }
       NeoContext ctx = NeoContext.builder().specName(SPEC).entityName(ENTITY).httpMethod("GET")
           .adTab(entity.getADTab()).sfEntity(entity).obContext(OBContext.getOBContext())
-          .requestBody(new JSONObject().put(ORGANIZATION, row.getOrganization().getId()))
+          .requestBody(new JSONObject().put(ORGANIZATION, organizationId))
           .endpointType(NeoEndpointType.DEFAULTS).build();
-      Object id = NeoSingleFieldDefault.resolve(ctx, field, null);
+      Object id = accept == null ? NeoSingleFieldDefault.resolve(ctx, field, null)
+          : NeoSingleFieldDefault.resolveAccepted(ctx, field, null, accept, COMBO_SCAN);
       return id == null ? null : id.toString();
     } catch (Exception e) {
-      log.warn("Invoice inbox could not resolve the purchase invoice default payment term: {}",
+      log.warn("Invoice inbox could not resolve the purchase invoice default {}: {}", column,
           e.getClass().getSimpleName());
-      log.debug("Purchase invoice default payment term failure: {}", e.getMessage(), e);
+      log.debug("Purchase invoice default failure: {}", e.getMessage(), e);
       return null;
     } finally {
       OBContext.restorePreviousMode();
@@ -101,13 +136,13 @@ final class InvoiceInboxHeaderTermDefault {
     return found.isEmpty() ? null : found.get(0);
   }
 
-  private static SFField paymentTermField(String entityId) {
+  private static SFField headerField(String entityId, String column) {
     OBCriteria<SFField> criteria = OBDal.getInstance().createCriteria(SFField.class);
     criteria.add(Restrictions.eq(SFField.PROPERTY_ETGOSFENTITY + ".id", entityId));
     criteria.add(Restrictions.eq(SFField.PROPERTY_ISACTIVE, true));
     criteria.add(Restrictions.eq(SFField.PROPERTY_ISINCLUDED, true));
     criteria.createAlias(SFField.PROPERTY_ADCOLUMN, "col");
-    criteria.add(Restrictions.eq("col." + Column.PROPERTY_DBCOLUMNNAME, COLUMN));
+    criteria.add(Restrictions.eq("col." + Column.PROPERTY_DBCOLUMNNAME, column));
     criteria.setMaxResults(1);
     List<SFField> found = criteria.list();
     return found.isEmpty() ? null : found.get(0);

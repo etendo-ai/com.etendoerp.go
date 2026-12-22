@@ -100,14 +100,25 @@ final class InvoiceInboxConfirmLines {
   static JSONObject productBody(JSONObject line, String taxCategory, String searchKey)
       throws JSONException {
     JSONObject draft = line.optJSONObject(K_PRODUCT).optJSONObject(K_NEW);
-    String name = StringUtils.defaultIfBlank(text(draft, K_NAME), text(line, K_DESCRIPTION));
-    JSONObject body = new JSONObject().put("name", name)
+    JSONObject body = new JSONObject().put("name", productName(line))
         .put("productCategory", text(draft, K_CATEGORY_ID)).put("uOM", text(draft, K_UOM_ID))
         .put("searchKey", searchKey);
     if (StringUtils.isNotBlank(taxCategory)) {
       body.put("taxCategory", taxCategory);
     }
     return body;
+  }
+
+  /**
+   * The name a new product of the line is created with: its draft's, else the description of the line.
+   *
+   * @param line the line of the document, its product in state {@code new}
+   * @return the name
+   */
+  static String productName(JSONObject line) {
+    JSONObject product = line.optJSONObject(K_PRODUCT);
+    JSONObject draft = product == null ? null : product.optJSONObject(K_NEW);
+    return StringUtils.defaultIfBlank(text(draft, K_NAME), text(line, K_DESCRIPTION));
   }
 
   /** The discount percent of the line when valid (0-100), else zero: the rule of the totals. */

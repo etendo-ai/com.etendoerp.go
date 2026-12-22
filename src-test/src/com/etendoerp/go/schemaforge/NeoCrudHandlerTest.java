@@ -3765,7 +3765,7 @@ class NeoCrudHandlerTest {
         ModelProvider mp = mock(ModelProvider.class);
         mpMock.when(ModelProvider::getInstance).thenReturn(mp);
         stubProperty(mp, "C_Order", "documentStatus", true);
-        contributors.when(() -> NeoListContributors.distinctNarrowing(any(NeoContext.class)))
+        contributors.when(() -> NeoListContributors.listNarrowing(any(NeoContext.class)))
             .thenThrow(new NeoRefusalException(refusal, "KEY"));
 
         NeoResponse result = invokeDistinctFetch(adTab, params, context);
@@ -3797,7 +3797,7 @@ class NeoCrudHandlerTest {
         mpMock.when(ModelProvider::getInstance).thenReturn(mp);
         stubProperty(mp, "C_Order", "documentStatus", true);
         NeoListAggregateQuery query = stubQuery(agg, newParamsCaptor(), Arrays.asList("CO"));
-        contributors.when(() -> NeoListContributors.distinctNarrowing(any(NeoContext.class)))
+        contributors.when(() -> NeoListContributors.listNarrowing(any(NeoContext.class)))
             .thenReturn(NeoListNarrowing.of("exists (narrow :attrBind)", Map.of("attrBind", "v")));
 
         NeoResponse result = invokeDistinctFetch(adTab, params, context);
@@ -3831,7 +3831,7 @@ class NeoCrudHandlerTest {
         mpMock.when(ModelProvider::getInstance).thenReturn(mp);
         stubProperty(mp, "C_Order", "documentStatus", true);
         NeoListAggregateQuery query = stubQuery(agg, newParamsCaptor(), Arrays.asList("CO"));
-        contributors.when(() -> NeoListContributors.distinctNarrowing(any(NeoContext.class)))
+        contributors.when(() -> NeoListContributors.listNarrowing(any(NeoContext.class)))
             .thenReturn(NeoListNarrowing.of("exists (narrow :attrBind)", Map.of("attrBind", "v")));
 
         invokeDistinctFetch(adTab, params, context);

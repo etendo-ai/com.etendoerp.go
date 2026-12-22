@@ -24,6 +24,7 @@ import java.util.Optional;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 import org.openbravo.model.common.currency.Currency;
@@ -50,6 +51,18 @@ abstract class PurchaseInvoicePricingLookups implements OcrLookups {
           : Optional.of(new PurchasePriceList(list.id(), list.includesTax()));
     } catch (RuntimeException e) {
       log.warn("OCR document price list lookup failed: {}", e.getClass().getSimpleName());
+      return Optional.empty();
+    }
+  }
+
+  @Override
+  public Optional<String> defaultPaymentMethodId(String organizationId) {
+    try {
+      String org = StringUtils.isBlank(organizationId)
+          ? OBContext.getOBContext().getCurrentOrganization().getId() : organizationId;
+      return Optional.ofNullable(InvoiceInboxHeaderTermDefault.methodId(org));
+    } catch (RuntimeException e) {
+      log.warn("OCR default payment method lookup failed: {}", e.getClass().getSimpleName());
       return Optional.empty();
     }
   }
