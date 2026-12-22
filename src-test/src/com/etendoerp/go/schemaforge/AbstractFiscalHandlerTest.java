@@ -68,6 +68,7 @@ import org.openbravo.base.exception.OBException;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.erpCommon.utility.OBMessageUtils;
 import org.openbravo.model.ad.access.Role;
+import org.openbravo.module.taxreportlauncher.Exception.OBTL_Exception;
 
 import com.etendoerp.go.common.BoundedJsonParser;
 import com.etendoerp.go.common.MalformedJsonException;
@@ -84,6 +85,8 @@ import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
  * a real database connection.
  *
  * @covers com.etendoerp.go.schemaforge.AbstractFiscalHandler
+ * @covers com.etendoerp.go.schemaforge.FiscalPeriodCodes
+ * @covers com.etendoerp.go.schemaforge.FiscalDispatchErrors
  */
 public class AbstractFiscalHandlerTest {
 
@@ -381,6 +384,74 @@ public class AbstractFiscalHandlerTest {
 
     verify(servlet).sendError(eq(resp), eq(HttpServletResponse.SC_INTERNAL_SERVER_ERROR),
         anyString());
+  }
+
+  // ── invalid request data (ETP-6933) ───────────────────────────────
+
+  /** Status {@code handle()} answers to {@code period}, when dispatch fails with {@code cause}. */
+  private int statusFor(String period, FiscalPeriodCodes codes, RuntimeException cause)
+      throws IOException {
+    NeoServlet recorder = mock(NeoServlet.class);
+    HttpServletRequest req = mock(HttpServletRequest.class);
+    when(req.getParameter("year")).thenReturn("2026");
+    when(req.getParameter(PERIOD_KEY)).thenReturn(period);
+    StubHandler handler = new StubHandler(recorder, true, cause);
+    handler.periodCodes = codes;
+
+    handler.handle("known", "GET", req, mock(HttpServletResponse.class));
+
+    org.mockito.ArgumentCaptor<Integer> status =
+        org.mockito.ArgumentCaptor.forClass(Integer.class);
+    org.mockito.ArgumentCaptor<String> text = org.mockito.ArgumentCaptor.forClass(String.class);
+    verify(recorder).sendError(any(), status.capture(), text.capture());
+    assertTrue("an error always has a text", !text.getValue().isEmpty());
+    return status.getValue();
+  }
+
+  /** A period code the model does not accept is a 400; the ones it accepts reach dispatch. */
+  @Test
+  public void testInvalidPeriodYields400() throws IOException {
+    RuntimeException reached = new IllegalStateException("dispatch reached");
+    for (String period : List.of("4T", "T5", "T", "13", "00", "1", "0A", "", "x")) {
+      assertEquals(period, HttpServletResponse.SC_BAD_REQUEST,
+          statusFor(period, FiscalPeriodCodes.QUARTER_OR_MONTH, reached));
+    }
+    for (String period : List.of("T1", "T4", "01", "09", "10", "12")) {
+      assertEquals(period, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+          statusFor(period, FiscalPeriodCodes.QUARTER_OR_MONTH, reached));
+    }
+    assertEquals(HttpServletResponse.SC_BAD_REQUEST,
+        statusFor("T1", FiscalPeriodCodes.ANNUAL, reached));
+    assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+        statusFor("0A", FiscalPeriodCodes.ANNUAL, reached));
+  }
+
+  /**
+   * A validation of the tax report is a 422, whether its text is still a message key or the report
+   * already translated it (the missing IBAN of the Modelo 303). A hard-coded text under the raw
+   * title is what the internal failures use: it stays a 500.
+   */
+  @Test
+  public void testReportValidationYields422AndFailuresStay500() throws IOException {
+    assertEquals(422, statusFor("T1", FiscalPeriodCodes.QUARTER_OR_MONTH,
+        new OBTL_Exception("@Error@", AD_MESSAGE_KEY)));
+    assertEquals(422, statusFor("T1", FiscalPeriodCodes.QUARTER_OR_MONTH,
+        new OBTL_Exception("Error", "No se ha encontrado el parámetro IBAN.")));
+    assertEquals(500, statusFor("T1", FiscalPeriodCodes.QUARTER_OR_MONTH,
+        new OBTL_Exception("@Error@", "Error durante el proceso de reflexión")));
+    assertEquals(500, statusFor("T1", FiscalPeriodCodes.QUARTER_OR_MONTH,
+        new OBException(AD_MESSAGE_KEY)));
+  }
+
+  /** The logged description holds the cause and the root cause in a single line. */
+  @Test
+  public void testFailureDescriptionIsOneLineWithTheRootCause() {
+    Exception root = new NumberFormatException("For input\nstring: x");
+    Exception error = new FiscalHandlerException(new IllegalStateException("wrapped", root));
+
+    assertEquals("java.lang.IllegalStateException: wrapped"
+        + " | root cause: java.lang.NumberFormatException: For input string: x",
+        FiscalDispatchErrors.describe(error));
   }
 
   // ── error message translation (ETP-5027) ──────────────────────────
@@ -780,6 +851,7 @@ public class AbstractFiscalHandlerTest {
     when(req.getParameter(PERIOD_KEY)).thenReturn("0A");
     StubHandler handler = new StubHandler(servlet, true,
         new IncompleteFiscalYearException("ORG1", 2025, List.of(11L, 12L)));
+    handler.periodCodes = FiscalPeriodCodes.ANNUAL;
 
     try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class)) {
       OBContext    ctx = mock(OBContext.class);

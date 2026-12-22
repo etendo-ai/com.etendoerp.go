@@ -22,7 +22,7 @@ handler) — both green.
 ### Request
 
 ```
-POST /neo/fiscal303/submit?year=<YYYY>&period=<1T..4T|01..12>&tipo=<C|D|I|U|V|X|G|N>&id=<declId>
+POST /neo/fiscal303/submit?year=<YYYY>&period=<T1..T4|01..12>&tipo=<C|D|I|U|V|X|G|N>&id=<declId>
 Content-Type: application/json
 ```
 
@@ -489,6 +489,12 @@ note.
 | `GET` | `/fiscal303/incidents?id=` | `FiscalDeclCrudHandler.handleIncidents` — persisted AEAT errors (ETP-4456) |
 | `GET` | `/fiscal303/modified?year=&period=&since=` | `Fiscal303BoxesHandler.handleModified` |
 | `POST` | `/certificate` | `NeoCertificateHelper` — certificate storage used by this endpoint's production path |
+
+Every `/fiscal303/*`, `/fiscal349/*` and `/fiscal390/*` route that takes a `period` answers `400`
+when the code is not one the model accepts (`FiscalPeriodCodes`: `T1`–`T4` and `01`–`12`; `0A` for
+the 390), and `422` with the translated text when the classic report rejects the data with an
+`OBTL_Exception` whose text comes from `AD_Message` (`FiscalDispatchErrors.findValidation`, e.g. a
+missing IBAN on `generate`). `submit` keeps its own error shape. Anything else is a `500`.
 
 Frontend consumer: `../../../schema_forge/tools/app-shell/src/windows/custom/fiscal-models/models/303/AeatSubmitFlow.jsx`,
 documented in `../../../schema_forge/docs/generated-custom-windows/fiscal-models.md`.

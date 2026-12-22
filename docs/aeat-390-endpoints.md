@@ -37,7 +37,8 @@ Declarations use `model: "390"`, `period: "0A"`.
 | `409 BLOCKING_INCIDENTS` | `generate` / `generate-validated` while a blocking rule holds — body `{ error: { status, code, message, incidents: [...] } }` (see "Incidents") |
 | `409 DUPLICATE_ORDINARY` | `POST /declarations` of a 2nd ordinary 390 for the same org/year — see below |
 | `422 INCOMPLETE_FISCAL_YEAR` | the exercise has no period for some month 1–12 in the fiscal calendar (`boxes`, `sources`, `generate`; see "Annual period") — body `{ error: { status: 422, code, message, year, missingPeriods: [1..12] } }` |
-| `500` | no 390 tax report up to the year, classic validation errors (translated AD message, e.g. missing main IAE activity) |
+| `422` | a classic report validation (translated AD message, e.g. missing main IAE activity) |
+| `500` | no 390 tax report up to the year, any other failure |
 
 ## Annual period
 

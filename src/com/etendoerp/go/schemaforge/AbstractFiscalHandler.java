@@ -45,6 +45,7 @@ import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.model.financialmgmt.accounting.coa.AcctSchema;
 import org.openbravo.model.financialmgmt.calendar.Period;
+import org.openbravo.module.taxreportlauncher.Exception.OBTL_Exception;
 import org.openbravo.module.taxreportlauncher.TaxReport;
 
 import com.etendoerp.go.common.MalformedJsonException;
@@ -92,6 +93,12 @@ abstract class AbstractFiscalHandler {
    * and not final so tests can put a mock in its place.
    */
   FiscalAeatAttemptLog attemptLog = new FiscalAeatAttemptLog();
+
+  /**
+   * The period codes this model accepts; anything else is a 400 (see {@link #handle}). A model
+   * that is not filed by quarter or month sets its own in its constructor.
+   */
+  FiscalPeriodCodes periodCodes = FiscalPeriodCodes.QUARTER_OR_MONTH;
 
   /**
    * Thrown by {@link #guardNotAlreadySubmitted} — every {@code dispatch()} override that calls it
@@ -358,6 +365,10 @@ abstract class AbstractFiscalHandler {
           "Invalid year: " + yearStr);
       return;
     }
+    if (!periodCodes.accepts(period)) {
+      servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST, periodCodes.refusalText());
+      return;
+    }
     try {
       String orgId = resolveEffectiveOrg();
       dispatch(entityName, orgId, year, period, request, response);
@@ -367,20 +378,31 @@ abstract class AbstractFiscalHandler {
   }
 
   /**
-   * Answers a failed {@code dispatch()}: the structured 422 of an incomplete fiscal year, the
-   * user message of a {@link FiscalHandlerException}, or the generic 500 text otherwise.
+   * Answers a failed {@code dispatch()}: the structured 422 of an incomplete fiscal year, a 422
+   * with the translated text of a business validation of the report
+   * ({@link FiscalDispatchErrors#findValidation}), a 500 with the user message of a
+   * {@link FiscalHandlerException}, or the generic 500 text otherwise.
    */
   private void sendDispatchFailure(HttpServletResponse response, Exception e, String entityName)
       throws IOException {
     if (sendIncompleteFiscalYear(response, e, entityName)) {
       return;
     }
+    OBTL_Exception validation = FiscalDispatchErrors.findValidation(e);
+    if (validation != null) {
+      log.warn("Rejected /" + getModelKey() + "/" + entityName + ": "
+          + FiscalDispatchErrors.describe(validation));
+      servlet.sendError(response, FiscalDispatchErrors.SC_VALIDATION, userMessage(validation));
+      return;
+    }
     if (e instanceof FiscalHandlerException) {
-      log.error("Error in /" + getModelKey() + "/" + entityName, e);
+      log.error("Error in /" + getModelKey() + "/" + entityName + ": "
+          + FiscalDispatchErrors.describe(e), e);
       servlet.sendError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, userMessage(e));
       return;
     }
-    log.error("Unexpected error in /" + getModelKey() + "/" + entityName, e);
+    log.error("Unexpected error in /" + getModelKey() + "/" + entityName + ": "
+          + FiscalDispatchErrors.describe(e), e);
     servlet.sendError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
         GENERIC_ERROR_MESSAGE);
   }
@@ -426,7 +448,8 @@ abstract class AbstractFiscalHandler {
     } catch (MalformedJsonException e) {
       servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST, "Invalid JSON body");
     } catch (Exception e) {
-      log.error("Error in /" + getModelKey() + "/" + entityName, e);
+      log.error("Error in /" + getModelKey() + "/" + entityName + ": "
+          + FiscalDispatchErrors.describe(e), e);
       servlet.sendError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, userMessage(e));
     }
   }
