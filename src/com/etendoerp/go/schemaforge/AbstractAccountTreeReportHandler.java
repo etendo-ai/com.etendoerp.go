@@ -343,10 +343,9 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
    * first column of a breakdown (ETP-6292), so only then is it validated.
    */
   private NeoResponse validateBreakdown(JSONObject body, String breakdown, boolean compareTo) {
-    if (!BREAKDOWNS.contains(breakdown)) {
-      return actionableError(400, "breakdown_invalid",
-          "breakdown '" + breakdown + "' is not one of none, month, quarter.",
-          "Use none (one total column), month or quarter.");
+    NeoResponse invalid = AccountTreeBreakdown.invalidError(breakdown);
+    if (invalid != null) {
+      return invalid;
     }
     if (compareTo && !BREAKDOWN_NONE.equals(breakdown)) {
       return actionableError(400, "breakdown_with_compare",

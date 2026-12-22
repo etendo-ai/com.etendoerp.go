@@ -20,20 +20,24 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.describeFailure;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
 import java.util.Collections;
 import java.util.List;
 
 import javax.inject.Named;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.Session;
 import org.hibernate.query.NativeQuery;
@@ -60,6 +64,8 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  *
  * @covers com.etendoerp.go.schemaforge.TrialBalanceReportHandler
  * @covers com.etendoerp.go.schemaforge.AbstractSqlReportHandler
+ * @covers com.etendoerp.go.schemaforge.AccountTreeBreakdown
+ * @covers com.etendoerp.go.schemaforge.TrialBalanceFolding
  */
 class TrialBalanceReportHandlerTest {
 
@@ -285,5 +291,170 @@ class TrialBalanceReportHandlerTest {
     assertTrue(sql.contains("JOIN c_elementvalue ev ON ev.c_elementvalue_id = a.anc_id "
         + "AND ev.c_element_id = (SELECT ase.c_element_id FROM c_acctschema_element ase "
         + "WHERE ase.c_acctschema_id = :acctSchemaId AND ase.elementtype = 'AC' LIMIT 1)"), sql);
+  }
+
+  // -------------------------------------------------------------------------
+  // breakdown (ETP-6293)
+  // -------------------------------------------------------------------------
+
+  private static Object[] sqlRow(String accountNo, String accountId, String closing) {
+    return new Object[] { accountNo, accountId, "Name " + accountNo, null, null, null, null, null,
+        null, null, null, BigDecimal.ZERO, new BigDecimal(closing), BigDecimal.ZERO,
+        new BigDecimal(closing) };
+  }
+
+  @Test
+  @DisplayName("declares breakdown as a closed none/month/quarter set")
+  void reportParametersDeclaresBreakdownEnum() {
+    NeoReportParam breakdown = handler.reportParameters().orElseThrow().stream()
+        .filter(p -> "breakdown".equals(p.getName())).findFirst().orElseThrow();
+
+    assertEquals(List.of("none", "month", "quarter"), breakdown.getAllowedValues());
+  }
+
+  @Test
+  @DisplayName("an unknown breakdown is refused with 400 before any query runs")
+  void unknownBreakdownIsRefusedBeforeQuerying() throws Exception {
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
+      AbstractAccountTreeReportHandlerTest.stubHappyPathObContextAndDal(contextMock, obDalMock,
+          Collections.emptyList());
+
+      NeoResponse response = handler.handle(context("POST", new JSONObject()
+          .put("dateFrom", "2026-01-01").put("dateTo", "2026-03-31").put("breakdown", "week")));
+
+      assertEquals(400, response.getHttpStatus());
+      assertEquals("breakdown_invalid", response.getBody().getString("error"));
+      verify(OBDal.getInstance().getSession(), never()).createNativeQuery(anyString());
+    }
+  }
+
+  @Test
+  @DisplayName("a breakdown over more than 24 periods is refused with 400 before any query runs")
+  void tooManyBreakdownPeriodsAreRefusedBeforeQuerying() throws Exception {
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
+      AbstractAccountTreeReportHandlerTest.stubHappyPathObContextAndDal(contextMock, obDalMock,
+          Collections.emptyList());
+
+      NeoResponse response = handler.handle(context("POST", new JSONObject()
+          .put("dateFrom", "2024-01-01").put("dateTo", "2026-03-31").put("breakdown", "month")));
+
+      assertEquals(400, response.getHttpStatus());
+      assertEquals("breakdown_too_many_periods", response.getBody().getString("error"));
+      verify(OBDal.getInstance().getSession(), never()).createNativeQuery(anyString());
+    }
+  }
+
+  @Test
+  @DisplayName("a month breakdown writes each row's closing per slice, 0 where a slice lacks it")
+  void monthBreakdownWritesByPeriodPerRow() throws Exception {
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
+      NativeQuery<Object[]> query = AbstractAccountTreeReportHandlerTest
+          .stubHappyPathObContextAndDal(contextMock, obDalMock, Collections.emptyList());
+      // 1st call: the whole range; then one per slice (Jan, Feb, Mar). Account B has no Feb entry.
+      when(query.list()).thenReturn(
+          List.of(sqlRow("1", "A", "130"), sqlRow("2", "B", "60")),
+          List.of(sqlRow("1", "A", "100"), sqlRow("2", "B", "50")),
+          Collections.singletonList(sqlRow("1", "A", "120")),
+          List.of(sqlRow("1", "A", "130"), sqlRow("2", "B", "60")));
+
+      NeoResponse response = handler.handle(context("POST", new JSONObject()
+          .put("dateFrom", "2026-01-01").put("dateTo", "2026-03-31").put("breakdown", "month")));
+
+      assertEquals(200, response.getHttpStatus(), () -> describeFailure(response));
+      JSONObject out = response.getBody().getJSONObject("response");
+      JSONArray data = out.getJSONArray("data");
+      assertEquals(2, data.length());
+      JSONObject a = data.getJSONObject(0).getJSONObject("byPeriod");
+      JSONObject b = data.getJSONObject(1).getJSONObject("byPeriod");
+      assertEquals(3, a.length());
+      assertEquals(0, new BigDecimal("100").compareTo(new BigDecimal(a.getString("2026-01"))));
+      assertEquals(0, new BigDecimal("120").compareTo(new BigDecimal(a.getString("2026-02"))));
+      assertEquals(0, new BigDecimal("130").compareTo(new BigDecimal(a.getString("2026-03"))));
+      assertEquals(0, new BigDecimal("50").compareTo(new BigDecimal(b.getString("2026-01"))));
+      assertEquals(0, BigDecimal.ZERO.compareTo(new BigDecimal(b.getString("2026-02"))));
+      assertEquals(0, new BigDecimal("60").compareTo(new BigDecimal(b.getString("2026-03"))));
+
+      JSONObject meta = out.getJSONObject("meta");
+      assertEquals("month", meta.getString("breakdown"));
+      JSONArray periods = meta.getJSONArray("periods");
+      assertEquals(3, periods.length());
+      assertEquals("2026-02", periods.getJSONObject(1).getString("key"));
+      assertEquals("2026-02-01", periods.getJSONObject(1).getString("dateFrom"));
+      assertEquals("2026-02-28", periods.getJSONObject(1).getString("dateTo"));
+    }
+  }
+
+  @Test
+  @DisplayName("an account only a slice carries is listed in account order with zero range amounts")
+  void monthBreakdownListsAccountsOnlyASliceCarries() throws Exception {
+    JSONArray data = runMonthBreakdown(new JSONObject(), List.of(
+        List.of(sqlRow("100", "A", "10"), sqlRow("300", "C", "30")),
+        Collections.singletonList(sqlRow("100", "A", "10")),
+        Collections.singletonList(sqlRow("129", "R", "-40"))));
+
+    assertEquals(3, data.length());
+    JSONObject result = data.getJSONObject(1);
+    assertEquals("129", result.getString("account_no"));
+    for (String column : List.of("opening_balance", "activity_debit", "activity_credit",
+        "closing_balance")) {
+      assertAmount("0", result, column);
+    }
+    assertAmount("0", result.getJSONObject("byPeriod"), "2026-01");
+    assertAmount("-40", result.getJSONObject("byPeriod"), "2026-02");
+  }
+
+  @Test
+  @DisplayName("same-named partners share one row, whichever partner id a slice brings")
+  void monthBreakdownKeysSameNamedPartnersIntoOneRow() throws Exception {
+    JSONArray data = runMonthBreakdown(new JSONObject().put("groupBy", "bpartner"), List.of(
+        List.of(partnerRow("bp-1", "10"), partnerRow("bp-2", "5")),
+        Collections.singletonList(partnerRow("bp-1", "10")),
+        Collections.singletonList(partnerRow("bp-2", "15"))));
+
+    assertEquals(1, data.length());
+    JSONObject row = data.getJSONObject(0);
+    assertEquals("bp-1", row.getString("dimensionId"));
+    assertAmount("10", row.getJSONObject("byPeriod"), "2026-01");
+    assertAmount("15", row.getJSONObject("byPeriod"), "2026-02");
+  }
+
+  private static Object[] partnerRow(String partnerId, String closing) {
+    Object[] row = sqlRow("430", "A", closing);
+    row[3] = partnerId;
+    row[4] = "Acme";
+    return row;
+  }
+
+  private static void assertAmount(String expected, JSONObject json, String key) throws Exception {
+    assertEquals(0, new BigDecimal(expected).compareTo(new BigDecimal(json.getString(key))),
+        key + " = " + json.getString(key));
+  }
+
+  /** Jan-Feb 2026 by month; {@code answers} are the range query's rows, then each slice's. */
+  private JSONArray runMonthBreakdown(JSONObject body, List<List<Object[]>> answers)
+      throws Exception {
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
+      NativeQuery<Object[]> query = AbstractAccountTreeReportHandlerTest
+          .stubHappyPathObContextAndDal(contextMock, obDalMock, Collections.emptyList());
+      when(query.list()).thenReturn(answers.get(0), answers.get(1), answers.get(2));
+
+      NeoResponse response = handler.handle(context("POST", body.put("dateFrom", "2026-01-01")
+          .put("dateTo", "2026-02-28").put("breakdown", "month")));
+
+      assertEquals(200, response.getHttpStatus(), () -> describeFailure(response));
+      return response.getBody().getJSONObject("response").getJSONArray("data");
+    }
   }
 }

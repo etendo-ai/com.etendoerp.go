@@ -13877,6 +13877,25 @@ dates, no year) in `AbstractAccountTreeReportHandler`; `BalanceSheetReportHandle
   `breakdown_no_fiscal_year`.
 - Cost: one query per column, as the P&L (measured on prod data at 76–335 ms a column).
 
+**Trial Balance `breakdown` (ETP-6293).** `generate_report_trial_balance` takes `breakdown` =
+`none` | `month` | `quarter` too, as the SPA's Mes / Trimestre columns of the trial balance: every row
+gets `byPeriod` (period key → the row's **closing balance at that period's end**) and `meta.periods`
+lists the columns (`key`, `dateFrom`, `dateTo`), with the same keys, 24-period cap and 400s
+(`breakdown_invalid`, `breakdown_too_many_periods`) as the P&L. The handler is not an account-tree
+one: it reuses the pure helpers of `AccountTreeBreakdown` (`slicesFor`, `countError`, `write`).
+- Periods are counted from `dateFrom`'s month and clipped to `dateFrom`..`dateTo`.
+- Each period is the same report run over its own dates (one query per period): opening before its
+  first day, `openingEntryAmount` and `includeClosingEntries` applied to it, exactly as the SPA's
+  `periodQuery` buckets. The last period's value equals the row's `closing_balance` unless the
+  range holds a year close with `includeClosingEntries` off: the range leaves its R/C entries out,
+  while the periods after them count them in their opening (income and expense accounts restart at 0
+  and the result account appears).
+- Rows are keyed as `TrialBalanceFolding.fold` does (account and, with `groupBy`, dimension value). A
+  row a period does not carry gets 0 there, and a row only a period carries is listed with zero range
+  amounts (`TrialBalanceFolding.withPeriodRows`), as in the SPA, so every period column nets to zero.
+- The organisation filter is the exact org, as in the rest of this handler (see
+  `report-trial-balance.md` → *Declared divergences*).
+
 **Request ids are scoped to the tenant (ETP-5793).** The report handlers run in admin mode, where a
 bare `OBDal.get` applies no client predicate. So `orgId` (every SQL report and the aging reports),
 `yearId`/`referenceYearId` (balance sheet and P&L) and `glId` (aging) are resolved through
