@@ -1377,6 +1377,12 @@ the `clientId` attribute (`SupportFeatureFlags.isEnabled`); write Datadog/Config
 lowercase `email` attribute. Locally `etendo.go.flags.unified-support-copilot=true` /
 `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT=true` (Tomcat restart).
 
+**Usage-limit fields of the same endpoint** (ETP-6785, pentest M7): besides the flags, `GET /sws/support/capabilities`
+returns `trial` (true when the tenant's environment type is `DEMO`; an unresolved environment is not a trial),
+`account` (the caller's AD user id) and `tenant` (the client id). The AI BFF uses them only to apply its
+usage limits (stricter for trials) and to key its per-account and per-tenant counters; it treats an answer
+without `trial: false` as a trial, so release this core change before, or with, the BFF change.
+
 **What it gates** (off ⇒ every answer exactly as before):
 - `capabilities.unifiedSupportCopilot`, published by `SFWindowAccessMap` (the SPA reads it on top of
   `webmcp-agent-chat` and never evaluates it) and by `GET /sws/support/capabilities` (the AI BFF asks
