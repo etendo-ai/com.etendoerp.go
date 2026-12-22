@@ -42,12 +42,24 @@ import org.apache.commons.lang3.StringUtils;
  *       number stays blank (it becomes {@code s/n} on save). Tried first so that neither the decimal
  *       comma nor the number after {@code km} is taken for a house number. A lone comma between two
  *       digits ({@code "Calle Mayor 12,5"}) is never a separator either.</li>
+ *   <li><b>Street nº N[,] Detail</b> ({@code "Avenida de los Castros, número 41, Edificio
+ *       Interfacultativo, planta 3"}): an explicit number marker, one of {@code número}, {@code numero},
+ *       {@code num}, {@code núm}, {@code nº}, {@code n.º}, {@code n°} (case-insensitive, accents and the
+ *       dot optional) or {@code no.} (the dot is required there, a bare {@code no} is a word), directly
+ *       before a number token. The street is the text before the marker (the marker and its separators
+ *       are dropped), the number is the token and whatever follows it up to the end of the line is the
+ *       Building Name when it fits 35 characters, whatever it is. When it is
+ *       longer, or when it starts with a postal-code-like token of 4 or more digits (a locality that was
+ *       not stripped), nothing is invented: the line stays whole in the street, see the overflow rule at
+ *       the end. A marker without a number after it is not a marker. Tried right after km, so that
+ *       a number after the marker is never confused with a floor, whatever the words after it are.</li>
  *   <li><b>Street Number[,] Floor</b> ({@code "Calle Mayor 10, 2ºB"}): the number token is followed
  *       by a floor/door fragment; the fragment goes to the Building Name. A fragment is recognised
  *       only when it starts with an ordinal ({@code 2º}, {@code 3ª}) or a known word ({@code piso},
  *       {@code planta}, {@code puerta}, {@code bajo}, {@code izq}, {@code floor}, ...) and is short;
  *       anything else (a postal code and city that are not separate, free text) is never guessed.
- *       Tried first so that {@code "Calle Mayor 10 piso 2"} does not take the floor for the number.</li>
+ *       Tried before the trailing number so that {@code "Calle Mayor 10 piso 2"} does not take the floor
+ *       for the number.</li>
  *   <li><b>Street[,] Number</b> ({@code "Calle Mayor 45"}, {@code "Paseo de la Castellana, 200"},
  *       {@code "Carrer de Balmes 12-14"}): a trailing number token, optionally with one letter or a
  *       {@code -}/{@code /} range, after a separator.</li>
@@ -59,6 +71,22 @@ import org.apache.commons.lang3.StringUtils;
  *       street falls back to {@code "s/n"} downstream, see
  *       {@link StructuredAddressComposer#effectiveBuildingNumber}).</li>
  * </ol>
+ *
+ * <p><b>A number after a floor/door word is never the house number</b> (rules "Number[,] Floor" and
+ * "Street[,] Number"): when the token before the number is one of the floor/door words ({@code planta},
+ * {@code piso}, {@code puerta}, {@code esc}, ..., optional trailing dot), the number belongs to it.
+ * {@code "Calle Mayor planta 3"} stays whole in the street with a blank number (the safest outcome: the
+ * street is the full text and the number becomes {@code s/n}); when a real number comes BEFORE the
+ * floor word, the floor fragment goes to the Building Name (rule "Number[,] Floor" or the marker rule,
+ * {@code "Calle Mayor 10, planta 3"}).</p>
+ *
+ * <p><b>Overflow rule</b>, applied to the final result of every path: when the street is longer than
+ * {@link StructuredAddressComposer#streetNameMaxLength()} (60) it is cut at the last comma, or when it has
+ * none at the last blank, at or before that length (never inside a word), and the remainder is moved to
+ * the Building Name ({@code "rest, detail"} when a detail exists already) provided the result fits
+ * {@link StructuredAddressComposer#buildingNameMaxLength()} (35). When nothing fits the street is left as it is:
+ * the confirmation then refuses it with {@code vendor_address_too_long} instead of the engine's raw
+ * message. The number is never touched by this rule.</p>
  *
  * <p>Implemented as manual character scans, no regular expressions: the text is read from a scanned
  * document and is not length- or content-bounded, so it is treated as adversarial input (CWE-1333,
@@ -81,6 +109,16 @@ public final class AddressLineSplitter {
       "puerta", "bajo", "bajos", "bj", "entresuelo", "atico", "ático", "local", "oficina", "ofic",
       "portal", "bloque", "blq", "apto", "apt", "apartamento", "floor", "fl", "flat", "suite", "ste",
       "unit", "door", "izq", "izda", "dcha", "der", "izquierda", "derecha");
+
+  /**
+   * Explicit number markers, lowercase, dots removed ({@code n.º} is {@code nº}). A bare {@code no}
+   * is NOT here: it is a marker only with its dot, see {@link #isNumberMarker}.
+   */
+  private static final Set<String> NUMBER_MARKERS = Set.of("numero", "número", "num", "núm", "nº",
+      "n°");
+
+  /** Digits a token needs to be taken for a postal code that was not stripped from the line. */
+  private static final int MIN_POSTAL_DIGITS = 4;
 
   /** Words after a leading number that make it part of the street name ({@code "25 de Mayo"}). */
   private static final Set<String> NAME_CONNECTORS = Set.of("de", "del", "da", "do", "di");
@@ -115,6 +153,9 @@ public final class AddressLineSplitter {
         StringUtils.trimToEmpty(city));
     Parts found = kilometreMarker(line);
     if (found == null) {
+      found = numberMarker(line);
+    }
+    if (found == null) {
       found = numberThenDetail(line);
     }
     if (found == null) {
@@ -126,7 +167,7 @@ public final class AddressLineSplitter {
     if (found == null) {
       found = leadingNumber(line);
     }
-    return found != null ? found : new Parts(line, "", "");
+    return fitStreet(found != null ? found : new Parts(line, "", ""));
   }
 
   // ── Locality strip ───────────────────────────────────────────────────────────────────────────
@@ -233,6 +274,124 @@ public final class AddressLineSplitter {
     return kmStart == 0 || isGapChar(line.charAt(kmStart - 1));
   }
 
+  // ── Street nº N[,] Detail ────────────────────────────────────────────────────────────────────
+
+  /**
+   * "Street nº 41, Edificio X, planta 3": an explicit number marker directly before a number token.
+   * The street is what precedes the marker, the number is the token and what follows it is the
+   * Building Name when it fits. {@code null} when there is no marker followed by a number (or the
+   * street before it is empty), or when the text after the number starts with a postal-code-like
+   * token (the later rules then decide); a remainder that does not fit leaves the whole line in the
+   * street. One forward pass over the tokens.
+   */
+  private static Parts numberMarker(String line) {
+    List<int[]> tokens = tokens(line);
+    for (int i = 1; i < tokens.size() - 1; i++) {
+      int[] number = tokens.get(i + 1);
+      if (isNumberMarker(line.substring(tokens.get(i)[0], tokens.get(i)[1]))
+          && isNumberToken(line, number[0], number[1])
+          && number[1] - number[0] <= MAX_NUMBER_LENGTH) {
+        return markedNumber(line, tokens.get(i)[0], number);
+      }
+    }
+    return null;
+  }
+
+  /** The split around the marker that starts at {@code markerStart}, {@code number} being its token. */
+  private static Parts markedNumber(String line, int markerStart, int[] number) {
+    int streetEnd = markerStart;
+    while (streetEnd > 0 && isGapChar(line.charAt(streetEnd - 1))) {
+      streetEnd--;
+    }
+    if (streetEnd == 0) {
+      return null;
+    }
+    int detailStart = number[1];
+    while (detailStart < line.length() && isGapChar(line.charAt(detailStart))) {
+      detailStart++;
+    }
+    int detailEnd = line.length();
+    while (detailEnd > detailStart && isGapChar(line.charAt(detailEnd - 1))) {
+      detailEnd--;
+    }
+    if (startsWithPostalCode(line, detailStart, detailEnd)) {
+      return null;
+    }
+    if (detailEnd - detailStart > MAX_DETAIL_LENGTH) {
+      return new Parts(line, "", "");
+    }
+    return new Parts(line.substring(0, streetEnd), line.substring(number[0], number[1]),
+        line.substring(detailStart, detailEnd));
+  }
+
+  /**
+   * Whether the token is a number marker: {@code número}, {@code numero}, {@code num}, {@code núm},
+   * {@code nº}, {@code n.º}, {@code n°} (any case, dots ignored) or {@code no.}. The bare word
+   * {@code no} is not one.
+   */
+  private static boolean isNumberMarker(String token) {
+    String lower = token.toLowerCase(Locale.ROOT);
+    String bare = lower.replace(".", "");
+    if ("no".equals(bare)) {
+      return lower.endsWith(".");
+    }
+    return NUMBER_MARKERS.contains(bare);
+  }
+
+  /** Whether the first token of {@code [start, end)} is a run of 4 or more digits. */
+  private static boolean startsWithPostalCode(String line, int start, int end) {
+    int pos = start;
+    while (pos < end && isAsciiDigit(line.charAt(pos))) {
+      pos++;
+    }
+    return pos - start >= MIN_POSTAL_DIGITS && (pos == end || isSeparator(line.charAt(pos)));
+  }
+
+  /**
+   * Whether the word that ends at {@code end} (the blanks and commas before {@code end} not counted)
+   * is a floor/door word: the number that follows it belongs to it, never to the street.
+   */
+  private static boolean endsWithDetailWord(String line, int end) {
+    int wordStart = end;
+    while (wordStart > 0 && !isSeparator(line.charAt(wordStart - 1))) {
+      wordStart--;
+    }
+    return wordStart < end && DETAIL_WORDS.contains(
+        StringUtils.stripEnd(line.substring(wordStart, end), ".").toLowerCase(Locale.ROOT));
+  }
+
+  // ── Street overflow ──────────────────────────────────────────────────────────────────────────
+
+  /**
+   * The overflow rule: a street longer than the Street Name cap is cut at the last comma (else the
+   * last blank) at or before the cap and the remainder goes to the Building Name, when the result
+   * fits it; otherwise the parts are returned unchanged. Two backward scans at most, no regex.
+   */
+  private static Parts fitStreet(Parts parts) {
+    String street = parts.street();
+    int max = StructuredAddressComposer.streetNameMaxLength();
+    if (street.length() <= max) {
+      return parts;
+    }
+    int cut = street.lastIndexOf(',', max);
+    for (int i = Math.min(max, street.length() - 1); cut < 0 && i > 0; i--) {
+      if (isSeparator(street.charAt(i))) {
+        cut = i;
+      }
+    }
+    if (cut <= 0) {
+      return parts;
+    }
+    String kept = StringUtils.stripEnd(street.substring(0, cut), ", \t\n\r\f");
+    String rest = StringUtils.strip(street.substring(cut + 1), ", \t\n\r\f");
+    String detail = rest.isEmpty() || parts.detail().isEmpty() ? rest + parts.detail()
+        : rest + ", " + parts.detail();
+    if (kept.isEmpty() || detail.length() > MAX_DETAIL_LENGTH) {
+      return parts;
+    }
+    return new Parts(kept, parts.number(), detail);
+  }
+
   // ── Street[,] Number ─────────────────────────────────────────────────────────────────────────
 
   private static Parts trailingNumber(String line) {
@@ -247,7 +406,7 @@ public final class AddressLineSplitter {
     if (sepStart == numberStart || sepStart == 0) {
       return null;
     }
-    if (isDecimalComma(line, sepStart, numberStart)) {
+    if (isDecimalComma(line, sepStart, numberStart) || endsWithDetailWord(line, sepStart)) {
       return null;
     }
     String street = StringUtils.stripEnd(line.substring(0, sepStart).trim(), ", ");
@@ -339,7 +498,7 @@ public final class AddressLineSplitter {
       sepStart--;
     }
     String street = StringUtils.stripEnd(line.substring(0, sepStart).trim(), ", ");
-    if (street.isEmpty()) {
+    if (street.isEmpty() || endsWithDetailWord(line, sepStart)) {
       return null;
     }
     return new Parts(street, line.substring(token[0], token[1]), detail);
