@@ -1250,7 +1250,10 @@ Rules every funnel follows:
   is committed yet, so there it is classified as usual. A customization or process that commits
   internally *before* throwing is not detectable structurally; its refusal is still classified.
 - **One log line per refusal.** A 4xx logs one `WARN` with the class and keys, no stack trace. A 5xx
-  logs `ERROR` with the stack trace. A write-failure line (`Write failed: <status> <code>` /
+  logs `ERROR` with the stack trace. The line names the spec, entity and route kind of the request
+  (`NEO GET request [spec=sales-order entity=header route=record] failed: 500 server_error`, built by
+  `NeoErrorResponses.requestContext`), never the record id, query string or body (ETP-6276).
+  A write-failure line (`Write failed: <status> <code>` /
   `Write refused: <status> <code>`) carries, appended after that prefix, the context of the write
   (ETP-6278): ` [operation=PUT entity=Order tab=<AD_Tab_ID> window=<AD_Window_ID> record=<id>
   batch=true cause=NullPointerException]`. `operation` is `POST`/`PUT`/`DELETE`; `batch=true` appears
