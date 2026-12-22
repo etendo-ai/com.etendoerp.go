@@ -49,7 +49,7 @@ import org.codehaus.jettison.json.JSONObject;
  * parity fixture shared with {@code printableSources.vitest.js} pins it
  * ({@code PrintableDataTest}).</p>
  */
-public abstract class OrderPrintableData implements NeoPrintableDataBuilder {
+public abstract class OrderPrintableData implements NeoPrintableDataBuilder.WithExchangeRate {
 
   /** {@code ORDER_LINE_CONFIG} of {@code useLineGrossAmount.js}. */
   static final String QTY_FIELD = "orderedQuantity";
@@ -57,9 +57,14 @@ public abstract class OrderPrintableData implements NeoPrintableDataBuilder {
   static final String DISCOUNT_FIELD = "discount";
 
   @Override
-  public JSONObject build(String recordId) throws PrintableDataException {
+  public String headerEntity() {
+    return "header";
+  }
+
+  @Override
+  public JSONObject build(String recordId, boolean showExchangeRate) throws PrintableDataException {
     String spec = document();
-    JSONObject header = NeoPrintableReads.readRecord(spec, "header", recordId);
+    JSONObject header = NeoPrintableReads.readRecord(spec, headerEntity(), recordId);
     if (header == null) {
       throw new PrintableDataException("The order could not be read");
     }
@@ -67,7 +72,11 @@ public abstract class OrderPrintableData implements NeoPrintableDataBuilder {
     NeoResponse sessionResponse = NeoSessionService.resolveSession();
     JSONObject session = sessionResponse.getHttpStatus() < 400 ? sessionResponse.getBody() : null;
     try {
-      return build(header, linesRaw, session);
+      JSONObject data = build(header, linesRaw, session);
+      if (showExchangeRate) {
+        NeoPrintableCommons.applyExchangeRate(data, header, session);
+      }
+      return data;
     } catch (Exception e) {
       throw new PrintableDataException("The order data could not be built", e);
     }

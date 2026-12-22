@@ -546,14 +546,15 @@ public final class NeoPrintAfterComplete {
     entity = OBDal.getInstance().get(SFEntity.class, job.entityId);
     NeoAttachmentTarget target = NeoAttachmentTarget.resolve(entity.getETGOSFSpec(), entity,
         job.recordId, false);
-    // A first check without the lock: most renders end here.
+    // A cache hit needs only read access. On a miss prepare() authorizes an attachment write
+    // before building data, and store() checks it again in the new transaction.
     if (NeoDocumentPdf.resolveStored(target, entity).getStatus() == NeoDocumentPdf.Status.FOUND) {
       return NeoPrintableRenderer.Outcome.ALREADY_CURRENT;
     }
     String status = NeoDocumentPdf.documentStatus(target);
     NeoPrintableRenderer renderer = new NeoPrintableRenderer();
     NeoPrintableRenderer.Prepared prepared =
-        renderer.prepare(entity.getETGOSFSpec(), entity, job.recordId, status);
+        renderer.prepare(entity.getETGOSFSpec(), entity, job.recordId, status, target);
     if (prepared.getOutcome() != null) {
       return prepared.getOutcome();
     }
@@ -568,19 +569,19 @@ public final class NeoPrintAfterComplete {
     if (pdf.length == 0) {
       return NeoPrintableRenderer.Outcome.FAILED;
     }
-    // A new transaction: read the definitions again (the first session's are detached).
+    // Serialize stores across nodes before rechecking access and the latest PDF. The worker's
+    // OBContext caches writable organizations, so rebuild it for the same caller after HTTP.
+    lockDocument(job.key());
+    OBContext.setOBContext(job.userId, job.roleId, job.clientId, job.orgId, job.language);
     entity = OBDal.getInstance().get(SFEntity.class, job.entityId);
     if (entity == null || entity.getETGOSFSpec() == null) {
       return NeoPrintableRenderer.Outcome.NOT_PRINTABLE;
     }
     target = NeoAttachmentTarget.resolve(entity.getETGOSFSpec(), entity, job.recordId, false);
-    // Across nodes: one store per document at a time, and none when a current PDF is already there
-    // (another node, or the eager render this request did not see in this JVM, stored it meanwhile).
-    lockDocument(job.key());
     if (NeoDocumentPdf.resolveStored(target, entity).getStatus() == NeoDocumentPdf.Status.FOUND) {
       return NeoPrintableRenderer.Outcome.ALREADY_CURRENT;
     }
-    NeoPrintableRenderer.Outcome outcome = renderer.store(prepared, pdf);
+    NeoPrintableRenderer.Outcome outcome = renderer.store(prepared, pdf, target);
     if (outcome == NeoPrintableRenderer.Outcome.STORED) {
       OBDal.getInstance().commitAndClose();
       // ETP-5993: counted once committed, so a store that rolled back is never a generated PDF.

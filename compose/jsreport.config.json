@@ -5,12 +5,16 @@
   },
   "extensions": {
     "authentication": {
-      "enabled": false
+      "enabled": true
     },
     "chrome-pdf": {
       "launchOptions": {
         "executablePath": "/usr/bin/chromium-browser",
-        "args": ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+        "args": [
+          "--no-sandbox",
+          "--disable-dev-shm-usage",
+          "--disable-gpu"
+        ]
       },
       "timeout": 60000
     },
@@ -18,19 +22,24 @@
       "enabled": true
     },
     "assets": {
-      "searchRecursive": true,
-      "allowedFiles": "**/*.*"
+      "enabled": false
+    },
+    "studio": {
+      "enabled": false
+    },
+    "scripts": {
+      "enabled": false
     }
   },
-  "trustUserCode": true,
-  "templatingEngines": {
-    "timeout": 60000,
-    "strategy": "in-process"
-  },
+  "trustUserCode": false,
   "logger": {
     "console": {
       "transport": "console",
-      "level": "info"
+      "level": "warn"
     }
-  }
+  },
+  "sandbox": {
+    "allowedModules": []
+  },
+  "reportTimeout": 60000
 }

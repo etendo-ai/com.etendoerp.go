@@ -8934,12 +8934,12 @@ not: `etendo_create` does not run it in shared code, so it is in the table below
 | attachments of a type declared read-only for the MCP (ETP-6013) | REST serves and accepts attachments of any table (writes gated by the window-access tier only) | on the spec whose root entity carries `MCP_CONFIG.attachments.readOnly:true` (today `tax`), list and download work and **every write is refused `405`** with the declared, translated `messageKey` ("Los impuestos no se pueden modificar.") before any record lookup; REST is not changed | a product decision for the agent surface, not an SPA parity rule; see §4.12.37 |
  | attachment writes — organization (ETP-5715) | upload/delete do not check that the record's organization is writable by the role | **required** (`getWritableOrganizations`); a readable-only organization is the same `404` | as the row above |
 | attachment upload (ETP-5715) | multipart `POST` with the caller's bearer token | a **single-use link** (`PUT /sws/neo/attachment/upload/{token}`, no bearer: the token is the credential) bound to session, role, document, file name and the main flag; the upload runs **as the session that asked for the link** and the document is authorized again at upload time | the bytes must not pass through the conversation; the validation and the storage are the SAME code (`NeoAttachmentStore`) |
-| the PDF of a document (ETP-5715, **reversed by ETP-6013**) | REST has no "PDF" operation: the SPA renders it in the browser (jsreport) when the document's preview is opened and stores it as the record's main attachment — unchanged by ETP-6013 | `etendo_get_document_pdf` returns the stored PDF (link + metadata). For an entity that declares `MCP_CONFIG.pdf.print` the **server renders it too, for the MCP only**: after an MCP Complete, and on an MCP request when the stored one is missing or stale (§4.12.38.1). Only when that is not possible (no declaration, read-only tier, a person's own main file, no jsreport, a failed render) does it answer the `409` | ETP-5715 declared "never renders" to avoid a second renderer to keep identical. ETP-6013 renders on the server **without** a second template: the frontend build publishes the exact template, helpers and labels the browser sends to jsreport (`printables/<document>.json`), and only the data builder is ported to Java, with a parity fixture shared by a Vitest and a JUnit test |
-| staleness of the stored PDF (ETP-5715) | the SPA serves a cached PDF only if it is not older than the record (`updated`) or the company branding (`brandingUpdated`) or the bundle that rendered it (`attachmentFreshness.js`); otherwise it **re-renders and re-uploads** | the MCP applies the first two (whole-second, strict, fail-open, the same inputs) to the main attachment of a `rendered` entity — **whatever the file is named**, as `fetchCachedBlob` does — and answers `409 pdf_stale` instead of regenerating; it **cannot** apply the bundle rule (the build epoch lives in the browser), so a PDF rendered by an older template is served as long as the data did not change | a stale PDF must not be handed out as current. Since ETP-6013 the MCP regenerates it on the server for a declared printable in a status it is stored for (§4.12.38.1); only when that is not possible (a reactivated document, which is a draft until completed again, or a render that cannot run) does it answer `pdf_stale`, and its hint sends the user to the preview only as a last resort |
+| the PDF of a document (ETP-5715, ETP-6013, ETP-6775) | For declared printables the SPA requests a PDF from `POST /api/reports/printables` and caches eligible previews as main attachments. | `etendo_get_document_pdf` returns a signed link and metadata. The Java worker can generate a PDF after an MCP Complete or on demand for a missing or stale file (§4.12.38.1). | Both paths use the same Java data builders and a private jsreport service. Only the Java worker fetches the published manifest. |
+| staleness of the stored PDF (ETP-5715) | The SPA compares the cached PDF with the record, branding and bundle timestamps (`attachmentFreshness.js`) and replaces stale previews. | MCP compares the main attachment of a `rendered` entity against the record and branding at whole-second precision, regardless of filename. It attempts regeneration when eligible and returns `409 pdf_stale` if the file remains stale. | The bundle timestamp lives in the browser. MCP can serve an older design if the data and branding have not changed. |
 | the uploaded document of a purchase invoice or goods receipt as its "PDF" (ETP-5715) | those windows pass no `recordUpdated`: their main attachment is the counterparty's own file, never judged stale | declared per entity: `MCP_CONFIG.pdf.source:"supplier"` returns the main file as is, never stale, and answers `409 no_pdf` "This document has no supplier document attached." when there is none (§4.12.38) | the main-attachment flag marks both kinds of file; the SPA tells them apart by window (a frontend decision), so the backend must be told. **Rule: a window whose preview shows an uploaded document instead of a rendered one MUST declare `pdf.source:"supplier"`**; `McpConfigSourcedataTest.supplierPdfEntitiesAreDeclared` is the drift guard |
 | a legacy customer file as the PDF of a return material receipt (ETP-5715) | since ETP-5124 the preview renders fresh and never reads the stored file, so a customer file marked main by the retired ETP-4408 upload is invisible there | the window is `rendered`: its main file is returned as "the PDF" when newer than the record, `pdf_stale` when older | the main-attachment flag cannot tell a legacy upload from an emailed copy; declared so it is not mistaken for a bug. The fix is a data check that no such files remain (D18), not code |
 | attachment download (ETP-5715) | `GET /sws/neo/attachments/file/{id}` with a bearer token, no parent check | a signed link (`/sws/neo/document-download/{token}`, the email link's token plus an attachment-id claim), valid **10 minutes**, bound to the record, the client and the attachment | the agent never receives bytes; the email links (7 days, main attachment only) are unchanged |
-| sending a document by email (ETP-5715) | `POST /sws/neo/email-contracts/{window}-send` from the send modal, which first renders the document in the browser and stores that PDF as the record's main attachment, then posts the command | `etendo_send_document_email` posts **the same command** to the **same `TransactionalEmailService`** (same contract checks, throttles, idempotency, suppression, audit rows) and resolves the PDF through the same `NeoDocumentPdf.resolve`: for a declared printable a missing or stale PDF is **rendered on the server first** (ETP-6013, MCP only, §4.12.38.1); otherwise it refuses with `409 no_pdf` / `pdf_stale` (the `etendo_get_document_pdf` answers) before sending (§4.12.39) | the email's "Descargar documento" link serves the record's main attachment when clicked; the server does NOT check it exists (the application guarantees it by caching first), so a send without a PDF would deliver a link that answers 404. Where the server cannot render (§4.12.38.1), the gate is the only safe equivalent |
+| sending a document by email (ETP-5715) | The send modal obtains the PDF from the report API and stores it as the main attachment before `POST /sws/neo/email-contracts/{window}-send/send`. | `etendo_send_document_email` uses the same `TransactionalEmailService` checks, throttles, idempotency, suppression and audit. `NeoDocumentPdf.resolve` tries to regenerate missing or stale printables first, then refuses with `409 no_pdf` or `pdf_stale` if needed (§4.12.39). | The email's download link resolves the record's main attachment when clicked. The PDF must be available before sending. |
 | a `DUPLICATE` email (ETP-5715) | the modal shows the duplicate as a **success** toast ("<document> ya fue enviado") and closes | reported as an **error envelope**, `409 email_duplicate`, `sent:false`, "Not sent: an identical email was already sent at <time>" (`previousSentAt`, new additive field of the `DUPLICATE` answer) | nothing is delivered on a duplicate; an agent that read it as success would tell the user a mail is on its way. Every non-`SENT` status (`DUPLICATE`, `THROTTLED`, `SUPPRESSED`, `NO_RECIPIENT`, `PROVIDER_FAILED`, `VALIDATION_FAILED`, `UNAUTHORIZED`) is `sent:false` with the server's status in `emailStatus` |
 | email subject, recipients and message from an agent (ETP-5715) | an operator types them; the server repairs a subject's CR/LF silently and validates an address with a permissive regex | **refused, never repaired**: CR/LF/control characters in an address or the subject, a malformed address (`a..b`, leading/trailing dot, `-` labels, more than 254 characters), more than the contract's recipient cap (10) between `to` and `cc`, a subject over 200 or a message over 5000 characters; no rejected value is echoed back | an agent's text is not an operator's keystrokes; the refusal happens before anything reaches the send path, which re-validates as before (§4.12.39) |
 | the detected supplier number and date of a scanned invoice (ETP-5715) | the review modal has a toggle for each, but the batch builder falls back to the OCR value when the toggle is off (`buildHeaderBody`: `extras.documentNo ?? safe.document_no`), so a user who declines the number or the date still gets them | **respected**: `etendo_extract_invoice_document` offers them as `apply_documentNo` / `apply_invoiceDate` decisions (default `true`, asked of the user) and the `batchTemplate` carries them only as **optional** entries, to be sent only if the user accepted. The SPA's behaviour is deliberately NOT changed | a user's explicit "do not apply" is a decision, not a hint (§4.12.40) |
@@ -19554,13 +19554,15 @@ since ETP-6013, for an entity that declares a printable it renders a missing or 
 ETP-5715's "never renders"). Reuses piece A (§4.12.37): the document is authorized by `NeoAttachmentTarget` and the file is handed out as
 the same signed, 10-minute attachment link (`att` claim). Emailing a document (B2) and OCR are separate.
 
-**What the SPA does (measured, `tools/app-shell`).** The PDF of a document is rendered **in the browser** (jsreport; `documentPdf.js`,
-`pdfUtils.js`). Opening the preview of a **non-draft** document (`GenericPreviewModal`) uploads that PDF as a real attachment of the record,
+**What the SPA does (`tools/app-shell`).** For a declared printable, the SPA requests a PDF by record ID through the report API (§4.12.38.1).
+Opening the preview of a **non-draft** document (`GenericPreviewModal`) uploads that PDF as a real attachment of the record,
 named `<recordId>.pdf`, and marks it main (`C_File.EM_ETGO_IsPreviewMain = 'Y'`), once per document; sending the document by email stores the
 sent copy the same way, named `<spec>-<number>.pdf`. The preview reads that file back instead of re-rendering (`fetchCachedBlob`) **unless it is
 stale**: the cached file's own `updated` is older than the record's `updated` (ETP-4787), than the bundle that rendered it (ETP-5125) or than the
 company branding's `updated` (the session's `brandingUpdated`, ETP-5541). A stale file is not an error in the SPA: it re-renders and replaces it.
-Documents whose preview caches a rendered PDF: sales invoice, sales order, purchase order, quotation, goods shipment, return to vendor. **Return material receipt** does not (ETP-5124/D18: its preview renders fresh and stores nothing); a main file appears there when the server renders it (ETP-6013, MCP only: after an MCP Complete, or on an MCP request when it is missing or stale, §4.12.38.1), when the document is emailed (the sent copy is stored) or from a legacy customer upload (ETP-4408).
+The preview caches PDFs for sales invoices, sales and purchase orders, quotations, goods shipments and returns to vendors.
+**Return material receipt** previews request a fresh PDF without storing it (ETP-5124/D18). A main attachment can still come from
+the MCP worker (§4.12.38.1), an emailed copy or a legacy customer upload (ETP-4408).
 **Purchase invoice** (and goods receipt) pass no `recordUpdated`: they have no printable of their own, and their main attachment is the **supplier's
 document** the user uploads (the two-area layout), which no edit of ours can outdate. **Payments** (`payment-in`, `payment-out`) set
 `hidePrint: true` and `attachments: false` in `decisions.json`; the three fiscal monitors set `attachments: false` and have no `print-*` artifact:
@@ -19640,46 +19642,49 @@ unchanged data is served. A document that was changed by raw SQL does not move `
 *Purchases — the supplier's PDF of a purchase invoice:* `etendo_get_document_pdf({spec:"purchase-invoice", id:<invoice id>})` →
 `file:{name:"segundo-documento.pdf", …}` and a link; with no main attachment → `409 no_pdf` and the hint to attach it.
 *Sales — the PDF of a completed sales invoice:* `etendo_get_document_pdf({spec:"sales-invoice", id})` →
-`file:{name:"<id>.pdf"}` (rendered by the preview) or `file:{name:"sales-invoice-<number>.pdf"}` (rendered by the server after Complete or on this
-request) and a link. `409 no_pdf` / `pdf_stale` only when the server cannot render (§4.12.38.1). A document completed in the GO app gets its
-server PDF on this first request.
+`file:{name:"<id>.pdf"}` (cached by the preview) or `file:{name:"sales-invoice-<number>.pdf"}` (cached for email or by the Java worker)
+and a link. If the worker cannot provide a current PDF the answer is `409 no_pdf` or `pdf_stale` (§4.12.38.1).
 *Several:* `etendo_get_document_pdf({spec:"sales-invoice", ids:[a, b, c]})` → one `results` entry each.
 
 **Tests:** `NeoDocumentPdfTest` (the decision and its inputs), `NeoPdfSourceConfigTest` (the section), `McpDocumentPdfToolTest` (answers, errors, bulk, definition), `McpEntityConfigTest` and `McpConfigSourcedataTest` (registration, validation, the declared set), plus the wiring in
 `McpToolRouterRouteTest`, `ToolRegistryGenerateToolsTest`, `McpToolAnnotationsTest`, `McpToolTitlesTest`, `McpAuthorizationServiceVectorTest`,
 `McpUsageTenantQaTest`, `McpAttachmentToolsTest`.
 
-##### 4.12.38.1 Server-side render of a document's printable — MCP only (ETP-6013)
+##### 4.12.38.1 Document data and private rendering (ETP-6013, ETP-6775)
 
-**Why.** Before ETP-6013 a document's PDF existed only once someone opened its preview (or sent it) in the browser, so
-`etendo_get_document_pdf` and `etendo_send_document_email` answered `409 no_pdf` for every document completed by an agent and never opened.
-The server now renders the **same** printable itself — **for the MCP only**. The GO app is unchanged: a Complete or a preview made in
-the app keeps producing the PDF in the browser exactly as before. Jasper is not an option (ETP-4255) and the Node report server only
-accepts the SPA session cookie, so it is jsreport — what the browser uses.
+| Caller | Data and template | Result |
+|---|---|---|
+| SPA preview, print, download or send | `POST /api/reports/printables` with the GO session cookie and `X-Go-CSRF`. The report server checks the active client, role and organization, reads each authorized record from NEO and builds the template from packaged sources. | The report server returns HTML or PDF. Attachment uploads remain separate. |
+| MCP or customer portal | `NeoPrintableRenderer` uses the same Java builders directly and loads a trusted, published manifest. `PortalPrintable` requests a render as the link sender through `renderAndWaitAs`. | The worker can store a main PDF for eligible documents. |
 
-**One template source.** The backend holds no template. The frontend build publishes, next to the SPA bundle, one manifest per document,
-`<app>/printables/<document>.json` (`tools/app-shell/vite-plugins/printables-publish.js`, from `printableSources.js`, the module the browser
-renders from): Handlebars template, CSS, the `helpers` string, chrome-pdf options and the labels resolved per locale. `NeoPrintableTemplates`
-fetches it (cached 1 minute per document, redirects not followed), fills the three render-time placeholders of the commercial helpers
-(instance thousands/decimal separators from `NeoCurrencyFormatConfig`, exchange-rate precision) exactly as the browser bakes them, and builds
-the browser's jsreport payload (`{template:{content, engine, recipe, helpers, chrome}, data:{css, ...data, labels}}`). `NeoJsreportClient`
-posts it to `<app>/jsreport/api/report` (5 s connect, 30 s render, no redirects; the answer must start with `%PDF-`; on a non-2xx answer only
-the status is kept — jsreport's error body echoes the template and the data).
+**Read-only NEO contract.** `GET /sws/neo/printable-data/{spec}/{recordId}` returns `{document, data}` for one authorized record.
+For example, `GET /sws/neo/printable-data/sales-order/A1?showExchangeRate=true` requests a dual-currency preview. Only sales and purchase
+orders and sales quotations accept that exact query. NEO derives the rate from the document and session organization. The spec must match
+`[a-z][a-z0-9-]{0,63}` and the ID must contain 1–32 ASCII letters or digits. Send no body or additional parameters.
+Draft previews require read access only. This endpoint never renders or stores a file.
 
-**Known limit — the manifest cache.** For up to that minute after a frontend deploy a server render may still use the previous manifest. The
-file is written after the new bundle's build instant, so the SPA's bundle-identity check (D16/D17) reads it as fresh and keeps serving the
-previous design until the record or the branding changes again. The short cache keeps the window small; it does not close it.
+`NeoPrintableDataEndpoint` requires the authenticated user, role, client and organization, one registered builder, an active spec and an
+included active root entity matching the builder and `MCP_CONFIG.pdf.print.document`. `NeoAttachmentTarget` checks role access to the
+window, tenant and organization visibility, GET and GET-by-ID permissions, and exact tab membership even for cached PDF and email reads.
+A one-row NEO list query filtered by ID applies the tab and handler predicates on shared tables. Linked reads enforce the window and
+record permissions too. Invalid requests return 400, missing context 401, denied role access 403 and unsupported methods 405.
+Missing, mismatched or invisible documents return 404.
 
-**The data is a Java port** of each browser builder (`NeoPrintableDataBuilder`), fed by the very NEO reads the browser makes
-(`NeoPrintableReads`: the REST GET pipeline, READ customizations included, in admin mode as `NeoServlet.service` runs), with JavaScript's
-`||` / `??` / `Number()` semantics kept (`NeoPrintableCommons`). Dual-implementation drift is guarded by one fixture per builder shared by
-`printableSources.vitest.js` (runs the real browser builder) and `PrintableDataTest` (runs the port): same input, same expected data.
-The Verifactu QR is encoded with zxing from the stored URL **verbatim** (D1; the browser trims it, the stored value has no blanks), level M,
-laid out like node `qrcode` `{width:400, margin:1}` so it prints at the browser's size; unlike the browser, a QR that fails to generate fails
-the render, so a stored PDF never lacks it.
+**Java template source.** The frontend build publishes `printables/<document>.json` from `printableSources.js`. `NeoPrintableTemplates`
+loads the trusted Handlebars template, CSS, helpers, Chrome options and localized labels without redirects. It fills the number separators
+and exchange-rate precision. `NeoJsreportClient` posts the resulting payload to the private service's `/api/report` using HTTP Basic
+authentication, a 5 s connect timeout and a 30 s request timeout. It refuses redirects and accepts only HTTP 200 with a `%PDF-` prefix.
+Renderer error bodies can include document data and are discarded.
 
-**Sales invoice fiscal QR — TicketBAI or Verifactu (ETP-6598).** `SalesInvoicePrintableData` reads the header with the same extra parameter
-the browser sends, `_extraProperties=tbaiUrl,tbaiIdtbai` (`HEADER_EXTRA_PROPERTIES`, passed as `JsonConstants.ADDITIONAL_PROPERTIES_PARAMETER`
+**Manifest cache.** Java caches each manifest for one minute. A PDF created in that interval after a deployment can still use the previous
+design. The SPA's bundle-identity check (D16/D17) sees a fresh file and may keep serving it until the record or branding changes.
+
+**Document data.** Each `NeoPrintableDataBuilder` uses the REST GET pipeline, including READ customizations, through `NeoPrintableReads`.
+`PrintableDataTest` and `printableSources.vitest.js` share fixtures with the original JavaScript builders.
+Java encodes fiscal QR codes with zxing at level M, matching the `qrcode` geometry `{width:400, margin:1}`. An encoding failure stops the render.
+
+**Sales invoice fiscal QR — TicketBAI or Verifactu (ETP-6598).** `SalesInvoicePrintableData` reads the header with
+`_extraProperties=tbaiUrl,tbaiIdtbai` (`HEADER_EXTRA_PROPERTIES`, passed as `JsonConstants.ADDITIONAL_PROPERTIES_PARAMETER`
 through `NeoPrintableReads.readRecord(spec, entity, id, extraParams)`): `C_Invoice.EM_Tbai_Url` / `EM_Tbai_Idtbai` (written by
 `com.smf.ticketbai` when the invoice is sent) have no AD field on the invoice tab, so the spec does not serve them otherwise. `fiscalQr(header)`
 — the port of `selectInvoiceFiscalQr` in `useInvoicePdf.js` — picks **TicketBAI** when `tbaiUrl` is non-blank, else **Verifactu** when
@@ -19705,10 +19710,10 @@ fiscal QR" (D31). `PrintableDataTest` pins the key set and the precedence.
 ```
 
 `print.document` is the manifest key and the `NeoPrintableDataBuilder#document()` of the builder that fills it (only with `source:"rendered"`;
-`McpConfigSourcedataTest` lists the declaring entities). No declaration → today's browser-only behaviour. The builder decides the statuses that
+`McpConfigSourcedataTest` lists the declaring entities). Without a declaration the data endpoint and Java worker are unavailable. The builder decides the statuses that
 get a stored PDF (`storesFor`, default: completed `CO`; a quotation: any non-draft, as its preview does; a draft never).
 
-**Two triggers, MCP only, one renderer (`NeoPrintableRenderer`).**
+**Two MCP triggers for `NeoPrintableRenderer`.**
 
 1. **Eager, after an MCP Complete** (`NeoPrintAfterComplete`). Called from `McpToolRouter.handleAction` only — `etendo_action`, and
    `etendo_action_batch`, which runs every document through it. **Not** from the REST action the GO app posts its Complete to. Any successful
@@ -19728,8 +19733,7 @@ get a stored PDF (`storesFor`, default: completed `CO`; a quotation: any non-dra
    waits for it (at most 40 s): the render runs **isolated** — its own thread, session and commit, never the MCP request's transaction, so a
    failed store or read cannot roll back or break what the request already did — and the request then reads the committed file. At most 3
    documents per `etendo_get_document_pdf` call are rendered synchronously; the rest are queued and answer `no_pdf` with "ask again in a few
-   seconds". **This is how documents completed in the GO app, by
-   create-and-complete handlers or in Classic get a server PDF**: on the first MCP request, never before.
+   seconds". Documents completed in the GO app, by create-and-complete handlers or in Classic can use this path on their first MCP request.
 
 **Language — the same rule as the email.** A PDF the server renders through the MCP is printed in **Spanish (`es_ES`) by default**, the
 default of `etendo_send_document_email` (`McpDocumentEmailRequest.DEFAULT_LANGUAGE`, one constant): the eager render after `etendo_action` /
@@ -19738,9 +19742,11 @@ default of `etendo_send_document_email` (`McpDocumentEmailRequest.DEFAULT_LANGUA
 context's language would have been the call's request language or the user's AD default (§4.12.45; an `en_US` admin got an English PDF inside a Spanish email). **A stored PDF that is
 current is served as it is, whatever its language** — it is never re-rendered only to change language (kept simple on purpose).
 
-**Never two stores of one document.** A render queued or running in this JVM is joined, not duplicated (the agent's usual "Complete, then ask
-for the PDF" waits for the eager render, bounded at 40 s). Across nodes, every store first takes `pg_advisory_xact_lock` on the document
-(held until its transaction ends) and re-checks the stored PDF; a current one is served instead of stored again.
+**Worker authorization and concurrent stores.** A current cached PDF needs read access only. Before calling the renderer on a cache miss,
+the worker also requires window and attachment write access and an active parent writable in this tenant and organization. It closes the
+database sessions for the HTTP calls. In a new transaction it takes `pg_advisory_xact_lock` on the document, rebuilds the caller's
+`OBContext` and resolves the target again. A current PDF wins. Otherwise the spec, entity, table, tab, record, write permissions and
+main filename must still pass before storage. A denied recheck discards the result. Concurrent requests in one JVM join the queued or running job.
 
 **Never replaces a person's file.** Storing as main deletes the previous main file, so the renderer stores only when the record has no main
 attachment or its main attachment has a name Etendo gives the PDFs it generates (`<spec>-<documentNo>.pdf`, `<spec>-<id>.pdf`, the
@@ -19750,14 +19756,40 @@ preview's `<id>.pdf`). Any other main file — a customer's own document marked 
 same-named main file is overwritten in place, an Etendo-named one replaced, so `updatedAt` always moves and both `NeoDocumentPdf` and the
 SPA's `attachmentFreshness` read it as fresh.
 
-**Never against the user or the document.** Read-only tier (D23): a role that cannot write the window and the document's attachments stores
-nothing, so the fallback answers the `409` as before. Supplier-source entities (purchase invoice, goods receipt) never declare `print`. Inert
-when no jsreport / printables location resolves. Every failure is logged under `[print]` with the exception class (and jsreport's HTTP
-status) only — never a message, which may carry record data — and stores nothing.
+**When storage is unavailable.** A read-only role can use a current PDF. If regeneration is required and the role lacks write access,
+MCP returns the corresponding 409. Supplier-source entities (purchase invoice, goods receipt) never declare `print`.
+The worker logs render exceptions under `[print]` by class and HTTP status, omitting exception messages that may carry record data.
 
-**Configuration.** Both locations derive from the public app URL (`etendo.go.app.baseUrl` / `ETGO_APP_BASE_URL`): `<app>/jsreport` and
-`<app>/printables`. Local overrides: `etgo.jsreport.url` / `JSREPORT_URL` (e.g. `http://localhost:5488`) and `etgo.printables.url` /
-`ETGO_PRINTABLES_URL` (e.g. `http://localhost:3100/printables`, which `make dev` serves).
+**Configuration.** Only the manifest location can derive from the app URL. A missing private origin or credential disables Java rendering.
+There is no public jsreport fallback.
+
+| Java property | Environment variable | Value |
+|---|---|---|
+| `etgo.printables.url` | `ETGO_PRINTABLES_URL` | Trusted manifest directory, e.g. `http://localhost:3100/printables` for development. Defaults to `<app>/printables` via `etendo.go.app.baseUrl` or `ETGO_APP_BASE_URL`. |
+| `etgo.jsreport.url` | `JSREPORT_URL` | Private HTTP(S) origin such as `http://jsreport:5488`. Use a service name, private DNS suffix (`.internal`, `.local`), loopback or private address. Omit credentials, paths, queries and fragments. |
+| `etgo.jsreport.username` | `JSREPORT_USERNAME` | Renderer service account supplied at runtime. |
+| `etgo.jsreport.password` | `JSREPORT_PASSWORD` | Matching secret supplied at runtime to the renderer and trusted clients. Keep credentials out of the SPA and source control. |
+
+**Local development.** From the GO module root, with the credentials exported in the local environment, build the image and opt in
+to the loopback port for host-side clients. Start Tomcat and the report server with the same credentials and `JSREPORT_URL`.
+
+```sh
+export JSREPORT_URL="http://127.0.0.1:${JSREPORT_PORT:-5488}"
+docker build -t etendo-jsreport:latest compose/
+docker compose -f compose/com.etendoerp.go.yml -f compose/jsreport-local.yaml up --wait jsreport
+```
+
+**Rollout.** Base Compose publishes no host port. The image requires authentication, disables Studio, assets and scripts, and checks
+`/api/ping` with service credentials. Keep the new renderer isolated from its first deployment. Before promotion, provision private
+connectivity and credentials, restrict ingress to trusted clients and limit outbound traffic. Origin checks alone cannot enforce
+network isolation. After migrating clients and validating the app, MCP and portal flows in QA, permanently remove the legacy public
+`/jsreport` route and verify that it is unreachable.
+
+On matching pushes to `develop`, `build-jsreport.yml` verifies the configuration and tests a unique candidate with networking disabled.
+Anonymous and invalid credentials must be rejected and a valid request must return a PDF before the candidate is pushed.
+`scripts/promote-jsreport.sh` moves the branch tag and redeploys ECS only when `JSREPORT_STAGING_PRIVATE_READY=true` for `develop`.
+For other branches the script checks `JSREPORT_EXPERIMENTAL_PRIVATE_READY=true`. Without the matching gate the candidate stays in ECR
+and the branch tag and running deployment stay unchanged.
 
 **Limits of the on-request render.**
 
@@ -19775,12 +19807,11 @@ the wait, gets `no_pdf` / `pdf_stale` with the hint to ask again in a few second
 
 **Scope.** Commercial family: `sales-invoice/header` (`SalesInvoicePrintableData`), `sales-order/header` and `purchase-order/header`
 (`SalesOrderPrintableData` / `PurchaseOrderPrintableData` on `OrderPrintableData`, the port of `buildOrderData`) and `sales-quotation/quotation`
-(`QuotationPrintableData`). Orders and quotations follow the **print** path (`documentPdfRegistry.js`: no `currencyData`, so no exchange-rate
-row). Movement family (its own template per document, no prices, D9): `goods-shipment/goodsShipment`,
+(`QuotationPrintableData`). The Java worker omits the optional order and quotation preview exchange rate.
+Movement family (its own template per document, no prices, D9): `goods-shipment/goodsShipment`,
 `return-to-vendor-shipment/returnToVendorShipment` and `return-material-receipt/returnMaterialReceipt` (`ShipmentPrintableData`,
-`ReturnToVendorPrintableData`, `ReturnReceiptPrintableData` on `MovementPrintableData`, which reads the header's `issuerOrg` READ enrichment like
-the browser). The return material receipt is safe with D18 thanks to the rule above: a receipt whose main file is the customer's own document
-simply gets no server PDF.
+`ReturnToVendorPrintableData`, `ReturnReceiptPrintableData` on `MovementPrintableData`, which reads the header's `issuerOrg` READ enrichment).
+The worker leaves a customer's own main file on a return material receipt untouched (D18).
 
 #### 4.12.39 Sending a document by email: `etendo_send_document_email` (ETP-5715)
 
@@ -19789,14 +19820,14 @@ because it goes through the **same server path**, never a parallel one. Reuses p
 (§4.12.38, `NeoDocumentPdf`). OCR is a separate piece (§4.12.40).
 
 **What the SPA does (measured, `tools/app-shell`: `SendDocumentModal`, `documentEmailSend.js`, `recipientEdits.js`).**
-`POST /sws/neo/email-contracts/{window}-send` with `{version:"v1", recordId, intent:"send-document", language, messageEdits:{subject, message}}`,
+`POST /sws/neo/email-contracts/{window}-send/send` with `{version:"v1", recordId, intent:"send-document", language, messageEdits:{subject, message}}`,
 plus `recipientEdits:{to:{add,remove}, cc:{add}}` **only when the operator changed the lists** (an untouched send carries the client
 `idempotencyKey` instead, which the server ignores and replaces with its own). `messageEdits` **always travels**, edited or not
 (ETP-5003): what is on screen is what is sent. The prefilled **To** is the business partner's contact (`etgoEmail`); the prefilled **subject** and
 **message** are composed client-side with the same copy as the module's message catalog (`document.subject.withRecipient`, `document.greeting`,
 `document.body`; the drift guard is `defaultCopyInSync.test.js`): `Pedido de Compra #1000008 — Proveedor Mayorista` and
-`Hola, **Proveedor Mayorista**:` + blank line + `Le enviamos su Pedido de Compra **1000008**.` Before posting it renders the document in the
-browser and stores the PDF as the record's main attachment (`cacheDocumentPreviewFile`). The result is shown by status: `SENT` and `DUPLICATE`
+`Hola, **Proveedor Mayorista**:` + blank line + `Le enviamos su Pedido de Compra **1000008**.` Before posting, the SPA obtains the PDF
+through the report API and stores it as the record's main attachment (`cacheDocumentPreviewFile`). The result is shown by status: `SENT` and `DUPLICATE`
 as a success toast (the duplicate says "ya fue enviado"), `THROTTLED` with the retry seconds, the rest as errors.
 
 **What the server does** (`TransactionalEmailService`, unchanged): forbidden provider fields, contract lookup, `authorize` (write tier on the
@@ -19857,7 +19888,7 @@ small classes (`McpDocumentEmailTool`, `McpDocumentEmailRequest`, `McpDocumentEm
   en Borrador." / "… is Draft: sending by email does not apply to Draft documents.". **The same rule is enforced on the
   backend contract path**, so it holds for every channel: `DefaultDocumentSendEmailContract#authorize` refuses a send by
   status with `409` (`VALIDATION_FAILED` in the service's answer, message in the command's `language`) after the write tier
-  and the document lookup, for the SPA's `POST /sws/neo/email-contracts/{window}-send` exactly as for the MCP. The status comes
+  and the document lookup, for the SPA's `POST /sws/neo/email-contracts/{window}-send/send` exactly as for the MCP. The status comes
   from the document resolvers (`EmailDocumentRecord#getDocumentStatus`, filled by every `Dal*EmailDocumentResolver`); a
   resolver that reports none applies no rule. No UI change: the SPA never offers the send in a refused status, so it never
   receives the 409 — no divergence to declare in §4.12.9. **Language of the refusal:** the MCP answers in the **request

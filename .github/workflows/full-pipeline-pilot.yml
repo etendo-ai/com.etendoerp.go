@@ -412,13 +412,6 @@ jobs:
     timeout-minutes: 120
     outputs:
       schema_forge_branch: ${{ steps.build-env.outputs.schema_forge_branch }}
-    # schema_forge's run-e2e-full.sh reuses a jsreport already listening on 5488, as with the
-    # Jenkins sidecar: the printable specs render through it.
-    services:
-      jsreport:
-        image: etendo/jsreport:develop
-        ports:
-          - 5488:5488
     steps:
       # The first run started with 85 GB free and used about 7 (no SDK cleanup needed).
       - name: Disk before the build
@@ -489,6 +482,23 @@ jobs:
           base_ref: ${{ github.base_ref }}
           localenv_s3_key: ${{ secrets.LOCALENV_CACHE_RO_KEY }}
           localenv_s3_secret: ${{ secrets.LOCALENV_CACHE_RO_SECRET }}
+
+      - name: Start the checkout's private renderer for host-side tests
+        working-directory: etendo_core/modules/com.etendoerp.go
+        run: |
+          JSREPORT_USERNAME="renderer-$(openssl rand -hex 8)"
+          echo "::add-mask::$JSREPORT_USERNAME"
+          export JSREPORT_USERNAME
+          JSREPORT_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$JSREPORT_PASSWORD"
+          export JSREPORT_PASSWORD
+          docker build -t etendo-jsreport:latest compose/
+          docker compose -f compose/com.etendoerp.go.yml -f compose/jsreport-local.yaml up --wait --wait-timeout 90
+          {
+            echo 'JSREPORT_URL=http://127.0.0.1:5488'
+            echo "JSREPORT_USERNAME=$JSREPORT_USERNAME"
+            echo "JSREPORT_PASSWORD=$JSREPORT_PASSWORD"
+          } >> "$GITHUB_ENV"
 
       - name: Start Tomcat
         working-directory: etendo_core

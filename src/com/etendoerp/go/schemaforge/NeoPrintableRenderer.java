@@ -30,12 +30,9 @@ import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.weld.WeldUtils;
 import org.openbravo.dal.core.OBContext;
-import org.openbravo.model.ad.datamodel.Table;
-import org.openbravo.model.ad.ui.Tab;
 
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
-import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 
 /**
  * Renders a document's printable on the server and stores it as the record's main attachment, the
@@ -79,7 +76,6 @@ import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 public final class NeoPrintableRenderer {
 
   private static final Logger log = LogManager.getLogger(NeoPrintableRenderer.class);
-  private static final String METHOD_WRITE = "POST";
   private static final String MSG_RENDER_FAILED =
       "[print] {}/{}: server-side render failed, no PDF stored: {}";
 
@@ -141,13 +137,12 @@ public final class NeoPrintableRenderer {
     private final String document;
     private final JSONObject data;
     private final String documentNo;
-    private final String[] attachmentTarget;
+    private final NeoAttachmentTarget attachmentTarget;
     private final String specName;
     private final String recordId;
 
-    /** @param attachmentTarget {table name, table id, tab id} the PDF is attached to */
     private Prepared(Outcome outcome, String document, JSONObject data, String documentNo,
-        String[] attachmentTarget, String specName, String recordId) {
+        NeoAttachmentTarget attachmentTarget, String specName, String recordId) {
       this.outcome = outcome;
       this.document = document;
       this.data = data;
@@ -155,18 +150,6 @@ public final class NeoPrintableRenderer {
       this.attachmentTarget = attachmentTarget;
       this.specName = specName;
       this.recordId = recordId;
-    }
-
-    private String tableName() {
-      return attachmentTarget[0];
-    }
-
-    private String tableId() {
-      return attachmentTarget[1];
-    }
-
-    private String tabId() {
-      return attachmentTarget[2];
     }
 
     private static Prepared terminal(Outcome outcome, String specName, String recordId) {
@@ -213,6 +196,12 @@ public final class NeoPrintableRenderer {
    * @return a {@link Prepared} with a terminal outcome, or ready for {@link #renderPdf}; never throws
    */
   public Prepared prepare(SFSpec spec, SFEntity entity, String recordId, String documentStatus) {
+    return prepare(spec, entity, recordId, documentStatus, null);
+  }
+
+  /** The worker already resolved the same target before looking for a stored PDF. */
+  Prepared prepare(SFSpec spec, SFEntity entity, String recordId, String documentStatus,
+      NeoAttachmentTarget target) {
     String specName = spec.getName();
     String document = NeoPdfSourceConfig.printDocumentOf(entity);
     if (document != null && !isConfigured()) {
@@ -229,21 +218,20 @@ public final class NeoPrintableRenderer {
     if (!builder.storesFor(documentStatus)) {
       return Prepared.terminal(Outcome.NOT_FOR_STATUS, specName, recordId);
     }
-    Tab tab = entity.getADTab();
-    Table table = tab == null ? null : tab.getTable();
-    if (table == null || !mayStore(spec, table.getId())) {
-      log.info("[print] {}/{}: not stored, the role cannot write its attachments", specName,
-          recordId);
+    if (!document.equals(specName) || !builder.headerEntity().equals(entity.getName())) {
       return Prepared.terminal(Outcome.NOT_ALLOWED, specName, recordId);
     }
     try {
+      NeoAttachmentTarget writable =
+          NeoAttachmentTarget.printableWrite(spec, entity, recordId, target);
       JSONObject data = builder.build(recordId);
       String documentNo = builder.documentNo(data);
-      if (isForeignMain(table.getId(), recordId, specName, documentNo)) {
+      if (isForeignMain(writable.getTableId(), recordId, specName, documentNo)) {
         return Prepared.terminal(Outcome.FOREIGN_MAIN, specName, recordId);
       }
-      return new Prepared(null, document, data, documentNo,
-          new String[] { table.getDBTableName(), table.getId(), tab.getId() }, specName, recordId);
+      return new Prepared(null, document, data, documentNo, writable, specName, recordId);
+    } catch (NeoAttachmentTarget.Refused denied) {
+      return Prepared.terminal(Outcome.NOT_ALLOWED, specName, recordId);
     } catch (Exception e) {
       log.warn(MSG_RENDER_FAILED, specName, recordId,
           failureOf(e));
@@ -284,14 +272,22 @@ public final class NeoPrintableRenderer {
    * @return what happened; never throws
    */
   public Outcome store(Prepared prepared, byte[] pdf) {
+    return store(prepared, pdf, null);
+  }
+
+  /** The worker reauthorizes after the HTTP render in its fresh transaction. */
+  Outcome store(Prepared prepared, byte[] pdf, NeoAttachmentTarget target) {
     try {
-      if (isForeignMain(prepared.tableId(), prepared.recordId, prepared.specName,
+      NeoAttachmentTarget attachment = prepared.attachmentTarget;
+      attachment.recheckPrintableWrite(target);
+      if (isForeignMain(attachment.getTableId(), prepared.recordId, prepared.specName,
           prepared.documentNo)) {
         return Outcome.FOREIGN_MAIN;
       }
       String fileName = previewFileName(prepared.specName, prepared.documentNo, prepared.recordId);
-      NeoResponse stored = NeoAttachmentStore.store(new NeoAttachmentUpload(prepared.tableName(),
-          prepared.recordId, prepared.tabId(), fileName, pdf.length, name -> write(pdf, name), true));
+      NeoResponse stored = NeoAttachmentStore.store(new NeoAttachmentUpload(attachment.getTableName(),
+          prepared.recordId, attachment.getTabId(), fileName, pdf.length, name -> write(pdf, name),
+          true));
       if (stored.getHttpStatus() >= 300) {
         log.warn("[print] {}/{}: rendered but not stored (HTTP {})", prepared.specName,
             prepared.recordId, stored.getHttpStatus());
@@ -300,6 +296,8 @@ public final class NeoPrintableRenderer {
       log.info("[print] {}/{}: server-rendered PDF stored as the main attachment ({} bytes)",
           prepared.specName, prepared.recordId, pdf.length);
       return Outcome.STORED;
+    } catch (NeoAttachmentTarget.Refused denied) {
+      return Outcome.NOT_ALLOWED;
     } catch (Exception e) {
       log.warn(MSG_RENDER_FAILED, prepared.specName,
           prepared.recordId, failureOf(e));
@@ -342,31 +340,12 @@ public final class NeoPrintableRenderer {
    * @return {@code true} when both are configured
    */
   public static boolean isConfigured() {
-    return NeoJsreportClient.baseUrl() != null && NeoPrintableTemplates.baseUrl() != null;
+    return NeoJsreportClient.isConfigured() && NeoPrintableTemplates.baseUrl() != null;
   }
 
   /** The builder whose declared key is the entity's, or {@code null}. */
   NeoPrintableDataBuilder builderFor(String document) {
-    for (NeoPrintableDataBuilder candidate : builders.get()) {
-      if (document.equals(candidate.document())) {
-        return candidate;
-      }
-    }
-    return null;
-  }
-
-  /**
-   * The write tier the attachments endpoint asks for (D23): the role may write the spec's window and
-   * the document's table. The read-only tier never writes the cache.
-   */
-  private static boolean mayStore(SFSpec spec, String tableId) {
-    OBContext.setAdminMode(true);
-    try {
-      return NeoAccessHelper.hasWindowAccessForSpec(spec, METHOD_WRITE)
-          && NeoAttachmentAuthorizer.checkWrite(tableId) == null;
-    } finally {
-      OBContext.restorePreviousMode();
-    }
+    return NeoPrintableDataBuilder.find(document, builders.get());
   }
 
   /** Writes the PDF into a directory of its own, so two renders of one name never collide. */

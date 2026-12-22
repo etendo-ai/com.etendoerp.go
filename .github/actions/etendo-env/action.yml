@@ -233,8 +233,6 @@ runs:
         githubToken=${ETENDOBOT_TOKEN}
         ETENDO_HOST=http://localhost:8080/etendo
         docker_com.etendoerp.go=true
-        JSREPORT_PORT=5488
-        SCHEMA_FORGE_DIR=${GITHUB_WORKSPACE}/etendo_core/schema_forge
         etendo.go.email.provider.enabled=true
         etendo.go.email.provider.baseUrl=http://127.0.0.1:8025/send
         etendo.go.email.provider.apiKey=e2e-only-secret

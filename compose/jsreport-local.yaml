@@ -1,0 +1,5 @@
+# Explicit overlay for developers running the trusted clients on the Docker host.
+services:
+  jsreport:
+    ports:
+      - "127.0.0.1:${JSREPORT_PORT:-5488}:5488"

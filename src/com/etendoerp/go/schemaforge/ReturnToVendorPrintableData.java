@@ -41,7 +41,7 @@ public class ReturnToVendorPrintableData extends MovementPrintableData {
   }
 
   @Override
-  String headerEntity() {
+  public String headerEntity() {
     return "returnToVendorShipment";
   }
 

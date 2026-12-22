@@ -52,9 +52,6 @@ public abstract class MovementPrintableData implements NeoPrintableDataBuilder {
   /** The page the browser reads the lines with. */
   static final Map<String, String> LINE_PAGE = Map.of("_startRow", "0", "_endRow", "200");
 
-  /** @return the header entity of the spec (e.g. {@code goodsShipment}) */
-  abstract String headerEntity();
-
   /** @return the line entity of the spec (e.g. {@code goodsShipmentLine}) */
   abstract String lineEntity();
 

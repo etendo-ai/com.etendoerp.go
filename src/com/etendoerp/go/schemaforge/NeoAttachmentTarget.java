@@ -115,19 +115,24 @@ public final class NeoAttachmentTarget {
 
   private final String specName;
   private final String entityName;
+  private final String entityId;
   private final String tableName;
   private final String tableId;
   private final String tabId;
   private final String recordId;
+  private final boolean printable;
 
-  private NeoAttachmentTarget(SFSpec spec, SFEntity entity, Tab tab, String recordId) {
+  private NeoAttachmentTarget(SFSpec spec, SFEntity entity, Tab tab, String recordId,
+      boolean printable) {
     Table table = tab.getTable();
     this.specName = spec.getName();
     this.entityName = entity.getName();
+    this.entityId = entity.getId();
     this.tableName = table.getDBTableName();
     this.tableId = table.getId();
     this.tabId = tab.getId();
     this.recordId = recordId;
+    this.printable = printable;
   }
 
   /**
@@ -154,7 +159,91 @@ public final class NeoAttachmentTarget {
       requireAttachable(entity, tab, write);
       requireRoleAccess(spec, tab.getTable().getId(), write);
       requireVisibleRecord(tab.getTable().getId(), recordId, write);
-      return new NeoAttachmentTarget(spec, entity, tab, recordId);
+      String document = NeoPdfSourceConfig.printDocumentOf(entity);
+      if (document != null && !isPrintableInTab(spec, entity, recordId, document)) {
+        throw new Refused(404, MSG_RECORD_NOT_FOUND);
+      }
+      return new NeoAttachmentTarget(spec, entity, tab, recordId, document != null);
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * Shared tables can back windows with different row predicates. Check the exact
+   * printable window before even a cached PDF, including read and email callers.
+   * Workflows without a declared printable keep their ordinary attachment policy.
+   */
+  private static boolean isPrintableInTab(SFSpec spec, SFEntity entity, String recordId,
+      String document) {
+    return document.equals(spec.getName()) && Boolean.TRUE.equals(entity.isGet())
+        && Boolean.TRUE.equals(entity.isGetByID())
+        && NeoPrintableReads.visibleInTab(document, entity.getName(), recordId);
+  }
+
+  /** Reuse this transaction's checked target only for the exact printable it authorized. */
+  boolean permitsPrintable(String spec, String entity, String tab, String requestedRecordId) {
+    return printable && specName.equals(spec) && entityName.equals(entity)
+        && tabId.equals(tab) && recordId.equals(requestedRecordId);
+  }
+
+  /** Check before entering admin mode, which otherwise installs a default admin for empty threads. */
+  static boolean hasPrintableCaller() {
+    OBContext context = OBContext.getOBContext();
+    return context != null && context.getUser() != null && context.getRole() != null
+        && context.getCurrentClient() != null && context.getCurrentOrganization() != null;
+  }
+
+  private static void enterPrintableAdminMode() {
+    if (!hasPrintableCaller()) {
+      throw new Refused(403, NeoAttachmentAuthorizer.ACCESS_DENIED);
+    }
+    OBContext.setAdminMode(true);
+  }
+
+  /**
+   * A cache hit only needs the read target. A miss also requires the upload tier and a
+   * writable, active parent in this tenant. Reuse only this transaction's tab check.
+   */
+  static NeoAttachmentTarget printableWrite(SFSpec spec, SFEntity entity, String recordId,
+      NeoAttachmentTarget currentRead) {
+    enterPrintableAdminMode();
+    try {
+      NeoAttachmentTarget target = currentRead == null
+          ? resolve(spec, entity, recordId, false) : currentRead;
+      requireWriteAccess(spec, entity);
+      Tab tab = entity.getADTab();
+      if (!target.matchesPrintable(spec, entity, tab, recordId)
+          || !NeoAttachmentAuthorizer.canAccessParent(target.tableId, recordId,
+              NeoAttachmentAuthorizer.Access.WRITE)) {
+        throw new Refused(404, MSG_RECORD_NOT_FOUND);
+      }
+      return target;
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  private boolean matchesPrintable(SFSpec spec, SFEntity entity, Tab tab, String requestedRecordId) {
+    return Boolean.TRUE.equals(spec.isActive()) && Boolean.TRUE.equals(entity.isActive())
+        && Boolean.TRUE.equals(entity.isIncluded()) && StringUtils.isNotBlank(entityId)
+        && entityId.equals(entity.getId()) && tableId.equals(tab.getTable().getId())
+        && tableName.equals(tab.getTable().getDBTableName())
+        && specName.equals(NeoPdfSourceConfig.printDocumentOf(entity))
+        && permitsPrintable(spec.getName(), entity.getName(), tab.getId(), requestedRecordId);
+  }
+
+  /** The prepared target keeps identifiers only. The HTTP round trip invalidates all permissions. */
+  void recheckPrintableWrite(NeoAttachmentTarget currentRead) {
+    enterPrintableAdminMode();
+    try {
+      SFEntity entity = OBDal.getInstance().get(SFEntity.class, entityId);
+      if (entity == null || entity.getETGOSFSpec() == null || entity.getADTab() == null
+          || entity.getADTab().getTable() == null
+          || !matchesPrintable(entity.getETGOSFSpec(), entity, entity.getADTab(), recordId)) {
+        throw new Refused(404, MSG_RECORD_NOT_FOUND);
+      }
+      printableWrite(entity.getETGOSFSpec(), entity, recordId, currentRead);
     } finally {
       OBContext.restorePreviousMode();
     }

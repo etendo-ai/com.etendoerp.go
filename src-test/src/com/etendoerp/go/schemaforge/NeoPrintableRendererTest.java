@@ -28,6 +28,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
+import java.util.Set;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
@@ -35,9 +36,17 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
+import org.openbravo.base.model.Entity;
+import org.openbravo.base.model.ModelProvider;
 import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.access.Role;
+import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.datamodel.Table;
+import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.ad.ui.Tab;
+import org.openbravo.model.common.enterprise.Organization;
+import org.openbravo.model.common.invoice.Invoice;
 
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -57,6 +66,13 @@ class NeoPrintableRendererTest {
   private static final String PRINTED = "{\"pdf\":{\"source\":\"rendered\","
       + "\"print\":{\"document\":\"sales-invoice\"},\"reason\":\"server-side render\"}}";
 
+  private MockedStatic<NeoPrintableReads> reads;
+  private MockedStatic<NeoAccessHelper> access;
+  private MockedStatic<NeoAttachmentAuthorizer> authorizer;
+  private MockedStatic<OBContext> contexts;
+  private MockedStatic<OBDal> databases;
+  private MockedStatic<ModelProvider> models;
+  private OBContext caller;
   private NeoPrintableTemplates templates;
   private NeoJsreportClient jsreport;
   private NeoPrintableDataBuilder builder;
@@ -66,11 +82,17 @@ class NeoPrintableRendererTest {
   @BeforeEach
   void setUp() throws Exception {
     System.setProperty(NeoJsreportClient.URL_PROPERTY, "http://localhost:5488");
+    System.setProperty(NeoJsreportClient.USER_PROPERTY, "renderer");
+    System.setProperty(NeoJsreportClient.PASSWORD_PROPERTY, "fixture");
     System.setProperty(NeoPrintableTemplates.URL_PROPERTY, "http://localhost:3100/printables");
     templates = mock(NeoPrintableTemplates.class);
     jsreport = mock(NeoJsreportClient.class);
     builder = mock(NeoPrintableDataBuilder.class);
     when(builder.document()).thenReturn("sales-invoice");
+    when(builder.headerEntity()).thenReturn("header");
+    reads = mockStatic(NeoPrintableReads.class);
+    reads.when(() -> NeoPrintableReads.visibleInTab("sales-invoice", "header", RECORD))
+        .thenReturn(true);
     when(builder.storesFor("CO")).thenReturn(true);
     when(builder.documentNo(any())).thenReturn("FV/2026 001");
     spec = mock(SFSpec.class);
@@ -83,12 +105,70 @@ class NeoPrintableRendererTest {
     when(tab.getId()).thenReturn("263");
     entity = mock(SFEntity.class);
     when(entity.getMCPConfig()).thenReturn(PRINTED);
+    when(entity.getName()).thenReturn("header");
     when(entity.getADTab()).thenReturn(tab);
+    when(entity.getId()).thenReturn("ENTITY1");
+    when(entity.getETGOSFSpec()).thenReturn(spec);
+    when(entity.isActive()).thenReturn(true);
+    when(entity.isIncluded()).thenReturn(true);
+    when(spec.isActive()).thenReturn(true);
+    when(entity.isGet()).thenReturn(true);
+    when(entity.isGetByID()).thenReturn(true);
+    mockInvoiceOwnership();
+  }
+
+  /** Use the real attachment and tenant policies with a readable, initially writable invoice. */
+  private void mockInvoiceOwnership() {
+    contexts = mockStatic(OBContext.class);
+    caller = mock(OBContext.class);
+    contexts.when(OBContext::getOBContext).thenReturn(caller);
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn("CLIENT");
+    Organization org = mock(Organization.class);
+    when(org.getId()).thenReturn("ORG");
+    when(caller.getUser()).thenReturn(mock(User.class));
+    when(caller.getRole()).thenReturn(mock(Role.class));
+    when(caller.getCurrentClient()).thenReturn(client);
+    when(caller.getCurrentOrganization()).thenReturn(org);
+    when(caller.getReadableClients()).thenReturn(new String[] { "CLIENT" });
+    when(caller.getReadableOrganizations()).thenReturn(new String[] { "ORG" });
+    when(caller.getWritableOrganizations()).thenReturn(Set.of("ORG"));
+    models = mockStatic(ModelProvider.class);
+    ModelProvider model = mock(ModelProvider.class);
+    models.when(ModelProvider::getInstance).thenReturn(model);
+    Entity invoiceEntity = mock(Entity.class);
+    when(invoiceEntity.getName()).thenReturn(Invoice.ENTITY_NAME);
+    when(model.getEntityByTableId("318")).thenReturn(invoiceEntity);
+    databases = mockStatic(OBDal.class);
+    OBDal dal = mock(OBDal.class);
+    databases.when(OBDal::getInstance).thenReturn(dal);
+    when(dal.get(SFEntity.class, "ENTITY1")).thenReturn(entity);
+    Invoice invoice = mock(Invoice.class);
+    when(invoice.isActive()).thenReturn(true);
+    when(invoice.getClient()).thenReturn(client);
+    when(invoice.getOrganization()).thenReturn(org);
+    when(dal.get(Invoice.ENTITY_NAME, RECORD)).thenReturn(invoice);
+    access = mockStatic(NeoAccessHelper.class);
+    access.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "GET")).thenReturn(true);
+    access.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "POST")).thenReturn(true);
+    authorizer = mockStatic(NeoAttachmentAuthorizer.class);
+    authorizer.when(() -> NeoAttachmentAuthorizer.hasEntityAccess(caller, invoiceEntity,
+        NeoAttachmentAuthorizer.Access.WRITE)).thenReturn(true);
+    authorizer.when(() -> NeoAttachmentAuthorizer.canAccessParent("318", RECORD,
+        NeoAttachmentAuthorizer.Access.WRITE)).thenCallRealMethod();
   }
 
   @AfterEach
   void tearDown() {
+    authorizer.close();
+    access.close();
+    databases.close();
+    models.close();
+    contexts.close();
+    reads.close();
     System.clearProperty(NeoJsreportClient.URL_PROPERTY);
+    System.clearProperty(NeoJsreportClient.USER_PROPERTY);
+    System.clearProperty(NeoJsreportClient.PASSWORD_PROPERTY);
     System.clearProperty(NeoPrintableTemplates.URL_PROPERTY);
   }
 
@@ -134,13 +214,114 @@ class NeoPrintableRendererTest {
   @Test
   @DisplayName("D23: a role that cannot write the document's attachments never stores")
   void readOnlyTierNeverStores() throws Exception {
-    try (MockedStatic<OBContext> context = mockStatic(OBContext.class);
-        MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class)) {
-      access.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "POST")).thenReturn(false);
+    access.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "POST")).thenReturn(false);
 
+    assertEquals(NeoPrintableRenderer.Outcome.NOT_ALLOWED,
+        renderer().renderAndStore(spec, entity, RECORD, "CO", "es_ES"));
+    verify(templates, never()).get(anyString());
+  }
+
+  @Test
+  void readOnlyOrganizationAllowsCachedReadsButNeverPreparesAReplacement() throws Exception {
+    when(caller.getWritableOrganizations()).thenReturn(Set.of());
+    try (MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
+      NeoAttachmentTarget readable = NeoAttachmentTarget.resolve(spec, entity, RECORD, false);
+      assertNotNull(readable);
+      assertEquals(NeoPrintableRenderer.Outcome.NOT_ALLOWED,
+          renderer().prepare(spec, entity, RECORD, "CO", readable).getOutcome());
       assertEquals(NeoPrintableRenderer.Outcome.NOT_ALLOWED,
           renderer().renderAndStore(spec, entity, RECORD, "CO", "es_ES"));
-      verify(templates, never()).get(anyString());
+      verify(builder, never()).build(anyString());
+      verify(jsreport, never()).render(any());
+      store.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void organizationWriteRevokedDuringRenderBlocksWorkerAndDirectStore() throws Exception {
+    when(builder.build(RECORD)).thenReturn(new JSONObject());
+    when(templates.get("sales-invoice")).thenReturn(template());
+    when(jsreport.render(any())).thenReturn("%PDF-1.7".getBytes());
+    try (MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
+      NeoAttachmentTarget readable = NeoAttachmentTarget.resolve(spec, entity, RECORD, false);
+      NeoPrintableRenderer.Prepared prepared = renderer().prepare(spec, entity, RECORD, "CO", readable);
+      assertNull(prepared.getOutcome());
+      byte[] pdf = renderer().renderPdf(prepared, "es_ES");
+      when(caller.getWritableOrganizations()).thenReturn(Set.of());
+      NeoAttachmentTarget freshRead = NeoAttachmentTarget.resolve(spec, entity, RECORD, false);
+      assertEquals(NeoPrintableRenderer.Outcome.NOT_ALLOWED,
+          renderer().store(prepared, pdf, freshRead));
+      assertEquals(NeoPrintableRenderer.Outcome.NOT_ALLOWED, renderer().store(prepared, pdf));
+      store.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void missingCallerCannotAcquireAnImplicitAdminContext() throws Exception {
+    when(builder.build(RECORD)).thenReturn(new JSONObject());
+    NeoPrintableRenderer.Prepared prepared = renderer().prepare(spec, entity, RECORD, "CO");
+    assertNull(prepared.getOutcome());
+    contexts.when(OBContext::getOBContext).thenReturn(null);
+    contexts.clearInvocations();
+    try (MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
+      assertEquals(NeoPrintableRenderer.Outcome.NOT_ALLOWED,
+          renderer().prepare(spec, entity, RECORD, "CO").getOutcome());
+      assertEquals(NeoPrintableRenderer.Outcome.NOT_ALLOWED,
+          renderer().store(prepared, "%PDF-1.7".getBytes()));
+      contexts.verify(() -> OBContext.setAdminMode(true), never());
+      store.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void aFreshReadDoesNotBypassRevokedWindowOrTableWrites() throws Exception {
+    when(builder.build(RECORD)).thenReturn(new JSONObject());
+    try (MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
+      NeoPrintableRenderer.Prepared prepared = renderer().prepare(spec, entity, RECORD, "CO");
+      assertNull(prepared.getOutcome());
+      NeoAttachmentTarget freshRead = NeoAttachmentTarget.resolve(spec, entity, RECORD, false);
+      byte[] pdf = "%PDF-1.7".getBytes();
+      access.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "POST")).thenReturn(false);
+      assertEquals(NeoPrintableRenderer.Outcome.NOT_ALLOWED,
+          renderer().store(prepared, pdf, freshRead));
+      access.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "POST")).thenReturn(true);
+      authorizer.when(() -> NeoAttachmentAuthorizer.checkWrite("318"))
+          .thenReturn(NeoResponse.error(403, "denied"));
+      assertEquals(NeoPrintableRenderer.Outcome.NOT_ALLOWED,
+          renderer().store(prepared, pdf, freshRead));
+      store.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void changedTabCannotReceiveAnAlreadyRenderedAttachment() throws Exception {
+    when(builder.build(RECORD)).thenReturn(new JSONObject());
+    try (MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
+      NeoPrintableRenderer.Prepared prepared = renderer().prepare(spec, entity, RECORD, "CO");
+      assertNull(prepared.getOutcome());
+      when(entity.getADTab().getId()).thenReturn("OTHER");
+      NeoAttachmentTarget freshRead = NeoAttachmentTarget.resolve(spec, entity, RECORD, false);
+      assertEquals(NeoPrintableRenderer.Outcome.NOT_ALLOWED,
+          renderer().store(prepared, "%PDF-1.7".getBytes(), freshRead));
+      store.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void inaccessibleWindowBlocksDataAndAChangeDuringRenderBlocksStorage() throws Exception {
+    reads.when(() -> NeoPrintableReads.visibleInTab("sales-invoice", "header", RECORD))
+        .thenReturn(false, true, false);
+    when(builder.build(RECORD)).thenReturn(new JSONObject().put("documentNo", "FV-001"));
+    try (MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
+      assertEquals(NeoPrintableRenderer.Outcome.NOT_ALLOWED,
+          renderer().renderAndStore(spec, entity, RECORD, "CO", "es_ES"));
+      verify(builder, never()).build(anyString());
+      verify(jsreport, never()).render(any());
+      NeoPrintableRenderer.Prepared prepared = renderer().prepare(spec, entity, RECORD, "CO");
+      assertNull(prepared.getOutcome());
+      assertEquals(NeoPrintableRenderer.Outcome.NOT_ALLOWED,
+          renderer().store(prepared, "%PDF-example".getBytes()));
+      store.verifyNoInteractions();
     }
   }
 
@@ -152,12 +333,7 @@ class NeoPrintableRendererTest {
     when(builder.build(RECORD)).thenReturn(new JSONObject().put("documentNo", "FV/2026 001"));
     when(jsreport.render(any())).thenReturn("%PDF-1.7".getBytes());
     NeoResponse created = NeoResponse.created(new JSONObject());
-    try (MockedStatic<OBContext> context = mockStatic(OBContext.class);
-        MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
-        MockedStatic<NeoAttachmentAuthorizer> authorizer = mockStatic(NeoAttachmentAuthorizer.class);
-        MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
-      access.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "POST")).thenReturn(true);
-      authorizer.when(() -> NeoAttachmentAuthorizer.checkWrite("318")).thenReturn(null);
+    try (MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
       store.when(() -> NeoAttachmentStore.store(any())).thenReturn(created);
 
       assertEquals(NeoPrintableRenderer.Outcome.STORED,
@@ -188,11 +364,7 @@ class NeoPrintableRendererTest {
     };
     for (Object[] row : cases) {
       String mainName = (String) row[0];
-      try (MockedStatic<OBContext> context = mockStatic(OBContext.class);
-          MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
-          MockedStatic<NeoAttachmentAuthorizer> authorizer = mockStatic(NeoAttachmentAuthorizer.class);
-          MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
-        access.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "POST")).thenReturn(true);
+      try (MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
         store.when(() -> NeoAttachmentStore.store(any())).thenReturn(created);
 
         assertEquals(row[1], renderer(mainName).renderAndStore(spec, entity, RECORD, "CO", "es_ES"),
@@ -213,11 +385,7 @@ class NeoPrintableRendererTest {
     when(builder.build(RECORD)).thenReturn(new JSONObject().put("documentNo", "FV/2026 001"));
     when(jsreport.render(any())).thenReturn("%PDF-1.7".getBytes());
     NeoResponse created = NeoResponse.created(new JSONObject());
-    try (MockedStatic<OBContext> context = mockStatic(OBContext.class);
-        MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
-        MockedStatic<NeoAttachmentAuthorizer> authorizer = mockStatic(NeoAttachmentAuthorizer.class);
-        MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
-      access.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "POST")).thenReturn(true);
+    try (MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
       store.when(() -> NeoAttachmentStore.store(any())).thenReturn(created);
 
       NeoPrintableRenderer.Prepared prepared =
@@ -244,11 +412,7 @@ class NeoPrintableRendererTest {
     when(templates.get("sales-invoice")).thenReturn(template());
     when(builder.build(RECORD)).thenReturn(new JSONObject().put("documentNo", "FV/2026 001"));
     when(jsreport.render(any())).thenReturn("%PDF-1.7".getBytes());
-    try (MockedStatic<OBContext> context = mockStatic(OBContext.class);
-        MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
-        MockedStatic<NeoAttachmentAuthorizer> authorizer = mockStatic(NeoAttachmentAuthorizer.class);
-        MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
-      access.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "POST")).thenReturn(true);
+    try (MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
       NeoPrintableRenderer.Prepared prepared = renderer().prepare(spec, entity, RECORD, "CO");
       assertNull(prepared.getOutcome());
 
@@ -270,11 +434,7 @@ class NeoPrintableRendererTest {
     when(templates.get("sales-invoice")).thenReturn(template());
     when(builder.build(RECORD)).thenReturn(new JSONObject());
     when(jsreport.render(any())).thenThrow(new NeoJsreportClient.RenderException("jsreport answered 502"));
-    try (MockedStatic<OBContext> context = mockStatic(OBContext.class);
-        MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
-        MockedStatic<NeoAttachmentAuthorizer> authorizer = mockStatic(NeoAttachmentAuthorizer.class);
-        MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
-      access.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "POST")).thenReturn(true);
+    try (MockedStatic<NeoAttachmentStore> store = mockStatic(NeoAttachmentStore.class)) {
 
       assertEquals(NeoPrintableRenderer.Outcome.FAILED,
           renderer().renderAndStore(spec, entity, RECORD, "CO", "es_ES"));

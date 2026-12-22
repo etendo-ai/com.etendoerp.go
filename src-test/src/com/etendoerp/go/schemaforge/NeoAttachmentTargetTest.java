@@ -17,6 +17,7 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -28,7 +29,12 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.List;
 import java.util.Set;
+
+import javax.servlet.http.HttpServletRequest;
+
+import org.codehaus.jettison.json.JSONObject;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,8 +43,11 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
+import org.openbravo.base.weld.WeldUtils;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.access.Role;
+import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.ad.ui.Tab;
@@ -57,6 +66,9 @@ import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
  * real, so the client/organization rule is the production one.
  *
  * @covers com.etendoerp.go.schemaforge.NeoAttachmentTarget
+ * @covers com.etendoerp.go.schemaforge.NeoPrintableDataEndpoint
+ * @covers com.etendoerp.go.schemaforge.NeoPrintableDataBuilder
+ * @covers com.etendoerp.go.schemaforge.NeoPrintableReads
  */
 @DisplayName("ETP-5715 — NeoAttachmentTarget")
 class NeoAttachmentTargetTest {
@@ -452,5 +464,169 @@ class NeoAttachmentTargetTest {
 
     assertEquals(405, refused.getStatus());
     accessMock.verify(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "POST"), never());
+  }
+
+  private static final String PRINT_PATH = "/printable-data/purchase-order/ORDER1";
+  private boolean visibleInTab = true;
+
+  private SFEntity printableOrder() {
+    when(context.getUser()).thenReturn(mock(User.class));
+    when(context.getRole()).thenReturn(mock(Role.class));
+    when(context.getCurrentOrganization()).thenReturn(mock(Organization.class));
+    SFEntity entity = entityAtLevel(0L);
+    when(entity.isGet()).thenReturn(true);
+    when(entity.isGetByID()).thenReturn(true);
+    when(entity.getMCPConfig()).thenReturn(
+        "{\"pdf\":{\"source\":\"rendered\",\"print\":{\"document\":\"purchase-order\"}}}");
+    return entity;
+  }
+
+  private NeoPrintableDataBuilder orderBuilder() {
+    NeoPrintableDataBuilder builder = mock(NeoPrintableDataBuilder.class);
+    when(builder.document()).thenReturn("purchase-order");
+    when(builder.headerEntity()).thenReturn("header");
+    return builder;
+  }
+
+  private NeoResponse getPrintable(String path, String query, SFEntity entity,
+      NeoPrintableDataBuilder... builders) {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getPathInfo()).thenReturn(path);
+    when(request.getQueryString()).thenReturn(query);
+    NeoServlet servlet = mock(NeoServlet.class);
+    when(servlet.findEntity(spec.getId(), "header")).thenReturn(entity);
+    try (MockedStatic<WeldUtils> weld = mockStatic(WeldUtils.class);
+        MockedStatic<NeoServletSupport> support = mockStatic(NeoServletSupport.class);
+        MockedStatic<NeoPrintableReads> reads = mockStatic(NeoPrintableReads.class)) {
+      reads.when(() -> NeoPrintableReads.visibleInTab("purchase-order", "header", "ORDER1"))
+          .thenReturn(visibleInTab);
+      weld.when(() -> WeldUtils.getInstances(NeoPrintableDataBuilder.class)).thenReturn(List.of(builders));
+      support.when(() -> NeoServletSupport.findSpec("purchase-order")).thenReturn(spec);
+      return NeoPrintableDataEndpoint.handle(servlet, "GET", request);
+    }
+  }
+
+  @Test
+  void printableRequiresSessionAndAnExactRegisteredDocument() throws Exception {
+    NeoPrintableDataBuilder builder = orderBuilder();
+    assertEquals(401, getPrintable(PRINT_PATH, null, null, builder).getHttpStatus());
+    SFEntity entity = printableOrder();
+    assertEquals(400, getPrintable(PRINT_PATH + "/extra", null, entity, builder).getHttpStatus());
+    assertEquals(400, getPrintable(PRINT_PATH, "template=unknown", entity, builder).getHttpStatus());
+    assertEquals(400, getPrintable(PRINT_PATH, "showExchangeRate=true", entity, builder).getHttpStatus());
+    assertEquals(404, getPrintable("/printable-data/unknown/ORDER1", null, entity, builder).getHttpStatus());
+    assertEquals(404, getPrintable(PRINT_PATH, null, entity, builder, builder).getHttpStatus());
+    assertEquals(404, getPrintable(PRINT_PATH, null, null, builder).getHttpStatus());
+    when(entity.isGetByID()).thenReturn(false);
+    assertEquals(404, getPrintable(PRINT_PATH, null, entity, builder).getHttpStatus());
+    when(entity.isGet()).thenReturn(true);
+    when(entity.isGetByID()).thenReturn(true);
+    when(entity.getMCPConfig()).thenReturn(null);
+    assertEquals(404, getPrintable(PRINT_PATH, null, entity, builder).getHttpStatus());
+    verify(builder, never()).build(anyString());
+  }
+
+  @Test
+  void printableAuthorizesRoleClientOrganizationAndRecordBeforeDataReads() throws Exception {
+    SFEntity entity = printableOrder();
+    NeoPrintableDataBuilder builder = orderBuilder();
+    NeoResponse missing = getPrintable(PRINT_PATH, null, entity, builder);
+    assertEquals(404, missing.getHttpStatus());
+    Order foreignClient = order(OTHER_CLIENT, OWN_ORG);
+    Order foreignOrg = order(OWN_CLIENT, OTHER_ORG);
+    when(dal.get(Order.ENTITY_NAME, "ORDER1")).thenReturn(foreignClient, foreignOrg);
+    for (int denial = 0; denial < 2; denial++) {
+      NeoResponse foreign = getPrintable(PRINT_PATH, null, entity, builder);
+      assertEquals(404, foreign.getHttpStatus());
+      assertEquals(missing.getBody().toString(), foreign.getBody().toString());
+    }
+    accessMock.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "GET")).thenReturn(false);
+    assertEquals(403, getPrintable(PRINT_PATH, null, entity, builder).getHttpStatus());
+    verify(builder, never()).build(anyString());
+  }
+
+  @Test
+  void sharedAttachmentTargetDeniesOtherWindowBeforeCachedPdfOrEmailAccess() {
+    SFEntity entity = printableOrder();
+    order(OWN_CLIENT, OWN_ORG);
+    try (MockedStatic<NeoPrintableReads> reads = mockStatic(NeoPrintableReads.class)) {
+      reads.when(() -> NeoPrintableReads.visibleInTab("purchase-order", "header", RECORD))
+          .thenReturn(false, false, true, true);
+      for (boolean write : new boolean[] {false, true}) {
+        NeoAttachmentTarget.Refused refused = refusalOf(
+            () -> NeoAttachmentTarget.resolve(spec, entity, RECORD, write));
+        assertEquals(404, refused.getStatus());
+        assertEquals(NeoAttachmentTarget.MSG_RECORD_NOT_FOUND, refused.getMessage());
+      }
+      NeoAttachmentTarget target = NeoAttachmentTarget.resolve(spec, entity, RECORD, false);
+      assertTrue(target.permitsPrintable("purchase-order", "header", "TAB1", RECORD));
+      assertFalse(target.permitsPrintable("sales-order", "header", "TAB1", RECORD));
+      assertFalse(target.permitsPrintable("purchase-order", "other", "TAB1", RECORD));
+      assertFalse(target.permitsPrintable("purchase-order", "header", "TAB2", RECORD));
+      assertFalse(target.permitsPrintable("purchase-order", "header", "TAB1", "OTHER"));
+      assertNotNull(NeoAttachmentTarget.resolve(spec, entity, RECORD, true));
+    }
+  }
+
+  @Test
+  void nonPrintableAttachmentDoesNotRequireWindowListMembership() {
+    SFEntity entity = entityAtLevel(0L);
+    order(OWN_CLIENT, OWN_ORG);
+    try (MockedStatic<NeoPrintableReads> reads = mockStatic(NeoPrintableReads.class)) {
+      NeoAttachmentTarget target = NeoAttachmentTarget.resolve(spec, entity, RECORD, false);
+      assertFalse(target.permitsPrintable("purchase-order", "header", "TAB1", RECORD));
+      reads.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void printableRequiresTheRecordToBelongToThisWindowEvenWithinTheSameTenant() throws Exception {
+    SFEntity entity = printableOrder();
+    Order sameTenant = order(OWN_CLIENT, OWN_ORG);
+    when(dal.get(Order.ENTITY_NAME, "ORDER1")).thenReturn(sameTenant);
+    visibleInTab = false;
+    NeoPrintableDataBuilder builder = orderBuilder();
+    assertEquals(404, getPrintable(PRINT_PATH, null, entity, builder).getHttpStatus());
+    verify(builder, never()).build(anyString());
+  }
+
+  @Test
+  void printableReturnsOnlyServerDataForReadableRecordWithoutWritingAnAttachment() throws Exception {
+    SFEntity entity = printableOrder();
+    Order own = order(OWN_CLIENT, READ_ONLY_ORG);
+    when(dal.get(Order.ENTITY_NAME, "ORDER1")).thenReturn(own);
+    accessMock.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "POST")).thenReturn(false);
+    NeoPrintableDataBuilder builder = orderBuilder();
+    JSONObject data = new JSONObject().put("documentNo", "P001");
+    when(builder.build("ORDER1")).thenReturn(data);
+    NeoResponse result = getPrintable(PRINT_PATH, null, entity, builder);
+    assertEquals(200, result.getHttpStatus());
+    assertEquals(2, result.getBody().length());
+    assertEquals("purchase-order", result.getBody().getString("document"));
+    assertSame(data, result.getBody().getJSONObject("data"));
+    NeoPrintableDataBuilder.WithExchangeRate preview = mock(NeoPrintableDataBuilder.WithExchangeRate.class);
+    when(preview.document()).thenReturn("purchase-order");
+    when(preview.headerEntity()).thenReturn("header");
+    when(preview.build("ORDER1", true)).thenReturn(data);
+    assertEquals(200, getPrintable(PRINT_PATH, "showExchangeRate=true", entity, preview).getHttpStatus());
+    verify(preview).build("ORDER1", true);
+    when(builder.build("ORDER1")).thenThrow(
+        new NeoPrintableDataBuilder.PrintableDataException("synthetic private text"));
+    assertEquals(404, getPrintable(PRINT_PATH, null, entity, builder).getHttpStatus());
+  }
+
+  @Test
+  void linkedPrintableRecordsUseTheirOwnGetAndRoleGates() {
+    SFEntity entity = entityAtLevel(0L);
+    assertFalse(NeoPrintableReads.canRead(spec, entity, RECORD));
+    when(entity.isGetByID()).thenReturn(true);
+    assertFalse(NeoPrintableReads.canRead(spec, entity, RECORD));
+    authorizerMock.when(() -> NeoAttachmentAuthorizer.canAccessParent(TABLE_ID, RECORD,
+        NeoAttachmentAuthorizer.Access.READ)).thenReturn(true);
+    assertTrue(NeoPrintableReads.canRead(spec, entity, RECORD));
+    assertTrue(NeoPrintableReads.canRead(spec, entity, null));
+    accessMock.when(() -> NeoAccessHelper.hasWindowAccessForSpec(spec, "GET")).thenReturn(false);
+    assertFalse(NeoPrintableReads.canRead(spec, entity, RECORD));
+    assertFalse(NeoPrintableReads.canRead(spec, entity, null));
   }
 }

@@ -43,6 +43,7 @@ import org.junit.jupiter.api.Test;
  * <p>The fixture has no partner address and no logo, so the port runs without any read.</p>
  *
  * @covers com.etendoerp.go.schemaforge.SalesInvoicePrintableData
+ * @covers com.etendoerp.go.schemaforge.NeoPrintableDataBuilder
  * @covers com.etendoerp.go.schemaforge.NeoPrintableCommons
  * @covers com.etendoerp.go.schemaforge.OrderPrintableData
  * @covers com.etendoerp.go.schemaforge.QuotationPrintableData
@@ -415,6 +416,68 @@ class PrintableDataTest {
       reads.when(() -> NeoPrintableReads.readRecord("goods-shipment", "goodsShipment", "R1"))
           .thenReturn(new JSONObject(MOVEMENT_HEADER));
       assertEquals("MV-1", new ShipmentPrintableData().build("R1").getString("documentNo"));
+    }
+  }
+
+  @Test
+  void allDocumentBuildersBindOneKnownRoot() {
+    List<NeoPrintableDataBuilder> builders = List.of(new SalesInvoicePrintableData(),
+        new SalesOrderPrintableData(), new PurchaseOrderPrintableData(), new QuotationPrintableData(),
+        new ShipmentPrintableData(), new ReturnReceiptPrintableData(), new ReturnToVendorPrintableData());
+    java.util.Map<String, String> roots = java.util.Map.of(
+        "sales-invoice", "header", "sales-order", "header", "purchase-order", "header",
+        "sales-quotation", "quotation", "goods-shipment", "goodsShipment",
+        "return-material-receipt", "returnMaterialReceipt",
+        "return-to-vendor-shipment", "returnToVendorShipment");
+    roots.forEach((spec, entity) -> assertEquals(entity,
+        NeoPrintableDataBuilder.find(spec, builders).headerEntity()));
+    assertNull(NeoPrintableDataBuilder.find("unknown", builders));
+  }
+
+  @Test
+  void previewUsesRecordRateBeforeLookupAndKeepsTheStoredPdfUnchanged() throws Exception {
+    JSONObject header = new JSONObject(HEADER).put("orderDate", "2026-10-30")
+        .put("currency", "doc").put("eTGOCurrencyRate", 1.21);
+    JSONObject session = new JSONObject(SESSION).put("currencyCode", "USD").put("currencyId", "org");
+    try (org.mockito.MockedStatic<NeoPrintableReads> reads = org.mockito.Mockito.mockStatic(NeoPrintableReads.class);
+        org.mockito.MockedStatic<NeoSessionService> sessions = org.mockito.Mockito.mockStatic(NeoSessionService.class);
+        org.mockito.MockedStatic<NeoExchangeRateService> rates = org.mockito.Mockito.mockStatic(NeoExchangeRateService.class)) {
+      sessions.when(NeoSessionService::resolveSession).thenReturn(NeoResponse.ok(session));
+      NeoPrintableDataBuilder.WithExchangeRate[] builders = {
+          new SalesOrderPrintableData(), new PurchaseOrderPrintableData(), new QuotationPrintableData()};
+      for (NeoPrintableDataBuilder.WithExchangeRate builder : builders) {
+        reads.when(() -> NeoPrintableReads.readRecord(builder.document(), builder.headerEntity(), "R1"))
+            .thenReturn(header);
+        reads.when(() -> NeoPrintableReads.children(org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString()))
+            .thenReturn(new JSONArray());
+        JSONObject preview = builder.build("R1", true);
+        assertEquals(1.21, preview.getDouble("exchangeRate"));
+        assertEquals(100.0, preview.getDouble("orgGrandTotal"), 0.000001);
+        assertEquals("USD", preview.getString("orgCurrencyCode"));
+        assertTrue(builder.build("R1").isNull("exchangeRate"));
+      }
+      rates.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void optionalPreviewConversionUsesSessionCurrencyAndDocumentDate() throws Exception {
+    JSONObject header = new JSONObject(HEADER).put("orderDate", "2026-10-30").put("currency", "doc");
+    JSONObject session = new JSONObject(SESSION).put("currencyCode", "USD").put("currencyId", "org");
+    JSONObject data = new JSONObject().put("grandTotal", 30);
+    try (org.mockito.MockedStatic<NeoExchangeRateService> rates = org.mockito.Mockito.mockStatic(NeoExchangeRateService.class)) {
+      rates.when(() -> NeoExchangeRateService.rate("doc", "org", java.time.LocalDate.of(2026, 10, 30)))
+          .thenReturn(1.50);
+      NeoPrintableCommons.applyExchangeRate(data, header, session);
+      assertEquals(20, data.getDouble("orgGrandTotal"));
+      JSONObject same = new JSONObject();
+      NeoPrintableCommons.applyExchangeRate(same, header, new JSONObject().put("currencyCode", "EUR"));
+      assertEquals(0, same.length());
+      JSONObject pegged = new JSONObject();
+      NeoPrintableCommons.applyExchangeRate(pegged, header.put("eTGOCurrencyRate", 1), session);
+      assertEquals(1, pegged.getDouble("exchangeRate"));
+      assertFalse(pegged.has("orgGrandTotal"));
     }
   }
 
