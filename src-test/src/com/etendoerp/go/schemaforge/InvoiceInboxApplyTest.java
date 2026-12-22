@@ -135,6 +135,9 @@ class InvoiceInboxApplyTest {
       + "extracted:{name:'ACME SL',taxId:'B1'},addressState:'PRESENT',locationId:'LOC1'},"
       + "documentNo:'FC-1',invoiceDate:'2026-11-02',totalAmount:169.4,totalSource:'lines',"
       + "paymentTerms:{id:'PT1',name:'Net 1',days:1},proposedPaymentTerms:null,"
+      + "paymentMethod:{id:'PM1',name:'Efectivo'},paymentMethodSource:'printed',"
+      + "paymentMethodRaw:'Efectivo',paymentMethodCandidates:[],paymentMethodSuggestions:[],"
+      + "paymentMethodSimilarity:null,"
       + "dueDate:'2026-11-03',"
       + "duplicate:{state:'none',invoices:[],inbox:[]},receiver:{check:'absent'}},"
       + "lines:[" + line(0, "Tornillo", 10, 10) + "," + line(1, "Arandela", 2, 20) + "],"
@@ -258,6 +261,11 @@ class InvoiceInboxApplyTest {
   /** The id the purchase invoice header defaults give the payment term, null when they give none. */
   private String headerDefaultTermId;
   private String vendorTermId;
+  /** The selectable payment methods (id, name) of the mocked database, reset for every test. */
+  private List<String[]> methodPool;
+  /** The methods of the vendor's last confirmed invoices (newest first) and its card method. */
+  private List<String> methodHistory;
+  private String vendorMethodId;
   private boolean fixedPayDays;
   /** The day of the month the supplier pays on (native overrides the term's days), or null. */
   private Integer payDay;
@@ -270,6 +278,10 @@ class InvoiceInboxApplyTest {
     defaultTerm = NET_1;
     headerDefaultTermId = null;
     vendorTermId = "PT1";
+    methodPool = List.of(new String[] { "PM1", "Efectivo" }, new String[] { "PM2", "Tarjeta" },
+        new String[] { "PM3", "Transferencia BBVA" });
+    methodHistory = List.of();
+    vendorMethodId = null;
     fixedPayDays = false;
     payDay = null;
     termOutsideTheTree = null;
@@ -291,7 +303,14 @@ class InvoiceInboxApplyTest {
 
   private ResultSet answer(String sql, Map<Integer, Object> bound) throws Exception {
     ResultSet result = mock(ResultSet.class);
-    if (sql.contains("po_fixmonthday is not null")) {
+    if (sql.contains("fin_paymentmethod m")) {
+      rowsOf(result, methodPool, 2);
+    } else if (sql.contains("from c_invoice i")) {
+      rowsOf(result, methodHistory.stream().map(id -> new String[] { id }).toList(), 1);
+    } else if (sql.contains("po_paymentmethod_id from c_bpartner")) {
+      rowsOf(result, vendorMethodId == null ? List.<String[]>of()
+          : List.<String[]>of(new String[] { vendorMethodId }), 1);
+    } else if (sql.contains("po_fixmonthday is not null")) {
       when(result.next()).thenReturn(true);
       when(result.getBoolean(1)).thenReturn(fixedPayDays);
     } else if (sql.contains("join ad_org o")) {
@@ -328,6 +347,16 @@ class InvoiceInboxApplyTest {
       }
     }
     return result;
+  }
+
+  /** Answers the rows in order: {@code next()} advances, {@code getString(n)} reads the current. */
+  private static void rowsOf(ResultSet result, List<String[]> rows, int columns) throws Exception {
+    int[] cursor = { 0 };
+    when(result.next()).thenAnswer(i -> cursor[0]++ < rows.size());
+    for (int column = 1; column <= columns; column++) {
+      int index = column - 1;
+      when(result.getString(column)).thenAnswer(i -> rows.get(cursor[0] - 1)[index]);
+    }
   }
 
   private TermRow termRow(String sql, Map<Integer, Object> bound) {
@@ -2263,6 +2292,137 @@ class InvoiceInboxApplyTest {
     assertFalse(extracted.has("regionName"));
   }
 
+  // ------------------------------------------------------------------ newVendor tax id key
+
+  private static final String KEYED_VENDOR = "{state:'new',candidates:[],extracted:{name:'ACME SL',"
+      + "taxId:'B1',countryName:'Spain',taxIdKey:'1'},addressState:'UNKNOWN',locationId:null}";
+
+  private JSONObject extractedVendor() throws Exception {
+    return header().getJSONObject("vendor").getJSONObject("extracted");
+  }
+
+  @Test
+  void aPickedTaxIdKeyIsStoredAndMarksTheDocument() throws Exception {
+    useVendor(KEYED_VENDOR);
+
+    assertSaved(apply("{op:'newVendor',fields:{taxIdKey:'4'}}"));
+
+    assertEquals("4", extractedVendor().getString("taxIdKey"));
+    assertTrue(state.adjusted);
+  }
+
+  @Test
+  void aTaxIdKeyThatIsNotOneToSevenIsRefusedAndNothingIsStored() throws Exception {
+    useVendor(KEYED_VENDOR);
+    String before = commit();
+
+    for (String bad : new String[] { "''", "'  '", "null", "'8'", "'0'", "'x'", "'12'" }) {
+      NeoResponse response = apply("{op:'newVendor',fields:{taxIdKey:" + bad + "}}");
+
+      assertEquals(422, response.getHttpStatus(), bad);
+      assertEquals("invalid_value", response.getBody().getJSONObject("error").getString("code"), bad);
+      assertEquals("taxIdKey", response.getBody().getJSONObject("error").getString("field"), bad);
+    }
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void resendingTheStoredTaxIdKeyIsANoOp() throws Exception {
+    useVendor(KEYED_VENDOR);
+    String before = commit();
+
+    assertSaved(apply("{op:'newVendor',fields:{taxIdKey:'1'}}"));
+
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void changingTheCountryMovesAKeyThatIsStillTheSuggestion() throws Exception {
+    useVendor(KEYED_VENDOR);
+    when(lookups.countryFactsByPrinted("Spain")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("ES", true)));
+    when(lookups.countryFactsByPrinted("Argentina")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("AR", false)));
+
+    assertSaved(apply("{op:'newVendor',fields:{countryName:'Argentina'}}"));
+
+    assertEquals("Argentina", extractedVendor().getString("countryName"));
+    assertEquals("4", extractedVendor().getString("taxIdKey"));
+    assertTrue(state.adjusted);
+  }
+
+  @Test
+  void changingTheTaxIdMovesAKeyThatIsStillTheSuggestion() throws Exception {
+    useVendor(KEYED_VENDOR);
+    when(lookups.countryFactsByPrinted("Spain")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("ES", true)));
+
+    assertSaved(apply("{op:'newVendor',fields:{taxId:'DE811128135'}}"));
+
+    assertEquals("2", extractedVendor().getString("taxIdKey"), "an EU VAT prefix under Spain");
+  }
+
+  @Test
+  void aKeyThePersonSetIsNeverOverriddenByAChangedCountry() throws Exception {
+    useVendor("{state:'new',candidates:[],extracted:{name:'ACME SL',taxId:'B1',countryName:'Spain',"
+        + "taxIdKey:'3'},addressState:'UNKNOWN',locationId:null}");
+    when(lookups.countryFactsByPrinted("Argentina")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("AR", false)));
+
+    assertSaved(apply("{op:'newVendor',fields:{countryName:'Argentina'}}"));
+
+    assertEquals("3", extractedVendor().getString("taxIdKey"));
+    assertEquals("Argentina", extractedVendor().getString("countryName"));
+  }
+
+  @Test
+  void aKeySentWithTheCountryIsThePersonsOwn() throws Exception {
+    useVendor(KEYED_VENDOR);
+    when(lookups.countryFactsByPrinted("Argentina")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("AR", false)));
+
+    assertSaved(apply("{op:'newVendor',fields:{countryName:'Argentina',taxIdKey:'5'}}"));
+
+    assertEquals("5", extractedVendor().getString("taxIdKey"));
+  }
+
+  @Test
+  void aDocumentStoredWithoutTheKeyIsComparedAsTheSuggestion() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    when(lookups.countryFactsByPrinted("Spain")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("ES", true)));
+    String before = commit();
+
+    assertSaved(apply("{op:'newVendor',fields:{taxIdKey:'1'}}"));
+
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void aLegacyDocumentPickingAnotherKeyStoresItAndMarks() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    when(lookups.countryFactsByPrinted("Spain")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("ES", true)));
+
+    assertSaved(apply("{op:'newVendor',fields:{taxIdKey:'4'}}"));
+
+    assertEquals("4", extractedVendor().getString("taxIdKey"));
+    assertTrue(state.adjusted);
+  }
+
+  @Test
+  void aLegacyDocumentChangingTheCountryStoresTheNewSuggestion() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    when(lookups.countryFactsByPrinted("Spain")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("ES", true)));
+    when(lookups.countryFactsByPrinted("France")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("FR", true)));
+
+    assertSaved(apply("{op:'newVendor',fields:{countryName:'France'}}"));
+
+    assertEquals("2", extractedVendor().getString("taxIdKey"));
+  }
+
   // ------------------------------------------------------------------ selectProduct
 
   private void useProduct(int position, String productJson) throws Exception {
@@ -3138,7 +3298,7 @@ class InvoiceInboxApplyTest {
     state.errorCode = "UNREADABLE";
 
     assertSaved(apply("{op:'selectVendor',id:'V2'}", "{op:'setHeader',invoiceDate:'2026-11-02',"
-        + "documentNo:'A-1'}", "{op:'addLine'}", "{op:'setLine',index:0,description:'Tornillo',"
+        + "documentNo:'A-1',paymentMethodId:'PM1'}", "{op:'addLine'}", "{op:'setLine',index:0,description:'Tornillo',"
         + "quantity:2,unitPrice:5,taxRate:21}", "{op:'selectProduct',index:0,id:'P2'}"));
 
     assertEquals(1, saved().getInt("version"));
@@ -3943,6 +4103,24 @@ class InvoiceInboxApplyTest {
     assertFalse(header().getBoolean("mixedPaymentSchedule"), "one installment of zero days");
   }
 
+  @Test
+  void aSingleTextWithAMethodAndDaysGivesTheMethodAndTheThirtyDayTermAtOnce() throws Exception {
+    simpleTermsByDays.put(30L, term("PT30", "30 Días", 30, true, false, true));
+    initializeFrom("{payment_terms_raw:'Transferencia a 30 días',"
+        + "payment_deadlines:[{source:'30 días',date:null,days:30}]}");
+    // initializeFrom() already built the pending document: edit that one, not a new one.
+    JSONObject stored = pending.getJSONObject("header");
+    for (String key : new String[] { "paymentMethod", "paymentMethodSource", "paymentMethodRaw" }) {
+      stored.remove(key);
+    }
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertEquals("PT30", header().getJSONObject("paymentTerms").getString("id"));
+    assertEquals("PM3", header().getJSONObject("paymentMethod").getString("id"));
+    assertEquals("printed", header().getString("paymentMethodSource"));
+  }
+
   // -------------------------------------------- a stored proposal is read again (ETP-6360 F1)
 
   private void storeProposalOf5Days() throws Exception {
@@ -4456,5 +4634,83 @@ class InvoiceInboxApplyTest {
     assertTrue(pending.getJSONObject("header").isNull("paymentTerms"));
     assertEquals(366, pending.getJSONObject("header").getJSONObject("proposedPaymentTerms")
         .getInt("days"));
+  }
+
+  // ── payment method: setHeader.paymentMethodId ──────────────────────────────────────────────
+
+  @Test
+  void choosingAPaymentMethodStoresItAsManualAndKeepsThePaymentTerm() throws Exception {
+    NeoResponse response = apply("{op:'setHeader',paymentMethodId:'PM2'}");
+
+    assertEquals(200, response.getHttpStatus());
+    assertEquals("PM2", header().getJSONObject("paymentMethod").getString("id"));
+    assertEquals("manual", header().getString("paymentMethodSource"));
+    assertEquals("PT1", header().getJSONObject("paymentTerms").getString("id"),
+        "the method never touches the term");
+  }
+
+  @Test
+  void anUnusablePaymentMethodIsAnInvalidValueAndNothingIsWritten() throws Exception {
+    String before = commit();
+
+    NeoResponse response = apply("{op:'setHeader',paymentMethodId:'NOPE'}");
+
+    assertRefusal(response, 422, "invalid_value");
+    assertTrue(response.getBody().toString().contains("paymentMethodId"));
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void aMalformedPaymentMethodIdIsAnInvalidRequest() throws Exception {
+    String before = commit();
+
+    NeoResponse response = apply("{op:'setHeader',paymentMethodId:123}");
+
+    assertRefusal(response, 400, "invalid_request");
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void clearingThePaymentMethodLeavesItEmptyAndMarksTheClear() throws Exception {
+    apply("{op:'setHeader',paymentMethodId:'PM1'}");
+
+    apply("{op:'setHeader',paymentMethodId:null}");
+
+    assertTrue(header().isNull("paymentMethod"));
+    assertTrue(header().isNull("paymentMethodSource"));
+    assertTrue(header().getBoolean("paymentMethodCleared"));
+  }
+
+  @Test
+  void aManualPaymentMethodSurvivesAVendorChangeWhileAnotherIsRecomputed() throws Exception {
+    methodHistory = List.of("PM3", "PM3", "PM3");
+    apply("{op:'setHeader',paymentMethodId:'PM2'}");
+
+    apply("{op:'selectVendor',id:'V2'}");
+
+    assertEquals("PM2", header().getJSONObject("paymentMethod").getString("id"));
+    assertEquals("manual", header().getString("paymentMethodSource"));
+  }
+
+  @Test
+  void replacingAShownPaymentMethodMarksTheDocumentAdjusted() throws Exception {
+    headerOfDoc().put("paymentMethod", op("{id:'PM1',name:'Efectivo'}"))
+        .put("paymentMethodSource", "printed").put("paymentMethodRaw", "Efectivo")
+        .put("paymentMethodCandidates", new JSONArray());
+
+    apply("{op:'setHeader',paymentMethodId:'PM2'}");
+
+    assertTrue(state.adjusted);
+  }
+
+  @Test
+  void fillingAnEmptyPaymentMethodDoesNotMarkTheDocumentAdjusted() throws Exception {
+    headerOfDoc().put("paymentMethod", JSONObject.NULL).put("paymentMethodSource", JSONObject.NULL)
+        .put("paymentMethodRaw", "Bizum").put("paymentMethodCandidates", new JSONArray());
+
+    apply("{op:'setHeader',paymentMethodId:'PM2'}");
+
+    assertFalse(state.adjusted);
+    assertEquals("PM2", header().getJSONObject("paymentMethod").getString("id"));
   }
 }

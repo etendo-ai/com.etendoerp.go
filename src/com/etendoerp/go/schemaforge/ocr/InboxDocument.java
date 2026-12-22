@@ -45,6 +45,21 @@ public final class InboxDocument {
   public static final String K_EXTRACTED = "extracted";
   public static final String K_ADDRESS_STATE = "addressState";
   public static final String K_LOCATION_ID = "locationId";
+  /**
+   * ETP-6843 CP-01: the address a linked vendor that has no active location at all would be created
+   * with at confirm, as the keys of {@code vendor.extracted} (address, address2, postalCode, city,
+   * country, countryName, region, regionName, buildingNumber, buildingName); present only while
+   * the vendor has none, edited by the {@code linkedVendorAddress} operation.
+   */
+  public static final String K_ADDRESS_DRAFT = "addressDraft";
+  /** Read-time only (never stored): whether a linked vendor's address can be created at confirm. */
+  public static final String K_ADDRESS_CREATABLE = "addressCreatable";
+  /** Read-time only (never stored): why a linked vendor has no usable address, see {@code A_KIND_*}. */
+  public static final String K_ADDRESS_MISSING_KIND = "addressMissingKind";
+  /** {@code addressMissingKind}: the vendor has no active location at all. */
+  public static final String A_KIND_NO_LOCATION = "noLocation";
+  /** {@code addressMissingKind}: the vendor has active locations but none is a bill-to one. */
+  public static final String A_KIND_NOT_BILL_TO = "notBillTo";
   public static final String K_TAX_ID = "taxId";
 
   public static final String K_DOCUMENT_NO = "documentNo";
@@ -109,6 +124,38 @@ public final class InboxDocument {
   public static final String CURRENCY_MANUAL = "manual";
   /** Currency source: the organization / client default. */
   public static final String CURRENCY_DEFAULT = "default";
+  /** Header key (ETP-6890): the payment method of the invoice, {@code {id, name}} or null. */
+  public static final String K_PAYMENT_METHOD = "paymentMethod";
+  /**
+   * Header key (ETP-6890): where the payment method came from, one of the {@code PM_*} values; null
+   * when the document has no method.
+   */
+  public static final String K_PAYMENT_METHOD_SOURCE = "paymentMethodSource";
+  /** Header key (ETP-6890): the method text read from the document, display only. */
+  public static final String K_PAYMENT_METHOD_RAW = "paymentMethodRaw";
+  /** Header key (ETP-6890): the methods the printed text matched when it matched several. */
+  public static final String K_PAYMENT_METHOD_CANDIDATES = "paymentMethodCandidates";
+  /**
+   * Header marker (ETP-6890): the person cleared the method on purpose. Present only while the
+   * method stays cleared; it keeps the chain from refilling it (reprocess, vendor change).
+   */
+  public static final String K_PAYMENT_METHOD_CLEARED = "paymentMethodCleared";
+  /** Payment method source: the method the document printed. */
+  public static final String PM_PRINTED = "printed";
+  /** Payment method source: the last three confirmed purchase invoices of the vendor share it. */
+  public static final String PM_HISTORY = "history";
+  /** Payment method source: the vendor card. */
+  public static final String PM_VENDOR = "vendor";
+  /** Payment method source: the system default of the purchase invoice. */
+  public static final String PM_DEFAULT = "default";
+  /** Payment method source: a guess by whole-text similarity to one method name (ETP-6890). */
+  public static final String PM_SIMILAR = "similar";
+  /** Header key (ETP-6890): the whole-text similarity percent of a method chosen by similarity. */
+  public static final String K_PAYMENT_METHOD_SIMILARITY = "paymentMethodSimilarity";
+  /** Header key (ETP-6890): {@code [{id, name, similarity}]}, best first, for the one selector. */
+  public static final String K_PAYMENT_METHOD_SUGGESTIONS = "paymentMethodSuggestions";
+  /** Payment method source: chosen (or cleared) by the user in the review panel. */
+  public static final String PM_MANUAL = "manual";
   /** Notice code (ETP-6051): the printed currency symbol matches none or several currencies. */
   public static final String N_CURRENCY_SYMBOL_AMBIGUOUS = "currency_symbol_ambiguous";
   /** Product key (ETP-6050): the data of the product to create, {@code state = new}. */

@@ -2825,7 +2825,11 @@ is built** (`AddressLineSplitter`, the same code the confirm fallback uses): `ad
 fragment. The form therefore already shows what will be saved and the person can edit it (`newVendor`
 patch; nothing re-splits a stored number). Rules, in order:
 the printed `postalCode` / `city` that also end the line are stripped (a city only after a comma/dash or
-the postal code, so "Calle Madrid" is kept); "Street[,] Number" (`Calle Mayor 45`, `Paseo de la
+the postal code, so "Calle Madrid" is kept); **a kilometre marker ending the line** (ETP-6843 CP-19: `km`, any
+case, optional dot, then an integer or a decimal with a comma or a dot) splits nothing: the whole line is the
+street and the building number stays blank, which the save turns into `s/n` as for any street without a number
+(`Ruta Provincial 15 km 29,5`, `Ruta 8 km 50`, `Ruta 8 - km 50` and a line that is only `km 5` stay whole in `address`; the marker must be a whole word: `Pokm 3` is street `Pokm`, number `3`), and a lone comma
+between two digits is never a separator (`Calle Mayor 12,5` stays whole in `address`); "Street[,] Number" (`Calle Mayor 45`, `Paseo de la
 Castellana, 200`, `Carrer de Balmes 12-14` with a `-`/`/` range or one trailing letter); "Street Number[,]
 Floor" where the fragment starts with an ordinal (`2º`, `3ª`) or a word such as `piso`, `planta`,
 `puerta`, `bajo`, `izq`, `dcha`, `floor`, is at most 35 characters and goes to `buildingName`
@@ -2838,10 +2842,18 @@ without a request. A **reprocess** applies the split to a document read before t
 single line and split), and a stored new vendor whose `extracted` equals either one is the matcher's own, not an
 edit, so the new reading replaces it. The symmetric case (read with the flag ON, reprocessed with it OFF) is
 handled the same way. A vendor with any other value (a typed address, number or building name, `userCreated`,
-a manual choice) is still carried as the person's edit. A document read while the flag was OFF keeps the single
+a manual choice) is still carried as the person's edit. The tax id key is not compared when the stored block has none
+(a document stored before it existed is not an edited one). A LINKED vendor's `addressDraft` the person edited
+(`linkedVendorAddress`: the stored draft differs from the one derived, in either layout, from the vendor's stored
+`extracted`) is carried over the new reading when it links the same vendor and that still has no bill-to address; an
+untouched draft is dropped and the new reading derives its own; a manually chosen vendor never carries a stale untouched draft. A document read while the flag was OFF keeps the single
 line until it is reprocessed; at confirm, with the flag
 ON and `buildingNumber` blank, `InvoiceInboxConfirmSeeds.addressBody` applies the same split (an explicit
-number is never split again), so both paths give the same result. The `createPrefill` of the MCP vendor
+number is never split again), so both paths give the same result. The new vendor's address is created with
+a `name` too (ETP-6843 CP-30), built as the app's address editor does: `"<city>, <address line 1>"` (the line as
+saved: the composed Address1 with the flag ON, `addressLine1` with it OFF), each part only when present and never
+starting with a dot and never longer than 60 characters (`C_BPartner_Location.NAME`, NVARCHAR(60); rule below). Without it the Contacts handler stored the AD default `.` and the core trigger on
+`C_BPartner_Location` turned it into `.` + the location name; the generic default of the handler is unchanged. **Name cap (rule the SPA mirrors):** when `"<city>, <line>"` exceeds 60 characters the city is kept and the line is cut to the room left after `", "` (`60 - len(city) - 2`), then any trailing spaces and commas the cut leaves are removed; a line that leaves nothing is dropped with its separator (the name is the city); a city of 58 or more characters is cut to 60 the same way; with no city the line is cut to 60. The same function names the location of a linked vendor's address (CP-01). Every value sent to the address (`addressLine1/2`, `postalCode`, `cityName`, street, number, building name) and the name parts are first normalized to ONE line: each run of control or line-break characters (`\r`, `\n`, `\t`) with the blanks around it becomes a single space, then trimmed, BEFORE the 60-character cap. When the name would be empty or only punctuation (no street and no city, e.g. a new vendor with a blank address), the vendor's own name (capped to 60, no leading dot) is used instead, so the handler never stores its default `.` (which the core trigger turns into `.,`); a linked vendor's draft has no name, so its behaviour (422 `vendor_address_missing` without a draft) is unchanged. The `createPrefill` of the MCP vendor
 review and the single-document OCR flow are not affected.
 
 **Reusable pieces for the review panel (ETP-6050).** `InvoiceInboxValidator.validate(document)`
@@ -2979,8 +2991,9 @@ key, non-object, missing `index`/`id`: 400 `invalid_request`; no `updated`: 400 
 | `setLine` | `index`, any of `description`, `quantity`, `unitPrice` (within +/-1e9), `taxId`, `taxRate` (0-100 or null, legacy), `discount` (0-100, null = 0) | scales HALF_UP: quantity 4, unitPrice 6, taxRate 2, discount 4; out of range or not a number: 422 `invalid_value`; `null` is accepted for `quantity`/`unitPrice`/`taxRate` (stored null, the validator reports the line). **`taxId`** (string, or `null`; when it is a non-null id in the same operation as a `taxRate`, the id wins and the typed rate is not applied at all; pinning the server-resolved id makes the stored `taxRate` follow the tax's rate, and marks only if that rate actually changes) chooses the line's tax by id, as the purchase invoice line's tax selector does: it must pass `OcrLookups.taxById` (active, `ValidFrom` <= the document date or today, purchase or both, client or System, tenant-visible: the `C_Tax_IsSOTrx_Date` rule), else 422 `unknown_tax` `{index}`. The CHOSEN TAX WINS: `tax = {state: resolved, matchedBy: manual, id, rate}` and `taxRate` becomes its rate (the printed rate stays in `EXTRACTED_DATA`); the name is never stored. `null` drops a chosen tax and the server resolves one again (from the rate and the vendor's address). A chosen tax survives a vendor change, and a date change while it still passes the rule; typing a `taxRate` that changes drops it (the tax is resolved by rate again). Choosing the id already chosen writes nothing; choosing the id the server resolved only pins it (no mark). Choosing or changing a tax marks `ADJUSTED` like any line change |
 | `addLine` | none | `{index: max+1, manual: true, description:"", quantity:1, unitPrice:0, product:none}` (`manual` = ETP-6051 marker of a line the user added: written only here, never accepted from a request, absent on OCR and legacy lines); `taxRate` = the previous (last) line's, else the vendor address' default tax and its rate; `pending_vendor` without address; over 100 lines: 422 `too_many_lines` |
 | `removeLine` | `index` | 422 `line_not_found` when absent |
-| `selectVendor` | `id` | must resolve through `OcrLookups.vendorById` (else 422 `unknown_vendor`); `vendor = linked, matchedBy manual`, address state/location read again, taxes rebuilt |
-| `newVendor` | `fields?` (`name, taxId, address, postalCode, city, countryName, email, phone`, and from ETP-6361 `address2`, `buildingNumber`, `buildingName`, `region`) | patch of `vendor.extracted`. **`buildingNumber`** (max 16) and **`buildingName`** (max 35) are honored only while `structured-address-for-sepa` is ON for the account (OFF: ignored silently, not stored, no mark); longer: 422 `invalid_value`. **`address2`** (optional second address line of the flat layout, max 60 = `C_Location.ADDRESS2`; longer: 422 `invalid_value`) is stored with and without the flag but, at confirm, sent to the new location as `addressLine2` only while the flag is OFF (ON: ignored silently, the composer builds Address2 from number and building name); it does not count as a usable address on its own. **`address`** (max 60), **`city`** (max 60) and **`postalCode`** (max 10), the `C_Location` columns, are bounded with and without the flag: longer is the same 422 `invalid_value` `{field}` at apply, not a failure at confirm. **`region`** is a `c_region` id, honored with and without the flag: it must exist, be active and tenant-readable (else 422 `unknown_region` `{field: region}`) and belong to the country the vendor's `countryName` resolves to (ISO code, name/label as before, or the explicit marker `id:<c_country_id>` with the exact id of an ACTIVE country, e.g. `id:105`, which the SPA stores for a country whose label maps to no ISO code; a bare id such as `106` is NOT a country, and there is no prefix or fuzzy matching, so an unknown id or other text resolves to none), in the same patch or stored (else 422 `region_country_mismatch` `{field: region}`); `""` / `null` clears it (and `regionName`) with no failure. It is stored with its display name `regionName` (written at patch time), and a change of `countryName` drops a stored region. All of them are read back from `vendor.extracted`. `vendor = new`, `vendor = new`, `addressState UNKNOWN`, every line tax `pending_vendor`. Nothing is created: the contact is created on confirm (ETP-6051), which must apply the single-invoice OCR flow's seed |
+| `selectVendor` | `id` | must resolve through `OcrLookups.vendorById` (else 422 `unknown_vendor`); `vendor = linked, matchedBy manual`, address state/location read again, taxes rebuilt; picking the vendor that is ALREADY linked reads its address again too and, when it changed, stores the new state/location (ETP-6843 CP-01) |
+| `linkedVendorAddress` | `fields` (required object; keys `address`, `address2`, `postalCode`, `city`, `countryName`, `buildingNumber`, `buildingName`, `region`) | ETP-6843 CP-01: patch of `vendor.addressDraft` of a LINKED vendor with no active location at all, with the same validations as `newVendor.fields` (lengths 60 / 60 / 10, building number 16 and name 35 only while `structured-address-for-sepa` is ON, `region` must exist, be active and belong to the country the draft resolves to: 422 `unknown_region` / `region_country_mismatch` `{field: region}`, `""`/`null` clears it, a change of country drops a stored region). Marks `ADJUSTED` when a value differs from the stored draft, as `newVendor` does when a field differs from the extracted one; a patch that changes nothing is a no-op. Any other vendor (not linked, has an address or locations, no draft): 422 `address_not_editable`. An unknown key or a missing `fields`: 400 `invalid_request` |
+| `newVendor` | `fields?` (`name, taxId, address, postalCode, city, countryName, email, phone`, and from ETP-6361 `address2`, `buildingNumber`, `buildingName`, `region`, from ETP-6843 `taxIdKey`) | patch of `vendor.extracted`. **`taxIdKey`** (string `"1"` to `"7"`, the `C_BPartner.EM_OBTIK_Tax_ID_Key` "Clave NIF Pais Residencia"; anything else, blank or `null` included: 422 `invalid_value` `{field: taxIdKey}`) is seeded by the matcher in `vendor.extracted.taxIdKey` (a document stored before the key existed answers the review with the suggestion in memory) and sent at confirm as `oBTIKTaxIDKey`; see "Vendor tax id key" under Confirm. A patch that changes `countryName` or `taxId` without `taxIdKey` moves the key with them only while the stored key is still the suggestion of the OLD values; a key the person set is never overridden. **`buildingNumber`** (max 16) and **`buildingName`** (max 35) are honored only while `structured-address-for-sepa` is ON for the account (OFF: ignored silently, not stored, no mark); longer: 422 `invalid_value`. **`address2`** (optional second address line of the flat layout, max 60 = `C_Location.ADDRESS2`; longer: 422 `invalid_value`) is stored with and without the flag but, at confirm, sent to the new location as `addressLine2` only while the flag is OFF (ON: ignored silently, the composer builds Address2 from number and building name); it does not count as a usable address on its own. **`address`** (max 60), **`city`** (max 60) and **`postalCode`** (max 10), the `C_Location` columns, are bounded with and without the flag: longer is the same 422 `invalid_value` `{field}` at apply, not a failure at confirm. **`region`** is a `c_region` id, honored with and without the flag: it must exist, be active and tenant-readable (else 422 `unknown_region` `{field: region}`) and belong to the country the vendor's `countryName` resolves to (ISO code, name/label as before, or the explicit marker `id:<c_country_id>` with the exact id of an ACTIVE country, e.g. `id:105`, which the SPA stores for a country whose label maps to no ISO code; a bare id such as `106` is NOT a country, and there is no fuzzy matching, so an unknown id or other text resolves to none; ETP-6843 CP-19: only when the exact ISO code / name matches nothing, the relaxation of the contract (§7.3: a leading `República [Federal|Oriental|Bolivariana|Islámica] [de|del|...]`, `Rep.`, `Republic of`, `Reino de`, `Kingdom of` dropped, the last segment after a comma or `·` tried too, NAME only and at least 3 characters, `República de China` never stripped: `República Argentina` and `Luján de Cuyo (Mendoza) · República Argentina` -> Argentina, `Buenos Aires, BA` -> none), accepted only when exactly ONE active country results; real names such as `República Dominicana` match exactly first), in the same patch or stored (else 422 `region_country_mismatch` `{field: region}`); `""` / `null` clears it (and `regionName`) with no failure. It is stored with its display name `regionName` (written at patch time), and a change of `countryName` drops a stored region. All of them are read back from `vendor.extracted`. `vendor = new`, `vendor = new`, `addressState UNKNOWN`, every line tax `pending_vendor`. Nothing is created: the contact is created on confirm (ETP-6051), which must apply the single-invoice OCR flow's seed |
 | `selectProduct` | `index`, `id` | `OcrLookups.productById` (else 422 `unknown_product`); `product = linked, matchedBy manual`. **ETP-6051, manual lines only** (`line.manual === true`, see *Manual line pricing*): it ALWAYS takes the price list price, overwriting the current `unitPrice` (typed, or the previous product's), as the purchase-invoice window does; with no usable list price the current `unitPrice` is left as is. An OCR/legacy line is never touched |
 | `newProduct` | `index`, `name?`, `categoryId?`, `uomId?` | `product = new` with `new = {name, categoryId, uomId, categorySource, uomSource}`: ONLY ids (and their sources) are stored, validated by `OcrLookups.productCategoryById` / `uomById` (422 `unknown_category` / `unknown_uom`); `null` clears (and drops the source). A field the operation does not mention keeps its stored value and source; naming the id already stored keeps its source (`ocr`/`default`) and changes nothing; naming another id stores it with `categorySource`/`uomSource = manual`. From a line that was not `new` (ambiguous, none, linked) the base is what the worker would have pre-filled for it (printed unit, defaults: see *New product pre-fill*), so an unmodified "create" takes that data. `review` and `apply` answers add `new.category` and `new.uom` (names) at read time from those ids, in the request language (`NeoTrl`, active and tenant-visible rows; no name when the id no longer resolves); the sources travel as stored. A name stored by an earlier version is ignored and replaced |
 | `setCurrency` | `currencyId` | the user picks the document currency (ETP-6051). The id must be an active currency of the system or of the row's tenant, else 422 `invalid_currency`; a DIFFERENT id must also be the organization currency or one the invoice's own selector offers (`CurrencyOptionsHandler.selectableCurrencies`: a conversion range to or from the organization currency), else the same 422. The id already stored skips that check (it may be a vendor default with no conversion; the live verdict decides whether `exchangeRate` stays a blocker). Stores `header.currencyId` and `currencySource = manual` (so a later vendor change keeps it), drops `currencyUnavailable` and the `currency_symbol_ambiguous` notice. A different id marks `ADJUSTED` (`InvoiceInboxAdjustedPolicy.currencyChanged`); the same id as stored changes nothing and does not mark, but still persists when it was not yet the user's choice (source not `manual`, or `currencyUnavailable` set), which clears the blocker without an adjustment. No custom rate is accepted and line prices are never re-priced |
@@ -3275,6 +3288,25 @@ Error details are keys of the `error` object: `field` and `index` (`invalid_valu
 holds the HTTP code). The server texts are the English defaults of `InvoiceInboxMessages` (no
 `AD_MESSAGE` row, like discard and review); the SPA translates by `error.code`.
 
+**Payment method (ETP-6890).** The OCR schema also sends `payment_method_raw` (HOW it is paid, verbatim: "Transferencia",
+"Recibo domiciliado", "Pagado con tarjeta", and the whole sentence with its negations: "No se admite efectivo"; null only
+when the document says nothing about how to pay), separate from `payment_terms_raw` (WHEN it is paid; the prompt and its
+description now say it is never a method, an IBAN or bank text). It is a required key of the `purchase-invoice` schema in
+`ocr-config.json`; extractions stored before it lack the key and are read as null (instrument words found inside
+`payment_terms_raw` stand in for it). `PaymentMethodResolver` resolves it for the inbox and the MCP with one chain:
+document (rules, then whole-string trigram similarity: auto-pick at >= 80 % and >= 15 points ahead of the second,
+suggestions from 40 %, at most 10), then vendor memory (last 3 confirmed purchase invoices with the SAME method), then
+the vendor card (`PO_Paymentmethod_ID`), then the first valid method of the purchase invoice header combo, else empty and
+mandatory. The inbox header carries `paymentMethod`, `paymentMethodSource` (`printed|similar|history|vendor|default|manual`),
+`paymentMethodSimilarity`, `paymentMethodSuggestions`, `paymentMethodCandidates`, `paymentMethodRaw` and
+`paymentMethodCleared`; `setHeader {paymentMethodId}` edits it (`null` clears); a method that became unusable fails the
+confirm with `error_detail` code `payment_method_unusable`; a NEW vendor created at confirm gets the method on its card when
+the source is `printed`, `similar` or `manual`, an existing card is never touched. The MCP exposes the same resolution as the
+`payment_method` entry of `pendingDecisions` (blocking while empty or ambiguous) and as `paymentMethod` in the batch template.
+Same on every channel: no divergence to declare in §4.12.9 (the MCP only skips the adjusted flag and the vendor card, which
+exist for the inbox's own review and new-vendor flows). Contract and thresholds:
+`schema_forge/docs/plans/ETP-6890-api-contract.md`.
+
 **Payment terms and due date (ETP-6360).** The purchase invoice OCR schema sends
 `payment_terms_raw`, `payment_deadlines` (objects with `source`, `date`, and `days`), and
 `mixed_payment_schedule` (`payment_deadlines` is bounded at 32 entries). Each entry is one installment (its printed date, else the date its days give from the invoice date; a date and days on the same entry are one installment); two distinct installments, however expressed, or one that cannot be dated next to another, make the schedule mixed and the earliest resolved date is proposed. These structured fields are optional in stored extractions. Older
@@ -3375,6 +3407,24 @@ dropped on the next write.
   quote (they go through `MessageFormat`); `InvoiceInboxMessages.text` fills the tokens. The SPA
   still translates the refusals by `error.code` / failure code.
 
+**Vendor tax id key (ETP-6843).** A vendor to create carries `vendor.extracted.taxIdKey` (`"1"`..`"7"`, public name
+`taxIdKey`, the `C_BPartner.EM_OBTIK_Tax_ID_Key` the Contacts handler reads): the handler validates the tax id as a Spanish
+NIF only for `"1"` (its default when omitted), as a passport for `"3"` and accepts anything for the others, so a foreign
+vendor created with the default was refused. The matcher seeds it (`InboxTaxIdKey`, `TaxIdKeySuggester`, pure) from the
+country (resolved as the address country, `OcrLookups.countryFactsByPrinted`: ISO code and `C_Country.EM_Eucntry_IsEuCountry`)
+and the tax id: country Spain or blank or unresolved -> `"1"`, unless the tax id starts with the VAT prefix of another EU
+country (`AT BE BG CY CZ DE DK EE EL GR FI FR HR HU IE IT LT LU LV MT NL PL PT RO SE SI SK`, after dropping spaces, dots and
+dashes, followed by the rest of the id) -> `"2"`; an EU country other than Spain -> `"2"`; any other country -> `"4"`. No VIES
+call, no check digit. `newVendor.fields.taxIdKey` edits it (422 `invalid_value` outside `"1"`..`"7"`). At confirm the new
+vendor body sends it as `oBTIKTaxIDKey` (a document stored without it is sent the suggestion, a Spanish vendor `"1"`, as
+the default); with the key `"2"` already stored, the address creation no longer runs its own auto-set and VIES call. The
+confirmation's own checks never validate a tax id; the handler's rule decides. Known limits: (a)
+`ContactsLocationAddressHandler.checkAndAutoSetTaxKey` (the Contacts module) rewrites the key to `"2"` after an address
+creation when the country is EU and not Spain and the tax id starts with an EU country prefix, so a hand-picked `4`/`5`/`6`
+can be overridden in that case, and `EL` (Greece) is not matched there (it compares the prefix with the ISO code `GR`); (b)
+a Spanish vendor with a non-NIF key (`2`/`4`/`5`/`6`) is not validated by the Contacts handler (only key `"1"` is checked as
+a NIF), so the app only shows a hint.
+
 **Confirm (ETP-6051): `confirm`.** `POST /sws/neo/invoice-inbox/header/{id}/action/confirm`, optional body
 `{"updated": "<token>", "timing": {"shareMs": n}}` (no other key; `timing` is ETP-6615, see the KPI
 bullet), served by `InvoiceInboxHeaderHandler` (class `InvoiceInboxConfirm`,
@@ -3383,7 +3433,10 @@ split in `...Claim`, `...Checks`, `...Work`, `...Lines`, `...Seeds`, `...Verify`
 failure never touches its neighbours. Hidden from MCP like the other actions of the inbox (§4.12.9).
 
 - **200** `{id, status:"CONFIRMED", invoice:{id, documentNo, identifier}, adjusted, createdVendor,
-  createdProducts, alreadyConfirmed, totalMismatch, matching}`. A document that is already `CONFIRMED` answers 200 with its
+  createdProducts, alreadyConfirmed, totalMismatch, matching, linkedAtConfirm?}`. `linkedAtConfirm`
+  (`{vendor: boolean, products: n}`, ETP-6843) is present ONLY when the confirmation linked the document to a vendor
+  or products that another document of the same supplier had created meanwhile (see "Confirm-time re-check"
+  below); then `createdVendor` / `createdProducts` do not count them. A document that is already `CONFIRMED` answers 200 with its
   invoice and `alreadyConfirmed:true`, writes nothing and emits nothing (idempotent). `matching` (ETP-6520) is
   ALWAYS present on a success, also on `alreadyConfirmed` and on the degraded shape below: one entry per
   matchable invoice line, ordered by line number,
@@ -3489,7 +3542,63 @@ the Invoice Inbox confirm, REST, batch, MCP and the classic window.
   same rule the confirm enforces applies: street (`address`), `city` and country are required together
   (a blank country is Spain; the building number is not required, a blank one becomes `s/n`). With the flag
   OFF nothing changes at API level: the flat rule above (postal code + city alone is enough), the bare
-  `vendorAddress` code with no detail, and `vendor_address_missing` at confirm. With the flag ON, a gap of a
+  `vendorAddress` code with no detail, and `vendor_address_missing` at confirm. **The address of a LINKED vendor
+  is read live** (ETP-6843 CP-01, `InvoiceInboxLiveChecks` + `InvoiceInboxVendorAddressRefresh`): the `vendorAddress`
+  code of the verdict (review read, `mark-reviewed`, `apply`, confirm) is judged on the vendor's active bill-to
+  address NOW (same rule and client/organization filters as `OcrLookups.vendorAddress`), not on the
+  `vendor.addressState` stored when the vendor was linked; the stored stamp is only the answer when the address
+  cannot be read. So an address added in Contacts unblocks the document with no re-pick. **The review GET never
+  writes**: it overlays the live `addressState` / `locationId` (and the draft below) on the document it answers, in
+  memory only. The stored stamp is refreshed only in the write paths (`apply` after any operation, `selectVendor`
+  including a re-pick of the already linked vendor, `mark-reviewed`, and the confirm before it judges), through
+  `applyCorrection` (taxes, notice, duplicates, `updated` token and summary columns follow; never `ADJUSTED`; a
+  `READY` document stays `READY` while it validates; `ERROR` / `MISSING_FIELDS` becomes `PENDING_REVIEW` once it
+  validates; a row in `ERROR` for another reason, e.g. `CONFIRM_FAILED`, is not moved). Only the document's own stamp
+  and draft are written, never master data.
+
+  **A linked vendor with no address at all can be given one at confirm (ETP-6843 CP-01).** Three cases of a linked
+  vendor without an active bill-to location, told apart by `OcrLookups.vendorHasActiveLocation` (any active
+  `C_BPartner_Location` of the tenant's clients, whatever its flags):
+  - **no active location at all** and the document prints an address (the new vendor's usable-address rule): the
+    document carries `vendor.addressDraft`, the address the confirm creates the location from, with the keys of
+    `vendor.extracted` (`address`, `address2`, `postalCode`, `city`, `country`, `countryName`, `region`,
+    `regionName`, `buildingNumber`, `buildingName`; only those filled). It is built when the vendor is linked
+    (matcher, `selectVendor`) or when a write path finds the vendor in this case, from the extracted address with
+    the same rules as a new vendor: with `structured-address-for-sepa` ON the line is split into street, number
+    and building name (`AddressLineSplitter`); OFF it stays whole. An existing draft is never overwritten (it may hold the
+    person's edits) and is dropped when the vendor stops being in this case (an address now exists, the vendor
+    has locations, another vendor is chosen, `newVendor`). The review answer adds, for every linked vendor,
+    `vendor.addressCreatable` (boolean: no location at all and a draft) and, while there is no bill-to address,
+    `vendor.addressMissingKind` (`noLocation` | `notBillTo`); neither is stored. The draft is judged like a new
+    vendor's address (`InvoiceInboxAddressGap`): complete, the code `vendorAddress` is not in `missing` and the
+    confirm creates it; with a gap the code stays and, flag ON, `missingDetail.vendorAddress` lists the keys of the
+    draft. The person edits the draft with the `linkedVendorAddress` operation. At confirm, under the per-vendor
+    advisory lock (kind `vendor-address`) and after asking again, the location is created for the EXISTING vendor in the
+    same unit as the invoice (in the organization of the VENDOR, which the Contacts handler gives the location; the
+    confirmation refuses, with the missing-address answer, a vendor whose organization the user cannot write: `*` or one
+    outside the role), with the pipeline and body of a new vendor's address (`InvoiceInboxConfirmSeeds.addressBody`
+    with `name`, the default ship-to and bill-to flags of the Contacts handler, the checked region), and becomes the
+    invoice's bill-to; the answer adds `createdVendorAddress: true`. Two confirmations of the same vendor create one
+    address: the second finds the first one's under the lock. The vendor must be the caller's tenant (the same
+    ownership check a linked vendor gets) and the creation is the Contacts handler's own (client checks included).
+  - **organization visibility**: "has an active location" (`OcrLookups.vendorHasActiveLocation`) counts the locations of
+    the client in the organizations the user can read plus `*`, the same visibility the bill-to selector behind
+    `vendorAddress` applies, so a location the user cannot see is never reported as an existing address that is not
+    bill-to. The new location and its `C_Location` take the organization of the VENDOR (the Contacts handler copies
+    `bp.getOrganization()`, whatever the body says). **Known limit (org `*`):** a vendor whose organization the user cannot
+    write (`InvoiceInboxUploadEndpoint.isWritableOrganization`: ALWAYS a vendor of `*`, or one outside the role) is never
+    given an address from the inbox. One rule, `InvoiceInboxVendorAddressRefresh.vendorWritable`, applied upstream through
+    `OcrLookups.vendorOrganizationWritable`: the matcher and the sync offer no `addressDraft` (a stored one is removed),
+    `addressCreatable` is `false` with `addressMissingKind = noLocation`, `validation.missing` keeps the bare
+    `vendorAddress` (no form detail), `linkedVendorAddress` is 422 `address_not_editable` and the confirm keeps its own
+    refusal (`vendor_address_missing`, "add the address to the vendor") as a safety net: the person adds the address in
+    Contacts.
+  - **active locations, none bill-to**: nothing is marked or created. Confirm is refused 422
+    `vendor_address_not_bill_to` (message key `ETGO_InvoiceInboxVendorAddressNotBillTo`); `validation.missing`
+    keeps `vendorAddress` (bare), `addressMissingKind = notBillTo`.
+  - **no location and no usable address in the document** (no draft): `vendor_address_missing` as before; the
+    person adds the address in Contacts and the live read unblocks it.
+  With the flag ON, a gap of a
   NEW vendor adds, next to `missing`, `validation.missingDetail.vendorAddress = {"structured": true,
   "require": "all", "fields": [...]}` naming what is missing with the keys of `vendor.extracted` (`address`,
   `city`, `countryName`; a printed country that matches none is `countryName`; a valid `id:<c_country_id>` marker counts as resolved). `missingDetail` is absent when
@@ -3504,6 +3613,64 @@ the Invoice Inbox confirm, REST, batch, MCP and the classic window.
   account, so with the flag ON a new vendor whose OCR printed only postal code + city is listed as
   `ERROR` / `MISSING_FIELDS`; the review GET recomputes the verdict live in the reader's request. A foreign-currency document needs a `C_Conversion_Rate` valid on the
   invoice date.
+- **Confirm-time re-check (ETP-6843, `InvoiceInboxConfirmRematch`).** Two documents of the same NEW supplier
+  uploaded together both store `vendor.state = new` / `product.state = new` (the matcher ran before either vendor
+  existed), and there is no unique index on `C_BPartner.TaxID`, so confirming both used to create the vendor and the
+  products twice. Right after the claim (row locked) and BEFORE the checks above, the confirmation asks again, only
+  for what is `new`: it takes `pg_advisory_xact_lock(int, int)` locks (`InvoiceInboxCreationLock`: a fixed inbox
+  namespace and `hashtext(<kind>:<client>:<key>)`, the pattern of the payment-term creation) on the vendor
+  (`invoice-inbox:vendor:<client>:tax:<tax id without VAT prefix>`, else `...:name:<normalized name>`; the text
+  hashed is `invoice-inbox:<kind>:<client>:<key>`) and then on each product to
+  create (`invoice-inbox:product:<client>:<normalized name>`, in sorted key order so two confirmations always queue the same way),
+  and looks up AFTER the locks, so a confirmation that waited sees what the other one committed. Only exact rules
+  (`InboxExistingRecords`, the matcher's own normalizers): vendor by tax id (`TaxIdNormalizer`, any VAT-prefix
+  spelling; same filters as `vendorsByTaxId`: client, active, vendor flag, tenant visibility), or, when the document
+  has no usable tax id, by a UNIQUE exact normalized name whose stored tax id does not conflict; product by the
+  vendor's history of the line's printed text, else by the exact normalized name (the draft's name, else the line's
+  description, the rule of `InvoiceInboxConfirmLines.productName`). Never by similarity.
+
+  **A product the person created on purpose is never looked at**: a product block with `userCreated` ("Crear
+  nuevo") is created as asked, with no link and no refusal, whatever exists with that name. Only a STALE product (`new`
+  and not `userCreated`, the matcher's decision from before the supplier's other documents were confirmed) is
+  re-checked. Outcomes:
+  - nothing found: creates as before;
+  - ONE match and the matcher decided the `new` (no `userCreated` on the block): linked SILENTLY through the review
+    panel's own edit path (`InvoiceInboxApply.applyCorrection`: `selectVendor` / `selectProduct` + the same
+    recompute of taxes, supplier products, duplicates and summary columns, without marking `ADJUSTED`, `matchedBy`
+    = `taxId` / `name` / `history` / `exact`; a `READY` document stays `READY` while the corrected document still
+    validates, otherwise it goes back to `PENDING_REVIEW` / `ERROR`). The stored document is re-read and the
+    confirmation goes on with the usual checks (duplicate invoice, vendor address, ...) now against the linked
+    vendor; the answer carries `linkedAtConfirm`. If one of those checks then refuses (4xx), the refusal body also
+    carries the NEW `error.updated` token and `error.documentStatus` (the row moved), like the 409 below; the SPA
+    re-reads the document on such an answer;
+  - a VENDOR the person created (`userCreated`) that exists already: the confirmation STOPS. The link is stored by
+    the same path and the answer is **409 `vendor_exists`**, message key `ETGO_InvoiceInboxVendorExists`;
+  - SEVERAL vendors with the tax id: never guessed, 409 `vendor_exists` listing the candidates, nothing stored for the
+    vendor; SEVERAL same-name products for a stale product: **409 `product_exists`** (message key
+    `ETGO_InvoiceInboxProductExists`) listing the candidates, the person chooses in the line. Links of the other
+    elements found in the same pass are stored before the 409.
+
+  The 409 body adds to `error`: `updated` (the NEW token, adopt it), `documentStatus`, `vendor`
+  (`{linked: true, id, name, addressState}` or `{linked: false, candidates: [{id, name}]}`; absent when the vendor is
+  not involved; `addressState` is the linked vendor's address read NOW, `PRESENT` / `MISSING` / `UNKNOWN`, ETP-6843
+  CP-01: with `MISSING` the SPA tells the person the vendor has no address to complete in Contacts instead of
+  asking the same confirmation again) and `products` (`[{index, linked: true, id, name}` or `{index, linked: false, candidates: [...]}]`,
+  `index` = the line index). It commits what was stored; the SPA re-reads the document and the person reviews it
+  and confirms again. A person who insists on creating a VENDOR that exists is refused each time: the way out is
+  choosing the existing one, or a different tax id.
+- **Pending siblings re-linked after the commit (ETP-6843, `InvoiceInboxSiblingRelink`).** After a confirmation that
+  CREATED a vendor, the pending documents of the same client whose extracted tax id is the new vendor's (any VAT-prefix
+  spelling; status `PENDING_REVIEW`, `READY` or editable `ERROR`, never `PROCESSING`, `CONFIRMED`, `DISCARDED`) are
+  brought up to date, one unit and one commit each: row locked `FOR UPDATE SKIP LOCKED` (a row somebody is editing
+  or confirming is skipped; its own confirmation re-checks), organization writable by the user and reached by the
+  vendor, vendor block `new` and not `userCreated` (a vendor the person created or chose is never touched), then
+  `selectVendor` through `applyCorrection` (taxes, duplicates, `updated` token and summary columns follow; `ADJUSTED`
+  is not set; a `READY` document stays `READY` while it still validates) and the lines still `new` and not
+  `userCreated` are matched again, keeping ONLY the confident answers: the product the vendor's history books the
+  printed text to, or the one product of that exact name. Never a similarity: a line the matcher is not sure about
+  stays `new` for the confirmation's own check. A failure of a sibling is logged and the next one goes on; it can
+  never fail or undo the confirmed document, which is already committed. It is a convenience: the confirm-time
+  re-check above is what guarantees no duplicates.
 - **One transaction.** Everything is written flush-only BEFORE the completion and the completion is the SINGLE
   commit (the precedent of `CreateDraftInvoiceHandler.handleCreate`): the vendor and its address (new), the
   products (new), the invoice header and lines, the original file attached as the invoice's main
@@ -13698,7 +13865,7 @@ year, not a point-in-time snapshot. Both handlers' `orgId` uses ORG-TREE semanti
 (`ad_isorgincluded`), unlike `report-trial-balance`/`report-journal-entries`'s exact-match `orgId`.
 
 **`generate_profit_loss`: dates without a year, and month/quarter columns (ETP-5850).** Two
-P&L-only parameters, so an agent can answer "how did we do this quarter" and "each month of the
+parameters (`breakdown` also on the balance sheet since ETP-6292, below), so an agent can answer "how did we do this quarter" and "each month of the
 quarter" the way the SPA's interactive report shows them (ETP-6239's Total / Month / Quarter views):
 - `yearId` is optional when BOTH `dateFrom` and `dateTo` are given: the dates alone bound the
   range (no year bind in the SQL). An agent often cannot pick the year id itself: a tenant can have
@@ -13714,6 +13881,22 @@ quarter" the way the SPA's interactive report shows them (ETP-6239's Total / Mon
   (`breakdown_with_compare`), more than 24 periods (`breakdown_too_many_periods`, each period is
   one more query), or an inverted or empty range (`breakdown_range_invalid`).
 - The SPA's Node report engines are untouched: the breakdown is computed in Java for this tool.
+
+**Balance Sheet `breakdown` (ETP-6292).** The balance sheet takes the same `breakdown` (and the same
+400s), as the SPA's Mes / Trimestre columns of the balance do: each column is the **balance as of
+the period's last day**, not the activity inside it. The hooks are `supportsBreakdown()` (default:
+`hasLowerDateBounds()`, so only the P&L had it) and `slicePeriods(TreeQuery)` (default: the slice's
+dates, no year) in `AbstractAccountTreeReportHandler`; `BalanceSheetReportHandler` overrides both.
+- The range runs from `dateFrom` (default: `yearId`'s first period start) to `dateTo` (default:
+  its last period end). `dateFrom` still has no effect on the balance itself; with a breakdown it is
+  validated (`dateFrom_invalid`) and only starts the first column. `yearId` stays required.
+- The balance SQL is bound to a year (its end caps the amounts, its start splits the result
+  between 129 and 120, ETP-6405), so each column is queried with the fiscal year that holds its
+  end date, taken from `yearId`'s own calendar (a tenant may have several calendars with years of
+  the same dates). The calendar's years are read in one query. A range may cross fiscal years; a
+  column whose end date is in no year of that calendar is refused with 400
+  `breakdown_no_fiscal_year`.
+- Cost: one query per column, as the P&L (measured on prod data at 76–335 ms a column).
 
 **Request ids are scoped to the tenant (ETP-5793).** The report handlers run in admin mode, where a
 bare `OBDal.get` applies no client predicate. So `orgId` (every SQL report and the aging reports),

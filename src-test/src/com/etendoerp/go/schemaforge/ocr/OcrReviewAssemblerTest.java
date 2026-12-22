@@ -21,6 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -30,10 +33,15 @@ import java.util.Optional;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.openbravo.dal.core.OBContext;
+import org.openbravo.model.ad.system.Client;
+import org.openbravo.model.common.enterprise.Organization;
 
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Address;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.AddressState;
@@ -59,6 +67,7 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
  * @covers com.etendoerp.go.schemaforge.ocr.OcrBatchTemplate
  * @covers com.etendoerp.go.schemaforge.ocr.OcrSupervision
  * @covers com.etendoerp.go.schemaforge.ocr.OcrJson
+ * @covers com.etendoerp.go.schemaforge.ocr.PaymentMethodResolver
  */
 class OcrReviewAssemblerTest {
 
@@ -81,6 +90,7 @@ class OcrReviewAssemblerTest {
     private final List<String> taxAsks = new ArrayList<>();
     private int orgTaxAsks;
     private int productAsks;
+    private String defaultMethod;
     /** The supplier memory (ETP-6364): empty means the entity keeps none. */
     private Optional<List<List<HistoryProduct>>> history = Optional.empty();
     private final List<String> historyVendors = new ArrayList<>();
@@ -88,6 +98,11 @@ class OcrReviewAssemblerTest {
     private Optional<List<List<HistoryProduct>>> near = Optional.empty();
     private final List<String> nearAsks = new ArrayList<>();
     private final List<Integer> productLimits = new ArrayList<>();
+
+    @Override
+    public Optional<String> defaultPaymentMethodId(String organizationId) {
+      return Optional.ofNullable(defaultMethod);
+    }
 
     @Override
     public Optional<List<List<HistoryProduct>>> productHistory(String vendorId,
@@ -1527,6 +1542,116 @@ class OcrReviewAssemblerTest {
       assertFalse(remaining.contains(INJECTION), "instruction text outside documentData");
       assertFalse(remaining.contains("Blanquiceleste"), "document text outside documentData");
       assertFalse(remaining.contains("A12345678"), "document tax id outside documentData");
+    }
+  }
+
+  @Nested
+  @DisplayName("payment method: the same resolution, source and suggestions as the invoice inbox")
+  class PaymentMethod {
+
+    private PaymentMethodPoolFake pool;
+    private MockedStatic<OBContext> context;
+
+    @BeforeEach
+    void openDatabase() {
+      pool = new PaymentMethodPoolFake().method("M1", "Efectivo").method("M2", "Tarjeta")
+          .method("M3", "Transferencia Santander").method("M4", "Transferencia BBVA");
+      OBContext obContext = mock(OBContext.class);
+      Client client = mock(Client.class);
+      Organization organization = mock(Organization.class);
+      when(client.getId()).thenReturn("C");
+      when(organization.getId()).thenReturn("O");
+      when(obContext.getCurrentClient()).thenReturn(client);
+      when(obContext.getCurrentOrganization()).thenReturn(organization);
+      context = mockStatic(OBContext.class);
+      context.when(OBContext::getOBContext).thenReturn(obContext);
+    }
+
+    @AfterEach
+    void closeDatabase() {
+      context.close();
+      pool.close();
+    }
+
+    private JSONObject body(JSONObject answer) throws JSONException {
+      return answer.getJSONObject("batchTemplate").getJSONArray("operations").getJSONObject(0)
+          .getJSONObject("body");
+    }
+
+    @Test
+    @DisplayName("a typo picked by similarity: source similar, percent, suggestions, id in the batch")
+    void similarPick() throws JSONException {
+      JSONObject answer = run(extraction().put("payment_method_raw", "Transferencia Santanderr"));
+
+      JSONObject method = decision(answer, "payment_method");
+      assertEquals("similar", method.getString("source"));
+      assertEquals("M3", method.getJSONObject("method").getString("id"));
+      assertTrue(method.getInt("similarity") >= 80);
+      assertFalse(method.getBoolean("blocking"));
+      assertEquals("M3", method.getJSONArray("suggestions").getJSONObject(0).getString("id"));
+      assertEquals(0, method.getJSONArray("candidates").length());
+      assertEquals("Transferencia Santanderr", method.getString("printed"));
+      assertEquals("M3", body(answer).getString("paymentMethod"));
+    }
+
+    @Test
+    @DisplayName("a below-threshold text: nothing chosen, blocking, suggestions, placeholder in the batch")
+    void belowThreshold() throws JSONException {
+      JSONObject answer = run(extraction().put("payment_method_raw", "Efectivoo"));
+
+      JSONObject method = decision(answer, "payment_method");
+      assertTrue(method.getBoolean("blocking"));
+      assertTrue(method.isNull("source"));
+      assertTrue(method.isNull("method"));
+      assertTrue(method.isNull("similarity"));
+      assertEquals("M1", method.getJSONArray("suggestions").getJSONObject(0).getString("id"));
+      assertEquals("{decision payment_method}", body(answer).getString("paymentMethod"));
+    }
+
+    @Test
+    @DisplayName("the inbox and the review resolve the same text to the same source, method and suggestions")
+    void sameAsTheInbox() throws JSONException {
+      for (String text : new String[] { "Transferencia Santanderr", "Efectivoo", "Efectivo",
+          "Transferencia", "No se admite efectivo", "Bizum" }) {
+        PaymentMethodResolver.Resolution inbox = PaymentMethodResolver.resolve("C", "O", null, text,
+            null, Optional::empty);
+
+        JSONObject method = decision(run(extraction().put("payment_method_raw", text)),
+            "payment_method");
+
+        assertEquals(inbox.source() == null ? null : inbox.source(),
+            method.isNull("source") ? null : method.getString("source"), text);
+        assertEquals(inbox.method() == null ? null : inbox.method().id(),
+            method.isNull("method") ? null : method.getJSONObject("method").getString("id"), text);
+        assertEquals(inbox.suggestions().size(), method.getJSONArray("suggestions").length(), text);
+        for (int i = 0; i < inbox.suggestions().size(); i++) {
+          JSONObject mcp = method.getJSONArray("suggestions").getJSONObject(i);
+          assertEquals(inbox.suggestions().get(i).id(), mcp.getString("id"), text);
+          assertEquals(inbox.suggestions().get(i).similarity(), mcp.getInt("similarity"), text);
+        }
+      }
+    }
+
+    @Test
+    @DisplayName("one rule hit stays printed with no suggestions")
+    void printedRuleHit() throws JSONException {
+      JSONObject method = decision(run(extraction().put("payment_method_raw", "Efectivo")),
+          "payment_method");
+
+      assertEquals("printed", method.getString("source"));
+      assertEquals(0, method.getJSONArray("suggestions").length());
+      assertTrue(method.isNull("similarity"));
+    }
+
+    @Test
+    @DisplayName("no printed method and no history: the system default is the source")
+    void defaultSource() throws JSONException {
+      lookups.defaultMethod = "M2";
+
+      JSONObject method = decision(run(extraction()), "payment_method");
+
+      assertEquals("default", method.getString("source"));
+      assertEquals("M2", method.getJSONObject("method").getString("id"));
     }
   }
 }
