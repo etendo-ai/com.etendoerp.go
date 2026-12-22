@@ -55,6 +55,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -626,6 +627,85 @@ class BusinessPartnerHandlerTest {
     handler.completeFilteredWrite(patch, null);
 
     assertEquals("PT_ID", body.optString("paymentTerms", null));
+  }
+
+  // ── handle() → completeFilteredWrite() on one request context (ETP-6822) ─────
+
+  /** What the defaults pass and the callouts may put in the body between the two hooks. */
+  private static void addDefaultedBillingFields(JSONObject body) throws Exception {
+    body.put("priceList", "DEFAULT_PL");
+    body.put("priceList$_identifier", "Tarifa");
+    body.put("paymentTerms", "PT_DEF");
+    body.put("paymentTerms$_identifier", "30 días");
+    body.put("vendorBlocking", false);
+  }
+
+  private static void assertOnlyPaymentMethodSurvived(JSONObject body) {
+    assertEquals("PM", body.optString("paymentMethod", null));
+    for (String key : List.of("priceList", "paymentTerms", "vendorBlocking")) {
+      assertFalse(body.has(key), key);
+      assertFalse(body.has(key + "$_identifier"), key);
+    }
+  }
+
+  /**
+   * The two hooks share their answer through the request context: what the caller sent with a value
+   * stays, what arrives later is cleared, and a field sent as {@code null} counts as not sent.
+   */
+  @Test
+  void testCreateKeepsOnlyTheCallerFieldsAcrossBothHooks() throws Exception {
+    NeoContext rest = NeoContext.builder().httpMethod("POST").endpointType(NeoEndpointType.CRUD)
+        .requestBody(new JSONObject().put("name", "Empresa Test").put("paymentMethod", "PM")
+            .put("priceList", JSONObject.NULL))
+        .build();
+    JSONObject body = rest.getRequestBody();
+
+    assertNull(handler.handle(rest));
+    addDefaultedBillingFields(body);
+    handler.completeFilteredWrite(rest, body);
+
+    assertOnlyPaymentMethodSurvived(body);
+  }
+
+  /**
+   * With the channel's witness of the keys the caller sent ({@code etendo_batch}), only its non-null
+   * ones survive, even for a value already in the body when the pre-hook ran.
+   */
+  @Test
+  void testCreateKeepsOnlyTheNonNullProvidedKeysAcrossBothHooks() throws Exception {
+    NeoContext batch = NeoContext.builder().httpMethod("POST").endpointType(NeoEndpointType.CRUD)
+        .requestBody(new JSONObject().put("name", "Empresa Test").put("paymentMethod", "PM")
+            .put("priceList", JSONObject.NULL).put("account", "INJECTED_ACCOUNT"))
+        .build();
+    batch.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,
+        java.util.Set.of("name", "paymentMethod", "priceList"));
+    JSONObject body = batch.getRequestBody();
+
+    assertNull(handler.handle(batch));
+    assertFalse(body.has("account"));
+    addDefaultedBillingFields(body);
+    handler.completeFilteredWrite(batch, body);
+
+    assertOnlyPaymentMethodSurvived(body);
+  }
+
+  /** The strip is a create rule: an update keeps every billing preference and records nothing. */
+  @ParameterizedTest
+  @ValueSource(strings = { "PATCH", "PUT" })
+  void testHandleUpdateKeepsBillingFieldsAndRecordsNothing(String method) throws Exception {
+    NeoContext update = NeoContext.builder().httpMethod(method).endpointType(NeoEndpointType.CRUD)
+        .recordId("REC_001")
+        .requestBody(new JSONObject().put("priceList", "PL_ID").put("customerBlocking", true)
+            .put("paymentTerms", "PT_ID"))
+        .build();
+    JSONObject body = update.getRequestBody();
+
+    assertNull(handler.handle(update));
+
+    assertEquals("PL_ID", body.getString("priceList"));
+    assertTrue(body.getBoolean("customerBlocking"));
+    assertEquals("PT_ID", body.getString("paymentTerms"));
+    assertNull(update.getAttribute(BusinessPartnerHandler.ATTR_CALLER_BILLING_FIELDS));
   }
 
   // ── handle() — POST: org currency injection (ETP-4649) ───────────────────────
