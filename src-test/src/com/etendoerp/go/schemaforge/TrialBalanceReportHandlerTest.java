@@ -457,4 +457,51 @@ class TrialBalanceReportHandlerTest {
       return response.getBody().getJSONObject("response").getJSONArray("data");
     }
   }
+
+  @Test
+  @DisplayName("a quarter breakdown counts from dateFrom's month and its flags reach every query")
+  void quarterBreakdownSlicesFromDateFromAndKeepsFlagsPerPeriod() throws Exception {
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
+      NativeQuery<Object[]> query = AbstractAccountTreeReportHandlerTest
+          .stubHappyPathObContextAndDal(contextMock, obDalMock, Collections.emptyList());
+      when(query.list()).thenReturn(
+          List.of(sqlRow("100", "A", "30"), sqlRow("200", "B", "5")),
+          List.of(sqlRow("100", "A", "10"), sqlRow("200", "B", "5")),
+          Collections.singletonList(sqlRow("100", "A", "30")));
+
+      // Both flags are the opposite of their defaults.
+      NeoResponse response = handler.handle(context("POST", new JSONObject()
+          .put("dateFrom", "2026-02-01").put("dateTo", "2026-07-31").put("breakdown", "quarter")
+          .put("openingEntryAmount", false).put("includeClosingEntries", true)));
+
+      assertEquals(200, response.getHttpStatus(), () -> describeFailure(response));
+      JSONObject out = response.getBody().getJSONObject("response");
+      JSONArray periods = out.getJSONObject("meta").getJSONArray("periods");
+      assertEquals(2, periods.length());
+      assertEquals("2026-02/2026-04", periods.getJSONObject(0).getString("key"));
+      assertEquals("2026-05/2026-07", periods.getJSONObject(1).getString("key"));
+
+      JSONArray data = out.getJSONArray("data");
+      assertEquals(2, data.length());
+      assertAmount("10", data.getJSONObject(0).getJSONObject("byPeriod"), "2026-02/2026-04");
+      assertAmount("30", data.getJSONObject(0).getJSONObject("byPeriod"), "2026-05/2026-07");
+      assertAmount("5", data.getJSONObject(1).getJSONObject("byPeriod"), "2026-02/2026-04");
+      assertAmount("0", data.getJSONObject(1).getJSONObject("byPeriod"), "2026-05/2026-07");
+
+      // One binding per query: the range, then each period.
+      assertEquals(List.of(false, false, false), boundValues(query, "openingEntryAmount"));
+      assertEquals(List.of(true, true, true), boundValues(query, "includeClosingEntries"));
+      assertEquals(List.of("2026-02-01", "2026-02-01", "2026-05-01"),
+          boundValues(query, "dateFrom").stream().map(String::valueOf).toList());
+    }
+  }
+
+  private static List<Object> boundValues(NativeQuery<Object[]> query, String name) {
+    ArgumentCaptor<Object> values = ArgumentCaptor.forClass(Object.class);
+    verify(query, atLeastOnce()).setParameter(eq(name), values.capture());
+    return values.getAllValues();
+  }
 }
