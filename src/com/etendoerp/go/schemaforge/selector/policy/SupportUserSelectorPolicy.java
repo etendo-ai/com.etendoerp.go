@@ -45,13 +45,13 @@ public final class SupportUserSelectorPolicy implements SelectorContextPolicy {
 
   @Override
   public String resolveFilter(String entityName, Map<String, String> contextParams, String alias) {
-    if (SupportUserExclusion.currentClientId() == null) {
+    String clientId = SupportUserExclusion.currentClientId();
+    if (clientId == null) {
       return null;
     }
     String effectiveAlias = StringUtils.isNotBlank(alias) ? alias : "e";
     String filter = effectiveAlias + ".id <> :" + SupportUserExclusion.HQL_PARAM;
-    String platformUsers = SupportUserExclusion.hqlNotSystemClientUser(effectiveAlias,
-        SupportUserExclusion.currentClientId());
+    String platformUsers = SupportUserExclusion.hqlNotSystemClientUser(effectiveAlias, clientId);
     return platformUsers == null ? filter : "(" + filter + " and " + platformUsers + ")";
   }
 }

@@ -110,13 +110,14 @@ public final class SupportUserExclusion {
 
   /**
    * The {@code NeoHandler#readPredicates} of an entity over {@code AD_User}: hides the client's
-   * support user from every list read (REST list and count, {@code ?_distinct=}, MCP
-   * {@code etendo_list}).
+   * support user and the platform (client 0) users from every list read (REST list and count,
+   * {@code ?_distinct=}, MCP {@code etendo_list}).
    *
    * @param obContext the read's context; when null or without a client, the current
    *                  {@link OBContext} is used
    * @return the support-user and platform-user exclusions over alias {@code e}; the platform one
-   *     is omitted for a platform-client session, and both are omitted when no client can be resolved
+   *     is omitted for a platform-client session, and both are omitted when no client can be
+   *     resolved
    */
   public static List<String> userReadPredicates(OBContext obContext) {
     String clientId = obContext != null && obContext.getCurrentClient() != null

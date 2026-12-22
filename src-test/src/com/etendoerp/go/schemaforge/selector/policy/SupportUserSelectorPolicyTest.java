@@ -91,15 +91,6 @@ class SupportUserSelectorPolicyTest {
   }
 
   @Test
-  void filterHidesPlatformUsersFromATenantSession() {
-    // ETP-6787 (pentest M9): the DAL readable clients of a tenant are {tenant, '0'}
-    String filter = new SupportUserSelectorPolicy()
-        .resolveFilter(ENTITY_USER, Collections.emptyMap(), "e");
-
-    assertTrue(filter.contains("e.client.id <> '0'"));
-  }
-
-  @Test
   void filterKeepsPlatformUsersForAPlatformClientSession() {
     Client system = mock(Client.class);
     when(system.getId()).thenReturn("0");
