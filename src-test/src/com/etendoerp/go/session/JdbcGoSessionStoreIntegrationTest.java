@@ -26,6 +26,7 @@ import static org.junit.Assert.assertTrue;
 import java.time.Duration;
 import java.time.Instant;
 
+import org.hibernate.criterion.Restrictions;
 import org.junit.After;
 import org.junit.Test;
 import org.openbravo.dal.core.OBContext;
@@ -181,8 +182,12 @@ public class JdbcGoSessionStoreIntegrationTest extends OBBaseTest {
       assertEquals("another account's id matches no row", 0,
           store.revokeAllActiveForAccount("NO_SUCH_ACCOUNT_ID"));
       assertNotNull(service.resolve(first.getSessionToken()));
+      // When the fixture has a second account, its session must survive the revoke.
+      String otherAccountId = anotherAccountId(accountId);
+      IssuedGoSession otherAccountSession = otherAccountId == null ? null
+          : service.create(otherAccountId, "password", null, null);
 
-      // The Hibernate session may hold sessions of this account from the fixture: assert on ours.
+      // The database may already hold active sessions of this account: assert on ours.
       assertTrue(store.revokeAllActiveForAccount(accountId) >= 2);
       assertNull(service.resolve(first.getSessionToken()));
       assertNull(service.resolve(second.getSessionToken()));
@@ -190,6 +195,10 @@ public class JdbcGoSessionStoreIntegrationTest extends OBBaseTest {
           service.refresh(first.getRefreshToken()));
       assertEquals("already revoked rows are not counted again", 0,
           store.revokeAllActiveForAccount(accountId));
+      if (otherAccountSession != null) {
+        assertNotNull("another account's session is untouched",
+            service.resolve(otherAccountSession.getSessionToken()));
+      }
     } finally {
       OBContext.restorePreviousMode();
     }
@@ -211,6 +220,15 @@ public class JdbcGoSessionStoreIntegrationTest extends OBBaseTest {
     } finally {
       OBContext.restorePreviousMode();
     }
+  }
+
+  /** An account other than {@code accountId}, or null when the fixture has only one. */
+  private static String anotherAccountId(String accountId) {
+    Account other = (Account) OBDal.getInstance().createCriteria(Account.class)
+        .add(Restrictions.ne(Account.PROPERTY_ID, accountId))
+        .setMaxResults(1)
+        .uniqueResult();
+    return other == null ? null : other.getId();
   }
 
   private static String existingAccountId() {

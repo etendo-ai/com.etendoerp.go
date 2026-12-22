@@ -199,8 +199,8 @@ active `ETGO_GO_SESSION` row of the account (`GoSessionService.revokeAllForAccou
 (`revokeAllForAccountExcept`). Refresh tokens are columns of the same row, so they die with it
 (`refresh` on a revoked row answers `401`). The revoke is one set-based `UPDATE ... WHERE
 etgo_account_id = ?` run in the caller's transaction and committed with the password write, so a
-failure leaves both unchanged; its row locks also stop a concurrent rotation or refresh of an old
-row from leaving a live successor, so do not refactor it into load-and-revoke-one-by-one. Nothing
+failure leaves both unchanged. Under READ COMMITTED a refresh that commits a successor row at the
+same instant can still escape the statement's snapshot (a narrow window, not covered here). Nothing
 is revoked on an invalid reset token or a refused change. Not covered: OAuth2/MCP tokens, API keys
 and already-issued Etendo JWTs (follow-up: Revoke OAuth2 and MCP tokens on password reset and
 change); no "sign out everywhere" yet (follow-up: Offer sign out everywhere in GO); removing a

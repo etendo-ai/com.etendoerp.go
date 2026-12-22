@@ -296,14 +296,14 @@ public class GoSessionService {
    * opened before it cannot outlive it. Its refresh token dies with the row.
    *
    * <p>Runs in the caller's transaction and does not commit: the caller commits it together with
-   * the change that triggered it. One set-based UPDATE (not row by row) on purpose: its row locks
-   * stop a concurrent rotation or refresh of an old row from leaving a live successor.
+   * the change that triggered it. One set-based UPDATE, so the whole revoke is a single statement
+   * that commits or rolls back with the password write.
    *
    * @param accountId the {@code ETGO_ACCOUNT} id; blank revokes nothing
    * @return how many sessions were revoked
    */
   public int revokeAllForAccount(String accountId) {
-    if (accountId == null || accountId.isBlank()) {
+    if (StringUtils.isBlank(accountId)) {
       return 0;
     }
     return store.revokeAllActiveForAccount(accountId);
@@ -318,10 +318,10 @@ public class GoSessionService {
    * @return how many sessions were revoked
    */
   public int revokeAllForAccountExcept(String accountId, String keepSessionId) {
-    if (accountId == null || accountId.isBlank()) {
+    if (StringUtils.isBlank(accountId)) {
       return 0;
     }
-    if (keepSessionId == null || keepSessionId.isBlank()) {
+    if (StringUtils.isBlank(keepSessionId)) {
       return store.revokeAllActiveForAccount(accountId);
     }
     return store.revokeAllActiveForAccountExcept(accountId, keepSessionId);

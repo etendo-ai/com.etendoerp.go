@@ -3881,8 +3881,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       }
       // ETP-6789 (pentest M11): every other session of the account ends; the caller's own is
       // rotated below. Committed together with the password by changePassword.
-      goSessionService.revokeAllForAccountExcept(account.getId(),
-          authenticated.sessionRecord == null ? null : authenticated.sessionRecord.getId());
+      goSessionService.revokeAllForAccountExcept(account.getId(), callerSessionId(authenticated));
       String sessionToken = generateToken();
       EtendoGoJwtDalHelper.changePassword(account, hashPassword(newPassword), sessionToken,
           new Date());
@@ -4270,6 +4269,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       return null;
     }
     return new AuthenticatedAccount(account, null);
+  }
+
+  /** The caller's cookie-session id, or null for a legacy bearer (which has no session row). */
+  private static String callerSessionId(AuthenticatedAccount authenticated) {
+    return authenticated.sessionRecord == null ? null : authenticated.sessionRecord.getId();
   }
 
   private static final class AuthenticatedAccount {

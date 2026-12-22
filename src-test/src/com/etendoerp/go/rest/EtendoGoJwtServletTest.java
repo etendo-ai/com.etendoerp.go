@@ -75,7 +75,6 @@ import org.openbravo.model.common.enterprise.Organization;
 import com.etendoerp.go.common.BoundedJsonParserTest;
 import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.hubspot.HubSpotOutbox;
-import com.etendoerp.go.session.GoSessionService;
 import com.etendoerp.go.payment.EnvironmentPlanCache;
 import com.etendoerp.go.payment.CheckoutConfiguration;
 import com.etendoerp.go.payment.CheckoutRequestStore;
@@ -94,6 +93,7 @@ import com.etendoerp.go.schemaforge.data.Plan;
 import com.etendoerp.go.schemaforge.data.PlanQuota;
 import com.etendoerp.go.schemaforge.data.AccountIdentity;
 import com.etendoerp.go.schemaforge.util.OwnerSupport;
+import com.etendoerp.go.session.GoSessionService;
 
 /**
  * Unit tests for {@link EtendoGoJwtServlet}.
@@ -1577,6 +1577,8 @@ public class EtendoGoJwtServletTest {
 
       dalMock.verify(() -> EtendoGoJwtDalHelper.changePassword(
           eq(account), anyString(), anyString(), any(Date.class)));
+      // ETP-6789: a legacy bearer has no session row to keep, so every cookie session ends.
+      verify(goSessionService).revokeAllForAccountExcept("acct-1", null);
     }
 
     assertEquals(200, resp.status);
