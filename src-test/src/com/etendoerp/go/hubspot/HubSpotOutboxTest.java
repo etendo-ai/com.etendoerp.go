@@ -201,8 +201,9 @@ class HubSpotOutboxTest {
     when(account.getId()).thenReturn("A1");
     when(account.getEmail()).thenReturn(" Ana@Empresa.es ");
 
+    OBDal dal = dalRunning(connection);
     try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class)) {
-      obDal.when(OBDal::getInstance).thenReturn(dalRunning(connection));
+      obDal.when(OBDal::getInstance).thenReturn(dal);
 
       HubSpotOutbox.accountCreated(account);
     }
@@ -221,8 +222,9 @@ class HubSpotOutboxTest {
     when(account.getId()).thenReturn("A1");
     when(account.getEmail()).thenReturn("ana@empresa.es");
 
+    OBDal dal = dalRunning(connection);
     try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class)) {
-      obDal.when(OBDal::getInstance).thenReturn(dalRunning(connection));
+      obDal.when(OBDal::getInstance).thenReturn(dal);
 
       HubSpotOutbox.accountCreated(account);
     }
@@ -236,8 +238,9 @@ class HubSpotOutboxTest {
     PreparedStatement enqueue = mock(PreparedStatement.class);
     when(connection.prepareStatement(HubSpotOutbox.ENQUEUE_SQL)).thenReturn(enqueue);
 
+    OBDal dal = dalRunning(connection);
     try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class)) {
-      obDal.when(OBDal::getInstance).thenReturn(dalRunning(connection));
+      obDal.when(OBDal::getInstance).thenReturn(dal);
 
       HubSpotOutbox.companyRenamed("A1", "C1", "Acme", " Acme Labs ");
     }
