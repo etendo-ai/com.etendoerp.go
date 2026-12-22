@@ -91,6 +91,7 @@ import com.etendoerp.go.schemaforge.NeoListPage;
 import com.etendoerp.go.schemaforge.NeoExtensionChannel;
 import com.etendoerp.go.schemaforge.NeoReadPredicates;
 import com.etendoerp.go.schemaforge.data.SFEntity;
+import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
 
 /**
  * ETP-5977 POC, H7 and H8: filtering and sorting Product by an attribute in plain HQL, with pagination. Creates a
@@ -121,6 +122,8 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   @Before
   public void setUpContext() {
+    // The index is JVM-static: one left by an earlier DAL class holds beans of that class's dead container.
+    NeoExtensionIndex.invalidate();
     asClientA();
     sampleCategory = newCategory();
     defText = newDefinition("t1", "T", 10);
@@ -157,6 +160,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   @After
   public void cleanUpFixtures() {
+    NeoExtensionIndex.invalidate();
     try {
       OBDal.getInstance().rollbackAndClose();
       leaveAdminMode();
