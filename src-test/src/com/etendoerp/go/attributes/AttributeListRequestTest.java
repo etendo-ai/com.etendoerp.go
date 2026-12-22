@@ -693,4 +693,21 @@ public class AttributeListRequestTest {
     assertFalse(AttributeListRequest.applies(params("criteria", value)));
     assertFalse(AttributeListRequest.applies(params("criteria", "{\"fieldName\":\"attrFilter\"}")));
   }
+
+  @Test
+  public void theKeyIsDetectedHoweverItIsSpelledAndWhereverAClauseCarriesIt() {
+    for (String criteria : new String[] { "{\"attr\\u0046ilter\":{}}", "{attrFilter:{}}", "{'attrFilter':{}}",
+        "{\"fieldName\":\"name\",\"value\":\"a\",\"criteria\":[{\"attrFilter\":{}}]}",
+        "{\"attrFilter\":\"not an object\",\"operator\":\"or\"}" }) {
+      assertTrue(criteria, AttributeListRequest.applies(params("criteria", criteria)));
+    }
+  }
+
+  @Test
+  public void theKeyAsAValueOrOutsideAClauseIsNotACondition() {
+    for (String criteria : new String[] { "{\"fieldName\":\"name\",\"operator\":\"equals\",\"value\":\"attrFilter\"}",
+        "{\"fieldName\":\"name\",\"value\":{\"attrFilter\":{}}}", "not json attrFilter", "" }) {
+      assertFalse(criteria, AttributeListRequest.applies(params("criteria", criteria)));
+    }
+  }
 }

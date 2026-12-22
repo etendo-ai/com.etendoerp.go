@@ -210,27 +210,46 @@ public class NeoContributedCriteriaTest {
     assertEquals("REC", named.get("alias_0"));
   }
 
+  /** By design a 400: core did not compile the leaf, or compiled it more than once, so the read cannot be served. */
   @Test
-  public void aMarkerNotFoundExactlyOnceFailsTheRead() throws Exception {
+  public void aMarkerNotFoundExactlyOnceRefusesTheRead() throws Exception {
     String token = token(new JSONObject(rewritten(leaf("a")).get("criteria")));
     NeoContributedCriteria contributed = NeoContributedCriteria.of(context);
 
-    // no parameter holds the token
-    assertThrows(IllegalStateException.class,
-        () -> contributed.resolve("e.id = :alias_0", new HashMap<>(Map.of("alias_0", "other"))));
+    // no parameter holds the token: core never compiled the leaf
+    assertRefused(contributed, "e.id = :alias_0", Map.of("alias_0", "other"));
     // two parameters hold it
-    assertThrows(IllegalStateException.class, () -> contributed.resolve("e.id = :alias_0",
-        new HashMap<>(Map.of("alias_0", token, "alias_1", token))));
+    assertRefused(contributed, "e.id = :alias_0", Map.of("alias_0", token, "alias_1", token));
     // the clause is not in the text
-    assertThrows(IllegalStateException.class,
-        () -> contributed.resolve("e.name = :alias_0", new HashMap<>(Map.of("alias_0", token))));
+    assertRefused(contributed, "e.name = :alias_0", Map.of("alias_0", token));
     // it is there twice
-    assertThrows(IllegalStateException.class,
-        () -> contributed.resolve("e.id = :alias_0 or e.id = :alias_0", new HashMap<>(Map.of("alias_0", token))));
+    assertRefused(contributed, "e.id = :alias_0 or e.id = :alias_0", Map.of("alias_0", token));
     // another alias's id is not the marker
-    assertThrows(IllegalStateException.class,
-        () -> contributed.resolve("join_0.id = :alias_0 or te.id = :alias_0",
-            new HashMap<>(Map.of("alias_0", token))));
+    assertRefused(contributed, "join_0.id = :alias_0 or te.id = :alias_0", Map.of("alias_0", token));
+  }
+
+  private static void assertRefused(NeoContributedCriteria contributed, String hql, Map<String, Object> named) {
+    NeoRefusalException refusal = assertThrows(NeoRefusalException.class,
+        () -> contributed.resolve(hql, new HashMap<>(named)));
+    assertEquals(400, refusal.getResponse().getHttpStatus());
+    assertEquals(NeoQueryParamGuard.MSG_REFUSED, refusal.getMessageKey());
+  }
+
+  @Test
+  public void everySpellingOfTheKeyBecomesAMarker() throws Exception {
+    for (String spelled : new String[] { "{\"attr\\u0046ilter\":{\"value\":\"a\"}}", "{attrFilter:{value:'a'}}",
+        "{'attrFilter':{'value':'a'}}" }) {
+      token(new JSONObject(rewritten(spelled).get("criteria")));
+    }
+    assertEquals(List.of("0:a", "0:a", "0:a"), served);
+  }
+
+  @Test
+  public void aGroupThatAlsoCarriesTheKeyIsLeftAsItIsForTheGuard() throws Exception {
+    String group = group("or", leaf("a")).put(KEY, new JSONObject()).toString();
+
+    assertEquals(group, rewritten(group).get("criteria"));
+    assertTrue(served.isEmpty());
   }
 
   @Test

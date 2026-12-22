@@ -90,6 +90,7 @@ import com.etendoerp.go.schemaforge.data.ETGOAttrDefOption;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.NeoListAggregateQuery;
 import com.etendoerp.go.schemaforge.NeoListPage;
+import com.etendoerp.go.schemaforge.NeoQueryParamGuard;
 import com.etendoerp.go.schemaforge.NeoExtensionChannel;
 import com.etendoerp.go.schemaforge.NeoReadPredicates;
 import com.etendoerp.go.schemaforge.data.SFEntity;
@@ -973,6 +974,66 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     assertEquals(call.body(), 2L, totals.getLong("rowCount"));
     assertEquals(0, expected.compareTo(
         new BigDecimal(totals.getJSONObject("columns").getJSONObject("grandTotalAmount").get("amount").toString())));
+  }
+
+  /**
+   * The leaf key spelled another way is the same condition: it filters the list and {@code _distinct} as the plain one
+   * does, and a read by id ({@code ?id=} or the path id), with or without {@code _summary}, is refused.
+   */
+  @Test
+  public void everySpellingOfTheLeafKeyFiltersTheListAndIsRefusedOnAReadById() throws Exception {
+    String hit = newProduct("SPELL_HIT");
+    newProduct("SPELL_MISS");
+    newValue(hit, defText, "spell-hit", null);
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+    String plain = leaf(defText, "iEquals", "spell-hit").toString();
+
+    for (String spelled : new String[] { plain, plain.replace("attrFilter", "attr\\u0046ilter"),
+        plain.replace("\"attrFilter\"", "attrFilter"), plain.replace("\"attrFilter\"", "'attrFilter'") }) {
+      RestCall list = restList(listQuery(spelled));
+      assertEquals(spelled + list.body(), 200, list.response.getHttpStatus());
+      assertEquals(spelled, List.of(hit), list.ids());
+      RestCall distinct = restList(new HashMap<>(Map.of("_distinct", "searchKey", "criteria", spelled)));
+      assertEquals(spelled + distinct.body(), 200, distinct.response.getHttpStatus());
+      assertEquals(spelled, 1, distinct.page().getJSONArray("data").length());
+
+      for (String parameter : new String[] { null, "_summary", "_distinct" }) {
+        Map<String, String> byQueryId = listQuery(spelled);
+        if (parameter != null) {
+          byQueryId.put(parameter, "_summary".equals(parameter) ? "{\"name\":\"count\"}" : "searchKey");
+        }
+        assertRefused(restList(new HashMap<>(byQueryId), hit), AttributeListRequest.CODE_WITH_RECORD_ID);
+        byQueryId.put("id", hit);
+        assertRefused(restList(byQueryId), AttributeListRequest.CODE_WITH_RECORD_ID);
+      }
+    }
+  }
+
+  /**
+   * A leaf core never compiles (under a clause that compares a field) and a leaf key next to other members are a 400
+   * on the list, {@code _summary} and {@code _distinct}: never a 500, never an unfiltered answer.
+   */
+  @Test
+  public void aLeafCoreDoesNotCompileOrThatIsNotAloneIsA400() throws Exception {
+    JSONObject leaf = leaf(defText, "isNotNull", null);
+    JSONObject underAField = clause("name", "equals", marker + "_SAMPLE").put("criteria", new JSONArray().put(leaf));
+    JSONObject notAlone = leaf(defText, "isNotNull", null).put("fieldName", "name").put("operator", "equals")
+        .put("value", marker + "_SAMPLE");
+
+    for (JSONObject criteria : new JSONObject[] { underAField, group("and", underAField), notAlone }) {
+      assertRefused(restList(listQuery(criteria.toString())), NeoQueryParamGuard.CODE_REFUSED);
+      for (String[] parameter : new String[][] { { "_summary", "{\"name\":\"count\"}" }, { "_distinct", "searchKey" } }) {
+        assertRefused(restList(new HashMap<>(Map.of(parameter[0], parameter[1], "criteria", criteria.toString()))),
+            NeoQueryParamGuard.CODE_REFUSED);
+      }
+    }
+  }
+
+  private static void assertRefused(RestCall call, String code) throws Exception {
+    assertEquals(call.body(), 400, call.response.getHttpStatus());
+    assertEquals(call.body(), code, call.response.getBody().getJSONObject("error").getString("code"));
   }
 
   /** A product with a text value, an optional value of a second text definition, and a number. */

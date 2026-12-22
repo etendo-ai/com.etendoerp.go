@@ -180,6 +180,28 @@ public class NeoQueryParamGuardTest {
     assertFalse(acceptedOnRequest("[{\"attrFilter\":{},\"criteria\":[" + exists + "]}]"));
   }
 
+  /** The leaf key as a client may also spell it: a JSON unicode escape, unquoted, single quoted (ETP-6828). */
+  private static final String[] SPELLINGS = { "{\"attr\\u0046ilter\":{}}", "{attrFilter:{}}", "{'attrFilter':{}}" };
+
+  @Test
+  public void everySpellingOfTheKeyIsAcceptedAndRefusedLikeThePlainOne() {
+    for (String spelled : SPELLINGS) {
+      assertTrue(spelled, acceptedOnRequest(spelled));
+      assertFalse(spelled, NeoQueryParamGuard.isAcceptable(CRITERIA, spelled));
+      assertFalse(spelled, acceptedOnRequest(spelled.replace("{}}", "{},other:1}")));
+    }
+  }
+
+  @Test
+  public void theKeyNextToAnyOtherMemberIsRefusedEvenOnAGroupOrAFieldClause() {
+    String group = "\"operator\":\"or\",\"criteria\":[{\"fieldName\":\"name\",\"operator\":\"equals\",\"value\":\"a\"}]";
+    for (String criteria : new String[] { "{\"attrFilter\":{},\"operator\":\"or\"}", "{\"attrFilter\":{}," + group + "}",
+        "{\"attrFilter\":{},\"fieldName\":\"name\"}", "[{\"attrFilter\":{}," + group + "}]",
+        "{\"operator\":\"and\",\"criteria\":[{\"attrFilter\":\"x\"," + group + "}]}", "{\"attrFilter\":null}" }) {
+      assertFalse(criteria, acceptedOnRequest(criteria));
+    }
+  }
+
   @Test
   public void withoutAContributorALeafIsRefusedOnTheRequestToo() {
     assertFalse(NeoQueryParamGuard.isAcceptableOnRequest(CRITERIA, LEAF));

@@ -193,6 +193,45 @@ public class CustomFieldsFlagTest {
     assertEquals("feature_disabled", errorCode(refused));
   }
 
+  /** The leaf key as a client may also spell it: a JSON unicode escape, unquoted, single quoted (ETP-6828). */
+  private static final String[] SPELLINGS = { "{\"attr\\u0046ilter\":{}}", "{attrFilter:{}}", "{'attrFilter':{}}" };
+
+  @Test
+  public void everySpellingOfTheLeafKeyIsGatedByTheFlagTheWindowAndTheReadById() throws Exception {
+    for (String spelled : SPELLINGS) {
+      on = false;
+      assertEquals(spelled, "feature_disabled", errorCode(CustomFieldsFlag.refusalForListParameters(
+          context("sales-order", "header", params("criteria", spelled)))));
+      on = true;
+      assertEquals(spelled, "custom_fields_window_not_allowed", errorCode(CustomFieldsFlag.refusalForListParameters(
+          context("chart-of-accounts", "header", params("criteria", spelled)))));
+      NeoResponse byId = CustomFieldsFlag.refusalForListParameters(
+          context("sales-order", "header", params("criteria", spelled, "id", "REC1")));
+      assertEquals(spelled, 400, byId.getHttpStatus());
+      assertEquals(spelled, "custom_fields_with_record_id", errorCode(byId));
+    }
+  }
+
+  @Test
+  public void aCriteriaConditionIsRefusedOnAReadByIdEvenWhenNoLeafIsDetected() throws Exception {
+    on = true;
+
+    NeoResponse refused = CustomFieldsFlag.refusalForCriteriaCondition(
+        context("sales-order", "header", params("id", "REC1")));
+
+    assertNotNull(refused);
+    assertEquals("custom_fields_with_record_id", errorCode(refused));
+    assertNull(CustomFieldsFlag.refusalForCriteriaCondition(context("sales-order", "header", params())));
+  }
+
+  @Test
+  public void theGridAloneIsStillAcceptedOnAReadById() {
+    on = true;
+
+    assertNull(CustomFieldsFlag.refusalForListParameters(
+        context("sales-order", "header", params("attrGrid", "true", "id", "REC1"))));
+  }
+
   @Test
   public void theListParametersAreExactlyTheGridAndTheFilterAndSortOnes() {
     assertEquals(9, CustomFieldsFlag.LIST_PARAMETERS.size());

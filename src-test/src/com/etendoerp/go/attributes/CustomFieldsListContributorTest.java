@@ -261,6 +261,18 @@ public class CustomFieldsListContributorTest {
     });
   }
 
+  /** {@code listNarrowing} is what a {@code _summary} runs: it must refuse a read by id however the key is spelled. */
+  @Test
+  public void theNarrowingOfAReadByIdIsRefusedForEverySpellingOfTheLeafKey() throws Exception {
+    for (String spelled : new String[] { "{\"attr\\u0046ilter\":{}}", "{attrFilter:{}}", "{'attrFilter':{}}" }) {
+      NeoContext context = context("sales-order", "header", params("criteria", spelled, "id", "REC1"));
+
+      NeoRefusalException refusal = thrown(NeoRefusalException.class, () -> contributor.listNarrowing(context));
+
+      assertEquals(spelled, "custom_fields_with_record_id", codeOf(refusal));
+    }
+  }
+
   private static JSONObject condition(String operator) {
     try {
       JSONObject condition = new JSONObject().put("definitionId", DEFINITION).put("operator", operator);
