@@ -1568,7 +1568,11 @@ usable and the affected filter can fall back to the original selector results.
 
 **The refusal.** REST and MCP answer **422** `REFERENCE_NOT_ALLOWED` (`NeoInvalidReferenceResponse`,
 `McpNotOfferedReference`) with `field`, `value`, `detail` and a `hint` to query the selector again
-with the record's current context.
+with the record's current context. REST also sends `messageKeys`
+(`ETGO_ReferenceNotOffered`, `ETGO_ReferenceNotOfferedUnnamed`) and `messageParams.name`, the
+record's identifier when its organization is readable for the user (checked explicitly: NEO runs in admin mode), so the SPA explains the refusal in the user's
+language without the id (ETP-6510). Only when the selector answered: a check that failed, or two
+different ids or parents, carries `detail` alone.
 
 **Which fields.** Only references the request sets: a stored value the request does not touch is not
 re-validated, unless the selector reads a field the update changes. Then the stored dependent is
@@ -1577,6 +1581,14 @@ context did not change is skipped, so legacy data does not start failing.
 
 **The context** is the merged record: the parent, overlaid by the stored row, overlaid by the
 incoming values, plus the tab's literal auxiliary inputs (ETP-6381).
+
+**The window's direction and the partner role (ETP-6510).** When the record does not say it, the
+window's `IsSOTrx` fills the direction flags. It also adds the partner role (`isCustomer=Y` /
+`isVendor=Y`), but only when the tab's table has an active `IsSOTrx` column
+(`DocumentDirection.isDeclaredBy`): orders, invoices, shipments and receipts. A journal, payment,
+asset, user or bank statement line takes any partner, as its own picker does. MCP
+(`McpSelectorContextHelper`) follows the same rule, for `etendo_selectors` and for names resolved on
+a write; a direction the caller or the parent record sends still adds the role on any table.
 
 **An update is judged under the STORED parent.** When the record exists and has a stored link to
 its parent, that parent decides the context, whatever `parentId` or the link value of the body say.
@@ -1591,9 +1603,9 @@ skipped by the selector check on a create, and on an update that keeps the store
 channel. The app never offers it in a
 picker: it fills it with the record the user is standing on. Its selector belongs to the header
 field and filters for that use, so judging the link refused legitimate parents: the Business Partner
-window is a sales window, so the merged context gets `isCustomer=Y` from the window direction, and
-the default business-partner selector (`ContextParamSelectorPolicy`) then lists customers only.
-Creating an address (`C_BPartner_Location`) under a vendor-only partner from the SPA Contacts
+window is a sales window, so at the time the merged context got `isCustomer=Y` from the window
+direction (no longer, see ETP-6510 above), and the default business-partner selector
+(`ContextParamSelectorPolicy`) then listed customers only. Creating an address (`C_BPartner_Location`) under a vendor-only partner from the SPA Contacts
 window answered 422 `REFERENCE_NOT_ALLOWED`. The link still decides the parent of the merged context.
 Nothing about the parent goes unchecked: `NeoReferenceOwnership` refuses a link value or `parentId`
 of another tenant before this check (`NeoWritePreflight` for REST single and `/batch`, the MCP
@@ -8872,7 +8884,7 @@ blocks work already done or hides a real gap.
 | step | `etendo_create` | `etendo_batch` | evidence |
 |---|---|---|---|
 | `validateMandatoryFields` | yes | **yes** | a batch omitting `businessPartner` on `sales-order/header` is refused 422 with `missingFields:["businessPartner"]` and rolled back. The shared `NeoCrudHandler.executePostCreate` validates after the full resolution chain, so batch is not more permissive here |
-| `stripContactsPreCreateBillingDefaults` | yes | **yes** | idem — `executePostCreate` |
+| the contacts pre-create billing strip (`BusinessPartnerHandler` through `ContactCreateBillingDefaults`, ETP-6822: was `NeoCrudHandler#stripContactsPreCreateBillingDefaults`) | yes | **yes** | the pre-hook clears the billing preferences the caller did not send, on both verbs; `etendo_batch` also clears in `completeFilteredWrite` (`executePostCreate`) what its defaults pass added. Both keep the keys in `ATTR_CLIENT_PROVIDED_FIELDS` |
 | `handler.protectedCreateCalloutFields` | yes | **yes** | idem — `executePostCreate`, resolved statically so a null-servlet batch reaches it |
 | the entity pre-hook | yes | **yes** | `BatchService` calls `handleWithHooks` when a qualifier exists |
 
@@ -9014,7 +9026,7 @@ Other MCP-only refusals declared in §4.12.6:
 | a user's roles (ETP-5852, M-201) | the Users window's role chips (`SFUserRoleAssignments`) | read-only declared action `user/user` → `roles`: `{userId, administrator, roles:[{id,name}]}` (applied template roles + client admin), administrators only (403 otherwise); assigning stays in the app (`UserRolesReadAction`) |
 | a report spec's `AGENT_PROMPT` (ETP-5852, M-228) | n/a | in the report's `etendo_discover({spec})` entry (`agentPrompt`), as a window's does. Until ETP-6568 it was appended to the `generate_<report>` tool description; the one `etendo_report` tool carries no per-report text, only one catalog line per report (§4.12.48) |
 | organization signing certificate status (ETP-5852, M-170) | the fiscal configuration's expiry warning (`GET /sws/neo/certificate`) | read-only declared action `organization/organization` → `certificate`: `{exists, validTo, daysLeft}`, never the file or its password; an organization outside the role's readable organizations answers 404 (`OrganizationCertificateAction`, `@NeoExtension`; both read `NeoCertificateHelper#activeCertificateExpiry`, and both return `validTo` as ISO `yyyy-MM-dd` — the REST endpoint returned a localized `dd/MM/yyyy` until ETP-6053, which the browser read month-first; the day is the calendar day of the stored instant in the server's default timezone on both paths, so servers in different zones can differ by one day at a UTC-midnight edge — decided and kept, pinned by `NeoCertificateHelperTest`) |
-| billing preferences sent on a contact create (ETP-5852, M-106) — `priceList`, `paymentTerms`, `paymentMethod`, `account`, `customerBlocking` and their purchase twins | cleared by `BusinessPartnerHandler` (the form fills them after the contact exists) | a value the agent itself sent is kept, the defaults pass's are still cleared; the handler declares them in `NeoHandler#createUnsetFields`, so `view:"create"` no longer marks them `serverDefaulted` and `etendo_defaults` no longer offers them (`McpServerResolvedFields#unsetOnCreate`, `McpDefaultsView#withoutExcluded`) |
+| billing preferences sent on a contact create (ETP-5852, M-106; ETP-6822) — `priceList`, `paymentTerms`, `paymentMethod`, `account`, `customerBlocking` and their purchase twins | **converged since ETP-6822**: on REST single, REST batch and the public API a value the caller sent is saved too (it was dropped without a word); the pre-hook records the keys the body carried (`ContactCreateBillingDefaults#ATTR_CALLER_BILLING_FIELDS`) and `completeFilteredWrite` clears, after the defaults pass and the callouts, only the ones the caller did not send. The SPA contact form (with `BillingPreferencesForm` mounted) sends a billing preference on create only when the user changed it; the new-contact popup's fallback form, used only when the Contacts window module fails to load (`RecordCreateModal#buildRecordCreatePayload`), sends every key `/defaults` returned, and those count as sent, as for any client that posts `/defaults` back. An explicit `null` counts as not sent on every channel, so the column default applies (`customerBlocking` / `vendorBlocking` are NOT NULL, default `N`) | a value the agent itself sent is kept, the defaults pass's are still cleared; the handler declares them in `NeoHandler#createUnsetFields`, so `view:"create"` no longer marks them `serverDefaulted` and `etendo_defaults` no longer offers them (`McpServerResolvedFields#unsetOnCreate`, `McpDefaultsView#withoutExcluded`). MCP without `ATTR_CLIENT_PROVIDED_FIELDS` still keeps none |
 | `etendo_defaults` on a field the agent surface excludes, e.g. `goods-receipt/goodsReceiptLine.operativeUOM` (field `MCP_CONFIG` `included:false`) (ETP-5852, M-119) | served with every included field | dropped, with its `$_identifier` (`McpDefaultsView#withoutExcluded`): a field the agent may not send is not a default to offer |
 | a handler's 403 refusal, e.g. an aging report the role may not run (ETP-5852, M-154) | `403` with the handler's body | `error:"forbidden"` (`McpSupportInternals#errorCodeForStatus`, also for batch rows); it read `validation_error`, as if the request could be fixed |
 | `etendo_action` refused because the period is not open (`PeriodNotAvailable` / `PeriodNotValid`) (ETP-5852, M-193) | the refusal text only | also `period`: the record's `accountingDate` and the period that covers it in the calendar of the organization that controls periods — `id` (the `open-close-period-control/periodControl` record), `name`, `documentCategory` and its `status` for that category (`open`, `closed`, `neverOpened`, `permanentlyClosed`), or `exists:false` (`McpPeriodRefusal`); the keyed hint points at `period.id` |
@@ -9964,7 +9976,7 @@ answer the same question differently, on purpose, and nothing in an MCP response
 | Valuation | quantity at the date x cost at the date | `m_storage_detail` quantity x `ETGO_PRODUCT_COST` |
 | Org scope | Natural tree of `orgId` (its descendants and its parents, org `0` included), warehouses limited to the role's orgs | Natural tree of the org (`getNaturalTree`) |
 | Zero stock | Counts a product with no stock in the KPIs ("without stock", "of N") even when the table leaves it out (`includeZeroStock` off); negative stock counts as stock | Lists zero-stock products only with `includeZeroStock` 
-| Never-moved products (ETP-6711) | Every active stockable product (`isstocked = 'Y'` and `producttype = 'I'`) of the scope counts, even with no `m_transaction` at all; with `includeZeroStock` they list in a "no stock history" group | With `includeZeroStock`, the same stockable products that never had a movement in any warehouse are listed too, in a second query: `warehouse` null, `qtyOnHand` 0, `unitCost` / `totalValuation` null, `noStockHistory: true` (every other row carries `noStockHistory: false`). The warehouse filter does not hide them (they belong to no warehouse). A requested one is still reported under `requested.products.noStock`. Without `includeZeroStock` the response is unchanged |
+| Never-moved products (ETP-6711) | Every active stockable product (`isstocked = 'Y'` and `producttype = 'I'`) of the scope counts, even with no `m_transaction` at all; with `includeZeroStock` they list in a "no stock history" group | With `includeZeroStock`, the same stockable products that never had a movement in any warehouse are listed too, in a second query: `warehouse` null, `qtyOnHand` 0, `unitCost` = `etgo_product_cost` and `totalValuation` 0 (both null when the product has no cost), `noStockHistory: true` (every other row carries `noStockHistory: false`). The warehouse filter does not hide them (they belong to no warehouse). A requested one is still reported under `requested.products.noStock`. Without `includeZeroStock` the response is unchanged |
 
 For **today** the two agree to the cent (units and value): `ETGO_PRODUCT_COST_AT` with today's date reads
 the same cutoff as `ETGO_PRODUCT_COST`. For any other date only the SQL contract can answer, and an agent

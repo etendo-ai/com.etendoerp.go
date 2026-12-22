@@ -116,6 +116,14 @@ interface SupportConversationStore {
   List<SupportConversation> listConversationsByJiraKey(String jiraKey);
 
   /**
+   * Lists the conversations that store a Jira reporter account, in any client.
+   *
+   * @param reporterAccountId the Jira accountId of a ticket reporter
+   * @return every conversation that holds {@code reporterAccountId}
+   */
+  List<SupportConversation> listConversationsByJiraReporter(String reporterAccountId);
+
+  /**
    * Looks up one conversation linked to a Jira ticket, in any client.
    *
    * @param jiraKey the Jira issue key
