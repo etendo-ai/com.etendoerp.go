@@ -74,7 +74,7 @@ import com.etendoerp.go.schemaforge.util.NeoTrl;
  * a lookup that fails is logged (class name only, never document text) and answers "nothing found" or
  * "unknown".</p>
  */
-public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLookups {
+public final class PurchaseInvoiceOcrLookups extends PurchaseInvoiceVendorAddressLookups {
 
   /** The name the OCR configuration uses to bind a document type to these lookups. */
   public static final String RESOLVER = "purchase-invoice";
@@ -108,8 +108,8 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
     try {
       OBQuery<BusinessPartner> query = OBDal.getInstance().createQuery(BusinessPartner.class,
           "as bp where bp.vendor = true and bp.active = true and bp.client.id = :clientId"
-              + " and upper(replace(replace(replace(replace(bp.taxID, '-', ''), ' ', ''),"
-              + " '.', ''), '/', '')) in (:spellings) order by bp.name");
+              + " and " + TaxIdNormalizer.cleanedExpression("bp.taxID")
+              + " in (:spellings) order by bp.name");
       query.setNamedParameter("clientId", OBContext.getOBContext().getCurrentClient().getId());
       query.setNamedParameter("spellings", spellings);
       query.setMaxResult(limit);
@@ -135,6 +135,12 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
   @Override
   public Optional<RegionRef> regionById(String id) {
     return PurchaseInvoiceOcrVendorSimilarity.regionById(id);
+  }
+
+  /** The ISO code and EU flag of the country {@link #countryIdByPrinted} resolves (ETP-6843 tax id key). */
+  @Override
+  public Optional<CountryFacts> countryFactsByPrinted(String printed) {
+    return PurchaseInvoiceOcrVendorSimilarity.countryFactsByPrinted(printed);
   }
 
   /** The country a new vendor's address is created with: Spain when blank, else by ISO code or name. */

@@ -62,6 +62,7 @@ import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
+import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
 import org.openbravo.model.financialmgmt.payment.PaymentTerm;
 import org.openbravo.service.db.DalConnectionProvider;
 
@@ -84,6 +85,7 @@ import com.etendoerp.go.schemaforge.util.NeoLanguage;
  *
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxConfirmWork
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxPaymentTerms
+ * @covers com.etendoerp.go.schemaforge.InvoiceInboxPaymentMethods
  */
 class InvoiceInboxConfirmWorkTest {
 
@@ -113,6 +115,8 @@ class InvoiceInboxConfirmWorkTest {
   private BatchService batch;
   private Invoice invoice;
   private PaymentTerm term;
+  private FIN_PaymentMethod method;
+  private com.etendoerp.go.schemaforge.ocr.PaymentMethodPoolFake methodPool;
   private BusinessPartner createdSupplier;
   private IncomingDocument row;
   private OcrLookups lookups;
@@ -140,6 +144,11 @@ class InvoiceInboxConfirmWorkTest {
     when(dal.get(BusinessPartner.class, "REC-bp")).thenReturn(createdSupplier);
     term = mock(PaymentTerm.class);
     when(term.getId()).thenReturn("PT1");
+    method = mock(FIN_PaymentMethod.class);
+    when(method.getId()).thenReturn("M1");
+    when(dal.get(FIN_PaymentMethod.class, "M1")).thenReturn(method);
+    methodPool = com.etendoerp.go.schemaforge.ocr.PaymentMethodPoolFake.onSession(session)
+        .method("M1", "Efectivo");
     paymentTerms = mockStatic(InvoiceInboxPaymentTerms.class);
     paymentTerms.when(() -> InvoiceInboxPaymentTerms.resolveForConfirmation(any(), any()))
         .thenReturn(term);
@@ -250,7 +259,14 @@ class InvoiceInboxConfirmWorkTest {
       + "uomId:'U1'}},tax:{id:'T21'}}";
 
   private static JSONObject document(String vendor, String... lines) throws Exception {
-    return new JSONObject("{header:{vendor:" + vendor + ",documentNo:' F-1 ',invoiceDate:'2026-11-02'},"
+    return documentWithMethod(vendor, "printed", lines);
+  }
+
+  private static JSONObject documentWithMethod(String vendor, String methodSource,
+      String... lines)
+      throws Exception {
+    return new JSONObject("{header:{vendor:" + vendor + ",documentNo:' F-1 ',invoiceDate:'2026-11-02',"
+        + "paymentMethod:{id:'M1',name:'Efectivo'},paymentMethodSource:'" + methodSource + "'},"
         + "lines:[" + String.join(",", lines) + "]}");
   }
 
@@ -301,7 +317,9 @@ class InvoiceInboxConfirmWorkTest {
     assertEquals("2026-11-02", body.getString("invoiceDate"));
     assertEquals("EUR-ID", body.getString("currency"));
     assertEquals("PT1", body.getString("paymentTerms"));
+    assertEquals("M1", body.getString("paymentMethod"));
     verify(invoice).setPaymentTerms(term);
+    verify(invoice).setPaymentMethod(method);
     assertEquals("ORG-1", body.getString("organization"));
 
     JSONObject line = opAt(0, 1);
@@ -311,6 +329,117 @@ class InvoiceInboxConfirmWorkTest {
     assertEquals("T21", line.getJSONObject("body").getString("tax"));
     assertEquals(0, new BigDecimal("9").compareTo(
         new BigDecimal(line.getJSONObject("body").get("unitPrice").toString())));
+  }
+
+  @Test
+  @DisplayName("a NEW vendor gets the method the document printed, or the similar or manual one, on its card")
+  void aNewVendorKeepsAReadOrChosenMethodOnItsCard() throws Exception {
+    for (String source : new String[] { "printed", "similar", "manual" }) {
+      org.mockito.Mockito.clearInvocations(createdSupplier);
+
+      run(documentWithMethod(NEW_VENDOR, source, EXISTING_LINE));
+
+      verify(createdSupplier).setPOPaymentMethod(method);
+    }
+  }
+
+  @Test
+  @DisplayName("a NEW vendor never gets a method the chain filled in (default, history, vendor card)")
+  void aNewVendorNeverKeepsAChainMethodOnItsCard() throws Exception {
+    for (String source : new String[] { "default", "history", "vendor" }) {
+      run(documentWithMethod(NEW_VENDOR, source, EXISTING_LINE));
+    }
+
+    verify(createdSupplier, never()).setPOPaymentMethod(any());
+    verify(invoice, times(3)).setPaymentMethod(method);
+  }
+
+  @Test
+  @DisplayName("an existing vendor's card is never touched, whatever the source")
+  void anExistingVendorCardIsNeverTouched() throws Exception {
+    run(documentWithMethod(LINKED, "printed", EXISTING_LINE));
+    run(documentWithMethod(LINKED, "manual", EXISTING_LINE));
+
+    verify(createdSupplier, never()).setPOPaymentMethod(any());
+    verify(invoice, times(2)).setPaymentMethod(method);
+  }
+
+  @Test
+  @DisplayName("a method deactivated between the validation and the work fails with payment_method_unusable and creates nothing")
+  void aMethodDeactivatedBeforeTheWorkStopsWithTheUnusableCode() throws Exception {
+    methodPool.clearMethods();
+
+    InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+        () -> run(document(NEW_VENDOR, EXISTING_LINE)));
+
+    assertEquals("payment_method_unusable", stop.detail().code());
+    assertTrue(batches.isEmpty(), "no vendor, product or invoice was created");
+    verify(createdSupplier, never()).setPOPaymentMethod(any());
+  }
+
+  private JSONObject withMethod(JSONObject document, String id, String name) throws Exception {
+    document.getJSONObject("header").put("paymentMethod",
+        new JSONObject().put("id", id).put("name", name));
+    return document;
+  }
+
+  @Test
+  @DisplayName("one document of a batch with an empty method stops; the next, complete one still confirms")
+  void aDocumentWithoutAMethodDoesNotBlockItsBatchSibling() throws Exception {
+    JSONObject empty = document(LINKED, EXISTING_LINE);
+    empty.getJSONObject("header").remove("paymentMethod");
+
+    InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+        () -> run(empty));
+    assertEquals("payment_method_unusable", stop.detail().code());
+    assertTrue(batches.isEmpty(), "the blocked document created nothing");
+
+    InvoiceInboxConfirmWork.Done done = run(document(LINKED, EXISTING_LINE));
+
+    assertNotNull(done);
+    assertFalse(batches.isEmpty(), "the complete document was created");
+    verify(invoice).setPaymentMethod(method);
+  }
+
+  @Test
+  @DisplayName("two documents of one vendor linked after the first confirm: the card keeps the first method, each invoice its own")
+  void twoDocumentsOfOneNewVendorKeepTheFirstMethodOnTheCard() throws Exception {
+    FIN_PaymentMethod second = mock(FIN_PaymentMethod.class);
+    when(second.getId()).thenReturn("M2");
+    when(dal.get(FIN_PaymentMethod.class, "M2")).thenReturn(second);
+    methodPool.method("M2", "Transferencia");
+
+    run(documentWithMethod(NEW_VENDOR, "printed", EXISTING_LINE));
+    // The second document re-matches the vendor the first one just created.
+    run(withMethod(documentWithMethod(LINKED, "printed", EXISTING_LINE), "M2", "Transferencia"));
+
+    verify(createdSupplier).setPOPaymentMethod(method);
+    verify(createdSupplier, never()).setPOPaymentMethod(second);
+    verify(invoice).setPaymentMethod(method);
+    verify(invoice).setPaymentMethod(second);
+  }
+
+  @Test
+  @DisplayName("two documents that BOTH still say 'new vendor' create the vendor twice today (known duplicate-vendor behaviour, not the method's)")
+  void twoStillNewDocumentsCreateTheVendorTwiceToday() throws Exception {
+    run(documentWithMethod(NEW_VENDOR, "printed", EXISTING_LINE));
+    long vendorOps = countVendorOps();
+    run(documentWithMethod(NEW_VENDOR, "printed", EXISTING_LINE));
+
+    // Asserts only what holds today: each unlinked document creates its own vendor.
+    assertEquals(2 * vendorOps, countVendorOps());
+  }
+
+  private long countVendorOps() throws Exception {
+    long n = 0;
+    for (JSONArray b : batches) {
+      for (int i = 0; i < b.length(); i++) {
+        if ("businessPartner".equals(b.getJSONObject(i).optString("entity"))) {
+          n++;
+        }
+      }
+    }
+    return n;
   }
 
   @Test

@@ -249,7 +249,7 @@ class ProfitLossReportHandlerTest {
   @Test
   @DisplayName("a month breakdown of a mid-month range clips its first and last slices")
   void monthSlicesAreClippedToTheRange() {
-    List<java.time.LocalDate[]> slices = AbstractAccountTreeReportHandler.slices(
+    List<java.time.LocalDate[]> slices = AccountTreeBreakdown.slices(
         java.time.LocalDate.of(2026, 7, 15), java.time.LocalDate.of(2026, 9, 10), 1);
 
     assertEquals(3, slices.size());
@@ -257,7 +257,7 @@ class ProfitLossReportHandlerTest {
     assertEquals(java.time.LocalDate.of(2026, 7, 31), slices.get(0)[1]);
     assertEquals(java.time.LocalDate.of(2026, 9, 1), slices.get(2)[0]);
     assertEquals(java.time.LocalDate.of(2026, 9, 10), slices.get(2)[1]);
-    assertEquals("2026-08", AbstractAccountTreeReportHandler.sliceKey(slices.get(1)));
+    assertEquals("2026-08", AccountTreeBreakdown.sliceKey(slices.get(1)));
   }
 
   @Test

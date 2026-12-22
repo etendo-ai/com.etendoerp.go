@@ -1450,13 +1450,13 @@ public class NeoDefaultsService {
   // and OBUISEL references via isFICComboReference + hasObuiselSelector.
   // ---------------------------------------------------------------------------
 
-  private static boolean isFICComboReference(String baseRefId) {
+  static boolean isFICComboReference(String baseRefId) {
     return NeoSelectorService.REF_TABLEDIR.equals(baseRefId)
         || NeoSelectorService.REF_TABLE.equals(baseRefId)
         || NeoSelectorService.REF_LIST.equals(baseRefId);
   }
 
-  private static Map<String, String> buildFICComboContextParams(NeoContext ctx, String parentId) {
+  static Map<String, String> buildFICComboContextParams(NeoContext ctx, String parentId) {
     Map<String, String> params = new java.util.HashMap<>();
     if (ctx != null && ctx.getAdTab() != null && ctx.getAdTab().getWindow() != null
         && ctx.getAdTab().getWindow().isSalesTransaction() != null) {
@@ -1478,42 +1478,8 @@ public class NeoDefaultsService {
     // protected by construction, with no per-call-site check to remember or forget. Any FUTURE
     // caller of this method — the whole reason to guard it here instead of at each call site —
     // is covered the same way, automatically.
-    if (isUserSessionFallbackExcludedColumn(col)) {
-      return null;
-    }
-    try {
-      String baseRefId = NeoSelectorService.getBaseReferenceId(col);
-      if (!isFICComboReference(baseRefId)) {
-        return null;
-      }
-      if (NeoSelectorService.hasObuiselSelector(col)) {
-        return null;
-      }
-      Map<String, String> contextParams = buildFICComboContextParams(ctx, parentId);
-      NeoResponse selectorResp = NeoSelectorService.querySelectorByColumn(
-          col, col.getDBColumnName(), null, 1, 0, contextParams);
-      if (selectorResp == null || selectorResp.getHttpStatus() != 200) {
-        return null;
-      }
-      JSONObject body = selectorResp.getBody();
-      if (body == null) {
-        return null;
-      }
-      JSONArray items = body.optJSONArray("items");
-      if (items == null || items.length() == 0) {
-        return null;
-      }
-      JSONObject first = items.getJSONObject(0);
-      String id = first.optString("id", null);
-      if (id == null || id.isEmpty()) {
-        return null;
-      }
-      return id;
-    } catch (Exception e) {
-      log.debug("Could not resolve first combo option for {}: {}",
-          col.getDBColumnName(), e.getMessage());
-      return null;
-    }
+    List<String> ids = NeoSingleFieldDefault.comboOptionIds(col, ctx, parentId, 1);
+    return ids.isEmpty() ? null : ids.get(0);
   }
 
 }

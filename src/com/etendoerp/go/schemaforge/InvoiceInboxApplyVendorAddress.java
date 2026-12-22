@@ -28,9 +28,11 @@ import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
 import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.schemaforge.ocr.InboxTaxIdKey;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.RegionRef;
 import com.etendoerp.go.schemaforge.util.StructuredAddressComposer;
+import com.etendoerp.go.schemaforge.util.TaxIdKeySuggester;
 
 /**
  * The address keys of the {@code newVendor} patch that go beyond the flat address (ETP-6361):
@@ -124,6 +126,10 @@ final class InvoiceInboxApplyVendorAddress {
       String key) throws JSONException {
     String cleaned = isStructuredKey(key) ? cleanedStructured(fields.get(key), key)
         : cleanText(fields.get(key), key, null);
+    if (InboxTaxIdKey.KEY.equals(key) && !TaxIdKeySuggester.isValid(cleaned)) {
+      // ETP-6843: the tax id key is one of the codes 1 to 7, never blank
+      throw invalidValue(key, null);
+    }
     if (cleaned.equals(text(extracted, key))) {
       // resending an untouched (possibly OCR-long) value is a no-op, never refused
       return false;

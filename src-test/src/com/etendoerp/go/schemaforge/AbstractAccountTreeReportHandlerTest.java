@@ -18,6 +18,7 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -40,6 +41,7 @@ import org.hibernate.Session;
 import org.hibernate.query.NativeQuery;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Named;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
@@ -88,6 +90,29 @@ class AbstractAccountTreeReportHandlerTest {
         .filter(p -> "accountLevel".equals(p.getName())).findFirst().orElseThrow();
 
     assertEquals(List.of("C", "D", "E", "S"), accountLevel.getAllowedValues());
+  }
+
+  @Test
+  @DisplayName("supportsBreakdown mirrors hasLowerDateBounds by default; the balance sheet overrides it")
+  void supportsBreakdownDefaultsToTheLowerDateBounds() {
+    ProfitLossReportHandler pl = new ProfitLossReportHandler();
+    assertTrue(pl.hasLowerDateBounds());
+    assertEquals(pl.hasLowerDateBounds(), pl.supportsBreakdown());
+    assertTrue(new BalanceSheetReportHandler().supportsBreakdown());
+  }
+
+  @Test
+  @DisplayName("the default slicePeriods is the slice's own dates with no year")
+  void defaultSlicePeriodsUsesTheSliceDatesOnly() {
+    java.time.LocalDate from = java.time.LocalDate.of(2026, 7, 1);
+    java.time.LocalDate to = java.time.LocalDate.of(2026, 7, 31);
+
+    AbstractAccountTreeReportHandler.Period p = new ProfitLossReportHandler()
+        .slicePeriods(null).apply(new java.time.LocalDate[] { from, to });
+
+    assertNull(p.yearParam);
+    assertEquals(from, p.from);
+    assertEquals(to, p.to);
   }
 
   // -------------------------------------------------------------------------
