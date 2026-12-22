@@ -3070,9 +3070,10 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       OBContext.setAdminMode(true);
 
       String normalizedLanguage = StringUtils.trimToNull(language);
-      // ETP-5351: the support account's address is taken even though the lookup hides that account;
-      // emailStatus keeps that rule in one place. ETP-6782: a taken address is answered exactly like
-      // a new one. Its owner learns about it by mail, and nothing is created or changed.
+      // ETP-5351: the support account's address counts as taken even though the lookup hides that
+      // account, and emailStatus keeps that rule in one place. ETP-6782: a taken address is
+      // answered exactly like a new one. Its owner learns about it by mail and nothing is
+      // created or changed.
       if (accountRegistration.emailStatus(email)
           != AccountRegistrationService.EmailStatus.AVAILABLE) {
         accountRegistration.notifyExistingRegistration(email, normalizedLanguage);
