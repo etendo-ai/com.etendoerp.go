@@ -59,6 +59,8 @@ final class InvoiceInboxFailureDetail {
   static final String SEARCH_KEY_EXISTS = "search_key_exists";
   /** The chosen payment term does not generate the due date of the document (ETP-6360). */
   static final String PAYMENT_TERM_MISMATCH = "payment_term_mismatch";
+  /** The payment method is empty or no longer usable (deactivated, cannot pay, other client) (ETP-6890). */
+  static final String PAYMENT_METHOD_UNUSABLE = "payment_method_unusable";
   /**
    * The new vendor's address lacks what the confirm requires (ETP-6361). {@code params.fields} names
    * the fields as the keys of {@code vendor.extracted} ({@code address}, {@code city},
@@ -373,6 +375,8 @@ final class InvoiceInboxFailureDetail {
             P_INVOICE, string(params, P_INVOICE), P_DOCUMENT, string(params, P_DOCUMENT));
       case PAYMENT_TERM_MISMATCH:
         return InvoiceInboxMessages.text(InvoiceInboxMessages.CONFIRM_PAYMENT_TERM_MISMATCH);
+      case PAYMENT_METHOD_UNUSABLE:
+        return InvoiceInboxMessages.text(InvoiceInboxMessages.CONFIRM_PAYMENT_METHOD_UNUSABLE);
       case VENDOR_ADDRESS_INCOMPLETE:
         return InvoiceInboxMessages.text(InvoiceInboxMessages.VENDOR_ADDRESS_INCOMPLETE);
       case SEARCH_KEY_EXISTS:

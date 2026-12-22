@@ -17,6 +17,14 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Predicate;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.model.Entity;
@@ -37,6 +45,8 @@ import com.etendoerp.go.schemaforge.data.SFField;
  * repeating the chain or its ordering query.</p>
  */
 final class NeoSingleFieldDefault {
+
+  private static final Logger log = LogManager.getLogger(NeoSingleFieldDefault.class);
 
   private NeoSingleFieldDefault() {
   }
@@ -71,6 +81,85 @@ final class NeoSingleFieldDefault {
       return resolved.opt(propertyName);
     } finally {
       OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * Resolves the default of one field, but only to a value the caller accepts: the endpoint's own
+   * value when it passes {@code accept}, otherwise the first combo option that does (options are
+   * filtered BEFORE the first is taken). Generic: the caller owns the acceptance rule.
+   *
+   * @param ctx      see {@link #resolve}
+   * @param sfField  see {@link #resolve}
+   * @param parentId see {@link #resolve}
+   * @param accept   whether a value (an id for a foreign key) is usable
+   * @param scan     how many combo options to read when the endpoint's value is not accepted
+   * @return the accepted value, or {@code null} when there is none
+   * @throws JSONException never in practice; declared by the shared fallback
+   */
+  static Object resolveAccepted(NeoContext ctx, SFField sfField, String parentId,
+      Predicate<String> accept, int scan) throws JSONException {
+    Object value = resolve(ctx, sfField, parentId);
+    if (value != null && accept.test(value.toString())) {
+      return value;
+    }
+    OBContext.setAdminMode();
+    try {
+      for (String id : comboOptionIds(sfField.getADColumn(), ctx, parentId,
+          scan)) {
+        if (accept.test(id)) {
+          return id;
+        }
+      }
+      return null;
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * The ids of the first options of a combo column, in the order the selector lists them, scoped
+   * the same way as {@link NeoDefaultsService#resolveFirstComboOption}. Generic: it names no
+   * entity. Empty when the column is not a combo, is excluded from the session fallback, or the
+   * selector answers nothing.
+   *
+   * @param col      the column
+   * @param ctx      the context the options are scoped by
+   * @param parentId the parent record id, or {@code null}
+   * @param limit    the most options to read
+   * @return the option ids, in selector order
+   */
+  static List<String> comboOptionIds(Column col, NeoContext ctx, String parentId, int limit) {
+    if (NeoDefaultsService.isUserSessionFallbackExcludedColumn(col)) {
+      return List.of();
+    }
+    try {
+      String baseRefId = NeoSelectorService.getBaseReferenceId(col);
+      if (!NeoDefaultsService.isFICComboReference(baseRefId)
+          || NeoSelectorService.hasObuiselSelector(col)) {
+        return List.of();
+      }
+      Map<String, String> contextParams =
+          NeoDefaultsService.buildFICComboContextParams(ctx, parentId);
+      NeoResponse selectorResp = NeoSelectorService.querySelectorByColumn(
+          col, col.getDBColumnName(), null, limit, 0, contextParams);
+      if (selectorResp == null || selectorResp.getHttpStatus() != 200
+          || selectorResp.getBody() == null) {
+        return List.of();
+      }
+      JSONArray items = selectorResp.getBody().optJSONArray("items");
+      List<String> ids = new ArrayList<>();
+      for (int i = 0; items != null && i < items.length(); i++) {
+        String id = items.getJSONObject(i).optString("id", null);
+        if (id != null && !id.isEmpty()) {
+          ids.add(id);
+        }
+      }
+      return ids;
+    } catch (Exception e) {
+      log.debug("Could not resolve combo options for {}: {}", col.getDBColumnName(),
+          e.getMessage());
+      return List.of();
     }
   }
 }
