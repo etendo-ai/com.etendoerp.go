@@ -25,7 +25,7 @@ package com.etendoerp.go.schemaforge;
  * {@code WeldUtils.getInstances}; shared code reaches them only through {@link NeoListContributors}. Every
  * method must decline cheaply ({@code null}, the response unchanged, or {@link NeoListNarrowing#none()}) for a
  * request it does not handle,
- * because they run for every list of every spec (and every {@code _distinct} value fetch). An entity's own
+ * because they run for every list of every spec (and every {@code _distinct} or {@code _summary} fetch). An entity's own
  * {@link NeoHandler#listPage} always wins over a contributor's page.</p>
  */
 public interface NeoListContributor {
@@ -66,17 +66,19 @@ public interface NeoListContributor {
   }
 
   /**
-   * The narrowing this contributor adds to a REST {@code ?_distinct=<field>} value fetch (ETP-6832), so the
-   * values offered are those of the rows the list GET with the same parameters returns. The fetch already
-   * applies core's criteria, tab where clause and read predicate; a contributor that narrows the list page
-   * ({@link #listPage}) by its own parameters must narrow the values the same way. Like the other methods it
-   * must decline cheaply ({@link NeoListNarrowing#none()}) for a request it does not handle.
+   * The narrowing this contributor adds to every read over the list's filtered set other than the page itself:
+   * a REST {@code ?_distinct=<field>} value fetch (ETP-6832), a {@code _summary} fetch and the whole-set
+   * aggregates a customization runs over the list ({@link NeoListAggregateQuery#groupBy}, ETP-6833). Those reads
+   * already apply core's criteria, tab where clause and read predicate; a contributor that narrows the list page
+   * ({@link #listPage}) by its own parameters must narrow them the same way, or the values and totals cover rows
+   * the list does not show. Like the other methods it must decline cheaply ({@link NeoListNarrowing#none()}) for
+   * a request it does not handle.
    *
-   * @param context the {@code _distinct} fetch context (a list read)
+   * @param context the list read context ({@code _distinct}, {@code _summary} or the list GET itself)
    * @return the narrowing; never {@code null}
-   * @throws NeoRefusalException when a parameter the contributor owns is refused; the fetch answers it as is
+   * @throws NeoRefusalException when a parameter the contributor owns is refused; the read answers it as is
    */
-  default NeoListNarrowing distinctNarrowing(NeoContext context) {
+  default NeoListNarrowing listNarrowing(NeoContext context) {
     return NeoListNarrowing.none();
   }
 }

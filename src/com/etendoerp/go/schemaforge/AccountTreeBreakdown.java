@@ -22,8 +22,11 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -31,9 +34,10 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.service.OBDal;
 
 /**
- * The pure parts of an account-tree report's month / quarter breakdown (ETP-5850, ETP-6292): the
- * range, its slices and their keys, the refusals, and writing {@code byPeriod} / {@code
- * meta.periods}. The queries per slice stay in {@link AbstractAccountTreeReportHandler}.
+ * The pure parts of an account report's month / quarter breakdown (ETP-5850, ETP-6292, ETP-6293):
+ * the range, its slices and their keys, the refusals, and writing {@code byPeriod} / {@code
+ * meta.periods}. The queries per slice stay in the handlers ({@link
+ * AbstractAccountTreeReportHandler}, {@link TrialBalanceReportHandler}).
  */
 final class AccountTreeBreakdown {
 
@@ -52,6 +56,25 @@ final class AccountTreeBreakdown {
     }
   }
 
+  /** What the columns hold: their dates, their amounts and the nodes with a value in any of them. */
+  static final class Columns {
+    final List<LocalDate[]> slices = new ArrayList<>();
+    final List<Map<String, BigDecimal>> amounts = new ArrayList<>();
+    final Set<String> nodesWithValue = new HashSet<>();
+
+    /** Adds the next slice's report, run with every row kept. */
+    void add(List<AccountReportTree.OutputRow> sliceTree) {
+      Map<String, BigDecimal> byRow = new HashMap<>();
+      for (AccountReportTree.OutputRow row : sliceTree) {
+        byRow.put(rowKey(row), row.amount);
+        if (AccountReportTree.hasValue(row.amount, BigDecimal.ZERO)) {
+          nodesWithValue.add(row.nodeId);
+        }
+      }
+      amounts.add(byRow);
+    }
+  }
+
   private AccountTreeBreakdown() {
   }
 
@@ -64,6 +87,25 @@ final class AccountTreeBreakdown {
         ? queryYearBounds(q.period.yearId) : new LocalDate[2];
     return new LocalDate[] { rangeFrom != null ? rangeFrom : yearBounds[0],
         q.period.to != null ? q.period.to : yearBounds[1] };
+  }
+
+  /** A 400 when {@code breakdown} is not none, month or quarter, {@code null} otherwise. */
+  static NeoResponse invalidError(String breakdown) {
+    if (AbstractAccountTreeReportHandler.BREAKDOWNS.contains(breakdown)) {
+      return null;
+    }
+    return AbstractSqlReportHandler.actionableError(400, "breakdown_invalid",
+        "breakdown '" + breakdown + "' is not one of none, month, quarter.",
+        "Use none (one total column), month or quarter.");
+  }
+
+  /** The slices of a month / quarter breakdown of {@code from..to}; none for {@code none}. */
+  static List<LocalDate[]> slicesFor(String breakdown, LocalDate from, LocalDate to) {
+    if (AbstractAccountTreeReportHandler.BREAKDOWN_NONE.equals(breakdown)) {
+      return List.of();
+    }
+    return slices(from, to,
+        AbstractAccountTreeReportHandler.BREAKDOWN_MONTH.equals(breakdown) ? 1 : 3);
   }
 
   /** A 400 when the range is empty or inverted, {@code null} otherwise. */
@@ -132,22 +174,35 @@ final class AccountTreeBreakdown {
    */
   static void write(Output out, String breakdown, List<LocalDate[]> slices,
       List<Map<String, BigDecimal>> amounts) throws JSONException {
+    List<String> keys = new ArrayList<>();
+    for (AccountReportTree.OutputRow row : out.tree) {
+      keys.add(rowKey(row));
+    }
+    write(keys, out.data, out.meta, breakdown, slices, amounts);
+  }
+
+  /**
+   * The same for any report: {@code rowKeys.get(i)} identifies {@code data}'s row {@code i} in the
+   * per-slice {@code amounts} (the Trial Balance keys by account and dimension, ETP-6293).
+   */
+  static void write(List<String> rowKeys, JSONArray data, JSONObject meta, String breakdown,
+      List<LocalDate[]> slices, List<Map<String, BigDecimal>> amounts) throws JSONException {
     JSONArray periods = new JSONArray();
     for (LocalDate[] slice : slices) {
       periods.put(new JSONObject().put("key", sliceKey(slice))
           .put(AbstractSqlReportHandler.PARAM_DATE_FROM, format(slice[0]))
           .put(AbstractSqlReportHandler.PARAM_DATE_TO, format(slice[1])));
     }
-    for (int i = 0; i < out.tree.size(); i++) {
+    for (int i = 0; i < rowKeys.size(); i++) {
       JSONObject byPeriod = new JSONObject();
-      String key = rowKey(out.tree.get(i));
       for (int s = 0; s < slices.size(); s++) {
-        byPeriod.put(sliceKey(slices.get(s)), amounts.get(s).getOrDefault(key, BigDecimal.ZERO));
+        byPeriod.put(sliceKey(slices.get(s)),
+            amounts.get(s).getOrDefault(rowKeys.get(i), BigDecimal.ZERO));
       }
-      out.data.getJSONObject(i).put("byPeriod", byPeriod);
+      data.getJSONObject(i).put("byPeriod", byPeriod);
     }
-    out.meta.put(AbstractAccountTreeReportHandler.PARAM_BREAKDOWN, breakdown);
-    out.meta.put("periods", periods);
+    meta.put(AbstractAccountTreeReportHandler.PARAM_BREAKDOWN, breakdown);
+    meta.put("periods", periods);
   }
 
   private static LocalDate[] queryYearBounds(String yearId) {

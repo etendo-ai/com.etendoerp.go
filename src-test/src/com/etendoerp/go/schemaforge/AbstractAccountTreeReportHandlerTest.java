@@ -468,13 +468,13 @@ class AbstractAccountTreeReportHandlerTest {
    * own_amt_ref, showvaluecond, issummary. Character columns come back from Hibernate as
    * {@link Character}, so the flags are passed that way.
    */
-  private static Object[] rawNode(String id, String parent, String sortPath, String level,
+  static Object[] rawNode(String id, String parent, String sortPath, String level,
       String ownAmt, Character showValueCond, char isSummary) {
     return new Object[] { id, parent, 0, sortPath, "Activo", id, "Name " + id, level, 'N', "D",
         new BigDecimal(ownAmt), BigDecimal.ZERO, showValueCond, isSummary };
   }
 
-  private static BigDecimal amountOf(JSONArray data, String nodeId) throws Exception {
+  static BigDecimal amountOf(JSONArray data, String nodeId) throws Exception {
     for (int i = 0; i < data.length(); i++) {
       JSONObject row = data.getJSONObject(i);
       if (nodeId.equals(row.getString("node_id"))) {

@@ -444,3 +444,13 @@ A blocked environment's data is fully inaccessible. It is not deleted (TL, 2026-
 - **G-03.** In `EtendoGoJwtServlet`, the Bearer header is read only by `resolveAccount`,
   `hasAnyCredential` (presence check), `resolveTenantSession` (claims of an already-resolved JWT)
   and the legacy `GET /login?userId=`.
+
+## Amendment (ETP-6778) — Proving the address revokes every session
+
+Confirming an account's address for the first time is a privilege change: the sign-up session was
+opened before anyone proved who typed the address (pentest finding H2, pre-account takeover), so it
+must not outlive the proof. `GoSessionService.revokeAllForAccount(accountId)` revokes every active
+session of the account in the caller's transaction (it commits nothing, so it is atomic with the
+confirmation); `resolve` then treats them as absent and `refresh` answers 401. It runs on the three
+paths that set `EMAIL_VERIFIED`, after the token or assertion is validated and before the session of
+that request is opened. This is the primitive ETP-6789 (password reset must end sessions) reuses.

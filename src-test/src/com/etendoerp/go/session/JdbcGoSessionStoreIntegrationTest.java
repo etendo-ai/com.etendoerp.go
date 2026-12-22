@@ -23,8 +23,10 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.sql.PreparedStatement;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.UUID;
 
 import org.junit.After;
 import org.junit.Test;
@@ -43,6 +45,8 @@ import com.etendoerp.go.schemaforge.data.Account;
  * <p>It reuses an <em>existing</em> committed {@code ETGO_ACCOUNT} as the session owner (like the
  * other DB-backed tests in this module reuse existing fixture rows) so the {@code etgo_account_id}
  * foreign key resolves against a committed parent. The session rows it creates are rolled back.
+ *
+ * @covers com.etendoerp.go.session.JdbcGoSessionStore
  */
 public class JdbcGoSessionStoreIntegrationTest extends OBBaseTest {
 
@@ -164,6 +168,56 @@ public class JdbcGoSessionStoreIntegrationTest extends OBBaseTest {
     } finally {
       OBContext.restorePreviousMode();
     }
+  }
+
+  @Test
+  public void revokeAllActiveForAccountRevokesOnlyThatAccountsActiveRows() {
+    // ETP-6778. Both accounts are created here and rolled back with the sessions, so the test needs
+    // no row that exists only in a local database.
+    setTestUserContext();
+    OBContext.setAdminMode(true);
+    try {
+      String accountId = newAccountId("etp6778-a@example.test");
+      String otherId = newAccountId("etp6778-b@example.test");
+      IssuedGoSession active1 = service.create(accountId, "password", null, null);
+      IssuedGoSession active2 = service.create(accountId, "link", null, null);
+      IssuedGoSession alreadyRevoked = service.create(accountId, "password", null, null);
+      service.revoke(alreadyRevoked.getRecord());
+      IssuedGoSession otherAccount = service.create(otherId, "password", null, null);
+
+      int revoked = store.revokeAllActiveForAccount(accountId);
+
+      assertEquals("only the two rows still active are counted", 2, revoked);
+      assertTrue(reload(active1).isRevoked());
+      assertTrue(reload(active2).isRevoked());
+      assertTrue(reload(alreadyRevoked).isRevoked());
+      assertFalse("another account's row is untouched", reload(otherAccount).isRevoked());
+      assertEquals(0, store.revokeAllActiveForAccount(accountId));
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * Inserts a minimal {@code ETGO_ACCOUNT} row with plain SQL in the test's own transaction (rolled
+   * back by {@link #rollbackChanges}), so it needs neither client 0 write access through the DAL nor
+   * a replaced {@code OBContext}.
+   */
+  private static String newAccountId(String email) {
+    String id = UUID.randomUUID().toString().replace("-", "").toUpperCase();
+    OBDal.getInstance().getSession().doWork(connection -> {
+      try (PreparedStatement ps = connection.prepareStatement(
+          "INSERT INTO etgo_account (etgo_account_id, ad_client_id, ad_org_id, isactive, created, "
+              + "createdby, updated, updatedby, email, name, status, signup_send_emails, "
+              + "is_support_account, marketing_consent) "
+              + "VALUES (?, '0', '0', 'Y', now(), '0', now(), '0', ?, ?, 'active', 'N', 'N', 'N')")) {
+        ps.setString(1, id);
+        ps.setString(2, email);
+        ps.setString(3, "ETP-6778 integration fixture");
+        ps.executeUpdate();
+      }
+    });
+    return id;
   }
 
   private static String existingAccountId() {
