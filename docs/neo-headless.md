@@ -13856,6 +13856,9 @@ quarter" the way the SPA's interactive report shows them (ETP-6239's Total / Mon
   range's first month (`dateFrom`, or the year's first period start), so a July-June year's first
   quarter is July-September; the first and last slices are clipped to the range. Each slice is the
   same query over its dates with every row kept, so every row of the total has a value per column.
+  With `showOnlyAccountsWithValue` a row with a value in any column is listed even if its total is
+  zero, as in the SPA (ETP-6293; the balance sheet too): otherwise a column's accounts would not add
+  up to their parent.
   Refused with 400: an unknown value (`breakdown_invalid`), with `compareTo`
   (`breakdown_with_compare`), more than 24 periods (`breakdown_too_many_periods`, each period is
   one more query), or an inverted or empty range (`breakdown_range_invalid`).

@@ -16,6 +16,9 @@
  */
 package com.etendoerp.go.schemaforge;
 
+import static org.mockito.Mockito.when;
+import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.rawNode;
+import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.amountOf;
 import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.describeFailure;
 import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.stubHappyPathObContextAndDal;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -442,5 +445,42 @@ class ProfitLossReportHandlerTest {
     assertEquals("month", meta.getString("breakdown"));
     assertEquals(2, meta.getJSONArray("periods").length());
     assertEquals("2026-01-31", meta.getJSONArray("periods").getJSONObject(0).getString("dateTo"));
+  }
+
+  @Test
+  @DisplayName("months that cancel out leave the row listed with total 0 and both values")
+  void breakdownListsARowWhoseMonthsCancelOut() throws Exception {
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
+      NativeQuery<Object[]> nodes = stubHappyPathObContextAndDal(contextMock, obDalMock,
+          Collections.emptyList(), Collections.emptyList());
+      // the range, then January and February
+      when(nodes.list()).thenReturn(
+          List.of(
+              rawNode("R", null, "0", "E", "0", null, 'Y'),
+              rawNode("1", "R", "0.1", "S", "0", null, 'N')),
+          List.of(
+              rawNode("R", null, "0", "E", "0", null, 'Y'),
+              rawNode("1", "R", "0.1", "S", "100", null, 'N')),
+          List.of(
+              rawNode("R", null, "0", "E", "0", null, 'Y'),
+              rawNode("1", "R", "0.1", "S", "-100", null, 'N')));
+
+      NeoResponse response = handler.handle(context("POST", new JSONObject()
+          .put("dateFrom", "2026-01-01").put("dateTo", "2026-02-28").put("breakdown", "month").put("accountLevel", "S")));
+
+      assertEquals(200, response.getHttpStatus(), () -> describeFailure(response));
+      org.codehaus.jettison.json.JSONArray data = response.getBody().getJSONObject("response")
+          .getJSONArray("data");
+      assertEquals(1, data.length(), data.toString());
+      assertEquals(0, java.math.BigDecimal.ZERO.compareTo(amountOf(data, "1")));
+      JSONObject byPeriod = data.getJSONObject(0).getJSONObject("byPeriod");
+      assertEquals(0, new java.math.BigDecimal("100").compareTo(new java.math.BigDecimal(
+          byPeriod.getString("2026-01"))));
+      assertEquals(0, new java.math.BigDecimal("-100").compareTo(new java.math.BigDecimal(
+          byPeriod.getString("2026-02"))));
+    }
   }
 }

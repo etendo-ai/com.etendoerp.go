@@ -22,8 +22,11 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -50,6 +53,25 @@ final class AccountTreeBreakdown {
       this.tree = tree;
       this.data = data;
       this.meta = meta;
+    }
+  }
+
+  /** What the columns hold: their dates, their amounts and the nodes with a value in any of them. */
+  static final class Columns {
+    final List<LocalDate[]> slices = new ArrayList<>();
+    final List<Map<String, BigDecimal>> amounts = new ArrayList<>();
+    final Set<String> nodesWithValue = new HashSet<>();
+
+    /** Adds the next slice's report, run with every row kept. */
+    void add(List<AccountReportTree.OutputRow> sliceTree) {
+      Map<String, BigDecimal> byRow = new HashMap<>();
+      for (AccountReportTree.OutputRow row : sliceTree) {
+        byRow.put(rowKey(row), row.amount);
+        if (AccountReportTree.hasValue(row.amount, BigDecimal.ZERO)) {
+          nodesWithValue.add(row.nodeId);
+        }
+      }
+      amounts.add(byRow);
     }
   }
 
