@@ -45,6 +45,7 @@ import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
  *
  * @covers com.etendoerp.go.schemaforge.email.DefaultDocumentSendEmailContract
  * @covers com.etendoerp.go.schemaforge.email.EmailRecipientResolution
+ * @covers com.etendoerp.go.schemaforge.email.TrialRecipientRestriction
  * @covers com.etendoerp.go.schemaforge.email.TransactionalEmailService
  */
 public class DocumentSendRecipientEditsTest {
@@ -430,6 +431,22 @@ public class DocumentSendRecipientEditsTest {
               "SO-1", "10.00 USD", "https://app.example.test/doc/order-1", "tenant-1")));
       this.editingEnabled = editingEnabled;
       this.maxTotal = maxTotal;
+      this.trialRestriction = new TrialRecipientRestriction() {
+        @Override
+        boolean isRestricted(String clientId) {
+          return trial;
+        }
+
+        @Override
+        List<String> contactEmails(EmailDocumentRecord document) {
+          return contacts;
+        }
+
+        @Override
+        String operatorEmail() {
+          return operator;
+        }
+      };
     }
 
     TestDocumentContract onTrialTenant(String operatorEmail, String... contactEmails) {
@@ -437,21 +454,6 @@ public class DocumentSendRecipientEditsTest {
       this.operator = operatorEmail;
       this.contacts = new ArrayList<>(Arrays.asList(contactEmails));
       return this;
-    }
-
-    @Override
-    protected boolean isRecipientRestrictedTenant(String clientId) {
-      return trial;
-    }
-
-    @Override
-    protected List<String> contactEmails(EmailDocumentRecord document) {
-      return contacts;
-    }
-
-    @Override
-    protected String operatorEmail() {
-      return operator;
     }
 
     @Override

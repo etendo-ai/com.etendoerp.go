@@ -63,6 +63,7 @@ import com.etendoerp.go.schemaforge.email.render.EmailFooter;
  * @covers com.etendoerp.go.schemaforge.email.DefaultDocumentSendEmailContract
  * @covers com.etendoerp.go.schemaforge.email.DocumentSendPortalLink
  * @covers com.etendoerp.go.schemaforge.email.DocumentSendCopy
+ * @covers com.etendoerp.go.schemaforge.email.TrialRecipientRestriction
  * @covers com.etendoerp.go.schemaforge.email.EmailDocumentRecord
  */
 public class DefaultDocumentSendEmailContractTest {
@@ -436,7 +437,7 @@ public class DefaultDocumentSendEmailContractTest {
       contacts.when(() -> BusinessPartnerContactEmails.find("client-1", "bp-1"))
           .thenThrow(new IllegalStateException("db down"));
 
-      assertTrue(contract(CONTRACT_NAME).contactEmails(document).isEmpty());
+      assertTrue(new TrialRecipientRestriction().contactEmails(document).isEmpty());
 
       obContext.verify(() -> OBContext.setAdminMode(false));
       obContext.verify(OBContext::restorePreviousMode);
@@ -451,14 +452,14 @@ public class DefaultDocumentSendEmailContractTest {
     when(context.getUser()).thenReturn(user);
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
       obContext.when(OBContext::getOBContext).thenReturn(context);
-      return contract(CONTRACT_NAME).operatorEmail();
+      return new TrialRecipientRestriction().operatorEmail();
     }
   }
 
   private static boolean restrictedOn(String plan) {
     try (MockedConstruction<TenantPlanService> ignored = org.mockito.Mockito.mockConstruction(
         TenantPlanService.class, (mock, ctx) -> when(mock.resolvePlan("client-1")).thenReturn(plan))) {
-      return contract(CONTRACT_NAME).isRecipientRestrictedTenant("client-1");
+      return new TrialRecipientRestriction().isRestricted("client-1");
     }
   }
 

@@ -106,9 +106,10 @@ public class DocumentEmailThrottleConfigTest {
     DefaultDocumentSendEmailContract contract = new DefaultDocumentSendEmailContract(
         "throttle-test", "Sales Order",
         recordId -> Optional.of(new EmailDocumentRecord("Acme", "a@x.com", "order-1",
-            "SO-1", "1.00 USD", "https://app.example.test/doc/order-1", "tenant-1"))) {
+            "SO-1", "1.00 USD", "https://app.example.test/doc/order-1", "tenant-1")));
+    contract.trialRestriction = new TrialRecipientRestriction() {
       @Override
-      protected boolean isRecipientRestrictedTenant(String clientId) {
+      boolean isRestricted(String clientId) {
         return trial;
       }
     };
