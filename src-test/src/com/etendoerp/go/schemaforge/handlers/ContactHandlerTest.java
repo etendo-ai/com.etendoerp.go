@@ -30,7 +30,6 @@ import static org.mockito.Mockito.when;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.util.List;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
@@ -49,7 +48,6 @@ import com.etendoerp.go.rest.CompanyInvitationEmailCorrection;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.util.OwnerSupport;
-import com.etendoerp.go.supportaccess.SupportAccessGuard;
 
 /**
  * Unit tests for {@link ContactHandler} (ETP-4156).
@@ -420,22 +418,6 @@ class ContactHandlerTest {
 
     assertEquals("Jane PersistedLast", body.getString("name"));
     assertFalse(body.has("username"));
-  }
-
-  /**
-   * ETP-6787 (pentest M9): the contacts list read hides the tenant's support user and the
-   * platform (client 0) users.
-   */
-  @Test
-  void readPredicatesHidePlatformUsersFromATenant() {
-    Client client = mock(Client.class);
-    when(client.getId()).thenReturn(CLIENT_ID);
-    OBContext obContext = mock(OBContext.class);
-    when(obContext.getCurrentClient()).thenReturn(client);
-    when(ctx.getObContext()).thenReturn(obContext);
-
-    assertEquals(List.of("e.id <> '" + SupportAccessGuard.supportUserIdFor(CLIENT_ID) + "'",
-        "e.client.id <> '0'"), handler.readPredicates(ctx));
   }
 
   // ── email of an Etendo user on the contacts path (ETP-5194) ────────────────

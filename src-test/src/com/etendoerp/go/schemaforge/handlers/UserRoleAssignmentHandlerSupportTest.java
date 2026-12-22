@@ -49,6 +49,10 @@ import com.etendoerp.go.supportaccess.SupportAccessGuard;
  * deactivate or change the role of the owner or another admin. ETP-5351 (T6) — the support user
  * is invisible to the tenant: never in a user list, never counted as one of its admins. No
  * database: the DAL and {@link OwnerSupport} are mocked.
+ *
+ * @covers com.etendoerp.go.schemaforge.handlers.UserRoleAssignmentHandler
+ * @covers com.etendoerp.go.schemaforge.handlers.ContactHandler
+ * @covers com.etendoerp.go.supportaccess.SupportUserExclusion
  */
 public class UserRoleAssignmentHandlerSupportTest {
 

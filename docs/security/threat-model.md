@@ -152,6 +152,7 @@ not sufficient.
 | **T**ampering | Attach a file to a record the caller cannot write (`handleUpload`, no record authorization) | A3, A4 | 3 | 🔴 Open |
 | **I**nfo | Distinguish "does not exist" from "not authorized" and use it as an existence oracle | A3, A4 | 3 | 🔴 Open — ADR-0003 §D5 mandates a uniform `404` |
 | **E**oP | Pass a forged `tableName`/`recordId` so the server authorizes a record other than the attachment's real parent | A3, A4 | 3 | 🔴 Open — ADR-0003 §D2: client context is never the proof; mismatch is rejection |
+| **I**nfo | Enumerate the platform (client 0) users — Admin, System — through the user selectors and the Users/Contacts lists (pentest M9, ETP-6787) | A3, A4 | 3 | ✅ Fixed — `SupportUserExclusion` / `SupportUserSelectorPolicy` exclude `client.id = '0'` for tenant sessions |
 
 **Key insight for the implementer.** Organization equality is **not** sufficient authorization — a
 same-org user (A3) may legitimately lack access to the object. Both platform checks are required:
