@@ -460,6 +460,7 @@ com.etendoerp.go.schemaforge.NeoHandlerUtilsTest
 com.etendoerp.go.schemaforge.NeoHeaderActionRouterTest
 com.etendoerp.go.schemaforge.NeoHintsTest
 com.etendoerp.go.schemaforge.NeoHookDispatcherTest
+com.etendoerp.go.schemaforge.NeoInvalidReferenceResponseTest
 com.etendoerp.go.schemaforge.NeoListAggregateQueryTest
 com.etendoerp.go.schemaforge.NeoListContributorsTest
 com.etendoerp.go.schemaforge.NeoListNarrowingTest
@@ -696,6 +697,7 @@ com.etendoerp.go.support.SupportJiraEscalationTest
 com.etendoerp.go.support.SupportJiraWebhookHandlerTest
 com.etendoerp.go.support.SupportRegexRewritesTest
 com.etendoerp.go.support.SupportRoadmapTest
+com.etendoerp.go.support.SupportTicketsEndpointTest
 com.etendoerp.go.support.SupportUserFeaturesTest
 com.etendoerp.go.supportaccess.JdbcSupportAccessStoreTest
 com.etendoerp.go.supportaccess.SupportAccessGuardTest
