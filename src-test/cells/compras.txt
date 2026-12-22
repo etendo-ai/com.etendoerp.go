@@ -42,6 +42,7 @@ com.etendoerp.go.schemaforge.InvoiceInboxLiveChecksTest
 com.etendoerp.go.schemaforge.InvoiceInboxMarkReviewedTest
 com.etendoerp.go.schemaforge.InvoiceInboxMessagesTest
 com.etendoerp.go.schemaforge.InvoiceInboxPassTimingTest
+com.etendoerp.go.schemaforge.InvoiceInboxPaymentMethodsTest
 com.etendoerp.go.schemaforge.InvoiceInboxProcessorTest
 com.etendoerp.go.schemaforge.InvoiceInboxReviewTest
 com.etendoerp.go.schemaforge.InvoiceInboxReviewTimeTest
@@ -96,6 +97,7 @@ com.etendoerp.go.schemaforge.ocr.OcrExtractionServiceTest
 com.etendoerp.go.schemaforge.ocr.OcrReviewAssemblerTest
 com.etendoerp.go.schemaforge.ocr.OcrSanitizerTest
 com.etendoerp.go.schemaforge.ocr.OcrUnitMatcherTest
+com.etendoerp.go.schemaforge.ocr.PaymentMethodResolverTest
 com.etendoerp.go.schemaforge.ocr.ReceiverTaxIdCheckTest
 com.etendoerp.go.schemaforge.ocr.TaxIdNormalizerTest
 com.etendoerp.go.schemaforge.ocr.VendorNameNormalizerTest
@@ -127,5 +129,6 @@ com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookupsTaxCurrencyIntegrationTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookupsVendorTaxIdIntegrationTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceOcrVendorSimilarityIntegrationTest
 com.etendoerp.go.schemaforge.ocr.InboxVendorMatcherSimilarityIntegrationTest
+com.etendoerp.go.schemaforge.ocr.PaymentMethodResolverPoolIntegrationTest
 com.etendoerp.go.schemaforge.util.AddressLineSplitterTest
 com.etendoerp.go.schemaforge.webhooks.SFListMenuInvoiceInboxIntegrationTest

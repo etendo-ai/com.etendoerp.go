@@ -3288,6 +3288,25 @@ Error details are keys of the `error` object: `field` and `index` (`invalid_valu
 holds the HTTP code). The server texts are the English defaults of `InvoiceInboxMessages` (no
 `AD_MESSAGE` row, like discard and review); the SPA translates by `error.code`.
 
+**Payment method (ETP-6890).** The OCR schema also sends `payment_method_raw` (HOW it is paid, verbatim: "Transferencia",
+"Recibo domiciliado", "Pagado con tarjeta", and the whole sentence with its negations: "No se admite efectivo"; null only
+when the document says nothing about how to pay), separate from `payment_terms_raw` (WHEN it is paid; the prompt and its
+description now say it is never a method, an IBAN or bank text). It is a required key of the `purchase-invoice` schema in
+`ocr-config.json`; extractions stored before it lack the key and are read as null (instrument words found inside
+`payment_terms_raw` stand in for it). `PaymentMethodResolver` resolves it for the inbox and the MCP with one chain:
+document (rules, then whole-string trigram similarity: auto-pick at >= 80 % and >= 15 points ahead of the second,
+suggestions from 40 %, at most 10), then vendor memory (last 3 confirmed purchase invoices with the SAME method), then
+the vendor card (`PO_Paymentmethod_ID`), then the first valid method of the purchase invoice header combo, else empty and
+mandatory. The inbox header carries `paymentMethod`, `paymentMethodSource` (`printed|similar|history|vendor|default|manual`),
+`paymentMethodSimilarity`, `paymentMethodSuggestions`, `paymentMethodCandidates`, `paymentMethodRaw` and
+`paymentMethodCleared`; `setHeader {paymentMethodId}` edits it (`null` clears); a method that became unusable fails the
+confirm with `error_detail` code `payment_method_unusable`; a NEW vendor created at confirm gets the method on its card when
+the source is `printed`, `similar` or `manual`, an existing card is never touched. The MCP exposes the same resolution as the
+`payment_method` entry of `pendingDecisions` (blocking while empty or ambiguous) and as `paymentMethod` in the batch template.
+Same on every channel: no divergence to declare in §4.12.9 (the MCP only skips the adjusted flag and the vendor card, which
+exist for the inbox's own review and new-vendor flows). Contract and thresholds:
+`schema_forge/docs/plans/ETP-6890-api-contract.md`.
+
 **Payment terms and due date (ETP-6360).** The purchase invoice OCR schema sends
 `payment_terms_raw`, `payment_deadlines` (objects with `source`, `date`, and `days`), and
 `mixed_payment_schedule` (`payment_deadlines` is bounded at 32 entries). Each entry is one installment (its printed date, else the date its days give from the invoice date; a date and days on the same entry are one installment); two distinct installments, however expressed, or one that cannot be dated next to another, make the schedule mixed and the earliest resolved date is proposed. These structured fields are optional in stored extractions. Older
