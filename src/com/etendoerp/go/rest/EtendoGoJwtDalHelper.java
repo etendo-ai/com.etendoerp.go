@@ -457,6 +457,8 @@ final class EtendoGoJwtDalHelper {
     // ownership — stronger proof than clicking a link we mailed. It closes any confirmation still
     // pending from a prior /register on the same address, so the user is not asked to confirm an
     // address they just authenticated with.
+    // ETP-6778: the sessions and credentials issued before this proof are ended by the caller
+    // (EtendoGoJwtServlet#endPreConfirmationAccess), before this method opens the new one.
     if (account.get(PROPERTY_EMAIL_VERIFIED) == null) {
       account.set(PROPERTY_EMAIL_VERIFIED, loginAt);
       account.set(PROPERTY_VERIFY_TOKEN_HASH, null);

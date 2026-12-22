@@ -1479,7 +1479,6 @@
         "customFields",
         "CUSTOM_FIELDS",
         "ETGO_CustomFieldsOrphanParameter",
-        "ETGO_CustomFieldsWithListCriteria",
         "CustomFieldsListContributor",
         "AttributeRecordValues",
         "ETGO_CustomFieldRecordNotEditable",
@@ -1608,7 +1607,7 @@
           }
         ]
       },
-      "$deferredItemsClosedComment": "CLOSED 2026-12-21 by ETP-6832 — `attr-filters-not-in-distinct` (kind: precondition) is closed, not deleted quietly: the REST `?_distinct=<field>` value fetch now applies the custom-field filter. `NeoCrudHandler#handleDistinctFetch` ANDs every `NeoListContributor#distinctNarrowing`; `CustomFieldsListContributor#distinctNarrowing` runs the toggle point `CustomFieldsFlag#refusalForListParameters` and returns the same `exists` predicate and binds the list page uses (`AttributeListQuery#distinctNarrowing` → `AttributeListHql`, values bound as parameters, ETP-6712). `AttributeListRequest#refusal` refuses attribute params on `_summary` only. The SPA keeps `attrFilters` in `buildDistinctQuery` (useEntity.js, schema_forge `75fcee03b`). Code commit `b39f3d22d`; evidence: `ProductAttributeQueryIntegrationTest#theRestDistinctFetchAppliesAttributeFilters` (a filter that excludes the sample returns no value, one that includes it returns the sample) and `useEntity.filterComposition.vitest.jsx` (keeps attrFilters in buildDistinctQuery). Also closed — 2026-12-21, ETP-6831: public-api-flag-per-key-owner CLOSED — on a public API request (PublicApiKeyAttribution caller on the request bound to RequestContext) CustomFieldsFlag#isEnabled targets the tenant OWNER's account (GoAccountResolver#tenantOwnerAccountEmail: AD_User EM_ETGO_IS_OWNER, then its active ETGO_ACCOUNT) plus the key's tenant, never the key's own user, so every key of a tenant sees the same contract; no owner or an inactive owner reads off. App and MCP stay per person. Evidence: CustomFieldsFlagTest#twoPublicApiKeysOfOneTenantWithDifferentUsersGetTheSameAnswer (failed before, passes after), aPublicApiRequestOnATenantWithNoResolvableOwnerIsOff, aRequestWithoutAPublicApiCallerStaysPerUser; docs/feature-flags-and-tenant-upgrade.md custom-fields 'Public API: per tenant, not per key'. Mirrored in schema_forge flags-registry.json.",
+      "$deferredItemsClosedComment": "CLOSED 2026-12-21 by ETP-6832 — `attr-filters-not-in-distinct` (kind: precondition) is closed, not deleted quietly: the REST `?_distinct=<field>` value fetch now applies the custom-field filter. `NeoCrudHandler#handleDistinctFetch` ANDs every `NeoListContributor#distinctNarrowing`; `CustomFieldsListContributor#distinctNarrowing` runs the toggle point `CustomFieldsFlag#refusalForListParameters` and returns the same `exists` predicate and binds the list page uses (`AttributeListQuery#distinctNarrowing` → `AttributeListHql`, values bound as parameters, ETP-6712). `AttributeListRequest#refusal` refuses attribute params on `_summary` only. The SPA keeps `attrFilters` in `buildDistinctQuery` (useEntity.js, schema_forge `75fcee03b`). Code commit `b39f3d22d`; evidence: `ProductAttributeQueryIntegrationTest#theRestDistinctFetchAppliesAttributeFilters` (a filter that excludes the sample returns no value, one that includes it returns the sample) and `useEntity.filterComposition.vitest.jsx` (keeps attrFilters in buildDistinctQuery). CLOSED 2026-12-21 by ETP-6833 — `attr-filters-not-in-aggregates` (kind: precondition) is closed, not deleted quietly: the list's whole-set totals and the grid summary now apply the custom-field filter. The hook is renamed `NeoListContributor#listNarrowing` (was `distinctNarrowing`); `NeoListAggregateQuery#groupBy` ANDs it onto the remembered list set, so `listTotals` (sales quotation/order, purchase order, sales/purchase invoice) and the sidebar `summary` (payment in/out, financial account) cover the filtered rows; a `_summary` fetch a contributor narrows is served by `NeoListAggregateQuery#summaryResponse` from `NeoReadPredicates#fetchRead` (core's summary select, values bound, ETP-6712). `AttributeListRequest#refusal` no longer refuses `_summary` (`custom_fields_with_list_criteria` and `ETGO_CustomFieldsWithListCriteria` removed). No SPA change: the totals travel in the list GET, which already sends `attrFilters`. Evidence: `AttributeListRequestTest#aSummaryFetchWithAttributeParametersIsNoLongerRefused`, `ProductAttributeQueryIntegrationTest#theRestSummaryFetchAppliesAttributeFilters`. Also closed — 2026-12-21, ETP-6831: public-api-flag-per-key-owner CLOSED — on a public API request (PublicApiKeyAttribution caller on the request bound to RequestContext) CustomFieldsFlag#isEnabled targets the tenant OWNER's account (GoAccountResolver#tenantOwnerAccountEmail: AD_User EM_ETGO_IS_OWNER, then its active ETGO_ACCOUNT) plus the key's tenant, never the key's own user, so every key of a tenant sees the same contract; no owner or an inactive owner reads off. App and MCP stay per person. Evidence: CustomFieldsFlagTest#twoPublicApiKeysOfOneTenantWithDifferentUsersGetTheSameAnswer (failed before, passes after), aPublicApiRequestOnATenantWithNoResolvableOwnerIsOff, aRequestWithoutAPublicApiCallerStaysPerUser; docs/feature-flags-and-tenant-upgrade.md custom-fields 'Public API: per tenant, not per key'. Mirrored in schema_forge flags-registry.json.",
       "deferredItems": [
         {
           "id": "mandatory-not-enforced-system-generated",
@@ -1629,16 +1628,6 @@
             "CustomFieldRecordCleanup",
             "docs/product-attributes.md — 'Data model and limitations'",
             "ProductAttributeValueRulesIntegrationTest#aDirectSqlDeleteDoesNotCascadeThroughPolymorphicRecordId"
-          ]
-        },
-        {
-          "id": "attr-filters-not-in-aggregates",
-          "kind": "precondition",
-          "note": "ETP-6591 (decision D3, Román 2026-12-14): NeoListAggregateQuery rebuilds the filtered set from the remembered DAL params, which carry no attribute filter, and _summary with attribute parameters stays refused. Therefore a statusBar / listKpiCards total or a grid summary shown next to a list filtered by a custom field covers the list WITHOUT that filter, silently, and a _summary request answers 400. Components (one trigger, one decision: aggregates must see the attribute filter): (1) NeoListAggregateQuery#groupBy, (2) the _summary refusal. Promote a component to its own item if it is scheduled alone. Fix before custom fields are opened to external users (ETP-6592); first list which opted-in windows show totals.",
-          "refs": [
-            "NeoListAggregateQuery",
-            "AttributeListRequest#refusal",
-            "ETP-6591"
           ]
         },
         {

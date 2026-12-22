@@ -32,10 +32,11 @@ import com.etendoerp.go.schemaforge.NeoResponse;
 /**
  * Plugs custom fields into every NEO REST list through the generic {@link NeoListContributor} hook: the
  * attribute filter/sort page ({@link AttributeListQuery}) and the {@code attrGrid=true} payload
- * ({@link AttributeGridPayload}), and the same attribute filter on a {@code _distinct} value fetch. All decline
- * at once for a list without attribute parameters. On a list, the {@code custom-fields} flag and the parameter
- * checks already ran at the toggle point ({@link CustomFieldsFlag#refusalForListParameters}) before any of this; a
- * {@code _distinct} fetch skips the hook pipeline, so {@link #distinctNarrowing} runs that toggle point itself.
+ * ({@link AttributeGridPayload}), and the same attribute filter on every other read over the list's filtered set (a
+ * {@code _distinct} value fetch, a {@code _summary} fetch, the list's whole-set aggregates). All decline at once for
+ * a list without attribute parameters. On a list, the {@code custom-fields} flag and the parameter checks already
+ * ran at the toggle point ({@link CustomFieldsFlag#refusalForListParameters}) before any of this; a
+ * {@code _distinct} fetch skips the hook pipeline, so {@link #listNarrowing} runs that toggle point itself.
  */
 @Dependent
 public class CustomFieldsListContributor implements NeoListContributor {
@@ -55,17 +56,18 @@ public class CustomFieldsListContributor implements NeoListContributor {
   }
 
   /**
-   * ETP-6832: a {@code _distinct} value fetch is narrowed by the attribute filter exactly as the list page is. The
-   * fetch is served before the hook pipeline, so the toggle point runs here: flag off, a window that does not accept
-   * custom fields, a read by id or an orphan parameter answer the same refusal as on the list.
+   * ETP-6832 / ETP-6833: a {@code _distinct} value fetch, a {@code _summary} fetch and the list's whole-set
+   * aggregates are narrowed by the attribute filter exactly as the list page is. A {@code _distinct} fetch is served
+   * before the hook pipeline, so the toggle point runs here (again, harmlessly, for the others): flag off, a window
+   * that does not accept custom fields, a read by id or an orphan parameter answer the same refusal as on the list.
    */
   @Override
-  public NeoListNarrowing distinctNarrowing(NeoContext context) {
+  public NeoListNarrowing listNarrowing(NeoContext context) {
     NeoResponse refusal = CustomFieldsFlag.refusalForListParameters(context);
     if (refusal != null) {
       throw new NeoRefusalException(refusal, messageKeyOf(refusal));
     }
-    return AttributeListQuery.distinctNarrowing(context);
+    return AttributeListQuery.narrowing(context);
   }
 
   /** The first {@code messageKeys} entry of a refusal body, or its {@code code}. */

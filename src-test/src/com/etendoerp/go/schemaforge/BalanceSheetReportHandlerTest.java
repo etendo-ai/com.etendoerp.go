@@ -16,6 +16,8 @@
  */
 package com.etendoerp.go.schemaforge;
 
+import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.amountOf;
+import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.rawNode;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -29,6 +31,7 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.Collections;
 import java.util.List;
@@ -36,6 +39,7 @@ import java.util.function.Function;
 
 import javax.inject.Named;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -379,5 +383,51 @@ class BalanceSheetReportHandlerTest {
     assertFalse(handler.factsCtes("1", "0", "").contains("::"));
     assertFalse(handler.factsCtes("MAIN", "REF", "").contains("::"));
     assertFalse(handler.amountCase("yearId", false, null, true, "dateTo").contains("::"));
+  }
+
+  private static Object[] account(String id, String amount) {
+    return rawNode(id, "R", "0." + id, "S", amount, null, 'N');
+  }
+
+  private static Object[] root() {
+    return rawNode("R", null, "0", "E", "0", null, 'Y');
+  }
+
+  @Test
+  @DisplayName("a row zero at the range end but not at a month end is listed; all-zero is dropped")
+  void breakdownListsRowsWithAValueInSomeColumnOnly() throws Exception {
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
+      NativeQuery<Object[]> nodes = AbstractAccountTreeReportHandlerTest
+          .stubHappyPathObContextAndDal(contextMock, obDalMock, Collections.emptyList(),
+              Collections.emptyList());
+      // the range, then January and February
+      when(nodes.list()).thenReturn(
+          List.of(root(), account("1", "0"), account("2", "0")),
+          List.of(root(), account("1", "100"), account("2", "0")),
+          List.of(root(), account("1", "0"), account("2", "0")));
+      @SuppressWarnings("unchecked")
+      NativeQuery<Object[]> calendar = mock(NativeQuery.class);
+      when(OBDal.getInstance().getSession().createNativeQuery(contains("y.c_calendar_id")))
+          .thenReturn(calendar);
+      when(calendar.setParameter(anyString(), any())).thenReturn(calendar);
+      when(calendar.list()).thenReturn((List) Collections.singletonList(
+          year("year1", "2026-01-01", "2026-12-31")));
+
+      NeoResponse response = handler.handle(context("POST", new JSONObject().put("yearId", "year1")
+          .put("dateFrom", "2026-01-01").put("dateTo", "2026-02-28").put("breakdown", "month").put("accountLevel", "S")));
+
+      assertEquals(200, response.getHttpStatus(),
+          () -> AbstractAccountTreeReportHandlerTest.describeFailure(response));
+      JSONArray data = response.getBody().getJSONObject("response").getJSONArray("data");
+      assertEquals(1, data.length(), data.toString());
+      assertEquals(0, BigDecimal.ZERO.compareTo(amountOf(data, "1")));
+      JSONObject byPeriod = data.getJSONObject(0).getJSONObject("byPeriod");
+      assertEquals(0, new BigDecimal("100").compareTo(new BigDecimal(
+          byPeriod.getString("2026-01"))));
+      assertEquals(0, BigDecimal.ZERO.compareTo(new BigDecimal(byPeriod.getString("2026-02"))));
+    }
   }
 }

@@ -81,6 +81,7 @@ import com.smf.securewebservices.utils.SecureWebServicesUtils;
  * Unit tests for {@link EtendoGoJwtDalHelper}.
  *
  * @covers com.etendoerp.go.rest.EtendoGoJwtDalHelper
+ * @covers com.etendoerp.go.rest.EmailVerificationDalHelper
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -107,6 +108,42 @@ class EtendoGoJwtDalHelperTest {
     }
     if (obProviderMock != null) {
       obProviderMock.close();
+    }
+  }
+
+  @Nested
+  @DisplayName("EmailVerificationDalHelper.dropUnprovenCredentials (ETP-6778)")
+  class DropUnprovenCredentials {
+
+    @Test
+    @DisplayName("clears the password, the legacy token and the reset token, and stamps the change")
+    void clearsPasswordLegacyTokenAndResetToken() {
+      Account account = mock(Account.class);
+      when(account.getPasswordHash()).thenReturn("salt:hash");
+      Date provenAt = new Date();
+
+      EmailVerificationDalHelper.dropUnprovenCredentials(account, provenAt);
+
+      verify(account).setPasswordHash(null);
+      verify(account).setSessionToken(null);
+      verify(account).set(Account.PROPERTY_RESETTOKENHASH, null);
+      verify(account).set(Account.PROPERTY_RESETTOKENEXPIRES, null);
+      verify(account).set(Account.PROPERTY_PASSWORDCHANGED, provenAt);
+      verify(obDal).save(account);
+      // Saves only: the confirming call that follows commits, so a failure there drops nothing.
+      verify(obDal, never()).commitAndClose();
+    }
+
+    @Test
+    @DisplayName("a passwordless account keeps PASSWORD_CHANGED untouched")
+    void aPasswordlessAccountLeavesPasswordChangedAlone() {
+      Account account = mock(Account.class);
+      when(account.getPasswordHash()).thenReturn(null);
+
+      EmailVerificationDalHelper.dropUnprovenCredentials(account, new Date());
+
+      verify(account, never()).set(eq(Account.PROPERTY_PASSWORDCHANGED), any());
+      verify(account).setSessionToken(null);
     }
   }
 

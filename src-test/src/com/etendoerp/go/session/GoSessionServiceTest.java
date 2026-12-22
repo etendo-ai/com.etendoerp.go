@@ -24,8 +24,6 @@ import static org.junit.Assert.assertTrue;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.List;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -37,6 +35,8 @@ import com.etendoerp.go.oauth2.OAuth2Utils;
  *
  * <p>Covers rotation, refresh replay, logout invalidation and expiry acceptance criteria without a
  * database.
+ *
+ * @covers com.etendoerp.go.session.GoSessionService
  */
 public class GoSessionServiceTest {
 
@@ -258,9 +258,44 @@ public class GoSessionServiceTest {
     assertNull(service.resolve(issued.getSessionToken()));
   }
 
-  /**
-   * Minimal in-memory {@link GoSessionStore} for unit tests.
-   */
+  @Test
+  public void revokingAnAccountEndsEveryOneOfItsSessionsAndNoOtherAccounts() {
+    // ETP-6778: proving an address ends every session issued before the proof.
+    IssuedGoSession first = service.create(ACCOUNT_ID, "password", null, null);
+    IssuedGoSession second = service.create(ACCOUNT_ID, "link", null, null);
+    IssuedGoSession other = service.create("ACC0000000000000000000000000002", "password", null,
+        null);
+
+    int revoked = service.revokeAllForAccount(ACCOUNT_ID);
+
+    assertEquals(2, revoked);
+    assertNull(service.resolve(first.getSessionToken()));
+    assertNull(service.resolve(second.getSessionToken()));
+    assertNull("a revoked session cannot be refreshed either",
+        service.refresh(first.getRefreshToken()));
+    assertNotNull("another account's session is untouched",
+        service.resolve(other.getSessionToken()));
+  }
+
+  @Test
+  public void revokingAnAccountWithNoSessionsIsANoOp() {
+    IssuedGoSession other = service.create(ACCOUNT_ID, "password", null, null);
+
+    assertEquals(0, service.revokeAllForAccount(null));
+    assertEquals(0, service.revokeAllForAccount("  "));
+    assertEquals(0, service.revokeAllForAccount("ACC-UNKNOWN"));
+
+    assertNotNull(service.resolve(other.getSessionToken()));
+  }
+
+  @Test
+  public void revokingAnAccountTwiceRevokesNothingTheSecondTime() {
+    service.create(ACCOUNT_ID, "password", null, null);
+
+    assertEquals(1, service.revokeAllForAccount(ACCOUNT_ID));
+    assertEquals(0, service.revokeAllForAccount(ACCOUNT_ID));
+  }
+
   private static GoSessionRecord copyOf(GoSessionRecord source) {
     GoSessionRecord copy = new GoSessionRecord();
     copy.setId(source.getId());
@@ -268,81 +303,5 @@ public class GoSessionServiceTest {
     copy.setAbsoluteExpiresAt(source.getAbsoluteExpiresAt());
     copy.setRevoked(source.isRevoked());
     return copy;
-  }
-
-  private static final class InMemoryGoSessionStore implements GoSessionStore {
-
-    private final List<GoSessionRecord> records = new ArrayList<>();
-    private boolean rejectNextRotation;
-    private int touchCount;
-
-    @Override
-    public void save(GoSessionRecord sessionRecord) {
-      records.add(sessionRecord);
-    }
-
-    @Override
-    public void update(GoSessionRecord sessionRecord) {
-      // Records are held by reference, so mutations are already visible; no-op for the fake.
-    }
-
-    @Override
-    public synchronized boolean touchExpiresAt(String sessionId, Instant expectedExpiresAt,
-        Instant nextExpiresAt) {
-      touchCount++;
-      GoSessionRecord sessionRecord = records.stream()
-          .filter(candidate -> sessionId.equals(candidate.getId()))
-          .findFirst()
-          .orElse(null);
-      if (sessionRecord == null || sessionRecord.isRevoked()
-          || !expectedExpiresAt.equals(sessionRecord.getExpiresAt())) {
-        return false;
-      }
-      if (!sessionRecord.getAbsoluteExpiresAt().isAfter(Instant.now())) {
-        return false;
-      }
-      sessionRecord.setExpiresAt(nextExpiresAt);
-      return true;
-    }
-
-    @Override
-    public synchronized boolean rotateAtomically(GoSessionRecord current,
-        GoSessionRecord successor) {
-      if (rejectNextRotation) {
-        rejectNextRotation = false;
-        current.setRevoked(true);
-        return false;
-      }
-      if (current.isRevoked()) {
-        return false;
-      }
-      current.setRevoked(true);
-      records.add(successor);
-      return true;
-    }
-
-    @Override
-    public GoSessionRecord findByTokenHash(String sessionTokenHash) {
-      return records.stream()
-          .filter(r -> sessionTokenHash != null && sessionTokenHash.equals(r.getSessionTokenHash()))
-          .findFirst()
-          .orElse(null);
-    }
-
-    @Override
-    public GoSessionRecord findByRefreshTokenHash(String refreshTokenHash) {
-      return records.stream()
-          .filter(r -> refreshTokenHash != null && refreshTokenHash.equals(r.getRefreshTokenHash()))
-          .findFirst()
-          .orElse(null);
-    }
-
-    @Override
-    public GoSessionRecord findByRotatedFromId(String sessionId) {
-      return records.stream()
-          .filter(r -> sessionId != null && sessionId.equals(r.getRotatedFromId()))
-          .findFirst()
-          .orElse(null);
-    }
   }
 }

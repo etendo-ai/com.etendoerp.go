@@ -69,18 +69,19 @@ public final class NeoListContributors {
   }
 
   /**
-   * The narrowing of a {@code _distinct} value fetch: every contributor's, ANDed (ETP-6832).
+   * The narrowing of a read over the list's filtered set other than the page (a {@code _distinct} value fetch,
+   * ETP-6832; a {@code _summary} fetch or a whole-set aggregate, ETP-6833): every contributor's, ANDed.
    *
    * @throws NeoRefusalException when a contributor refuses a parameter it owns
    */
-  static NeoListNarrowing distinctNarrowing(NeoContext context) {
-    return distinctNarrowing(NeoContributorDiscovery.instances(NeoListContributor.class), context);
+  static NeoListNarrowing listNarrowing(NeoContext context) {
+    return listNarrowing(NeoContributorDiscovery.instances(NeoListContributor.class), context);
   }
 
-  static NeoListNarrowing distinctNarrowing(Iterable<NeoListContributor> contributors, NeoContext context) {
+  static NeoListNarrowing listNarrowing(Iterable<NeoListContributor> contributors, NeoContext context) {
     NeoListNarrowing narrowing = NeoListNarrowing.none();
     for (NeoListContributor contributor : contributors) {
-      narrowing = narrowing.and(contributor.distinctNarrowing(context));
+      narrowing = narrowing.and(contributor.listNarrowing(context));
     }
     return narrowing;
   }
