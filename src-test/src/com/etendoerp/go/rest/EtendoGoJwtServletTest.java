@@ -75,6 +75,7 @@ import org.openbravo.model.common.enterprise.Organization;
 import com.etendoerp.go.common.BoundedJsonParserTest;
 import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.hubspot.HubSpotOutbox;
+import com.etendoerp.go.session.GoSessionService;
 import com.etendoerp.go.payment.EnvironmentPlanCache;
 import com.etendoerp.go.payment.CheckoutConfiguration;
 import com.etendoerp.go.payment.CheckoutRequestStore;
@@ -115,7 +116,11 @@ public class EtendoGoJwtServletTest {
   // issueEmailVerification swallows the resulting failure, so an unmocked call shows up as
   // "the welcome mail was never sent" rather than as an error.
 
-  private final EtendoGoJwtServlet servlet = new EtendoGoJwtServlet();
+  // ETP-6789: reset/change-password revoke sessions through this service; a mock keeps the tests
+  // off the database.
+  private final GoSessionService goSessionService = mock(GoSessionService.class);
+  private final EtendoGoJwtServlet servlet = new EtendoGoJwtServlet(
+      new TransactionalAuthEmailSender(), new EtendoGoSsoProviderRegistry(), goSessionService);
 
   @After
   public void clearProperties() {
@@ -1242,6 +1247,7 @@ public class EtendoGoJwtServletTest {
       dalMock.verify(() -> EtendoGoJwtDalHelper.consumePasswordReset(
           eq(account), anyString(), any(Date.class)));
     }
+    verify(goSessionService).revokeAllForAccount(account.getId());
 
     assertEquals(200, resp.status);
     JSONObject respBody = new JSONObject(resp.body());
@@ -1548,7 +1554,8 @@ public class EtendoGoJwtServletTest {
     ResponseCapture resp = mockResponse();
     HttpServletRequest req = mockRequest("/change-password");
     TransactionalAuthEmailSender emailSender = mock(TransactionalAuthEmailSender.class);
-    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender);
+    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender,
+        new EtendoGoSsoProviderRegistry(), goSessionService);
     when(req.getHeader("Authorization")).thenReturn("Bearer valid-token");
     when(req.getContentType()).thenReturn("application/json");
     when(req.getReader()).thenReturn(new BufferedReader(new StringReader(

@@ -191,6 +191,22 @@ re-read the live proof and revoked the other account's session.
   revoke the whole rotation family (follow `ROTATED_FROM_ID` lineage) and force re-login.
 - Expiry is enforced on both `EXPIRES_AT` (idle) and `ABSOLUTE_EXPIRES_AT` (hard cap).
 
+**Amendment (ETP-6789, pentest M11) — password reset and change end the other sessions.** A session
+opened before a password reset used to keep working (the reset only cleared the legacy bearer), and
+a password change rotated only the caller's row. `POST /password-reset/confirm` now revokes **every**
+active `ETGO_GO_SESSION` row of the account (`GoSessionService.revokeAllForAccount`), and
+`POST /change-password` revokes every row **except the caller's**, which is then rotated as before
+(`revokeAllForAccountExcept`). Refresh tokens are columns of the same row, so they die with it
+(`refresh` on a revoked row answers `401`). The revoke is one set-based `UPDATE ... WHERE
+etgo_account_id = ?` run in the caller's transaction and committed with the password write, so a
+failure leaves both unchanged; its row locks also stop a concurrent rotation or refresh of an old
+row from leaving a live successor, so do not refactor it into load-and-revoke-one-by-one. Nothing
+is revoked on an invalid reset token or a refused change. Not covered: OAuth2/MCP tokens, API keys
+and already-issued Etendo JWTs (follow-up: Revoke OAuth2 and MCP tokens on password reset and
+change); no "sign out everywhere" yet (follow-up: Offer sign out everywhere in GO); removing a
+sign-in method still ends no session (follow-up: End other sessions when a sign-in method is
+removed).
+
 **Amendment (ETP-5395) — role revoked by an admin: rebind, do not rotate.** "Privilege change"
 above means one the *session owner* initiates (environment entry, role switch). When an *admin*
 promotes or demotes the user, the session's role is no longer theirs, and every request carrying
@@ -327,6 +343,7 @@ Module idiom: JUnit 4 + Mockito, `mockStatic(OBContext.class)`, mocked `HttpServ
 - Refresh replay ⇒ family revoked, second use `401`.
 - Rotation after login and after environment switch (old hash invalid).
 - Logout ⇒ `IS_REVOKED='Y'` + expired cookie; later request `401`.
+- Password reset ⇒ every earlier session of the account `401` (refresh too); change-password ⇒ other sessions `401`, caller keeps a rotated one.
 - Idle and absolute expiry ⇒ `401`.
 - Legacy Bearer flag ON authenticates + increments counter; OFF ⇒ `401`; reject cookie+query together.
 - Regression: password login, Google SSO, onboarding (NDJSON), environment switch, change-password.

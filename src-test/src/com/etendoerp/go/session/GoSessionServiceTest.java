@@ -37,6 +37,8 @@ import com.etendoerp.go.oauth2.OAuth2Utils;
  *
  * <p>Covers rotation, refresh replay, logout invalidation and expiry acceptance criteria without a
  * database.
+ *
+ * @covers com.etendoerp.go.session.GoSessionService
  */
 public class GoSessionServiceTest {
 
@@ -49,6 +51,62 @@ public class GoSessionServiceTest {
   public void setUp() {
     store = new InMemoryGoSessionStore();
     service = new GoSessionService(store);
+  }
+
+  @Test
+  public void revokeAllForAccountRevokesOnlyThatAccountsActiveSessions() {
+    IssuedGoSession a1 = service.create(ACCOUNT_ID, "password", null, null);
+    IssuedGoSession a2 = service.create(ACCOUNT_ID, "sso", null, null);
+    IssuedGoSession other = service.create("ACC0000000000000000000000000002", "password", null,
+        null);
+
+    assertEquals(2, service.revokeAllForAccount(ACCOUNT_ID));
+
+    assertNull(service.resolve(a1.getSessionToken()));
+    assertNull(service.resolve(a2.getSessionToken()));
+    assertNotNull("another account's session is untouched",
+        service.resolve(other.getSessionToken()));
+  }
+
+  @Test
+  public void revokedSessionNoLongerResolvesNorRefreshes() {
+    IssuedGoSession issued = service.create(ACCOUNT_ID, "password", null, null);
+
+    service.revokeAllForAccount(ACCOUNT_ID);
+
+    assertNull(service.resolve(issued.getSessionToken()));
+    assertNull(service.refresh(issued.getRefreshToken()));
+  }
+
+  @Test
+  public void revokeAllForAccountExceptKeepsTheNamedSession() {
+    IssuedGoSession kept = service.create(ACCOUNT_ID, "password", null, null);
+    IssuedGoSession other = service.create(ACCOUNT_ID, "password", null, null);
+
+    assertEquals(1, service.revokeAllForAccountExcept(ACCOUNT_ID, kept.getRecord().getId()));
+
+    assertNotNull(service.resolve(kept.getSessionToken()));
+    assertNull(service.resolve(other.getSessionToken()));
+  }
+
+  @Test
+  public void revokeAllForAccountExceptWithoutAKeptIdRevokesEverySession() {
+    IssuedGoSession issued = service.create(ACCOUNT_ID, "password", null, null);
+
+    assertEquals(1, service.revokeAllForAccountExcept(ACCOUNT_ID, null));
+
+    assertNull(service.resolve(issued.getSessionToken()));
+  }
+
+  @Test
+  public void blankAccountRevokesNothing() {
+    IssuedGoSession issued = service.create(ACCOUNT_ID, "password", null, null);
+
+    assertEquals(0, service.revokeAllForAccount(null));
+    assertEquals(0, service.revokeAllForAccount(" "));
+    assertEquals(0, service.revokeAllForAccountExcept("", "x"));
+
+    assertNotNull(service.resolve(issued.getSessionToken()));
   }
 
   @Test
@@ -343,6 +401,29 @@ public class GoSessionServiceTest {
           .filter(r -> sessionId != null && sessionId.equals(r.getRotatedFromId()))
           .findFirst()
           .orElse(null);
+    }
+
+    @Override
+    public synchronized int revokeAllActiveForAccount(String accountId) {
+      return revokeActive(accountId, null);
+    }
+
+    @Override
+    public synchronized int revokeAllActiveForAccountExcept(String accountId,
+        String keepSessionId) {
+      return revokeActive(accountId, keepSessionId);
+    }
+
+    private int revokeActive(String accountId, String keepSessionId) {
+      int revoked = 0;
+      for (GoSessionRecord candidate : records) {
+        if (accountId.equals(candidate.getAccountId()) && !candidate.isRevoked()
+            && !candidate.getId().equals(keepSessionId)) {
+          candidate.setRevoked(true);
+          revoked++;
+        }
+      }
+      return revoked;
     }
   }
 }

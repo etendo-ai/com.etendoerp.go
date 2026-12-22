@@ -41,6 +41,7 @@ import org.openbravo.model.ad.access.User;
 
 import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.schemaforge.data.Account;
+import com.etendoerp.go.session.GoSessionService;
 
 /**
  * Unit tests for {@link EtendoGoJwtServlet} on the password endpoints: the validation and
@@ -322,7 +323,8 @@ public class EtendoGoJwtServletPasswordTest extends EtendoGoJwtServletTestSuppor
     when(account.getEmail()).thenReturn("sso@test.com");
     when(account.getName()).thenReturn("SSO User");
     TransactionalAuthEmailSender emailSender = mock(TransactionalAuthEmailSender.class);
-    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender);
+    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender,
+        new EtendoGoSsoProviderRegistry(), mock(GoSessionService.class)); // ETP-6789: no database
     ArgumentCaptor<String> sessionToken = ArgumentCaptor.forClass(String.class);
 
     try (var ctxMock = mockStatic(OBContext.class);
@@ -369,7 +371,8 @@ public class EtendoGoJwtServletPasswordTest extends EtendoGoJwtServletTestSuppor
     when(account.getName()).thenReturn("User Test");
     when(account.getPasswordHash()).thenReturn(testPasswordHash("secret"));
     TransactionalAuthEmailSender emailSender = mock(TransactionalAuthEmailSender.class);
-    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender);
+    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender,
+        new EtendoGoSsoProviderRegistry(), mock(GoSessionService.class)); // ETP-6789: no database
     ArgumentCaptor<String> sessionToken = ArgumentCaptor.forClass(String.class);
 
     try (var ctxMock = mockStatic(OBContext.class);

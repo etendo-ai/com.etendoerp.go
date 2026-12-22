@@ -43,6 +43,8 @@ import com.etendoerp.go.schemaforge.data.Account;
  * <p>It reuses an <em>existing</em> committed {@code ETGO_ACCOUNT} as the session owner (like the
  * other DB-backed tests in this module reuse existing fixture rows) so the {@code etgo_account_id}
  * foreign key resolves against a committed parent. The session rows it creates are rolled back.
+ *
+ * @covers com.etendoerp.go.session.JdbcGoSessionStore
  */
 public class JdbcGoSessionStoreIntegrationTest extends OBBaseTest {
 
@@ -161,6 +163,51 @@ public class JdbcGoSessionStoreIntegrationTest extends OBBaseTest {
       cappedRow.setAbsoluteExpiresAt(Instant.now().minusSeconds(1));
       store.update(cappedRow);
       assertFalse(store.touchExpiresAt(cappedRow.getId(), reload(capped).getExpiresAt(), next));
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /** ETP-6789 — the account-wide revoke UPDATEs against the real table. */
+  @Test
+  public void revokeAllActiveForAccountRevokesOnlyThatAccountsActiveSessions() {
+    setTestUserContext();
+    OBContext.setAdminMode(true);
+    try {
+      String accountId = existingAccountId();
+      IssuedGoSession first = service.create(accountId, "password", null, null);
+      IssuedGoSession second = service.create(accountId, "sso", null, null);
+
+      assertEquals("another account's id matches no row", 0,
+          store.revokeAllActiveForAccount("NO_SUCH_ACCOUNT_ID"));
+      assertNotNull(service.resolve(first.getSessionToken()));
+
+      // The Hibernate session may hold sessions of this account from the fixture: assert on ours.
+      assertTrue(store.revokeAllActiveForAccount(accountId) >= 2);
+      assertNull(service.resolve(first.getSessionToken()));
+      assertNull(service.resolve(second.getSessionToken()));
+      assertNull("a revoked session's refresh token mints nothing",
+          service.refresh(first.getRefreshToken()));
+      assertEquals("already revoked rows are not counted again", 0,
+          store.revokeAllActiveForAccount(accountId));
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  @Test
+  public void revokeAllActiveForAccountExceptLeavesTheKeptSessionActive() {
+    setTestUserContext();
+    OBContext.setAdminMode(true);
+    try {
+      String accountId = existingAccountId();
+      IssuedGoSession kept = service.create(accountId, "password", null, null);
+      IssuedGoSession other = service.create(accountId, "password", null, null);
+
+      assertTrue(store.revokeAllActiveForAccountExcept(accountId, kept.getRecord().getId()) >= 1);
+
+      assertNotNull(service.resolve(kept.getSessionToken()));
+      assertNull(service.resolve(other.getSessionToken()));
     } finally {
       OBContext.restorePreviousMode();
     }

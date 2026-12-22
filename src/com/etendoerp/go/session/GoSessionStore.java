@@ -90,4 +90,26 @@ public interface GoSessionStore {
    * @return the descendant record, or {@code null} if none
    */
   GoSessionRecord findByRotatedFromId(String sessionId);
+
+  /**
+   * Revoke every active session of an account (ETP-6789).
+   *
+   * <p>Runs in the caller's transaction and never commits, so a caller can revoke and change the
+   * account atomically. Sessions of other accounts and rows already revoked are untouched.
+   *
+   * @param accountId the {@code ETGO_ACCOUNT} id
+   * @return how many sessions were revoked
+   */
+  int revokeAllActiveForAccount(String accountId);
+
+  /**
+   * Revoke every active session of an account except one (ETP-6789), so the person who changed
+   * the password keeps the session they are using. Same transaction rules as
+   * {@link #revokeAllActiveForAccount}.
+   *
+   * @param accountId the {@code ETGO_ACCOUNT} id
+   * @param keepSessionId the session id left active; must not be blank
+   * @return how many sessions were revoked
+   */
+  int revokeAllActiveForAccountExcept(String accountId, String keepSessionId);
 }
