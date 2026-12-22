@@ -198,6 +198,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `dynamic-tax-report` | `etendo.go.flags.dynamic-tax-report` | `ETGO_FLAG_DYNAMIC_TAX_REPORT` | absent ⇒ **`false`** (Tax Report as before ETP-6618: no `data.view`, no view parameters, `bpNameType` declared; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
 | `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
+| `support-ticket-followup` | `etendo.go.flags.support-ticket-followup` | `ETGO_FLAG_SUPPORT_TICKET_FOLLOWUP` | absent ⇒ **`false`** (the agent only opens tickets, it does not read or add to them; needs `copilot-native-support` and `support-roadmap-tool`). Placeholder TTL 2027-03-31 |
 | `support-ticket-on-escalation-only` | `etendo.go.flags.support-ticket-on-escalation-only` | `ETGO_FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY` | absent ⇒ **`false`** (ValerIA opens a ticket on the first answered turn, as before). Placeholder TTL 2027-03-31 |
 | `support-direct-escalation` | `etendo.go.flags.support-direct-escalation` | `ETGO_FLAG_SUPPORT_DIRECT_ESCALATION` | absent ⇒ **`false`** (ValerIA offers to escalate, as before). Placeholder TTL 2027-03-31 |
 | `purchase-invoice-auto-matching` | `etendo.go.flags.purchase-invoice-auto-matching` | `ETGO_FLAG_PURCHASE_INVOICE_AUTO_MATCHING` | absent ⇒ **`false`** (completing a purchase invoice links nothing and the Invoice Inbox confirm answers `matching: []`: the completion as before ETP-6520; per account on a hosted arm only; TTL in the schema_forge registry) — see its section below |
@@ -1377,6 +1378,12 @@ the `clientId` attribute (`SupportFeatureFlags.isEnabled`); write Datadog/Config
 lowercase `email` attribute. Locally `etendo.go.flags.unified-support-copilot=true` /
 `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT=true` (Tomcat restart).
 
+**Usage-limit fields of the same endpoint** (ETP-6785, pentest M7): besides the flags, `GET /sws/support/capabilities`
+returns `trial` (true when the tenant's environment type is `DEMO`; an unresolved environment is not a trial),
+`account` (the caller's AD user id) and `tenant` (the client id). The AI BFF uses them only to apply its
+usage limits (stricter for trials) and to key its per-account and per-tenant counters; it treats an answer
+without `trial: false` as a trial, so release this core change before, or with, the BFF change.
+
 **What it gates** (off ⇒ every answer exactly as before):
 - `capabilities.unifiedSupportCopilot`, published by `SFWindowAccessMap` (the SPA reads it on top of
   `webmcp-agent-chat` and never evaluates it) and by `GET /sws/support/capabilities` (the AI BFF asks
@@ -1412,6 +1419,32 @@ exist); the escalation to a person with the files the user attached (`SupportJir
 `SupportJiraAttachments`, kept in Etendo by `SupportAttachmentStore`). Off, the Copilot keeps
 consulting ValerIA through `consult_support`. TTL 2027-03-31, placeholder; retire it together with
 `unified-support-copilot`.
+
+### `support-ticket-followup` (epic ETP-3504) — backend-only, per account, off by default
+
+> Contribution entry `support-ticket-followup` in this module's `flags-registry.json`. The only
+> evaluator is `SupportFeatureFlags.supportTicketFollowup`.
+
+The Copilot can follow up on the user's **own** support tickets: read one (state and the team's last
+public replies), add to an open one, and open a new one that follows a closed one. Positive polarity,
+default `false`. **Only meaningful with `copilot-native-support` and `support-roadmap-tool` on**: it
+reads off otherwise. Locally `etendo.go.flags.support-ticket-followup` /
+`ETGO_FLAG_SUPPORT_TICKET_FOLLOWUP`.
+
+**What it gates:** `capabilities.supportTicketFollowup` of `GET /sws/support/capabilities`;
+`GET /sws/support/tickets[?key=EGS-1][&chatId=]` and `POST /sws/support/tickets/{key}/comments`
+(AI BFF only, `404` when off); `previousTicket` in the body of
+`POST /sws/support/conversations/:chatId/escalate` (ignored when off).
+
+**Who may see a ticket** (`SupportTicketOwnership`): it is on one of the caller's conversations (user
+and client), or its Jira reporter is an account stored on those conversations; in both cases, when
+Jira tells the reporter's email it must be the caller's. The integration's own Jira account
+(`GET /rest/api/3/myself`) and an account also stored for users with another email never count as the
+caller's reporter. A ticket that is not theirs and one that does not exist answer the same `404`; any
+Jira problem answers `503`. Only comments with `jsdPublic` true, written by neither the integration's
+account nor the reporter, are returned, without authors, links or internal numbers. **So the
+integration must not run on the personal account of someone who answers tickets**: their replies would
+not be shown. TTL 2027-03-31, placeholder.
 
 ### `support-ticket-on-escalation-only` and `support-direct-escalation` (ETP-6521, epic ETP-3504) — ValerIA's behaviour, per account, off by default
 

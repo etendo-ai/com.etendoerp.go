@@ -59,6 +59,11 @@ public class JdbcGoSessionStore implements GoSessionStore {
       "UPDATE etgo_go_session SET is_revoked = 'Y', updated = now(), updatedby = '0' "
       + "WHERE etgo_go_session_id = ? AND is_revoked = 'N'";
 
+  // follow-up: Index ETGO_GO_SESSION by account for account-wide revocation
+  private static final String REVOKE_ALL_FOR_ACCOUNT_SQL =
+      "UPDATE etgo_go_session SET is_revoked = 'Y', updated = now(), updatedby = '0' "
+      + "WHERE etgo_account_id = ? AND is_revoked = 'N'";
+
   private static final String TOUCH_EXPIRES_AT_SQL =
       "UPDATE etgo_go_session SET expires_at = ?, updated = now(), updatedby = '0' "
       + "WHERE etgo_go_session_id = ? AND is_revoked = 'N' AND expires_at = ? "
@@ -94,6 +99,16 @@ public class JdbcGoSessionStore implements GoSessionStore {
         int nextIndex = bindMutableFields(ps, 1, sessionRecord);
         ps.setString(nextIndex, sessionRecord.getId());
         ps.executeUpdate();
+      }
+    });
+  }
+
+  @Override
+  public int revokeAllActiveForAccount(String accountId) {
+    return OBDal.getInstance().getSession().doReturningWork(connection -> {
+      try (PreparedStatement ps = connection.prepareStatement(REVOKE_ALL_FOR_ACCOUNT_SQL)) {
+        ps.setString(1, accountId);
+        return ps.executeUpdate();
       }
     });
   }

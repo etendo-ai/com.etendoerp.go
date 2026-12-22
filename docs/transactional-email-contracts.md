@@ -294,7 +294,11 @@ Email delivery failure is audited and must not roll back registration, onboardin
 ### Email ownership confirmation and its fail-open rule (ETP-4798)
 
 `/sws/go/register` still returns a usable session token — the account exists and can call `/me`,
-`/verify-email/resend` and `/logout`. What an unconfirmed address blocks is entering onboarding at
+`/verify-email/resend` and `/logout`. That session, the legacy token and any password set before the
+confirmation live only until the address is first proven: confirming (`/session/link`,
+`/verify-email` or an SSO sign-in) revokes every session of the account and drops those credentials
+(ETP-6778), so whoever registered somebody else's address does not keep access when its owner
+confirms. What an unconfirmed address blocks is entering onboarding at
 all: the web client lands on a confirm-your-email wall instead of step 1, and the backend
 independently refuses the one irreversible, costly step (creating the tenant) with
 `403 EMAIL_NOT_VERIFIED`. The wall is UX; the 403 is the gate, and it stands on its own for a
@@ -338,6 +342,14 @@ tampering, just an impatient user waiting on a slow mail. Regression-tested by
 SSO accounts are born confirmed, and signing in through the identity provider clears any
 confirmation still pending on that address — the assertion is stronger proof of ownership than a
 link we mailed.
+
+**Second gate: entering a tenant (ETP-6778).** Environments are matched to an account by email, so
+an `AD_User` that exists before its person registers can be entered by whoever typed that address,
+and the Etendo JWT, OAuth2 tokens and API keys minted there outlive any session revocation. While
+the address is pending (same predicate as above), `GET /environments` lists nothing and
+`POST /session/environment` and `GET /login` answer `403 EMAIL_NOT_VERIFIED`. Unlike the onboarding
+gate this one **fails closed**: an error while reading the state answers 500, never entry, because
+what it guards hands out credentials rather than starting a costly step.
 
 ## Built-In v1 Contracts
 

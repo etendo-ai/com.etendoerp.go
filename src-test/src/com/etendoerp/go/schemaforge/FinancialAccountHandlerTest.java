@@ -2891,6 +2891,24 @@ public class FinancialAccountHandlerTest {
     }
   }
 
+  /** ETP-6833: a contributor refusal of its parameter inside the grouped query is not a list failure either. */
+  @Test
+  public void testAfterHandleGetCrudContributorRefusalInGroupedQueryOmitsSummaryAndAnswersOk() throws Exception {
+    NeoContext ctx = getCrudContext(new JSONArray().put(new JSONObject().put("id", ACC_ID)));
+    FinancialAccountsPageHandler.AccountRow row = accountRow(ACC_ID, "100.00", EUR_ID, "EUR", true);
+
+    try (MockedStatic<OBContext> obContext = mockSessionContext()) {
+      stubLoaders(Arrays.asList(row), Collections.emptyMap(), Collections.singleton(ACC_ID));
+      doThrow(new NeoRefusalException(NeoResponse.error(400, "refused"), "KEY")).when(handler)
+          .loadSummaryGroups(ctx);
+
+      NeoResponse out = handler.afterHandle(ctx);
+
+      assertEquals(200, out.getHttpStatus());
+      assertFalse(out.getBody().getJSONObject("response").has("summary"));
+    }
+  }
+
   /**
    * A row with no {@code id} cannot be correlated with the loaders, so it keeps the
    * historical contract — {@code hasTransactions} is always present, defaulting to

@@ -19,6 +19,7 @@
 package com.etendoerp.go.inboundmail;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -42,7 +43,19 @@ final class InboundMimeMessage {
   record Attachment(String path, String name, Part part) {
     byte[] read(int limit) throws IOException, MessagingException {
       try (InputStream stream = part.getInputStream()) {
-        return stream.readNBytes(limit + 1);
+        // JavaMail's Base64 decoder reports EOF on the zero-length reads made by readNBytes(int).
+        byte[] buffer = new byte[8192];
+        ByteArrayOutputStream decoded = new ByteArrayOutputStream();
+        int remaining = limit + 1;
+        while (remaining > 0) {
+          int count = stream.read(buffer, 0, Math.min(remaining, buffer.length));
+          if (count == -1) {
+            break;
+          }
+          decoded.write(buffer, 0, count);
+          remaining -= count;
+        }
+        return decoded.toByteArray();
       }
     }
   }
