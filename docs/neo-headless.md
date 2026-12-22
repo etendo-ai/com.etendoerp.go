@@ -1527,7 +1527,7 @@ usable and the affected filter can fall back to the original selector results.
 `McpNotOfferedReference`) with `field`, `value`, `detail` and a `hint` to query the selector again
 with the record's current context. REST also sends `messageKeys`
 (`ETGO_ReferenceNotOffered`, `ETGO_ReferenceNotOfferedUnnamed`) and `messageParams.name`, the
-record's identifier when the user can read it, so the SPA explains the refusal in the user's
+record's identifier when its organization is readable for the user (checked explicitly: NEO runs in admin mode), so the SPA explains the refusal in the user's
 language without the id (ETP-6510). Only when the selector answered: a check that failed, or two
 different ids or parents, carries `detail` alone.
 
