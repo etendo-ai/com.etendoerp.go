@@ -101,7 +101,7 @@ public class CustomFieldsListContributorTest {
   public void aRequestWithoutAttributeParametersIsNoneAndNeverReadsTheFlag() {
     on = false;
 
-    NeoListNarrowing narrowing = contributor.distinctNarrowing(
+    NeoListNarrowing narrowing = contributor.listNarrowing(
         context("sales-order", "header", params("_distinct", "name")));
 
     assertSame(NeoListNarrowing.none(), narrowing);
@@ -112,7 +112,7 @@ public class CustomFieldsListContributorTest {
   public void withTheFlagOffAnAttributeFilterIsRefusedWith403() throws Exception {
     on = false;
 
-    NeoRefusalException refusal = thrown(NeoRefusalException.class, () -> contributor.distinctNarrowing(
+    NeoRefusalException refusal = thrown(NeoRefusalException.class, () -> contributor.listNarrowing(
         context("sales-order", "header", params("attrFilters", "[]"))));
 
     assertEquals(403, refusal.getResponse().getHttpStatus());
@@ -122,7 +122,7 @@ public class CustomFieldsListContributorTest {
 
   @Test
   public void aWindowOutsideTheAllowlistIsRefused() throws Exception {
-    NeoRefusalException refusal = thrown(NeoRefusalException.class, () -> contributor.distinctNarrowing(
+    NeoRefusalException refusal = thrown(NeoRefusalException.class, () -> contributor.listNarrowing(
         context("bank-statement", "header", params("attrFilters", "[]"))));
 
     assertEquals(400, refusal.getResponse().getHttpStatus());
@@ -131,7 +131,7 @@ public class CustomFieldsListContributorTest {
 
   @Test
   public void aRecordIdTogetherWithAttributeFiltersIsRefused() throws Exception {
-    NeoRefusalException refusal = thrown(NeoRefusalException.class, () -> contributor.distinctNarrowing(
+    NeoRefusalException refusal = thrown(NeoRefusalException.class, () -> contributor.listNarrowing(
         context("sales-order", "header", params("attrFilters", "[]", "id", "REC1"))));
 
     assertEquals(400, refusal.getResponse().getHttpStatus());
@@ -140,7 +140,7 @@ public class CustomFieldsListContributorTest {
 
   @Test
   public void anOrphanSortDirectionIsRefused() throws Exception {
-    NeoRefusalException refusal = thrown(NeoRefusalException.class, () -> contributor.distinctNarrowing(
+    NeoRefusalException refusal = thrown(NeoRefusalException.class, () -> contributor.listNarrowing(
         context("sales-order", "header", params("attrSortDir", "desc"))));
 
     assertEquals(400, refusal.getResponse().getHttpStatus());
@@ -153,7 +153,7 @@ public class CustomFieldsListContributorTest {
       NeoContext context = distinctContextOnAResolvableTab(params("attrFilters", "not-json"), models);
 
       NeoRefusalException refusal = thrown(NeoRefusalException.class,
-          () -> contributor.distinctNarrowing(context));
+          () -> contributor.listNarrowing(context));
 
       assertEquals(400, refusal.getResponse().getHttpStatus());
       assertEquals("custom_fields_invalid_parameter", codeOf(refusal));
@@ -185,7 +185,7 @@ public class CustomFieldsListContributorTest {
       when(instance.get(ETGOAttrDef.class, DEFINITION)).thenReturn(definition);
       dal.when(org.openbravo.dal.service.OBDal::getInstance).thenReturn(instance);
 
-      NeoListNarrowing narrowing = contributor.distinctNarrowing(context);
+      NeoListNarrowing narrowing = contributor.listNarrowing(context);
 
       assertNull(narrowing.getPredicate());
       assertTrue(narrowing.getParams().isEmpty());

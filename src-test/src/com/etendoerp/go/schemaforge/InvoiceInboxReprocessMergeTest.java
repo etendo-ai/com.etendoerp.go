@@ -873,4 +873,67 @@ class InvoiceInboxReprocessMergeTest {
     assertTrue(otherKey.vendorCarried());
     assertEquals("4", vendorOf(otherKey).getJSONObject("extracted").getString("taxIdKey"));
   }
+
+  // ---------------------------------------------------------------- payment method
+
+  private static JSONObject methodOf(String id, String name) throws JSONException {
+    return new JSONObject().put("id", id).put("name", name);
+  }
+
+  @Test
+  @DisplayName("a payment method the person chose is carried over a reprocess, without the old printed text")
+  void aManualPaymentMethodIsCarried() throws Exception {
+    JSONObject current = baseline();
+    current.getJSONObject("header").put("paymentMethod", methodOf("M2", "Tarjeta"))
+        .put("paymentMethodSource", "manual").put("paymentMethodRaw", "OLD TEXT")
+        .put("paymentMethodCandidates", new JSONArray());
+    JSONObject fresh = fresh();
+    fresh.getJSONObject("header").put("paymentMethod", methodOf("M1", "Efectivo"))
+        .put("paymentMethodSource", "printed");
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(current,
+        baseline(), fresh);
+
+    assertEquals("M2", header(result).getJSONObject("paymentMethod").getString("id"));
+    assertEquals("manual", header(result).getString("paymentMethodSource"));
+    assertFalse(header(result).has("paymentMethodRaw"), "the printed text belongs to the new reading");
+    assertTrue(result.anyEdit());
+  }
+
+  @Test
+  @DisplayName("a payment method the person cleared stays cleared and keeps the marker")
+  void aManualClearIsCarried() throws Exception {
+    JSONObject current = baseline();
+    current.getJSONObject("header").put("paymentMethod", JSONObject.NULL)
+        .put("paymentMethodSource", JSONObject.NULL).put("paymentMethodCleared", true)
+        .put("paymentMethodCandidates", new JSONArray());
+    JSONObject fresh = fresh();
+    fresh.getJSONObject("header").put("paymentMethod", methodOf("M1", "Efectivo"))
+        .put("paymentMethodSource", "printed");
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(current,
+        baseline(), fresh);
+
+    assertTrue(header(result).isNull("paymentMethod"));
+    assertTrue(header(result).getBoolean("paymentMethodCleared"));
+  }
+
+  @Test
+  @DisplayName("a method that came from the reading (printed, similar, history, default) is recomputed by the new reading")
+  void aReadMethodIsNotCarried() throws Exception {
+    for (String source : new String[] { "printed", "similar", "history", "vendor", "default" }) {
+      JSONObject current = baseline();
+      current.getJSONObject("header").put("paymentMethod", methodOf("M2", "Tarjeta"))
+          .put("paymentMethodSource", source);
+      JSONObject fresh = fresh();
+      fresh.getJSONObject("header").put("paymentMethod", methodOf("M1", "Efectivo"))
+          .put("paymentMethodSource", "printed");
+
+      InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(current,
+          baseline(), fresh);
+
+      assertEquals("M1", header(result).getJSONObject("paymentMethod").getString("id"), source);
+      assertFalse(result.anyEdit(), source);
+    }
+  }
 }

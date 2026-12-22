@@ -93,6 +93,7 @@ import com.etendoerp.go.schemaforge.data.Plan;
 import com.etendoerp.go.schemaforge.data.PlanQuota;
 import com.etendoerp.go.schemaforge.data.AccountIdentity;
 import com.etendoerp.go.schemaforge.util.OwnerSupport;
+import com.etendoerp.go.session.GoSessionService;
 
 /**
  * Unit tests for {@link EtendoGoJwtServlet}.
@@ -883,8 +884,12 @@ public class EtendoGoJwtServletTest {
         "{\"credential\":\"id-token\"}")));
     EtendoGoSsoAssertion assertion = new EtendoGoSsoAssertion("google", "google-sub",
         "user@gmail.com", "Google User", true);
+    // ETP-6778: confirming revokes the account's sessions; the session service is mocked so no
+    // database is needed (the revocation itself is asserted in GoSessionEndpointsTest).
     EtendoGoJwtServlet ssoServlet = new EtendoGoJwtServlet(new TransactionalAuthEmailSender(),
-        (request, rawBody) -> assertion);
+        EtendoGoSsoProviderRegistry.singleProvider(EtendoGoSsoProviderRegistry.GOOGLE_PROVIDER,
+            (request, rawBody) -> assertion),
+        mock(GoSessionService.class));
     Account account = mock(Account.class);
     when(account.getId()).thenReturn("acct-1");
     when(account.getEmail()).thenReturn("user@gmail.com");
@@ -1281,6 +1286,13 @@ public class EtendoGoJwtServletTest {
         "{\"token\":\"good-token\"}")));
 
     Account account = mock(Account.class);
+    when(account.getId()).thenReturn("acct-1");
+    // ETP-6778: confirming revokes the account's sessions, which the default JDBC store would do
+    // against a database; the session service is mocked and its call checked in the regression
+    // tests of GoSessionEndpointsTest.
+    GoSessionService sessions = mock(GoSessionService.class);
+    EtendoGoJwtServlet confirmServlet = new EtendoGoJwtServlet(
+        mock(TransactionalAuthEmailSender.class), mock(EtendoGoSsoProviderRegistry.class), sessions);
     try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
          MockedStatic<EtendoGoJwtDalHelper> dalMock = mockStatic(EtendoGoJwtDalHelper.class);
          MockedStatic<EmailVerificationDalHelper> verifyMock = mockStatic(EmailVerificationDalHelper.class);
@@ -1290,7 +1302,7 @@ public class EtendoGoJwtServletTest {
           anyString(), any(Date.class))).thenReturn(account);
       verifyMock.when(() -> EmailVerificationDalHelper.isEmailVerified(account)).thenReturn(false);
 
-      servlet.doPost(req, resp.response);
+      confirmServlet.doPost(req, resp.response);
 
       verifyMock.verify(() -> EmailVerificationDalHelper.consumeEmailVerification(
           eq(account), any(Date.class)));

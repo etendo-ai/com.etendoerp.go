@@ -4,7 +4,7 @@
       "id": "purchase-invoice",
       "toolName": "SimpleOcrTool",
       "resolver": "purchase-invoice",
-      "question": "Extract all invoice fields: vendor name, vendor tax id, vendor address (street, postal code, city, country), vendor email and phone, document number, invoice date, total amount with taxes, currency, line items (description, quantity, unit of measure, unit price). Return the ISO 4217 currency code in currency only when the document makes it certain (a printed code such as EUR or USD, or an unambiguous symbol such as the euro sign); a bare $, \u00a3 or \u00a5 is ambiguous, so then currency is null and currency_raw carries the symbol. Extract payment terms exactly as printed and each separately printed payment deadline, including explicit dates and relative installment days. Immediate or cash payment wording (such as \u00abal contado\u00bb, \u00abcontado\u00bb, \u00abpago inmediato\u00bb, \u00abpago al contado\u00bb, \u00abpago a la recepci\u00f3n\u00bb, \u00abcash\u00bb, \u00abimmediate payment\u00bb) is one payment_deadlines entry with days 0: it is stated wording, not an inferred due date. Keep absolute dates in YYYY-MM-DD only when unambiguous. Never infer a due date from the invoice date or invent payment terms. Set mixed_payment_schedule true only for a printed multi-installment schedule, even when a deadline is illegible. Return strict JSON.",
+      "question": "Extract all invoice fields: vendor name, vendor tax id, vendor address (street, postal code, city, country), vendor email and phone, document number, invoice date, total amount with taxes, currency, line items (description, quantity, unit of measure, unit price). Return the ISO 4217 currency code in currency only when the document makes it certain (a printed code such as EUR or USD, or an unambiguous symbol such as the euro sign); a bare $, \u00a3 or \u00a5 is ambiguous, so then currency is null and currency_raw carries the symbol. Extract the payment CONDITION exactly as printed into payment_terms_raw: only WHEN it is paid (a number of days, dates, installments or immediate wording, such as \u00ab30 d\u00edas\u00bb, \u00ab60 d\u00edas fecha factura\u00bb, \u00abInmediato\u00bb). Extract the payment METHOD separately into payment_method_raw: only HOW it is paid, as printed (such as \u00abTransferencia\u00bb, \u00abTransferencia bancaria\u00bb, \u00abRecibo domiciliado\u00bb, \u00abAdeudo SEPA\u00bb, \u00abTarjeta\u00bb, \u00abEfectivo\u00bb, \u00abCheque\u00bb, \u00abPagado con tarjeta\u00bb, \u00abPagado al contado\u00bb); when the document prints a label such as \u00abForma de pago\u00bb or \u00abM\u00e9todo de pago\u00bb, take the method that follows it. When one phrase carries both, split it: \u00abTransferencia a 30 d\u00edas\u00bb is payment_method_raw \u00abTransferencia\u00bb and payment_terms_raw \u00ab30 d\u00edas\u00bb. An IBAN or a bank account number is never a payment term and never part of payment_method_raw: leave it out of both. A bank name printed on its own (a bank details line) is left out too, but a bank name that is part of the method label itself (\u00abTransferencia BBVA\u00bb, \u00abTransferencia Santander\u00bb) stays in payment_method_raw. When the document offers several methods (\u00abEfectivo o transferencia\u00bb, \u00abTransferencia / Domiciliaci\u00f3n\u00bb), keep the whole phrase in payment_method_raw as printed and do not choose one. When the document says it was already paid on a date (\u00abPagado por transferencia el 16/12/2026\u00bb, \u00abFACTURA PAGADA en efectivo el 15/12/2026\u00bb), payment_method_raw is that method wording (\u00abPagado por transferencia\u00bb, \u00abPagada en efectivo\u00bb) and the paid date is NOT a payment condition: payment_terms_raw is null and payment_deadlines gets no entry for it. Copy the whole payment sentence that says HOW to pay verbatim into payment_method_raw, keeping every negation and restriction exactly as printed (\u00abno\u00bb, \u00absin\u00bb, \u00abno se admite\u00bb, \u00abno aceptamos\u00bb, \u00absolo\u00bb, \u00abexcepto\u00bb): never drop those words and never leave payment_method_raw null when the document has a sentence about how to pay. Examples: \u00abForma de pago: No se admite efectivo.\u00bb gives payment_method_raw \u00abNo se admite efectivo\u00bb; \u00abNo aceptamos tarjeta\u00bb gives \u00abNo aceptamos tarjeta\u00bb; \u00abPago solo por transferencia\u00bb gives \u00abPago solo por transferencia\u00bb. Use null for whichever of the two is not printed. Extract each separately printed payment deadline, including explicit dates and relative installment days. Immediate or cash payment wording (such as \u00abal contado\u00bb, \u00abcontado\u00bb, \u00abpago inmediato\u00bb, \u00abpago al contado\u00bb, \u00abpago a la recepci\u00f3n\u00bb, \u00abcash\u00bb, \u00abimmediate payment\u00bb) is one payment_deadlines entry with days 0: it is stated wording, not an inferred due date. Keep absolute dates in YYYY-MM-DD only when unambiguous. Never infer a due date from the invoice date or invent payment terms. Set mixed_payment_schedule true only for a printed multi-installment schedule, even when a deadline is illegible. Return strict JSON.",
       "dataKeys": [
         "vendor_name",
         "tax_id",
@@ -44,7 +44,14 @@
               "string",
               "null"
             ],
-            "description": "Payment condition text exactly as printed, or null when absent."
+            "description": "Payment CONDITION text as printed (days, dates, installments, immediate wording such as '30 dias' or 'Inmediato'), or null when absent. Never the payment method, an IBAN or any bank text."
+          },
+          "payment_method_raw": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Payment METHOD text as printed (e.g. 'Transferencia', 'Recibo domiciliado', 'Adeudo SEPA', 'Tarjeta', 'Efectivo', 'Pagado con tarjeta'), or null only when the document says nothing about how to pay. Keep negations and restrictions ('No se admite efectivo', 'Pago solo por transferencia'). Never the payment condition (days), an IBAN or a bank account."
           },
           "payment_deadlines": {
             "type": [
@@ -354,6 +361,7 @@
           "document_no",
           "invoice_date",
           "payment_terms_raw",
+          "payment_method_raw",
           "payment_deadlines",
           "mixed_payment_schedule",
           "total_amount",

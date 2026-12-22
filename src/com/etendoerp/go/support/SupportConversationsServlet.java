@@ -45,6 +45,8 @@ import com.etendoerp.go.common.GoAccountResolver;
 import com.etendoerp.go.common.ConfigPropertyReader;
 import com.etendoerp.go.common.EtendoGoCorsServlet;
 import com.etendoerp.go.common.ProtocolErrorAdapters;
+import com.etendoerp.go.payment.EnvironmentAccessPolicy;
+import com.etendoerp.go.payment.TenantEnvironmentLifecycleService;
 import com.etendoerp.go.schemaforge.data.SupportConversation;
 import com.etendoerp.go.schemaforge.data.SupportMessage;
 
@@ -910,6 +912,10 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
           SupportFeatureFlags.supportCodeSearch(accountEmail, ctx.clientId));
       result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_USER_FEATURES,
           SupportFeatureFlags.supportUserFeatures(accountEmail, ctx.clientId));
+      // Usage limits of the AI BFF (ETP-6785): who the counters belong to, and whether the tenant is a trial.
+      putTrial(result, ctx.clientId);
+      result.put(SupportFeatureFlags.CAPABILITY_ACCOUNT, ctx.userId);
+      result.put(SupportFeatureFlags.CAPABILITY_TENANT, ctx.clientId);
       writeJson(store, response, HttpServletResponse.SC_OK, result);
     } catch (Exception e) {
       log.error("Error resolving support capabilities", e);
@@ -917,6 +923,22 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
     } finally {
       restoreTenantContext(previous);
     }
+  }
+
+  /** Adds `trial`; when the environment cannot be resolved it is left out (the BFF then applies the trial limits) and the other capabilities are still published. */
+  private void putTrial(JSONObject result, String clientId) {
+    try {
+      result.put(SupportFeatureFlags.CAPABILITY_TRIAL, isTrialTenant(clientId));
+    } catch (Exception e) {
+      log.warn("Could not resolve the environment type for the trial capability", e);
+    }
+  }
+
+  /** True when the tenant's environment is a demo (trial); an unresolved environment is not a trial. */
+  static boolean isTrialTenant(String clientId) {
+    TenantEnvironmentLifecycleService.EnvironmentSnapshot snapshot =
+        new TenantEnvironmentLifecycleService().resolve(clientId);
+    return snapshot != null && snapshot.getType() == EnvironmentAccessPolicy.EnvironmentType.DEMO;
   }
 
   static String newId() {

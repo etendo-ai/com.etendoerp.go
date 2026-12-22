@@ -595,9 +595,11 @@ public final class InvoiceInboxProcessor {
     }
     InvoiceInboxDuplicates.replaceInbox(document,
         InvoiceInboxDuplicates.find(row, document.getJSONObject(K_HEADER)));
+    // The new reading is stored BEFORE the verdict: the payment initialization reads the printed
+    // evidence (terms, method) from the row, and must see this reading, not the previous one.
+    row.setExtractedData(extraction.toString());
     InvoiceInboxValidator.Result verdict = InvoiceInboxLiveChecks.verdict(document, row);
     document.put(K_VALIDATION, verdict.toJson());
-    row.setExtractedData(extraction.toString());
     row.setCurrentData(document.toString());
     InvoiceInboxSummary.syncFrom(document, row);
     row.setStatus(InvoiceInboxStatusPolicy.PENDING_REVIEW);

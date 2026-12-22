@@ -106,6 +106,30 @@ class OcrSanitizerTest {
   }
 
   @Test
+  @DisplayName("line breaks of the payment method and condition texts stay as clause separators")
+  void paymentTextsKeepTheirLinesAsClauseSeparators() throws JSONException {
+    JSONObject schema = OcrConfig.get().forSpec("purchase-invoice").orElseThrow().getSchema();
+    JSONObject out = OcrSanitizer.sanitize(new JSONObject()
+        .put("payment_method_raw", "Pago en efectivo\nNo se aceptan tarjetas")
+        .put("payment_terms_raw", "30 dias\r\n\r\nNo efectivo")
+        .put("vendor_name", "Acme\nSL"), schema);
+
+    assertEquals("Pago en efectivo ; No se aceptan tarjetas", out.getString("payment_method_raw"));
+    assertEquals("30 dias ; No efectivo", out.getString("payment_terms_raw"));
+    assertEquals("Acme SL", out.getString("vendor_name"), "other fields still collapse to a space");
+  }
+
+  @Test
+  @DisplayName("a null or non-text payment method stays null")
+  void aNullPaymentMethodStaysNull() throws JSONException {
+    JSONObject schema = OcrConfig.get().forSpec("purchase-invoice").orElseThrow().getSchema();
+
+    assertTrue(OcrSanitizer.sanitize(new JSONObject().put("payment_method_raw", JSONObject.NULL),
+        schema).isNull("payment_method_raw"));
+    assertTrue(OcrSanitizer.sanitize(new JSONObject(), schema).isNull("payment_method_raw"));
+  }
+
+  @Test
   @DisplayName("a long string is capped at the limit")
   void capsLength() {
     String text = OcrSanitizer.text("x".repeat(5000));

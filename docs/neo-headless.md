@@ -1032,9 +1032,9 @@ context client is not `0`:
   "zero rows" (without the guard a `null` first row resolves to `null` — the default is empty
   either way, only `metadata.notes` differs);
 - a row it cannot find by primary key is accepted, and a failed lookup falls back to the first
-  row. On PostgreSQL a lookup that fails with an SQL error also aborts the transaction, exactly as
-  a failure of the default query itself would; the lookup reads only the primary key and
-  `AD_Client_ID` with names from the DAL model, so this is not expected in practice.
+  row. A lookup that fails with an SQL error is rolled back to the savepoint of the default
+  query ("NEO defaults: failure logging and SQL isolation", below), so it no longer aborts the transaction; the lookup reads only the primary key
+  and `AD_Client_ID` with names from the DAL model, so this is not expected in practice.
 
 The rule is structural (a default may never point at another tenant's row) and names no entity.
 A window can still pin the exact value with a client-scoped `defaultExpr` in its `decisions.json`
@@ -1048,6 +1048,49 @@ Tests: `NeoDefaultTenantGuardTest` (applicability, ordering, batching across the
 unknown ids, lookup failure, null rows) and the `testResolveSqlDefaultOutcomeTenantGuard*` cases in
 `NeoDefaultsServiceTest`. Background and the list of known unscoped defaults:
 `etendo_schema_forge` `docs/etendo-ad/unscoped-sql-defaults.md`.
+
+#### NEO defaults: failure logging and SQL isolation (ETP-6702)
+
+**Failure log.** When `/defaults` (and the MCP defaults tool, `McpSchemaResponseHints`,
+`NeoBackgroundDefaultsService`, `NeoReferenceSelectorValidation`) fails in
+`NeoDefaultsService.resolveDefaults`, the ERROR line keeps its Datadog fingerprint prefix and
+appends the context after it:
+
+```
+Error resolving defaults: <message> | entity <SFEntity id> table <table> tab <AD_Tab id>
+  stage <stage> column <column> | root cause: <root message> (SQLState <state>)
+```
+
+`stage` is one of `init`, `aux-inputs`, `load-fields`, `pass1`, `doctype`, `pass2`, `record-context`,
+`cascade`, `hidden-mandatory`, `canonicalize`. `column` is the column being resolved in pass 1 / 2
+(`sfField:<id>` while the field's column is still being read) and empty elsewhere. Only ids and
+names are logged, never values. The HTTP code (500) and the body (`Failed to resolve defaults:
+<message>`) are unchanged.
+
+**SQL isolation.** The raw JDBC of `NeoDefaultsSqlHelper` (`@SQL=` defaults and auxiliary inputs,
+`resolveDbColumnDefault`, `resolveFirstOrgForClient`) runs under a savepoint. A failing statement
+(e.g. an `@SQL=` that names a column missing from the environment's schema) is rolled back to it,
+so PostgreSQL does not abort the request's transaction: the field is simply left without a value
+(`SqlDefaultOutcome.unresolved()`) and a WARN names the column, the table and the SQLState (never
+the bound values). When a savepoint cannot be created the statement runs as before. A failure
+inside a Hibernate model query (AD/DAL vs physical schema mismatch) is not covered: it still
+returns 500, now with the stage and column in the log.
+
+**Swallowed per-field failures.** Pass 1 and pass 2 catch each field's failure and leave the field
+unresolved. When that failure carries an SQLState it is logged as a WARN
+(`SQL failure resolving the default of column <column>: <message> (SQLState <state>)`), any other
+failure stays at DEBUG. This matters because an SQL failure there still aborts the transaction:
+the 500 that follows reports SQLState `25P02` (`current transaction is aborted`) and the stage
+where it surfaced, so the WARN is the line that names the statement that actually failed. Read the
+two together: a `25P02` ERROR is never the cause.
+
+The production occurrence behind etendo-ai/etendo-ai#343 (2026-12-14, `sales-invoice` and
+`purchase-invoice` header) was not a broken default: during a deploy the `ETGO_SF_FIELD` rows of a
+new column were imported about 8 minutes before its `AD_COLUMN` row, while the old task kept
+serving. It stopped when the task rotated.
+
+Tests: the `resolveDefaultsFailureLog*`, `resolveDefaultsWarnsWithSqlState*`, `resolveDefaultsKeepsNonSql*` and `resolve*Savepoint*` cases in `NeoDefaultsServiceTest`.
+
 #### 4.3.6 Bulk writes through `/sws/neo/batch` — per-row cost options (ETP-5676)
 
 Measured on the products import (1000 products in 10-row chunks, 4 operations per row —
@@ -1250,7 +1293,10 @@ Rules every funnel follows:
   is committed yet, so there it is classified as usual. A customization or process that commits
   internally *before* throwing is not detectable structurally; its refusal is still classified.
 - **One log line per refusal.** A 4xx logs one `WARN` with the class and keys, no stack trace. A 5xx
-  logs `ERROR` with the stack trace. A write-failure line (`Write failed: <status> <code>` /
+  logs `ERROR` with the stack trace. The line names the spec, entity and route kind of the request
+  (`NEO GET request [spec=sales-order entity=header route=record] failed: 500 server_error`, built by
+  `NeoErrorResponses.requestContext`), never the record id, query string or body (ETP-6276).
+  A write-failure line (`Write failed: <status> <code>` /
   `Write refused: <status> <code>`) carries, appended after that prefix, the context of the write
   (ETP-6278): ` [operation=PUT entity=Order tab=<AD_Tab_ID> window=<AD_Window_ID> record=<id>
   batch=true cause=NullPointerException]`. `operation` is `POST`/`PUT`/`DELETE`; `batch=true` appears
@@ -1522,7 +1568,11 @@ usable and the affected filter can fall back to the original selector results.
 
 **The refusal.** REST and MCP answer **422** `REFERENCE_NOT_ALLOWED` (`NeoInvalidReferenceResponse`,
 `McpNotOfferedReference`) with `field`, `value`, `detail` and a `hint` to query the selector again
-with the record's current context.
+with the record's current context. REST also sends `messageKeys`
+(`ETGO_ReferenceNotOffered`, `ETGO_ReferenceNotOfferedUnnamed`) and `messageParams.name`, the
+record's identifier when its organization is readable for the user (checked explicitly: NEO runs in admin mode), so the SPA explains the refusal in the user's
+language without the id (ETP-6510). Only when the selector answered: a check that failed, or two
+different ids or parents, carries `detail` alone.
 
 **Which fields.** Only references the request sets: a stored value the request does not touch is not
 re-validated, unless the selector reads a field the update changes. Then the stored dependent is
@@ -1531,6 +1581,14 @@ context did not change is skipped, so legacy data does not start failing.
 
 **The context** is the merged record: the parent, overlaid by the stored row, overlaid by the
 incoming values, plus the tab's literal auxiliary inputs (ETP-6381).
+
+**The window's direction and the partner role (ETP-6510).** When the record does not say it, the
+window's `IsSOTrx` fills the direction flags. It also adds the partner role (`isCustomer=Y` /
+`isVendor=Y`), but only when the tab's table has an active `IsSOTrx` column
+(`DocumentDirection.isDeclaredBy`): orders, invoices, shipments and receipts. A journal, payment,
+asset, user or bank statement line takes any partner, as its own picker does. MCP
+(`McpSelectorContextHelper`) follows the same rule, for `etendo_selectors` and for names resolved on
+a write; a direction the caller or the parent record sends still adds the role on any table.
 
 **An update is judged under the STORED parent.** When the record exists and has a stored link to
 its parent, that parent decides the context, whatever `parentId` or the link value of the body say.
@@ -1545,9 +1603,9 @@ skipped by the selector check on a create, and on an update that keeps the store
 channel. The app never offers it in a
 picker: it fills it with the record the user is standing on. Its selector belongs to the header
 field and filters for that use, so judging the link refused legitimate parents: the Business Partner
-window is a sales window, so the merged context gets `isCustomer=Y` from the window direction, and
-the default business-partner selector (`ContextParamSelectorPolicy`) then lists customers only.
-Creating an address (`C_BPartner_Location`) under a vendor-only partner from the SPA Contacts
+window is a sales window, so at the time the merged context got `isCustomer=Y` from the window
+direction (no longer, see ETP-6510 above), and the default business-partner selector
+(`ContextParamSelectorPolicy`) then listed customers only. Creating an address (`C_BPartner_Location`) under a vendor-only partner from the SPA Contacts
 window answered 422 `REFERENCE_NOT_ALLOWED`. The link still decides the parent of the merged context.
 Nothing about the parent goes unchecked: `NeoReferenceOwnership` refuses a link value or `parentId`
 of another tenant before this check (`NeoWritePreflight` for REST single and `/batch`, the MCP
@@ -3287,6 +3345,25 @@ Error details are keys of the `error` object: `field` and `index` (`invalid_valu
 `missing`, `updated` and `documentStatus` (`not_valid`), `documentStatus` (`not_editable`, `not_reviewable`: `error.status` already
 holds the HTTP code). The server texts are the English defaults of `InvoiceInboxMessages` (no
 `AD_MESSAGE` row, like discard and review); the SPA translates by `error.code`.
+
+**Payment method (ETP-6890).** The OCR schema also sends `payment_method_raw` (HOW it is paid, verbatim: "Transferencia",
+"Recibo domiciliado", "Pagado con tarjeta", and the whole sentence with its negations: "No se admite efectivo"; null only
+when the document says nothing about how to pay), separate from `payment_terms_raw` (WHEN it is paid; the prompt and its
+description now say it is never a method, an IBAN or bank text). It is a required key of the `purchase-invoice` schema in
+`ocr-config.json`; extractions stored before it lack the key and are read as null (instrument words found inside
+`payment_terms_raw` stand in for it). `PaymentMethodResolver` resolves it for the inbox and the MCP with one chain:
+document (rules, then whole-string trigram similarity: auto-pick at >= 80 % and >= 15 points ahead of the second,
+suggestions from 40 %, at most 10), then vendor memory (last 3 confirmed purchase invoices with the SAME method), then
+the vendor card (`PO_Paymentmethod_ID`), then the first valid method of the purchase invoice header combo, else empty and
+mandatory. The inbox header carries `paymentMethod`, `paymentMethodSource` (`printed|similar|history|vendor|default|manual`),
+`paymentMethodSimilarity`, `paymentMethodSuggestions`, `paymentMethodCandidates`, `paymentMethodRaw` and
+`paymentMethodCleared`; `setHeader {paymentMethodId}` edits it (`null` clears); a method that became unusable fails the
+confirm with `error_detail` code `payment_method_unusable`; a NEW vendor created at confirm gets the method on its card when
+the source is `printed`, `similar` or `manual`, an existing card is never touched. The MCP exposes the same resolution as the
+`payment_method` entry of `pendingDecisions` (blocking while empty or ambiguous) and as `paymentMethod` in the batch template.
+Same on every channel: no divergence to declare in §4.12.9 (the MCP only skips the adjusted flag and the vendor card, which
+exist for the inbox's own review and new-vendor flows). Contract and thresholds:
+`schema_forge/docs/plans/ETP-6890-api-contract.md`.
 
 **Payment terms and due date (ETP-6360).** The purchase invoice OCR schema sends
 `payment_terms_raw`, `payment_deadlines` (objects with `source`, `date`, and `days`), and
@@ -8942,6 +9019,7 @@ Other MCP-only refusals declared in §4.12.6:
 | create / update a customization's pre-hook serves by itself, e.g. `contacts/locationAddress` (ETP-5852) | the handler's own body | shaped like a generic write: `{data:{…}}` plus `url` when the entity has a page (`McpHookExecutor#servedRecordResult`); a refusal is unchanged |
 | aging detail (`showDetails`) per document (ETP-5852, M-153) | invoice number and date, buckets | MCP only: `docs[].dueDates` = the open installments `{dueDate, outstanding}` oldest first (only the overdue ones, due on or before `currentDate`, when `overdueOnly` is sent), from `FIN_Payment_Schedule` (`AgingDueDates`), described in `meta.columns` |
 | aging `overdueOnly` and contact selection (ETP-6741) | `overdueOnly: true` (aging-receivable and aging-payable): `current` is `0`; `total` is the sum of the overdue buckets (`days30`..`days150plus`) and `net` = overdue total − `credits` (can be negative); contacts with no overdue amount are dropped and, with `showDetails`, only documents with an overdue amount are listed. `meta.overdueOnly` echoes the flag when it was sent. REST-only selection params for exports: `visibleContactIds` (array: keeps only those contacts, in that order, duplicates and unauthorized ids ignored; `[]` returns no rows; `meta.hasContactSelection: true`) and `expandedContactIds` (array: only those contacts carry `docs`, which replaces `showDetails`); a non-array value answers **400** `Contact selections must be arrays`. `response.totals` is not returned. Contact rule: a contact is kept when its overdue amount is `> 0`, while documents are kept when overdue `!= 0`; a contact whose overdue nets to `<= 0` (e.g. only overdue credit notes) is dropped together with its documents (same rule as the earlier client-side filter). Deploy order: the GO backend must be deployed before (or with) the SPA; an older backend returns no `meta.overdueOnly`, so the SPA drops every overdue-only answer and the table stays empty (safe direction, no wrong figures) | the same `overdueOnly` rows and `meta.overdueOnly`; `meta.columns` omits `current`; `response.totals` sums the returned (overdue) rows; `docs[].dueDates` lists only installments due on or before `currentDate`. The selection params are not declared in the MCP tool schema (`reportParameters()`), so they are an SPA/export feature, not an agent one |
+| month / quarter columns of the P&L, balance sheet and trial balance (ETP-5850, ETP-6292, ETP-6293) | the interactive view cuts by **calendar** quarter (February to July: Feb-Mar, Apr-Jun, Jul) and compares each period with the same one last year or the previous one (balance sheet: the same date last year or the previous fiscal year's close) | `breakdown: "quarter"` counts three months from `dateFrom`'s month (Feb-Apr, May-Jul), and a breakdown has no comparison (`breakdown_with_compare` on the P&L and balance sheet; the trial balance has no comparison at all). Months are the same on both, and so are quarters when `dateFrom` is in the first month of one. Counting from `dateFrom` gives a February-January fiscal year its own quarters (ETP-5850) |
 | `chart-of-accounts/elementValue` without `parentId` (ETP-5852, M-135) | the SPA reads the client's only chart without naming it | `MCP_CONFIG.parent.optionalFor:[list,get]` (the chart is a per-client singleton). MCP reads go through the generic list/get (`ChartOfAccountsHandler` declines its native SQL for MCP), so filters, sort and `accountingElement` (the create's `parentId`) apply; the hierarchy enrichment still runs. The list holds **posting accounts only**, like the SPA's: the handler's `readPredicates` adds `e.summaryLevel = false` to the page and its count, so `totalRows` counts posting accounts; a `summaryLevel` (or `IsSummary`) filter lifts it to list the headings. Until ETP-6104 the post-hook dropped summary rows from a page core had already paged and counted, so a list sorted by `name` answered 0 rows and `totalRows` 0. `etendo_get` and writes by id are not scoped by it |
 | context of a read's pre-phase (ETP-5852) | n/a | `McpHookExecutor#runReadProvider` marks it `mcpOrigin`, like every other MCP hook context |
 | journal entries of a sales invoice (ETP-5852, M-81) | neither invoice window shows an accounting tab | `sales-invoice/accounting` is published read-only like `purchase-invoice/accounting` (`FactAcctHandler`, `parentId` = the invoice); `renderTab:false`, so the app is unchanged |
@@ -9898,7 +9976,7 @@ answer the same question differently, on purpose, and nothing in an MCP response
 | Valuation | quantity at the date x cost at the date | `m_storage_detail` quantity x `ETGO_PRODUCT_COST` |
 | Org scope | Natural tree of `orgId` (its descendants and its parents, org `0` included), warehouses limited to the role's orgs | Natural tree of the org (`getNaturalTree`) |
 | Zero stock | Counts a product with no stock in the KPIs ("without stock", "of N") even when the table leaves it out (`includeZeroStock` off); negative stock counts as stock | Lists zero-stock products only with `includeZeroStock` 
-| Never-moved products (ETP-6711) | Every active stockable product (`isstocked = 'Y'` and `producttype = 'I'`) of the scope counts, even with no `m_transaction` at all; with `includeZeroStock` they list in a "no stock history" group | With `includeZeroStock`, the same stockable products that never had a movement in any warehouse are listed too, in a second query: `warehouse` null, `qtyOnHand` 0, `unitCost` / `totalValuation` null, `noStockHistory: true` (every other row carries `noStockHistory: false`). The warehouse filter does not hide them (they belong to no warehouse). A requested one is still reported under `requested.products.noStock`. Without `includeZeroStock` the response is unchanged |
+| Never-moved products (ETP-6711) | Every active stockable product (`isstocked = 'Y'` and `producttype = 'I'`) of the scope counts, even with no `m_transaction` at all; with `includeZeroStock` they list in a "no stock history" group | With `includeZeroStock`, the same stockable products that never had a movement in any warehouse are listed too, in a second query: `warehouse` null, `qtyOnHand` 0, `unitCost` = `etgo_product_cost` and `totalValuation` 0 (both null when the product has no cost), `noStockHistory: true` (every other row carries `noStockHistory: false`). The warehouse filter does not hide them (they belong to no warehouse). A requested one is still reported under `requested.products.noStock`. Without `includeZeroStock` the response is unchanged |
 
 For **today** the two agree to the cent (units and value): `ETGO_PRODUCT_COST_AT` with today's date reads
 the same cutoff as `ETGO_PRODUCT_COST`. For any other date only the SQL contract can answer, and an agent
@@ -12241,13 +12319,15 @@ With `months=N` the two entries above are unchanged and two period KPIs are appe
 A list response carries one page, so a total drawn next to it covers the loaded rows only. `NeoListAggregateQuery` lets an entity customization run ONE grouped HQL query over the same filtered set the list used.
 
 - **Handover.** `NeoCrudHandler.handleDefault`, on a list GET (no record id), calls `NeoListAggregateQuery.remember(context, params)` with the params the list query was built from (sort and `_targetRecordId` removed). It is skipped for `_distinct` (FK dropdown) and `_summary` (grid summary) requests, so those pay nothing and `of(context)` is `null`. The customization's `afterHandle` gets it back with `NeoListAggregateQuery.of(context)` and calls `groupBy(select, groupBy)`. The state lives in a `NeoContext` attribute, so it never leaves the request.
+- **List contributors narrow the aggregates (ETP-6833).** A parameter a `NeoListContributor` narrows the list page by (custom fields: `attrFilters` / `attrFilterDef`) is not a DAL param, so the remembered set alone would cover rows the list does not show. `groupBy` therefore ANDs every contributor's `NeoListContributor#listNarrowing` (computed lazily from the remembered list context) onto core's joins and where clause; a total covers exactly the rows of the filtered list. `sortedOf`/`idsPage`/`count(extra…)` are not narrowed: their caller passes its own predicate.
+- **`_summary` narrowed by a contributor (ETP-6833).** `NeoReadPredicates#fetchRead` serves a `_summary` GET itself when a contributor narrows it: `NeoListAggregateQuery.forParams(params).summaryResponse(narrowing)` runs core's summary select clause (the functions `NeoQueryParamGuard` already validated) over core's joins and where plus the narrowing, and answers core's shape (`data: [{<field>: value, isGridSummary: true}]`, `startRow 0`, `endRow 1`, `totalRows 1`). Without a narrowing core answers it unchanged. REST single only: batch reads nothing and MCP sends no `_summary`, so there is no divergence to declare.
 - **Same filters as the grid.** The query service is built by core's own `createSetQueryService` (criteria, tab where clause, `readPredicates`, org filter), and the `OBQuery` carries the same readable org/client/active flags as `DataEntityQueryService.count()`. The row alias is `e`.
 - **`_distinct` value fetch (ETP-5561).** `GET …?_distinct=<field>` (REST single) runs `NeoListAggregateQuery#distinctValues` over the same filtered set as the list: tab where, parent filter, `readPredicates` AND the grid `criteria` (date range, subset tab, advanced and column filters). A filter dropdown therefore offers only values present in the current view; the caller omits the filtered field's own condition so its alternatives stay listed. Parameters:
   - `_distinct=<property>`: scalar or to-one property; FKs project through `.id` and return `{id, _identifier}`.
   - `_distinctSearch=<text>`: case-insensitive contains match on the value (or on the FK target's identifier), ANDed with the filters.
   - `_startRow/_endRow`: page window, capped at 200 values per page; one extra row is read to compute `hasMore`.
   - `criteria`: same format as the list; passes through `isCriteriaWithinLimits`. An old client that sends none gets the unfiltered values as before.
-  - List contributor parameters (ETP-6832): every `NeoListContributor#distinctNarrowing` ANDs its predicate onto the same set, so a parameter that narrows the list page (`attrFilters` / `attrFilterDef`, custom fields) narrows the values too. The predicate is a server-side constant and every request value is a named bind (ETP-6712). The fetch skips the hook pipeline, so a contributor runs its own toggle point there: a parameter it refuses is answered as is (custom fields: the same 403/400 the list gives). REST single only: no other channel serves `_distinct`, so there is no divergence to declare.
+  - List contributor parameters (ETP-6832): every `NeoListContributor#listNarrowing` ANDs its predicate onto the same set, so a parameter that narrows the list page (`attrFilters` / `attrFilterDef`, custom fields) narrows the values too. The predicate is a server-side constant and every request value is a named bind (ETP-6712). The fetch skips the hook pipeline, so a contributor runs its own toggle point there: a parameter it refuses is answered as is (custom fields: the same 403/400 the list gives). REST single only: no other channel serves `_distinct`, so there is no divergence to declare.
   - `_distinct`, `_distinctSearch`, `_sortBy`, `_orderBy` and `id` are stripped before core builds the query (`_distinct` would flip core into FK sub-entity mode, sort adds joins, `id` makes core read one record). Because `id` turns the request into a read by id for `NeoReadPredicates.forRestListGet`, `buildDistinctFilterParams` resolves the `REST_SINGLE` read predicate explicitly in that case: sending `&id=` never widens the values offered. Results are ordered ascending and exclude null values.
 - **A page in the list's own order, narrowed further (ETP-6591).** `remember` keeps the list's `_sortBy` apart (in its own context attribute), so the aggregate's set never carries it; `NeoListAggregateQuery.sortedOf(context)` returns the query over the same params plus that `_sortBy`. Its `idsPage(extraJoin, extraPredicate, extraParams, leadingOrder, first, max)` reads one page of ids as `core's joins + extraJoin + core's where AND (extraPredicate) order by leadingOrder, <core's _sortBy order, which always ends in the id>`, and `count(extraPredicate, extraParams)` the total over the same where without the extra join (the caller guarantees the join never multiplies rows). Both run with `FlushMode.MANUAL`. The fragments are server-side constants on `e`; request values go in `extraParams`, whose names must not start with core's `alias_` nor be OBQuery's `_dal_*` names (either would overwrite a core value). Implementer: the custom-field list filter/sort (`AttributeListQuery`, see `product-attributes.md`), which adds attribute `exists` clauses and a left join on the sorted value row.
 - **Channels.** REST single and REST batch only. MCP lists never go through `handleDefault`, so `of(context)` is `null` there and their responses do not grow.
@@ -13844,7 +13924,7 @@ year, not a point-in-time snapshot. Both handlers' `orgId` uses ORG-TREE semanti
 (`ad_isorgincluded`), unlike `report-trial-balance`/`report-journal-entries`'s exact-match `orgId`.
 
 **`generate_profit_loss`: dates without a year, and month/quarter columns (ETP-5850).** Two
-P&L-only parameters, so an agent can answer "how did we do this quarter" and "each month of the
+parameters (`breakdown` also on the balance sheet since ETP-6292, below), so an agent can answer "how did we do this quarter" and "each month of the
 quarter" the way the SPA's interactive report shows them (ETP-6239's Total / Month / Quarter views):
 - `yearId` is optional when BOTH `dateFrom` and `dateTo` are given: the dates alone bound the
   range (no year bind in the SQL). An agent often cannot pick the year id itself: a tenant can have
@@ -13856,10 +13936,49 @@ quarter" the way the SPA's interactive report shows them (ETP-6239's Total / Mon
   range's first month (`dateFrom`, or the year's first period start), so a July-June year's first
   quarter is July-September; the first and last slices are clipped to the range. Each slice is the
   same query over its dates with every row kept, so every row of the total has a value per column.
+  With `showOnlyAccountsWithValue` a row with a value in any column is listed even if its total is
+  zero, as in the SPA (ETP-6293; the balance sheet too): otherwise a column's accounts would not add
+  up to their parent.
   Refused with 400: an unknown value (`breakdown_invalid`), with `compareTo`
   (`breakdown_with_compare`), more than 24 periods (`breakdown_too_many_periods`, each period is
   one more query), or an inverted or empty range (`breakdown_range_invalid`).
 - The SPA's Node report engines are untouched: the breakdown is computed in Java for this tool.
+
+**Balance Sheet `breakdown` (ETP-6292).** The balance sheet takes the same `breakdown` (and the same
+400s), as the SPA's Mes / Trimestre columns of the balance do: each column is the **balance as of
+the period's last day**, not the activity inside it. The hooks are `supportsBreakdown()` (default:
+`hasLowerDateBounds()`, so only the P&L had it) and `slicePeriods(TreeQuery)` (default: the slice's
+dates, no year) in `AbstractAccountTreeReportHandler`; `BalanceSheetReportHandler` overrides both.
+- The range runs from `dateFrom` (default: `yearId`'s first period start) to `dateTo` (default:
+  its last period end). `dateFrom` still has no effect on the balance itself; with a breakdown it is
+  validated (`dateFrom_invalid`) and only starts the first column. `yearId` stays required.
+- The balance SQL is bound to a year (its end caps the amounts, its start splits the result
+  between 129 and 120, ETP-6405), so each column is queried with the fiscal year that holds its
+  end date, taken from `yearId`'s own calendar (a tenant may have several calendars with years of
+  the same dates). The calendar's years are read in one query. A range may cross fiscal years; a
+  column whose end date is in no year of that calendar is refused with 400
+  `breakdown_no_fiscal_year`.
+- Cost: one query per column, as the P&L (measured on prod data at 76–335 ms a column).
+
+**Trial Balance `breakdown` (ETP-6293).** `generate_report_trial_balance` takes `breakdown` =
+`none` | `month` | `quarter` too, as the SPA's Mes / Trimestre columns of the trial balance: every row
+gets `byPeriod` (period key → the row's **closing balance at that period's end**) and `meta.periods`
+lists the columns (`key`, `dateFrom`, `dateTo`), with the same keys, 24-period cap and 400s
+(`breakdown_invalid`, `breakdown_too_many_periods`) as the P&L. The handler is not an account-tree
+one: it reuses the pure helpers of `AccountTreeBreakdown` (`slicesFor`, `countError`, `write`).
+- Periods are counted from `dateFrom`'s month and clipped to `dateFrom`..`dateTo`; the SPA uses calendar
+  quarters (§4.12.9).
+- Each period is the same report run over its own dates (one query per period): opening before its
+  first day, `openingEntryAmount` and `includeClosingEntries` applied to it, by the same rules as the
+  SPA's `periodQuery` buckets. The last period's value equals the row's `closing_balance` unless the
+  range holds a year close with `includeClosingEntries` off: the range leaves its R/C entries out,
+  while the periods after them count them in their opening (income and expense accounts restart at 0
+  and the result account appears).
+- Rows are keyed as `TrialBalanceFolding.fold` does (account and, with `groupBy`, dimension value). A
+  row a period does not carry gets 0 there, and a row only a period carries is listed with zero range
+  amounts (`TrialBalanceFolding.withPeriodRows`), as in the SPA, so every period column nets to zero.
+- The organisation filter is the exact org, as in the rest of this handler (see
+  `report-trial-balance.md` → *Declared divergences*).
 
 **Request ids are scoped to the tenant (ETP-5793).** The report handlers run in admin mode, where a
 bare `OBDal.get` applies no client predicate. So `orgId` (every SQL report and the aging reports),
