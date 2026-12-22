@@ -929,11 +929,14 @@ credential stuffing (pentest PR291026.1, M3).
 - **Answer while locked or blocked:** `429` with code `LOGIN_RATE_LIMITED` and a `Retry-After`
   header (seconds). The check runs before the account lookup and the password check, so the correct
   password is refused too and no session is created. The lock ends by itself; no admin action.
+  Completing a password reset also clears the account lock (not the per-IP block).
 - **Parallel requests:** each attempt is reserved atomically before the password is checked, and
   attempts still being verified count. A burst gets at most 5 password checks per account per lock
   cycle and at most 20 per IP. A request refused during a lock never extends it.
 - **No account enumeration:** unknown emails and accounts without a password are counted and locked
   exactly like real ones, so the `401`/`429` sequence does not reveal which addresses exist.
+- **Memory:** accounts are tracked under a fixed-size digest of the email, and expired entries are
+  purged during sign-ins, at most once per minute.
 - **Single node:** counters live in the JVM (same basis as the portal limiter): production runs one
   `etendo-core` task, a restart clears them, and scaling out would make each task count on its own.
 - **Trusted proxies:** the IP limit relies on production's Tomcat `RemoteIpValve` trusting **only**

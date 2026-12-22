@@ -263,6 +263,33 @@ public class LoginAttemptLimiterTest {
     assertFalse(limiter.tryAcquire(" USER@example.test ", "10.3.1.1").isAllowed());
   }
 
+  @Test
+  public void aVeryLongEmailIsThrottledLikeAnyOtherAndKeptApartFromItsPrefix() {
+    String longEmail = "a".repeat(100_000) + "@example.test";
+    for (int i = 0; i < LoginAttemptLimiter.ACCOUNT_FREE_FAILURES; i++) {
+      fail(longEmail, "10.4.0." + i);
+    }
+    assertFalse(limiter.tryAcquire(longEmail, "10.4.1.1").isAllowed());
+    assertTrue(limiter.tryAcquire(longEmail + "x", "10.4.1.2").isAllowed());
+  }
+
+  @Test
+  public void expiredEntriesArePurgedByLaterSignInsWellBelowCapacity() {
+    for (int i = 0; i < 10; i++) {
+      fail("old" + i + "@example.test", "10.5.0." + i);
+    }
+    advance(LoginAttemptLimiter.ACCOUNT_FAILURE_MEMORY);
+    limiter.tryAcquire(ACCOUNT, IP);
+    assertEquals("only the new account and IP remain", 2, limiter.trackedKeys());
+  }
+
+  @Test
+  public void clearingAnAccountLiftsItsLock() {
+    failTimes(LoginAttemptLimiter.ACCOUNT_FREE_FAILURES);
+    limiter.clearAccount("User@Example.Test");
+    assertTrue(limiter.tryAcquire(ACCOUNT, "198.51.100.5").isAllowed());
+  }
+
   /** Fires 50 simultaneous attempts, all of which then fail; returns how many were allowed. */
   private int burst(java.util.function.IntFunction<String> account,
       java.util.function.IntFunction<String> ip) throws Exception {

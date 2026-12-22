@@ -3640,6 +3640,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         return;
       }
       EtendoGoJwtDalHelper.consumePasswordReset(account, hashPassword(password), new Date());
+      // ETP-6781 — the owner proved control of the mailbox: do not keep them waiting out a lock.
+      loginAttemptLimiter.clearAccount(account.getEmail());
       // ETP-5003 — the security notice belongs to every password change, not only the one made
       // from inside the app. This is the path an attacker with a stolen reset link would take, so
       // it is the one where the owner most needs to be told.

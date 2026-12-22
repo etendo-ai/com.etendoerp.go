@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
+import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.lang3.StringUtils;
 
 /**
@@ -58,9 +59,10 @@ import org.apache.commons.lang3.StringUtils;
  * on its own. The client IP is {@code getRemoteAddr()}, which is the real client only because
  * production's {@code RemoteIpValve} trusts just the known proxies.
  *
- * <p>Bounded by construction: past {@link #MAX_TRACKED_KEYS} keys per map, expired entries are
- * purged and, if it is still full, the new key is simply not tracked. The map is never cleared
- * wholesale, because that would let an attacker reset every lock by flooding distinct emails.
+ * <p><b>Bounded memory.</b> An account is tracked under a digest of its email, so every entry has
+ * the same size whatever was typed. Expired entries are purged on {@link #tryAcquire}, at most once
+ * per {@link #PURGE_INTERVAL}. Past {@link #MAX_TRACKED_KEYS} live keys per map a new key is simply
+ * not tracked. The map is never cleared wholesale, because that would reset every lock.
  */
 final class LoginAttemptLimiter {
 
@@ -76,10 +78,11 @@ final class LoginAttemptLimiter {
   static final int IP_MAX_FAILURES = 20;
   /** Fixed window of the per-IP count. */
   static final Duration IP_WINDOW = Duration.ofMinutes(15);
-  /** Keys tracked per map before expired ones are purged and new ones are left untracked. */
+  /** Live keys tracked per map before new ones are left untracked. */
   static final int MAX_TRACKED_KEYS = 100_000;
 
-  private static final long PURGE_INTERVAL_MILLIS = 10_000L;
+  /** Minimum time between two scans for expired entries. */
+  static final Duration PURGE_INTERVAL = Duration.ofMinutes(1);
 
   static final String SCOPE_ACCOUNT = "account";
   static final String SCOPE_IP = "ip";
@@ -176,8 +179,7 @@ final class LoginAttemptLimiter {
   private final Map<String, IpEntry> ips = new ConcurrentHashMap<>();
   private final Map<String, AccountEntry> accounts = new ConcurrentHashMap<>();
   private final Clock clock;
-  private final AtomicLong lastIpPurge = new AtomicLong();
-  private final AtomicLong lastAccountPurge = new AtomicLong();
+  private final AtomicLong lastPurge = new AtomicLong();
 
   LoginAttemptLimiter() {
     this(Clock.systemUTC());
@@ -213,9 +215,10 @@ final class LoginAttemptLimiter {
    * @param ipKey the client address; blank maps to a fixed key
    */
   Attempt tryAcquire(String accountKey, String ipKey) {
-    String account = normalize(accountKey);
+    String account = accountKey(accountKey);
     String ip = normalize(ipKey);
     long now = clock.millis();
+    purgeExpired(now);
 
     IpResult ipResult = reserveIpSlot(ip, now);
     if (ipResult.refused) {
@@ -233,7 +236,6 @@ final class LoginAttemptLimiter {
 
   private IpResult reserveIpSlot(String ip, long now) {
     IpResult result = new IpResult();
-    makeRoom(ips, now, lastIpPurge);
     ips.compute(ip, (k, old) -> {
       if (old == null && ips.size() >= MAX_TRACKED_KEYS) {
         return null; // full: do not track a new key
@@ -257,7 +259,6 @@ final class LoginAttemptLimiter {
 
   private AccountResult reserveAccount(String account, long now) {
     AccountResult result = new AccountResult();
-    makeRoom(accounts, now, lastAccountPurge);
     accounts.compute(account, (k, old) -> {
       if (old == null && accounts.size() >= MAX_TRACKED_KEYS) {
         return null; // full: do not track; the IP limit still applies
@@ -340,21 +341,30 @@ final class LoginAttemptLimiter {
   }
 
   /**
-   * When a map is at capacity, drops the entries that no longer carry any state. Throttled to one
-   * scan per {@link #PURGE_INTERVAL_MILLIS}, so a map full of live entries does not cost an O(n)
-   * scan on every sign-in.
+   * Drops the entries that no longer carry any state. Amortised on the callers instead of a timer
+   * thread, and throttled so it does not cost an O(n) scan on every sign-in.
    */
-  private void makeRoom(Map<String, ?> map, long now, AtomicLong lastPurge) {
+  private void purgeExpired(long now) {
     long last = lastPurge.get();
-    if (map.size() < MAX_TRACKED_KEYS || now - last < PURGE_INTERVAL_MILLIS
-        || !lastPurge.compareAndSet(last, now)) {
+    if (now - last < PURGE_INTERVAL.toMillis() || !lastPurge.compareAndSet(last, now)) {
       return;
     }
-    if (map == ips) {
-      ips.values().removeIf(e -> now - e.windowStart >= IP_WINDOW.toMillis());
-    } else {
-      accounts.values().removeIf(e -> e.forgettable(now));
-    }
+    ips.values().removeIf(e -> now - e.windowStart >= IP_WINDOW.toMillis());
+    accounts.values().removeIf(e -> e.forgettable(now));
+  }
+
+  /** Forgets the failures and any lock of an account, e.g. once its password has been reset. */
+  void clearAccount(String email) {
+    accounts.remove(accountKey(email));
+  }
+
+  /** Number of accounts and IPs currently held. */
+  int trackedKeys() {
+    return accounts.size() + ips.size();
+  }
+
+  private static String accountKey(String email) {
+    return DigestUtils.sha256Hex(normalize(email));
   }
 
   private static String normalize(String key) {

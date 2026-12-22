@@ -274,6 +274,41 @@ public class GoSessionEndpointsTest {
   }
 
   @Test
+  public void aPasswordResetLiftsTheAccountLock() throws Exception {
+    servlet.loginAttemptLimiter = new LoginAttemptLimiter(
+        Clock.fixed(Instant.parse("2026-12-21T10:00:00Z"), ZoneOffset.UTC));
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn("ACC1");
+    when(account.getEmail()).thenReturn("User@Example.Test");
+    when(account.getPasswordHash()).thenReturn(storedHash(PASSWORD));
+    when(goSessionService.create(eq("ACC1"), eq("password"), any(), any())).thenReturn(
+        new IssuedGoSession("sess", "refresh", "csrf", new GoSessionRecord()));
+
+    CapturedResponse reset = new CapturedResponse();
+    CapturedResponse after = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail(EMAIL)).thenReturn(account);
+      dal.when(() -> EtendoGoJwtDalHelper.hasLocalPassword(account)).thenReturn(true);
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByResetTokenHash(anyString(), any()))
+          .thenReturn(account);
+      for (int i = 0; i < LoginAttemptLimiter.ACCOUNT_FREE_FAILURES; i++) {
+        servlet.doPost(jsonPost("/session",
+            new JSONObject().put("email", EMAIL).put("password", "bad")),
+            new CapturedResponse().response);
+      }
+      servlet.doPost(jsonPost("/password-reset/confirm",
+          new JSONObject().put("token", "reset-token").put("password", PASSWORD)),
+          reset.response);
+      servlet.doPost(jsonPost("/session",
+          new JSONObject().put("email", EMAIL).put("password", PASSWORD)), after.response);
+    }
+
+    assertEquals(200, reset.status);
+    assertEquals(200, after.status);
+  }
+
+  @Test
   public void unknownEmailIsLockedLikeARealOneAndLoginSharesTheLimiter() throws Exception {
     servlet.loginAttemptLimiter = new LoginAttemptLimiter();
     int[] statuses = new int[LoginAttemptLimiter.ACCOUNT_FREE_FAILURES + 1];
