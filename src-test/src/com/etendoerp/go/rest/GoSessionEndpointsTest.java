@@ -65,6 +65,7 @@ import com.etendoerp.go.schemaforge.data.Account;
 import com.etendoerp.go.session.GoSessionRecord;
 import com.etendoerp.go.session.GoSessionRoleReconciler;
 import com.etendoerp.go.session.GoSessionSecurity;
+import com.etendoerp.go.session.InMemoryGoSessionStore;
 import com.etendoerp.go.session.GoSessionService;
 import com.etendoerp.go.session.IssuedGoSession;
 import com.etendoerp.go.session.SessionRoleRevokedException;
@@ -278,6 +279,248 @@ public class GoSessionEndpointsTest {
 
       hubSpot.verify(() -> HubSpotOutbox.accountCreated(any()), never());
     }
+  }
+
+  // ===================== ETP-6778: confirming the address ends the sign-up sessions =====================
+  // These run the REAL GoSessionService over an in-memory store (no mock of the service), so they
+  // prove the attacker's session stops resolving, not just that a method was called.
+
+  private static final String ATTACKER_ACCOUNT = "ACC-PENDING";
+
+  private Account pendingAccount() {
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn(ATTACKER_ACCOUNT);
+    when(account.getEmail()).thenReturn(EMAIL);
+    when(account.getName()).thenReturn("Owner");
+    return account;
+  }
+
+  private static void recordOrder(List<String> events, String event,
+      MockedStatic<EmailVerificationDalHelper> verify) {
+    verify.when(() -> EmailVerificationDalHelper.dropUnprovenCredentials(any(), any()))
+        .thenAnswer(inv -> {
+          events.add(event);
+          return null;
+        });
+  }
+
+  private static EtendoGoJwtServlet servletOver(GoSessionService sessions,
+      EtendoGoSsoProviderRegistry registry) {
+    return new EtendoGoJwtServlet(mock(TransactionalAuthEmailSender.class), registry, sessions);
+  }
+
+  @Test
+  public void aSignUpSessionDiesWhenTheOwnerFollowsTheLoginLink() throws Exception {
+    GoSessionService sessions = new GoSessionService(new InMemoryGoSessionStore());
+    IssuedGoSession attacker = sessions.create(ATTACKER_ACCOUNT, "register", "attacker-ua", null);
+    IssuedGoSession bystander = sessions.create("ACC-OTHER", "password", null, null);
+    EtendoGoJwtServlet linkServlet = servletOver(sessions, ssoRegistry);
+    Account account = pendingAccount();
+    CapturedResponse resp = new CapturedResponse();
+    List<String> events = new ArrayList<>();
+
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class);
+        MockedStatic<SignupAccountDalHelper> signup = mockStatic(SignupAccountDalHelper.class);
+        MockedStatic<EmailVerificationDalHelper> verify =
+            mockStatic(EmailVerificationDalHelper.class);
+        MockedStatic<EtendoGoDalHelper> commit = mockStatic(EtendoGoDalHelper.class);
+        MockedStatic<HubSpotOutbox> hubSpot = mockStatic(HubSpotOutbox.class)) {
+      signup.when(() -> SignupAccountDalHelper.findAccountByLoginLinkHash(anyString(), any()))
+          .thenReturn(account);
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountById(ATTACKER_ACCOUNT))
+          .thenReturn(account);
+      verify.when(() -> EmailVerificationDalHelper.isEmailVerificationPending(account))
+          .thenReturn(true);
+      recordOrder(events, "drop", verify);
+      signup.when(() -> SignupAccountDalHelper.consumeLoginLink(any(), any())).thenAnswer(inv -> {
+        events.add("consume");
+        return null;
+      });
+
+      linkServlet.doPost(jsonPost("/session/link", new JSONObject().put("token", "link-token")),
+          resp.response);
+
+      // The password and legacy token go first, then the link is consumed (same transaction).
+      assertEquals(java.util.List.of("drop", "consume"), events);
+    }
+
+    assertEquals(200, resp.status);
+    assertNull("the attacker's registration session must be dead", sessions.resolve(
+        attacker.getSessionToken()));
+    assertNull("and so must its refresh token", sessions.refresh(attacker.getRefreshToken()));
+    assertNotNull("another account is untouched", sessions.resolve(bystander.getSessionToken()));
+    String newSessionCookie = resp.cookie(GoSessionSecurity.COOKIE_NAME);
+    assertNotNull("the owner who clicked is signed in", newSessionCookie);
+    String newToken = newSessionCookie.substring((GoSessionSecurity.COOKIE_NAME + "=").length(),
+        newSessionCookie.indexOf(';'));
+    assertNotNull(sessions.resolve(newToken));
+  }
+
+  @Test
+  public void aSignUpSessionDiesWhenTheAddressIsConfirmedByMail() throws Exception {
+    GoSessionService sessions = new GoSessionService(new InMemoryGoSessionStore());
+    IssuedGoSession attacker = sessions.create(ATTACKER_ACCOUNT, "register", null, null);
+    EtendoGoJwtServlet verifyServlet = servletOver(sessions, ssoRegistry);
+    Account account = pendingAccount();
+    CapturedResponse resp = new CapturedResponse();
+    List<String> events = new ArrayList<>();
+
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EmailVerificationDalHelper> verify =
+            mockStatic(EmailVerificationDalHelper.class);
+        MockedStatic<EtendoGoDalHelper> commit = mockStatic(EtendoGoDalHelper.class);
+        MockedStatic<HubSpotOutbox> hubSpot = mockStatic(HubSpotOutbox.class)) {
+      verify.when(() -> EmailVerificationDalHelper.findAccountByVerifyTokenHash(anyString(),
+          any())).thenReturn(account);
+      verify.when(() -> EmailVerificationDalHelper.isEmailVerified(account)).thenReturn(false);
+      recordOrder(events, "drop", verify);
+      verify.when(() -> EmailVerificationDalHelper.consumeEmailVerification(any(), any(), any()))
+          .thenAnswer(inv -> {
+            events.add("consume");
+            return null;
+          });
+
+      verifyServlet.doPost(jsonPost("/verify-email", new JSONObject().put("token", "tok")),
+          resp.response);
+
+      assertEquals(java.util.List.of("drop", "consume"), events);
+    }
+
+    assertEquals(200, resp.status);
+    assertNull(sessions.resolve(attacker.getSessionToken()));
+  }
+
+  @Test
+  public void aSignUpSessionDiesWhenTheAddressIsConfirmedBySso() throws Exception {
+    GoSessionService sessions = new GoSessionService(new InMemoryGoSessionStore());
+    IssuedGoSession attacker = sessions.create(ATTACKER_ACCOUNT, "register", null, null);
+    EtendoGoSsoProviderRegistry registry = mock(EtendoGoSsoProviderRegistry.class);
+    EtendoGoSsoAssertion assertion = mock(EtendoGoSsoAssertion.class);
+    when(assertion.getProvider()).thenReturn("google");
+    when(assertion.getSubject()).thenReturn("sub-1");
+    when(assertion.getEmail()).thenReturn(EMAIL);
+    when(assertion.getName()).thenReturn("Owner");
+    when(registry.verify(eq("google"), any(), anyString())).thenReturn(assertion);
+    EtendoGoJwtServlet ssoServlet = servletOver(sessions, registry);
+    Account account = pendingAccount();
+    CapturedResponse resp = new CapturedResponse();
+    List<String> events = new ArrayList<>();
+
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class);
+        MockedStatic<EmailVerificationDalHelper> verify =
+            mockStatic(EmailVerificationDalHelper.class);
+        MockedStatic<EtendoGoDalHelper> commit = mockStatic(EtendoGoDalHelper.class);
+        MockedStatic<HubSpotOutbox> hubSpot = mockStatic(HubSpotOutbox.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountBySsoIdentity("google", "sub-1"))
+          .thenReturn(account);
+      verify.when(() -> EmailVerificationDalHelper.isEmailVerificationPending(account))
+          .thenReturn(true);
+
+      recordOrder(events, "drop", verify);
+      dal.when(() -> EtendoGoJwtDalHelper.updateSsoSession(any(), any(), any(), any()))
+          .thenAnswer(inv -> {
+            events.add("update");
+            return null;
+          });
+
+      ssoServlet.doPost(jsonPost("/session/sso/google",
+          new JSONObject().put("credential", "google-id-token")), resp.response);
+
+      assertEquals(java.util.List.of("drop", "update"), events);
+    }
+
+    assertEquals(200, resp.status);
+    assertNull(sessions.resolve(attacker.getSessionToken()));
+    String cookie = resp.cookie(GoSessionSecurity.COOKIE_NAME);
+    assertNotNull("the SSO user is signed in", cookie);
+    assertNotNull(sessions.resolve(cookie.substring((GoSessionSecurity.COOKIE_NAME + "=").length(),
+        cookie.indexOf(';'))));
+  }
+
+  @Test
+  public void aLoginLinkOfAnAlreadyConfirmedAccountKeepsTheOtherSessions() throws Exception {
+    // Edge case: a signup-API link of a confirmed account is not a confirmation.
+    GoSessionService sessions = new GoSessionService(new InMemoryGoSessionStore());
+    IssuedGoSession existing = sessions.create(ATTACKER_ACCOUNT, "password", null, null);
+    EtendoGoJwtServlet linkServlet = servletOver(sessions, ssoRegistry);
+    Account account = pendingAccount();
+
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class);
+        MockedStatic<SignupAccountDalHelper> signup = mockStatic(SignupAccountDalHelper.class);
+        MockedStatic<EmailVerificationDalHelper> verify =
+            mockStatic(EmailVerificationDalHelper.class);
+        MockedStatic<HubSpotOutbox> hubSpot = mockStatic(HubSpotOutbox.class)) {
+      signup.when(() -> SignupAccountDalHelper.findAccountByLoginLinkHash(anyString(), any()))
+          .thenReturn(account);
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountById(ATTACKER_ACCOUNT))
+          .thenReturn(account);
+
+      linkServlet.doPost(jsonPost("/session/link", new JSONObject().put("token", "link-token")),
+          new CapturedResponse().response);
+
+      verify.verify(() -> EmailVerificationDalHelper.dropUnprovenCredentials(any(), any()),
+          never());
+    }
+
+    assertNotNull(sessions.resolve(existing.getSessionToken()));
+  }
+
+  @Test
+  public void reClickingAConfirmationLinkKeepsTheSessionsOpenedAfterIt() throws Exception {
+    // Edge case: /verify-email on an address that is already proven revokes and drops nothing.
+    GoSessionService sessions = new GoSessionService(new InMemoryGoSessionStore());
+    IssuedGoSession laterSession = sessions.create(ATTACKER_ACCOUNT, "password", null, null);
+    EtendoGoJwtServlet verifyServlet = servletOver(sessions, ssoRegistry);
+    Account account = pendingAccount();
+    CapturedResponse resp = new CapturedResponse();
+
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EmailVerificationDalHelper> verify =
+            mockStatic(EmailVerificationDalHelper.class)) {
+      verify.when(() -> EmailVerificationDalHelper.findAccountByVerifyTokenHash(anyString(),
+          any())).thenReturn(account);
+      verify.when(() -> EmailVerificationDalHelper.isEmailVerified(account)).thenReturn(true);
+
+      verifyServlet.doPost(jsonPost("/verify-email", new JSONObject().put("token", "tok")),
+          resp.response);
+
+      verify.verify(() -> EmailVerificationDalHelper.dropUnprovenCredentials(any(), any()),
+          never());
+    }
+
+    assertEquals(200, resp.status);
+    assertNotNull(sessions.resolve(laterSession.getSessionToken()));
+  }
+
+  @Test
+  public void anInvalidConfirmationTokenRevokesNothing() throws Exception {
+    // The endpoints are public: a wrong token must never become a remote sign-out.
+    GoSessionService sessions = new GoSessionService(new InMemoryGoSessionStore());
+    IssuedGoSession existing = sessions.create(ATTACKER_ACCOUNT, "password", null, null);
+    EtendoGoJwtServlet servletUnderTest = servletOver(sessions, ssoRegistry);
+
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EmailVerificationDalHelper> verify =
+            mockStatic(EmailVerificationDalHelper.class);
+        MockedStatic<SignupAccountDalHelper> signup = mockStatic(SignupAccountDalHelper.class)) {
+      verify.when(() -> EmailVerificationDalHelper.findAccountByVerifyTokenHash(anyString(),
+          any())).thenReturn(null);
+      signup.when(() -> SignupAccountDalHelper.findAccountByLoginLinkHash(anyString(), any()))
+          .thenReturn(null);
+
+      servletUnderTest.doPost(jsonPost("/verify-email", new JSONObject().put("token", "bad")),
+          new CapturedResponse().response);
+      servletUnderTest.doPost(jsonPost("/session/link", new JSONObject().put("token", "bad")),
+          new CapturedResponse().response);
+
+      verify.verify(() -> EmailVerificationDalHelper.dropUnprovenCredentials(any(), any()),
+          never());
+    }
+
+    assertNotNull(sessions.resolve(existing.getSessionToken()));
   }
 
   @Test

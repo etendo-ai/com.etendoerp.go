@@ -122,6 +122,42 @@ public class EtendoGoJwtServletEnvironmentsTest extends EtendoGoJwtServletTestSu
   }
 
   /**
+   * ETP-6778 — environments are matched to an account by email, so an {@code AD_User} invited
+   * before its person registered would be listed for whoever typed that address. Until the address
+   * is confirmed the list is empty and the email match is never even queried.
+   */
+  @Test
+  public void anUnconfirmedAccountListsNoEnvironments() throws Exception {
+    ResponseCapture resp = mockResponse();
+    HttpServletRequest req = mockRequest("/environments");
+    when(req.getHeader("Authorization")).thenReturn("Bearer valid-token");
+    Account account = mock(Account.class);
+    when(account.getEmail()).thenReturn("user@test.com");
+    when(account.get(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH)).thenReturn("pending-hash");
+    SubscriptionService subscriptionService = mock(SubscriptionService.class);
+    when(subscriptionService.findLatestForClients(any())).thenReturn(new java.util.HashMap<>());
+    servlet.subscriptionService = subscriptionService;
+
+    try (var ctxMock = mockStatic(OBContext.class);
+         var dalMock = mockStatic(EtendoGoJwtDalHelper.class)) {
+      dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByBearerToken("valid-token"))
+          .thenReturn(account);
+      dalMock.when(() -> EtendoGoJwtDalHelper.quotaReport(any()))
+          .thenReturn(com.etendoerp.go.usage.quota.EnvironmentQuotaReport.empty());
+
+      servlet.doGet(req, resp.response);
+
+      dalMock.verify(() -> EtendoGoJwtDalHelper.findEnvironmentUsersByAccountEmail(anyString()),
+          org.mockito.Mockito.never());
+    }
+
+    assertEquals(200, resp.status);
+    JSONObject body = new JSONObject(resp.body());
+    assertEquals(0, body.getJSONArray("environments").length());
+    assertEquals("user@test.com", body.getString("accountEmail"));
+  }
+
+  /**
    * ETP-5051 (O-1b) — "Mis empresas" dates each row by its own environment. End to end through
    * {@code handleEnvironments} and the real {@code buildEnvironmentJson}: two renewing tenants
    * each carry their OWN {@code CURRENT_PERIOD_END} as {@code renewalAt} ({@link

@@ -130,8 +130,10 @@ final class EmailVerificationDalHelper {
    * this account and the endpoint can answer 200 instead of "invalid token" — people re-click
    * confirmation links, and some mail clients fetch them unprompted. Once the verified timestamp is
    * set that token grants nothing, so there is nothing left to replay. And it does not touch the
-   * session token: the account holder is usually signed in already, and signing them out here
-   * would dump them out of the onboarding they are in the middle of.
+   * session token itself: ETP-6778 moved ending the credentials issued before the proof to the
+   * caller, which runs {@link #dropUnprovenCredentials} and revokes the cookie sessions first.
+   * Doing it there keeps the clicker of a login link signed in, because their new session is opened
+   * afterwards.
    *
    * <p>ETP-6791: when the presented token is also the account's login link (the welcome and resend
    * mails store one token as both, see {@link #storeEmailVerifyToken}), it is single-use for every
@@ -161,6 +163,34 @@ final class EmailVerificationDalHelper {
     }
     OBDal.getInstance().save(account);
     flushAndCommit();
+  }
+
+  /**
+   * ETP-6778: drops the credentials an account could hold before its address was proven, so
+   * whoever typed the address at sign-up cannot keep a way in after the real owner confirms it.
+   *
+   * <p>Clears the local password (set at registration, or enrolled from the sign-up session), the
+   * legacy bearer token and any pending reset token. {@code PASSWORD_CHANGED} is stamped only when
+   * a password was actually removed. The owner sets a password again through "Forgot password?".
+   * The cookie sessions live in {@code ETGO_GO_SESSION} and are revoked by the caller.
+   *
+   * <p>Saves without committing: the confirming call that follows
+   * ({@link #consumeEmailVerification}, {@code consumeLoginLink}, {@code updateSsoSession})
+   * commits everything in one transaction, so a failure there leaves nothing dropped.
+   *
+   * @param account the account whose address is being proven
+   * @param provenAt the moment of the proof
+   */
+  static void dropUnprovenCredentials(Account account, Date provenAt) {
+    boolean hadPassword = account.getPasswordHash() != null;
+    account.setPasswordHash(null);
+    account.setSessionToken(null);
+    account.set(Account.PROPERTY_RESETTOKENHASH, null);
+    account.set(Account.PROPERTY_RESETTOKENEXPIRES, null);
+    if (hadPassword) {
+      account.set(Account.PROPERTY_PASSWORDCHANGED, provenAt);
+    }
+    OBDal.getInstance().save(account);
   }
 
   static boolean isEmailVerified(Account account) {

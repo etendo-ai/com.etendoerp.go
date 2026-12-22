@@ -143,7 +143,7 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
             + "referenceYearId's own fiscal year-end bound. Only meaningful when compareTo "
             + "is true.").orElseThrow());
     params.add(NeoReportParam.options(PARAM_BREAKDOWN,
-        "Balance per period, as the app's Month / Quarter views (ETP-6292): 'month' or "
+        "Balance per period, as the app's Month / Quarter views: 'month' or "
             + "'quarter' adds byPeriod to every row (period key -> the balance as of that "
             + "period's last day) and lists the columns in meta.periods (key, dateFrom, dateTo). "
             + "The range runs from dateFrom (default: yearId's first period start) to dateTo "

@@ -35,6 +35,10 @@ Configure `ETGO_INBOUND_MAIL_DOMAIN` with the same dedicated subdomain as `Inbou
 
 Platform must associate each enabled organization alias with its own active technical user in `ETGO_MAIL_ALIAS.INVOICE_USER_ID`. Use a technical role whose writable organization is the alias organization and whose readable organizations follow that organization’s natural hierarchy and the common reference data at organization `0`. This association is operational configuration and is unavailable to organization administrators through the settings endpoint. Until the association is installed, the UI reports that delivery is pending setup and the worker keeps accepted receipts staged.
 
+## Verify attachment delivery
+
+Send a synthetic PDF larger than 16 KiB as a Base64 attachment and compare the stored PDF byte for byte with the original. The reader decodes the full attachment up to the same 10 MiB limit as manual uploads. It reads at most one extra byte so the consumer can reject oversized files with `attachment_too_large` before storage. A `DELIVERED` receipt records the handoff to Invoice Inbox. Check the document separately for OCR results.
+
 ## Preview legacy address changes
 
 New organizations start with a normalized organization name. Saving an address reserves it
