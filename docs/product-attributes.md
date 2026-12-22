@@ -213,19 +213,22 @@ included, plus the read predicate), see "NEO contract".
   query for the same DAL params the normal list uses (`NeoListAggregateQuery.sortedOf`): `criteria`, `_sortBy`, the
   header-tab where clause and read predicate (`whereAndFilterClause`), the readable client/organization filters and
   the active filter are all core's. On top of it the attribute part adds only the attribute `exists` clauses (AND)
-  and, with `attrSortDef`, a left join on the sort definition's value row. The page therefore holds exactly the rows
-  a normal list with the same parameters returns, filtered further by the attributes. With an attribute sort the
-  order is `attribute value [asc|desc] nulls last`, then the list's own `_sortBy` order, then the id; the count uses
-  the same where (without the sort join, which never changes the number of rows: one value per record and
-  definition). Every request value is a bind parameter (`attr*` names, never core's `alias_N` nor OBQuery's
-  `_dal_*`). The page reads as many rows as `_endRow` asks, up to 10000 (the SPA's `MAX_REPORT_ROWS`), above the
-  export default (`importConfig.limit.maxRows`, 5000); the ceiling only bounds the id list spliced into the row read.
-  A file export of the list (`export=csv|xlsx`) is this same GET streamed to a file (`NeoCsvExportService`), so it
-  honours the attribute filter and sort. The SPA's list print does not send the list query at all (debt item
-  `server-export-attr-filters-unverified` of the custom-fields flag, `flags-registry.json`).
-- The sort value is `numberValue` for a number, `dateValue` for a date and `textValue` for text **and list**: a list
-  attribute sorts by the option **key** it stores, not by the label the grid shows (recorded debt,
-  `list-attribute-sorts-by-key`).
+  and, with `attrSortDef`, a left join on the sort definition's value row (and, for a list, on the value's option).
+  The page therefore holds exactly the rows a normal list with the same parameters returns, filtered further by the
+  attributes. With an attribute sort the order is `attribute value [asc|desc] nulls last`, then the list's own
+  `_sortBy` order, then the id; the count uses the same where (without the sort joins, which never change the number
+  of rows: one value per record and definition, one option per definition and key). Every request value is a bind
+  parameter (`attr*` names, never core's `alias_N` nor OBQuery's `_dal_*`). The page reads as many rows as `_endRow`
+  asks, up to 10000 (the SPA's `MAX_REPORT_ROWS`), above the export default (`importConfig.limit.maxRows`, 5000); the
+  ceiling only bounds the id list spliced into the row read. A file export of the list (`export=csv|xlsx`) is this
+  same GET streamed to a file (`NeoCsvExportService`), so it honours the attribute filter and sort. The SPA's list
+  print does not send the list query at all (debt item `server-export-attr-filters-unverified` of the custom-fields
+  flag, `flags-registry.json`).
+- The sort value is `numberValue` for a number, `dateValue` for a date and `textValue` for text. A **list**
+  sorts by what the grid shows (ETP-6835): the option **label** (`name`, not translated), or the stored key when no
+  readable active option has it; options with the same label tie. Its filters still match the key. The order is the
+  database collation, as for text. The public API sort uses the same order although its responses carry the option
+  code.
 - Attribute filter/sort parameters on a read by id answer 400 `custom_fields_with_record_id`
   (`messageKeys: [ETGO_CustomFieldsWithRecordId]`), for a query-string `id` and for the path id
   (`GET /<spec>/<entity>/<id>?attrFilters=…`) alike (ETP-6591; the path id used to answer 200 and ignore them): a read
