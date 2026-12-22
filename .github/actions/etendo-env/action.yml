@@ -229,7 +229,7 @@ runs:
         bbdd.password=tad
         nexusUser=${NEXUS_USER}
         nexusPassword=${NEXUS_PASSWORD}
-        githubUser=etendobot
+        githubUser=EtendoAI-bot
         githubToken=${ETENDOBOT_TOKEN}
         ETENDO_HOST=http://localhost:8080/etendo
         docker_com.etendoerp.go=true

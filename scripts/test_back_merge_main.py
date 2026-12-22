@@ -169,6 +169,15 @@ class BackMergeMainTest(unittest.TestCase):
         self.assertEqual(self.gh_calls('pr edit'), [])
         self.assertEqual(len(self.gh_calls('pr merge')), 1)
 
+    def test_never_assigns_the_other_bot_while_both_are_in_use(self):
+        self.hotfix()
+        for bot, other in (('EtendoAI-bot', 'etendobot'), ('etendobot', 'EtendoAI-bot')):
+            with self.subTest(bot=bot, other=other):
+                result = self.run_script(GH_STUB_BOT=bot, GH_STUB_COMMIT_AUTHOR=other,
+                                         GH_STUB_MERGED_NUMBER='60', GH_STUB_MERGED_BY=other)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(other, ' '.join(self.gh_calls('pr edit')))
+
     def test_a_clean_cut_brings_only_its_merge_commit(self):
         self.git('checkout', '-q', 'develop')
         self.commit('c.txt', 'feature\n', 'Feature ETP-1234: Add a feature')

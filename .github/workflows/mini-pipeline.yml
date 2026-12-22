@@ -192,7 +192,7 @@ jobs:
           bbdd.password=tad
           nexusUser=${{ secrets.NEXUS_USER }}
           nexusPassword=${{ secrets.NEXUS_PASSWORD }}
-          githubUser=etendobot
+          githubUser=EtendoAI-bot
           githubToken=${{ secrets.ETENDOBOT_TOKEN }}
           etendo.go.runtime.environment=local
           allow.root=true

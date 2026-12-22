@@ -62,7 +62,7 @@ jobs:
       - name: Create gradle.properties
         run: |
           {
-          echo "githubUser=etendobot"
+          echo "githubUser=EtendoAI-bot"
           echo "githubToken=${{ secrets.ETENDOBOT_TOKEN }}"
           echo "repositoryUser=${{ secrets.NEXUS_USER }}"
           echo "repositoryPassword=${{ secrets.NEXUS_PASSWORD }}"

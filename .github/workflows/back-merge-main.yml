@@ -8,7 +8,7 @@ name: Back-merge main into develop
 #
 # ETENDOBOT_TOKEN, not GITHUB_TOKEN: a PR opened with GITHUB_TOKEN triggers no pull_request
 # workflow, so its required checks would never report and the PR could not be merged.
-# develop requires one approval here, and GitHub never lets the PR's author (etendobot) approve
+# develop requires one approval here, and GitHub never lets the PR's author (the bot) approve
 # it: GITHUB_TOKEN approves it as github-actions[bot] (Settings → Actions → "Allow GitHub Actions
 # to create and approve pull requests").
 
