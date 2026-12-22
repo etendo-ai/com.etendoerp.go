@@ -1525,7 +1525,11 @@ usable and the affected filter can fall back to the original selector results.
 
 **The refusal.** REST and MCP answer **422** `REFERENCE_NOT_ALLOWED` (`NeoInvalidReferenceResponse`,
 `McpNotOfferedReference`) with `field`, `value`, `detail` and a `hint` to query the selector again
-with the record's current context.
+with the record's current context. REST also sends `messageKeys`
+(`ETGO_ReferenceNotOffered`, `ETGO_ReferenceNotOfferedUnnamed`) and `messageParams.name`, the
+record's identifier when the user can read it, so the SPA explains the refusal in the user's
+language without the id (ETP-6510). Only when the selector answered: a check that failed, or two
+different ids or parents, carries `detail` alone.
 
 **Which fields.** Only references the request sets: a stored value the request does not touch is not
 re-validated, unless the selector reads a field the update changes. Then the stored dependent is

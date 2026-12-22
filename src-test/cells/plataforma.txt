@@ -459,6 +459,7 @@ com.etendoerp.go.schemaforge.NeoHandlerUtilsTest
 com.etendoerp.go.schemaforge.NeoHeaderActionRouterTest
 com.etendoerp.go.schemaforge.NeoHintsTest
 com.etendoerp.go.schemaforge.NeoHookDispatcherTest
+com.etendoerp.go.schemaforge.NeoInvalidReferenceResponseTest
 com.etendoerp.go.schemaforge.NeoListAggregateQueryTest
 com.etendoerp.go.schemaforge.NeoListContributorsTest
 com.etendoerp.go.schemaforge.NeoListNarrowingTest
