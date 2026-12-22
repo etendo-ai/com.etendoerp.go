@@ -522,6 +522,47 @@ class BusinessPartnerHandlerTest {
     assertNull(body.optString("paymentTerms", null));
   }
 
+  /**
+   * ETP-6822 (review W1): an explicit {@code null} on create is not a choice. {@code customerBlocking}
+   * and {@code vendorBlocking} are NOT NULL with default 'N', so a kept null would reach the save;
+   * it is stripped, the default applies, and it is not recorded as sent.
+   */
+  @Test
+  void testHandlePostStripsExplicitNullBillingFields() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
+    body.put("customerBlocking", JSONObject.NULL);
+    body.put("vendorBlocking", JSONObject.NULL);
+    body.put("priceList", JSONObject.NULL);
+    body.put("paymentMethod", "PM_ID");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.isMcpOrigin()).thenReturn(false);
+
+    handler.handle(ctx);
+
+    assertFalse(body.has("customerBlocking"));
+    assertFalse(body.has("vendorBlocking"));
+    assertFalse(body.has("priceList"));
+    assertEquals("PM_ID", body.optString("paymentMethod", null));
+    verify(ctx).setAttribute(BusinessPartnerHandler.ATTR_CALLER_BILLING_FIELDS,
+        java.util.Set.of("paymentMethod"));
+  }
+
+  /** The same rule when the channel hands over the keys the caller sent ({@code etendo_batch}). */
+  @Test
+  void testCallerSentBillingFieldsIgnoresNullEvenWhenProvided() throws Exception {
+    NeoContext batch = NeoContext.builder().httpMethod("POST").build();
+    batch.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,
+        java.util.Set.of("customerBlocking", "paymentTerms"));
+    JSONObject body = new JSONObject()
+        .put("customerBlocking", JSONObject.NULL)
+        .put("paymentTerms", "PT_ID");
+
+    assertEquals(java.util.Set.of("paymentTerms"),
+        BusinessPartnerHandler.callerSentBillingFields(batch, body));
+  }
+
   /** A billing preference inside a {@code {"data": {...}}} envelope counts as sent too. */
   @Test
   void testCallerSentBillingFieldsReadsTheDataEnvelope() throws Exception {

@@ -789,8 +789,9 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
    * pass before this pre-hook it hands over the keys the caller sent
    * ({@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS}: MCP {@code etendo_create}, {@code etendo_batch})
    * and that set decides; MCP without it keeps none, as before ETP-6822. Otherwise (REST single,
-   * REST batch, public API) the body is what the caller sent, so key presence decides — an explicit
-   * {@code null} counts as sent.
+   * REST batch, public API) the body is what the caller sent, so key presence decides. Either way an
+   * explicit {@code null} is not a choice: it is stripped like an absent key, so the column default
+   * applies ({@code customerBlocking} and {@code vendorBlocking} are NOT NULL, default 'N').
    */
   static Set<String> callerSentBillingFields(NeoContext ctx, JSONObject body) {
     Object provided = ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS);
@@ -800,9 +801,10 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
     JSONObject section = ContactIdentityRules.persistedSection(body);
     Set<String> sent = new HashSet<>();
     for (String key : PRECREATE_BILLING_FIELDS) {
-      boolean chosen = provided instanceof Collection
-          ? ((Collection<?>) provided).contains(key)
+      boolean named = provided instanceof Collection<?> sentKeys
+          ? sentKeys.contains(key)
           : section.has(key);
+      boolean chosen = named && !section.isNull(key);
       if (chosen) {
         sent.add(key);
       }
@@ -824,8 +826,8 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
       return;
     }
     Object recorded = context.getAttribute(ATTR_CALLER_BILLING_FIELDS);
-    Collection<?> callerSent = recorded instanceof Collection
-        ? (Collection<?>) recorded : Collections.emptySet();
+    Collection<?> callerSent = recorded instanceof Collection<?> recordedKeys
+        ? recordedKeys : Collections.emptySet();
     removeBillingKeys(body, callerSent);
   }
 
