@@ -44,6 +44,7 @@ import com.etendoerp.go.schemaforge.webhooks.SFListMenu;
 import com.etendoerp.go.schemaforge.webhooks.SFMyReportAccess;
 import com.etendoerp.go.schemaforge.webhooks.SFPromoteUserRole;
 import com.etendoerp.go.schemaforge.webhooks.SFResendInvitation;
+import com.etendoerp.go.schemaforge.webhooks.SFRevokeInvitation;
 import com.etendoerp.go.schemaforge.webhooks.SFRolesOverview;
 import com.etendoerp.go.schemaforge.webhooks.SFSystemRoleTemplates;
 import com.etendoerp.go.schemaforge.webhooks.SFUserRoleAssignments;
@@ -590,6 +591,37 @@ public class NeoPseudoSpecDispatcherTest {
 
     verify(servlet, times(4)).sendError(eq(response), eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED),
         eq("Resendinvitation endpoint only supports POST"));
+    verify(goWebhookBridge, never()).handle(any(), any());
+  }
+
+  // -------------------------------------------------------------------------
+  // revokeinvitation (ETP-6733) — admin withdraws an unanswered invitation
+  // -------------------------------------------------------------------------
+
+  @Test
+  public void revokeInvitationPostDispatchesThroughBridgeWithSFRevokeInvitation() throws Exception {
+    NeoResponse payload = NeoResponse.ok(new JSONObject());
+    when(goWebhookBridge.handle(eq(request), any(BaseWebhookService.class))).thenReturn(payload);
+
+    boolean handled = dispatcher.handle(pathInfo("revokeinvitation"), "POST", request, response);
+
+    assertTrue(handled);
+    ArgumentCaptor<BaseWebhookService> webhookCaptor = ArgumentCaptor.forClass(BaseWebhookService.class);
+    verify(goWebhookBridge).handle(eq(request), webhookCaptor.capture());
+    assertTrue(webhookCaptor.getValue() instanceof SFRevokeInvitation);
+    verify(servlet).writeResponse(response, payload);
+  }
+
+  @Test
+  public void revokeInvitationRefusesNonPostWithoutReachingTheWebhook() throws Exception {
+    for (String method : new String[] {"GET", "HEAD", "PUT", "DELETE"}) {
+      boolean handled = dispatcher.handle(pathInfo("revokeinvitation"), method, request, response);
+
+      assertTrue(handled);
+    }
+
+    verify(servlet, times(4)).sendError(eq(response), eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED),
+        eq("Revokeinvitation endpoint only supports POST"));
     verify(goWebhookBridge, never()).handle(any(), any());
   }
 
