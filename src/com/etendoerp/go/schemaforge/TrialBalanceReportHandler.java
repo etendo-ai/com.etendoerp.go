@@ -201,7 +201,7 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
                 + "entry on dateFrom still follows openingEntryAmount) and the closing balance "
                 + "is opening + debit - credit)."),
         NeoReportParam.options(AbstractAccountTreeReportHandler.PARAM_BREAKDOWN,
-            "Closing balance per period, as the app's Month / Quarter views (ETP-6293): 'month' "
+            "Closing balance per period, as the app's Month / Quarter views: 'month' "
                 + "or 'quarter' adds byPeriod to every row (period key -> the row's closing "
                 + "balance at that period's end, with that period as the range: opening before its "
                 + "first day, the options above applied to it) and lists the columns in "

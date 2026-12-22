@@ -16,10 +16,8 @@
  */
 package com.etendoerp.go.schemaforge;
 
-import org.codehaus.jettison.json.JSONArray;
-import java.math.BigDecimal;
-import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.rawNode;
 import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.amountOf;
+import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.rawNode;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -33,6 +31,7 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.Collections;
 import java.util.List;
@@ -40,6 +39,7 @@ import java.util.function.Function;
 
 import javax.inject.Named;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;

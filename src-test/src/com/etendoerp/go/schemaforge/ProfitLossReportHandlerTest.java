@@ -32,11 +32,14 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 
+import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.Collections;
 import java.util.List;
 
 import javax.inject.Named;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.query.NativeQuery;
 import org.junit.jupiter.api.DisplayName;
@@ -404,43 +407,43 @@ class ProfitLossReportHandlerTest {
   @Test
   @DisplayName("slicesFor gives no slices for none, clipped months and 3-month quarters")
   void slicesForFollowsTheBreakdown() {
-    java.time.LocalDate from = java.time.LocalDate.of(2026, 1, 15);
-    java.time.LocalDate to = java.time.LocalDate.of(2026, 3, 10);
+    LocalDate from = LocalDate.of(2026, 1, 15);
+    LocalDate to = LocalDate.of(2026, 3, 10);
 
     assertTrue(AccountTreeBreakdown.slicesFor("none", from, to).isEmpty());
-    List<java.time.LocalDate[]> months = AccountTreeBreakdown.slicesFor("month", from, to);
+    List<LocalDate[]> months = AccountTreeBreakdown.slicesFor("month", from, to);
     assertEquals(3, months.size());
     assertEquals(from, months.get(0)[0]);
     assertEquals(to, months.get(2)[1]);
-    List<java.time.LocalDate[]> quarters = AccountTreeBreakdown.slicesFor("quarter", from, to);
+    List<LocalDate[]> quarters = AccountTreeBreakdown.slicesFor("quarter", from, to);
     assertEquals(1, quarters.size());
     assertEquals("2026-01/2026-03", AccountTreeBreakdown.sliceKey(quarters.get(0)));
     assertEquals(4, AccountTreeBreakdown.slicesFor("quarter", from,
-        java.time.LocalDate.of(2026, 12, 31)).size());
+        LocalDate.of(2026, 12, 31)).size());
   }
 
   @Test
   @DisplayName("the list-keyed write puts byPeriod on each row in order, 0 for a missing key")
   void listKeyedWriteFillsByPeriodWithZeroDefaults() throws Exception {
-    List<java.time.LocalDate[]> slices = AccountTreeBreakdown.slicesFor("month",
-        java.time.LocalDate.of(2026, 1, 1), java.time.LocalDate.of(2026, 2, 28));
-    org.codehaus.jettison.json.JSONArray data = new org.codehaus.jettison.json.JSONArray()
+    List<LocalDate[]> slices = AccountTreeBreakdown.slicesFor("month",
+        LocalDate.of(2026, 1, 1), LocalDate.of(2026, 2, 28));
+    JSONArray data = new JSONArray()
         .put(new JSONObject()).put(new JSONObject());
     JSONObject meta = new JSONObject();
 
     AccountTreeBreakdown.write(List.of("k1", "k2"), data, meta, "month", slices, List.of(
-        java.util.Map.of("k1", new java.math.BigDecimal("5"), "k2", new java.math.BigDecimal("7")),
-        java.util.Map.of("k2", new java.math.BigDecimal("9"))));
+        java.util.Map.of("k1", new BigDecimal("5"), "k2", new BigDecimal("7")),
+        java.util.Map.of("k2", new BigDecimal("9"))));
 
     JSONObject first = data.getJSONObject(0).getJSONObject("byPeriod");
     JSONObject second = data.getJSONObject(1).getJSONObject("byPeriod");
-    assertEquals(0, new java.math.BigDecimal("5").compareTo(new java.math.BigDecimal(
+    assertEquals(0, new BigDecimal("5").compareTo(new BigDecimal(
         first.getString("2026-01"))));
-    assertEquals(0, java.math.BigDecimal.ZERO.compareTo(new java.math.BigDecimal(
+    assertEquals(0, BigDecimal.ZERO.compareTo(new BigDecimal(
         first.getString("2026-02"))));
-    assertEquals(0, new java.math.BigDecimal("7").compareTo(new java.math.BigDecimal(
+    assertEquals(0, new BigDecimal("7").compareTo(new BigDecimal(
         second.getString("2026-01"))));
-    assertEquals(0, new java.math.BigDecimal("9").compareTo(new java.math.BigDecimal(
+    assertEquals(0, new BigDecimal("9").compareTo(new BigDecimal(
         second.getString("2026-02"))));
     assertEquals("month", meta.getString("breakdown"));
     assertEquals(2, meta.getJSONArray("periods").length());
@@ -472,14 +475,14 @@ class ProfitLossReportHandlerTest {
           .put("dateFrom", "2026-01-01").put("dateTo", "2026-02-28").put("breakdown", "month").put("accountLevel", "S")));
 
       assertEquals(200, response.getHttpStatus(), () -> describeFailure(response));
-      org.codehaus.jettison.json.JSONArray data = response.getBody().getJSONObject("response")
+      JSONArray data = response.getBody().getJSONObject("response")
           .getJSONArray("data");
       assertEquals(1, data.length(), data.toString());
-      assertEquals(0, java.math.BigDecimal.ZERO.compareTo(amountOf(data, "1")));
+      assertEquals(0, BigDecimal.ZERO.compareTo(amountOf(data, "1")));
       JSONObject byPeriod = data.getJSONObject(0).getJSONObject("byPeriod");
-      assertEquals(0, new java.math.BigDecimal("100").compareTo(new java.math.BigDecimal(
+      assertEquals(0, new BigDecimal("100").compareTo(new BigDecimal(
           byPeriod.getString("2026-01"))));
-      assertEquals(0, new java.math.BigDecimal("-100").compareTo(new java.math.BigDecimal(
+      assertEquals(0, new BigDecimal("-100").compareTo(new BigDecimal(
           byPeriod.getString("2026-02"))));
     }
   }
