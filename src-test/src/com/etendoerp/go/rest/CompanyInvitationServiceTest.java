@@ -59,6 +59,10 @@ import com.etendoerp.go.usage.quota.SeatQuotaGuard;
  * Unit tests for {@link CompanyInvitationService}.
  *
  * @covers com.etendoerp.go.rest.CompanyInvitationService
+ * @covers com.etendoerp.go.rest.CompanyInvitationAnswers
+ * @covers com.etendoerp.go.rest.CompanyInvitationRevocation
+ * @covers com.etendoerp.go.rest.CompanyInvitationResendGate
+ * @covers com.etendoerp.go.rest.CompanyInvitationStatus
  */
 class CompanyInvitationServiceTest {
 
@@ -1071,17 +1075,17 @@ class CompanyInvitationServiceTest {
   @Test
   @DisplayName("in-app answers require an authenticated account and an invitation id")
   void inAppAnswersRejectMissingAccountOrId() throws Exception {
-    CompanyInvitationService service = new CompanyInvitationService();
+    CompanyInvitationAnswers answers = newAnswers();
     Account account = inviteeAccount();
 
     assertEquals("AUTHENTICATION_REQUIRED",
-        service.acceptInvitationForAccount(INVITATION_ID, null).optString("code"));
+        answers.accept(INVITATION_ID, null).optString("code"));
     assertEquals("AUTHENTICATION_REQUIRED",
-        service.declineInvitationForAccount(INVITATION_ID, null).optString("code"));
+        answers.decline(INVITATION_ID, null).optString("code"));
     assertEquals("MISSING_INVITATION_ID",
-        service.acceptInvitationForAccount(" ", account).optString("code"));
+        answers.accept(" ", account).optString("code"));
     assertEquals("MISSING_INVITATION_ID",
-        service.declineInvitationForAccount("", account).optString("code"));
+        answers.decline("", account).optString("code"));
   }
 
   @Test
@@ -1091,8 +1095,7 @@ class CompanyInvitationServiceTest {
     try (MockedStatic<SupportAccessGuard> guard = mockStatic(SupportAccessGuard.class)) {
       guard.when(() -> SupportAccessGuard.isSupportAccount(account)).thenReturn(true);
 
-      JSONObject response = new CompanyInvitationService()
-          .declineInvitationForAccount(INVITATION_ID, account);
+      JSONObject response = newAnswers().decline(INVITATION_ID, account);
 
       assertEquals(403, response.optInt("httpStatus"));
     }
@@ -1115,7 +1118,7 @@ class CompanyInvitationServiceTest {
 
   @Test
   @DisplayName("accepting in app by id accepts the caller's open invitation")
-  void acceptInvitationForAccountAcceptsById() throws Exception {
+  void acceptInAppAcceptsById() throws Exception {
     Invitation invitation = openInvitation("SENT");
     User user = mock(User.class);
     when(user.isActive()).thenReturn(true);
@@ -1132,7 +1135,7 @@ class CompanyInvitationServiceTest {
 
   @Test
   @DisplayName("a declined invitation can no longer be accepted")
-  void acceptInvitationForAccountRefusesDeclined() throws Exception {
+  void acceptInAppRefusesDeclined() throws Exception {
     Invitation invitation = openInvitation("DECLINED");
 
     JSONObject response = runAnswer(invitation, true, inviteeAccount());
@@ -1143,7 +1146,7 @@ class CompanyInvitationServiceTest {
 
   @Test
   @DisplayName("declining marks the invitation DECLINED and deactivates its never-used user")
-  void declineInvitationForAccountDeactivatesUser() throws Exception {
+  void declineInAppDeactivatesUser() throws Exception {
     Invitation invitation = openInvitation("SENT");
     User user = mock(User.class);
     when(user.getId()).thenReturn("user-1");
@@ -1160,7 +1163,7 @@ class CompanyInvitationServiceTest {
 
   @Test
   @DisplayName("declining never deactivates the owner nor a user that already joined")
-  void declineInvitationForAccountKeepsOwnerAndJoinedUsers() throws Exception {
+  void declineInAppKeepsOwnerAndJoinedUsers() throws Exception {
     Invitation ownerInvitation = openInvitation("SENT");
     User owner = mock(User.class);
     when(owner.getId()).thenReturn("owner-1");
@@ -1184,7 +1187,7 @@ class CompanyInvitationServiceTest {
 
   @Test
   @DisplayName("declining twice succeeds without writing again")
-  void declineInvitationForAccountIsIdempotent() throws Exception {
+  void declineInAppIsIdempotent() throws Exception {
     Invitation invitation = openInvitation("DECLINED");
 
     JSONObject response = runAnswer(invitation, false, inviteeAccount());
@@ -1195,7 +1198,7 @@ class CompanyInvitationServiceTest {
 
   @Test
   @DisplayName("an accepted, revoked or expired invitation cannot be declined")
-  void declineInvitationForAccountRefusesClosedInvitations() throws Exception {
+  void declineInAppRefusesClosedInvitations() throws Exception {
     Invitation accepted = openInvitation("ACCEPTED");
     Invitation revoked = openInvitation("REVOKED");
     Invitation expired = openInvitation("SENT");
@@ -1428,7 +1431,7 @@ class CompanyInvitationServiceTest {
         dalHelperMock.when(() -> CompanyInvitationDalHelper.findInvitationsForUser("client-1",
             "user-1")).thenReturn(ofUser);
 
-        return new CompanyInvitationService().revokeInvitation(obContext, "user-1");
+        return new CompanyInvitationRevocation().revokeInvitation(obContext, "user-1");
       }
     }
   }
@@ -1470,6 +1473,10 @@ class CompanyInvitationServiceTest {
     return invitation;
   }
 
+  private static CompanyInvitationAnswers newAnswers() {
+    return new CompanyInvitationAnswers(new CompanyInvitationService());
+  }
+
   private JSONObject runAnswer(Invitation invitation, boolean accept, Account account)
       throws Exception {
     return runAnswer(invitation, accept, account, null, null);
@@ -1502,9 +1509,9 @@ class CompanyInvitationServiceTest {
       jwtHelperMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail(INVITEE_EMAIL))
           .thenReturn(account);
 
-      CompanyInvitationService service = new CompanyInvitationService();
-      return accept ? service.acceptInvitationForAccount(INVITATION_ID, account)
-          : service.declineInvitationForAccount(INVITATION_ID, account);
+      CompanyInvitationAnswers answers = newAnswers();
+      return accept ? answers.accept(INVITATION_ID, account)
+          : answers.decline(INVITATION_ID, account);
     }
   }
 }

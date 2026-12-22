@@ -19,7 +19,6 @@ package com.etendoerp.go.schemaforge.webhooks;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -38,21 +37,23 @@ import org.mockito.MockedStatic;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.ad.access.Role;
 
-import com.etendoerp.go.rest.CompanyInvitationService;
+import com.etendoerp.go.rest.CompanyInvitationRevocation;
 
 /**
  * Unit tests for {@link SFRevokeInvitation}. Mirrors {@code SFDebugInvitationBypassTest}'s
- * {@code OBContext}-mocking convention for the access gate. {@link CompanyInvitationService} is
+ * {@code OBContext}-mocking convention for the access gate. {@link CompanyInvitationRevocation} is
  * injected as a plain Mockito mock (via the package-private constructor) — its own real behavior
- * (ETP-6733: which invitations are revocable, the user switched off) is covered by {@code CompanyInvitationServiceTest};
- * this class only has to prove the webhook marshals parameters/results/errors correctly and never
+ * (ETP-6733: which invitations are revocable, the user switched off) is covered by
+ * {@code CompanyInvitationServiceTest}; this class only has to prove the webhook marshals parameters/results/errors correctly and never
  * bypasses its own admin-role check.
+ *
+ * @covers com.etendoerp.go.schemaforge.webhooks.SFRevokeInvitation
  */
 class SFRevokeInvitationTest {
 
   private MockedStatic<OBContext> obContextMock;
   private OBContext mockContext;
-  private CompanyInvitationService service;
+  private CompanyInvitationRevocation revocation;
   private SFRevokeInvitation webhook;
   private Map<String, String> parameters;
   private Map<String, String> responseVars;
@@ -63,8 +64,8 @@ class SFRevokeInvitationTest {
     mockContext = mock(OBContext.class);
     obContextMock.when(OBContext::getOBContext).thenReturn(mockContext);
 
-    service = mock(CompanyInvitationService.class);
-    webhook = new SFRevokeInvitation(service);
+    revocation = mock(CompanyInvitationRevocation.class);
+    webhook = new SFRevokeInvitation(revocation);
     parameters = new HashMap<>();
     responseVars = new HashMap<>();
   }
@@ -89,7 +90,7 @@ class SFRevokeInvitationTest {
 
     webhook.get(parameters, responseVars);
 
-    verifyNoInteractions(service);
+    verifyNoInteractions(revocation);
     JSONObject result = resultOf(responseVars);
     assertTrue(result.getBoolean("error"));
     assertEquals("Not authorized", result.optString("message"));
@@ -104,7 +105,7 @@ class SFRevokeInvitationTest {
 
     webhook.get(parameters, responseVars);
 
-    verifyNoInteractions(service);
+    verifyNoInteractions(revocation);
     JSONObject result = resultOf(responseVars);
     assertTrue(result.getBoolean("error"));
   }
@@ -118,12 +119,12 @@ class SFRevokeInvitationTest {
 
     JSONObject serviceResult = new JSONObject().put("status", "success")
         .put("invitation", new JSONObject().put("status", "SENT"));
-    when(service.revokeInvitation(eq(mockContext), eq("user-1")))
+    when(revocation.revokeInvitation(eq(mockContext), eq("user-1")))
         .thenReturn(serviceResult);
 
     webhook.get(parameters, responseVars);
 
-    verify(service).revokeInvitation(mockContext, "user-1");
+    verify(revocation).revokeInvitation(mockContext, "user-1");
     JSONObject result = resultOf(responseVars);
     assertEquals("success", result.getString("status"));
   }
@@ -134,12 +135,12 @@ class SFRevokeInvitationTest {
 
     JSONObject serviceResult = new JSONObject().put("error", true)
         .put("message", "AD_User_ID is required");
-    when(service.revokeInvitation(eq(mockContext), eq("")))
+    when(revocation.revokeInvitation(eq(mockContext), eq("")))
         .thenReturn(serviceResult);
 
     webhook.get(parameters, responseVars);
 
-    verify(service).revokeInvitation(mockContext, "");
+    verify(revocation).revokeInvitation(mockContext, "");
     JSONObject result = resultOf(responseVars);
     assertTrue(result.getBoolean("error"));
   }
@@ -150,7 +151,7 @@ class SFRevokeInvitationTest {
   void unexpectedServiceExceptionMapsToBridgeErrorNotAThrownException() throws Exception {
     givenClientAdminRole();
     parameters.put("AdUserId", "user-1");
-    when(service.revokeInvitation(eq(mockContext), eq("user-1")))
+    when(revocation.revokeInvitation(eq(mockContext), eq("user-1")))
         .thenThrow(new RuntimeException("boom"));
 
     webhook.get(parameters, responseVars);

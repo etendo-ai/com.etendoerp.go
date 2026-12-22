@@ -29,8 +29,8 @@ import com.etendoerp.go.common.GoAccountResolver;
  * lookup reads <b>off</b>. Never cached in a static: a targeting change applies to the next request.
  * <p><b>Toggle points.</b> {@code EtendoGoJwtServlet} refuses
  * {@code /company-invitations/mine/accept|decline} and {@code /companies/rename|leave};
- * {@code CompanyInvitationService.revokeInvitation} refuses the revoke, and
- * {@code CompanyInvitationService.resendInvitation} does not resend a {@code REVOKED} invitation.
+ * {@code CompanyInvitationRevocation.revokeInvitation} refuses the revoke, and
+ * {@code CompanyInvitationResendGate} does not let a {@code REVOKED} invitation be resent.
  * Every refusal is {@code 403} with code {@value #CODE_FEATURE_DISABLED}. With the flag off the
  * invitation is accepted from its email link, as before ETP-6733. What is not gated: the member
  * filter (an unaccepted invitee is not a member), the seat rule of the user count and the HubSpot

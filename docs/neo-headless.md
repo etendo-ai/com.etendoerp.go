@@ -15046,7 +15046,7 @@ inventing a new shape for this one webhook). See that repo's `docs/generated-cus
 admin/client-admin gate as `SFResendInvitation`) backs "Anular invitación" on the `user` detail header.
 Behind the `company-actions` flag (`CompanyActionsFlag`, per account): off, it answers 403
 `feature_disabled` and a `REVOKED` invitation is not resendable.
-`CompanyInvitationService#revokeInvitation` scopes the user to the caller's client (404 `USER_NOT_FOUND`
+`CompanyInvitationRevocation#revokeInvitation` scopes the user to the caller's client (404 `USER_NOT_FOUND`
 otherwise), refuses the owner (409 `OWNER_NOT_REVOCABLE`) and a latest invitation that is no longer
 unanswered (409 `INVITATION_NOT_REVOCABLE` for `ACCEPTED`/`DECLINED`/`LEFT`/`REVOKED`), then sets every
 `PENDING`/`SENT`/`DELIVERY_FAILED`/`EXPIRED` invitation of that `AD_User` to `REVOKED` and switches the user

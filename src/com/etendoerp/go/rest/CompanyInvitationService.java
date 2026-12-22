@@ -44,16 +44,17 @@ import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.schemaforge.data.Account;
 import com.etendoerp.go.schemaforge.data.Invitation;
 import com.etendoerp.go.schemaforge.email.EmailContractCommandSupport;
-import com.etendoerp.go.schemaforge.util.OwnerSupport;
 import com.etendoerp.go.supportaccess.SupportAccessGuard;
 import com.etendoerp.go.terms.TermsAndConditionsService;
-import com.etendoerp.go.usage.quota.SeatQuotaGuard;
 
 /**
  * Service managing company user invitations (ETP-4894).
  *
  * Handles creation, public token resolution, existing-account acceptance, and new-account
- * registration & acceptance outside onboarding.
+ * registration & acceptance outside onboarding. The in-app answers, the revoke, the resend rules
+ * and the status rules (ETP-6733) live in {@link CompanyInvitationAnswers},
+ * {@link CompanyInvitationRevocation}, {@link CompanyInvitationResendGate} and
+ * {@link CompanyInvitationStatus}.
  */
 public class CompanyInvitationService {
 
@@ -64,22 +65,23 @@ public class CompanyInvitationService {
   private static final SecureRandom RANDOM = new SecureRandom();
   private static final int TOKEN_BYTES = 32;
   private static final long INVITATION_TTL_DAYS = 7;
-  private static final String STATUS_PENDING = "PENDING";
-  private static final String STATUS_SENT = "SENT";
-  private static final String STATUS_ACCEPTED = "ACCEPTED";
-  private static final String STATUS_EXPIRED = "EXPIRED";
-  private static final String STATUS_REVOKED = "REVOKED";
-  private static final String STATUS_DELIVERY_FAILED = "DELIVERY_FAILED";
+  static final String STATUS_PENDING = "PENDING";
+  static final String STATUS_SENT = "SENT";
+  static final String STATUS_ACCEPTED = "ACCEPTED";
+  static final String STATUS_EXPIRED = "EXPIRED";
+  static final String STATUS_REVOKED = "REVOKED";
+  static final String STATUS_DELIVERY_FAILED = "DELIVERY_FAILED";
   /** ETP-6733: the invitee turned the invitation down from "Mis empresas". Terminal. */
-  private static final String STATUS_DECLINED = "DECLINED";
+  static final String STATUS_DECLINED = "DECLINED";
   /** ETP-6733 — the invitee joined and later left the company from "Mis empresas". */
   static final String STATUS_LEFT = "LEFT";
-  private static final String FIELD_EMAIL = "email";
-  private static final String FIELD_STATUS = "status";
+  static final String FIELD_EMAIL = "email";
+  static final String FIELD_STATUS = "status";
   private static final String FIELD_EXPIRES_AT = "expiresAt";
-  private static final String FIELD_CLIENT_NAME = "clientName";
-  private static final String FIELD_MESSAGE = "message";
-  private static final String FIELD_SUCCESS = "success";
+  static final String FIELD_CLIENT_NAME = "clientName";
+  static final String FIELD_MESSAGE = "message";
+  static final String FIELD_SUCCESS = "success";
+  static final String FIELD_INVITATION = "invitation";
   private static final String FIELD_ERROR = "error";
   private static final String FIELD_HTTP_STATUS = "httpStatus";
   private static final String CODE_MISSING_EMAIL = "MISSING_EMAIL";
@@ -89,11 +91,6 @@ public class CompanyInvitationService {
   private static final String MESSAGE_MISSING_TOKEN = "Invitation token is required";
   private static final String MESSAGE_INVALID_TOKEN = "Invalid or unknown invitation link";
   private static final String MESSAGE_EXPIRED_TOKEN = "This invitation link has expired or has been revoked";
-  private static final String CODE_AUTHENTICATION_REQUIRED = "AUTHENTICATION_REQUIRED";
-  private static final String CODE_MISSING_INVITATION_ID = "MISSING_INVITATION_ID";
-  private static final String CODE_INVITATION_NOT_FOUND = "INVITATION_NOT_FOUND";
-  private static final String CODE_INVITATION_ALREADY_ACCEPTED = "INVITATION_ALREADY_ACCEPTED";
-  private static final String CODE_INVITATION_CLOSED = "INVITATION_CLOSED";
 
   private final TransactionalAuthEmailSender authEmailSender;
 
@@ -193,30 +190,10 @@ public class CompanyInvitationService {
     }
     Invitation invitation = CompanyInvitationDalHelper.findLatestInvitation(clientId,
         email.toLowerCase(Locale.ROOT));
-    return invitation != null ? effectiveStatus(invitation) : null;
+    return invitation != null ? CompanyInvitationStatus.effective(invitation) : null;
   }
 
-  /**
-   * Returns {@code invitation}'s status as it should be OBSERVED, without requiring a
-   * scheduled sweep to have already flipped the stored {@code STATUS} column (ETP-4830). Nothing
-   * ever writes {@code EXPIRED} once {@code expiresAt} passes — a {@code PENDING}/{@code SENT}
-   * row stays that way in the DB forever past its deadline, even though {@link
-   * #isClosedInvitation} already correctly rejects an accept attempt against it via the same
-   * {@code expiresAt} check. Computing this at read time (instead of a batch job) means there is
-   * no missed-sweep window where the exposed status lags reality.
-   */
-  private static String effectiveStatus(Invitation invitation) {
-    String status = invitation.getStatus();
-    boolean pendingOrSent = STATUS_PENDING.equalsIgnoreCase(status)
-        || STATUS_SENT.equalsIgnoreCase(status);
-    if (pendingOrSent && invitation.getExpiresAt() != null
-        && invitation.getExpiresAt().before(new Date())) {
-      return STATUS_EXPIRED;
-    }
-    return status;
-  }
-
-  private static InviterContext resolveInviterFromContext(OBContext obContext) {
+  static InviterContext resolveInviterFromContext(OBContext obContext) {
     return obContext == null ? null
         : new InviterContext(obContext.getCurrentClient(), obContext.getCurrentOrganization(),
             obContext.getUser());
@@ -323,10 +300,9 @@ public class CompanyInvitationService {
   /**
    * Admin-triggered resend (ETP-4830 item #2): re-issues an invitation for {@code userId}
    * regardless of whether the current one is still valid, unlike {@link #createInvitation}'s own
-   * dedup-then-no-op behavior. Eligible source statuses match the frontend's "Resend" button
-   * gating: {@code PENDING}, {@code SENT}, {@code EXPIRED}, {@code DELIVERY_FAILED} — a
-   * {@code REVOKED} invitation must not be silently resurrected, and an {@code ACCEPTED} one has
-   * nothing left to resend.
+   * dedup-then-no-op behavior. Which source statuses are eligible, and what each asks for first,
+   * is {@link CompanyInvitationResendGate}'s; an {@code ACCEPTED} invitation has nothing left to
+   * resend.
    *
    * <p>Human-confirmed design decision: if the current invitation is still open ({@code
    * PENDING}/{@code SENT}, not yet expired), it is marked {@code REVOKED} first so the old link
@@ -373,41 +349,10 @@ public class CompanyInvitationService {
       return errorResponse(400, "NO_INVITATION_TO_RESEND",
           "No invitation has ever been sent to this user");
     }
-    String status = effectiveStatus(latest);
-    boolean eligible = STATUS_PENDING.equalsIgnoreCase(status)
-        || STATUS_SENT.equalsIgnoreCase(status)
-        || STATUS_EXPIRED.equalsIgnoreCase(status)
-        || STATUS_DELIVERY_FAILED.equalsIgnoreCase(status)
-        || STATUS_DECLINED.equalsIgnoreCase(status)
-        || STATUS_LEFT.equalsIgnoreCase(status)
-        // ETP-6733: resending a revoked invitation belongs to "Revoke invitation", behind the
-        // company-actions flag; off, a revoked invitation stays closed as before.
-        || (STATUS_REVOKED.equalsIgnoreCase(status)
-            && CompanyActionsFlag.isEnabledForCurrentUser());
-    if (!eligible) {
-      return errorResponse(400, "INVITATION_NOT_RESENDABLE",
-          "Invitation status '" + status + "' cannot be resent");
-    }
-    // ETP-6733: declining and leaving deactivate the invited user, and accepting requires an active
-    // one. The resend does not reactivate it on its own: the admin turns the user back on first,
-    // through the same path that checks the plan's seats, and only then can a fresh invitation be
-    // accepted.
-    // ETP-6733: an invitation the owner revoked deactivated the user too, so it follows the same
-    // path.
-    boolean revoked = STATUS_REVOKED.equalsIgnoreCase(status);
-    if ((STATUS_DECLINED.equalsIgnoreCase(status) || STATUS_LEFT.equalsIgnoreCase(status)
-        || revoked) && !Boolean.TRUE.equals(invitedUser.isActive())) {
-      return errorResponse(409, "INVITED_USER_INACTIVE",
-          "Activate the user before inviting them again");
-    }
-    // A user whose invitations were all revoked holds no seat, so switching it back on was not
-    // checked against the plan (SeatQuotaGuard#refusalForReactivation): the fresh invitation is
-    // what takes the seat again, and it is checked here.
-    if (revoked) {
-      JSONObject quotaError = refuseOverSeatQuota(inviter.client.getId());
-      if (quotaError != null) {
-        return quotaError;
-      }
+    JSONObject refusal = CompanyInvitationResendGate.refusal(
+        CompanyInvitationStatus.effective(latest), invitedUser, inviter.client.getId());
+    if (refusal != null) {
+      return refusal;
     }
 
     boolean stillOpen = (STATUS_PENDING.equalsIgnoreCase(latest.getStatus())
@@ -426,100 +371,10 @@ public class CompanyInvitationService {
   }
 
   /**
-   * The 403 {@code QUOTA_EXCEEDED} when the client has no free seat, the 500
-   * {@code QUOTA_CHECK_FAILED} when the check itself failed (fail closed, like the Users window's
-   * create path), or null when a seat is free.
-   */
-  private static JSONObject refuseOverSeatQuota(String clientId) throws JSONException {
-    try {
-      if (SeatQuotaGuard.refusalForNewSeat(clientId).isPresent()) {
-        return errorResponse(403, "QUOTA_EXCEEDED",
-            "The plan has no free user seat for a new invitation");
-      }
-      return null;
-    } catch (RuntimeException e) {
-      log.error("Seat quota check failed for client {}", clientId, e);
-      return errorResponse(500, "QUOTA_CHECK_FAILED", "Could not check the plan's user seats");
-    }
-  }
-
-  /**
-   * ETP-6733 — the owner (or an admin) withdraws an invitation the invitee has not answered: every
-   * open invitation of the user ({@code PENDING}, {@code SENT}, {@code DELIVERY_FAILED}, expired or
-   * not) becomes {@code REVOKED}, and the invited user is switched off. The seat it held is free at
-   * once, the invitation's link stops working, and it leaves the invitee's "Mis empresas". An
-   * accepted invitation is not revoked: that member is switched off in the Users window. Inviting
-   * the user again is the same as after a decline: switch it back on, then resend.
-   *
-   * @param obContext the caller's context, which names the company
-   * @param userId    the invited {@code AD_User_ID}
-   * @return {@code {status: success, invitation}} or an error response
-   */
-  public JSONObject revokeInvitation(OBContext obContext, String userId) throws JSONException {
-    InviterContext inviter = resolveInviterFromContext(obContext);
-    JSONObject inviterError = rejectInviter(inviter);
-    if (inviterError != null) {
-      return inviterError;
-    }
-    if (!CompanyActionsFlag.isEnabledForCurrentUser()) {
-      return errorResponse(403, CompanyActionsFlag.CODE_FEATURE_DISABLED,
-          CompanyActionsFlag.MESSAGE_DISABLED);
-    }
-    if (StringUtils.isBlank(userId)) {
-      return errorResponse(400, "MISSING_USER_ID", "AD_User_ID is required");
-    }
-    User invitedUser = OBDal.getInstance().get(User.class, userId);
-    if (invitedUser == null || invitedUser.getClient() == null
-        || !inviter.client.getId().equals(invitedUser.getClient().getId())) {
-      return errorResponse(404, "USER_NOT_FOUND", "User not found for this client");
-    }
-    if (OwnerSupport.isOwner(userId)) {
-      return errorResponse(409, "OWNER_NOT_REVOCABLE", "The owner has no invitation to revoke");
-    }
-    String email = StringUtils.trimToEmpty(invitedUser.getEmail()).toLowerCase(Locale.ROOT);
-    Invitation latest = email.isEmpty() ? null
-        : CompanyInvitationDalHelper.findLatestInvitation(inviter.client.getId(), email);
-    if (latest == null
-        || !CompanyInvitationDalHelper.existsInvitationForUser(inviter.client.getId(), userId)) {
-      return errorResponse(400, "NO_INVITATION_TO_REVOKE",
-          "No invitation has ever been sent to this user");
-    }
-    String status = effectiveStatus(latest);
-    if (!isOpenOrUnanswered(status)) {
-      return errorResponse(409, "INVITATION_NOT_REVOCABLE",
-          "Invitation status '" + status + "' cannot be revoked");
-    }
-    for (Invitation invitation : CompanyInvitationDalHelper.findInvitationsForUser(
-        inviter.client.getId(), userId)) {
-      if (isOpenOrUnanswered(invitation.getStatus())) {
-        invitation.setStatus(STATUS_REVOKED);
-        OBDal.getInstance().save(invitation);
-      }
-    }
-    invitedUser.setActive(false);
-    OBDal.getInstance().save(invitedUser);
-    OBDal.getInstance().flush();
-    OBDal.getInstance().commitAndClose();
-
-    JSONObject result = new JSONObject();
-    result.put(FIELD_STATUS, FIELD_SUCCESS);
-    result.put(FIELD_MESSAGE, "Invitation revoked");
-    result.put("invitation", new JSONObject().put("email", email).put("status", STATUS_REVOKED));
-    return result;
-  }
-
-  /** An invitation the invitee has not answered yet, expired or not. */
-  private static boolean isOpenOrUnanswered(String status) {
-    return STATUS_PENDING.equalsIgnoreCase(status) || STATUS_SENT.equalsIgnoreCase(status)
-        || STATUS_DELIVERY_FAILED.equalsIgnoreCase(status)
-        || STATUS_EXPIRED.equalsIgnoreCase(status);
-  }
-
-  /**
    * Error response when the inviter may not invite (no company, or ETP-5351: the support user,
    * since an invitation is persistent access), or null when allowed.
    */
-  private JSONObject rejectInviter(InviterContext inviter) throws JSONException {
+  static JSONObject rejectInviter(InviterContext inviter) throws JSONException {
     if (inviter == null || inviter.client == null || "0".equals(inviter.client.getId())) {
       return errorResponse(403, "FORBIDDEN",
           "Inviter does not have company administration permissions");
@@ -537,7 +392,7 @@ public class CompanyInvitationService {
     JSONObject result = new JSONObject();
     result.put(FIELD_STATUS, FIELD_SUCCESS);
     result.put(FIELD_MESSAGE, "An invitation is already pending for this email");
-    result.put("invitation", invitationJson);
+    result.put(FIELD_INVITATION, invitationJson);
     return result;
   }
 
@@ -601,7 +456,7 @@ public class CompanyInvitationService {
   private JSONObject invitationResponse(Invitation invitation) throws JSONException {
     JSONObject result = new JSONObject();
     result.put(FIELD_STATUS, FIELD_SUCCESS);
-    result.put("invitation", invitationResponseJson(invitation));
+    result.put(FIELD_INVITATION, invitationResponseJson(invitation));
     return result;
   }
 
@@ -710,7 +565,7 @@ public class CompanyInvitationService {
         return result;
       }
 
-      if (isClosedInvitation(invitation)) {
+      if (CompanyInvitationStatus.isClosed(invitation)) {
         return errorResponse(400, CODE_EXPIRED_TOKEN, MESSAGE_EXPIRED_TOKEN);
       }
 
@@ -774,14 +629,14 @@ public class CompanyInvitationService {
    * Accepts {@code invitation} for {@code authenticatedAccount}, however the invitation was found:
    * by the token of the email link, or (ETP-6733) by id from the invitee's own list.
    */
-  private JSONObject acceptInvitation(Invitation invitation, Account authenticatedAccount)
+  JSONObject acceptInvitation(Invitation invitation, Account authenticatedAccount)
       throws JSONException {
     String companyName = companyName(invitation);
     JSONObject acceptedResponse = acceptedInvitationResponse(invitation, companyName);
     if (acceptedResponse != null) {
       return acceptedResponse;
     }
-    if (isClosedInvitation(invitation)) {
+    if (CompanyInvitationStatus.isClosed(invitation)) {
       return errorResponse(400, CODE_EXPIRED_TOKEN, MESSAGE_EXPIRED_TOKEN);
     }
 
@@ -831,143 +686,7 @@ public class CompanyInvitationService {
     return result;
   }
 
-  /**
-   * ETP-6733 — accepts, from "Mis empresas", an invitation addressed to the signed-in account,
-   * without the email link. The list cannot hand out the raw token (only its hash is stored), so
-   * the invitation is named by id and tied to the caller by its email instead: an id that is not
-   * the caller's answers exactly like one that does not exist, so ids cannot be probed.
-   *
-   * @param invitationId the {@code ETGO_INVITATION_ID}, as {@code /company-invitations/mine}
-   *     lists it
-   * @param authenticatedAccount the caller's already-resolved Etendo Go account
-   * @return response JSON, same shape as {@link #acceptExistingAccount}
-   * @throws JSONException when the response cannot be serialized
-   */
-  public JSONObject acceptInvitationForAccount(String invitationId, Account authenticatedAccount)
-      throws JSONException {
-    JSONObject rejection = rejectAnswer(invitationId, authenticatedAccount);
-    if (rejection != null) {
-      return rejection;
-    }
-    return withAdminMode(() -> {
-      Invitation invitation = findOwnInvitation(invitationId, authenticatedAccount);
-      if (invitation == null) {
-        return invitationNotFound();
-      }
-      return acceptInvitation(invitation, authenticatedAccount);
-    });
-  }
-
-  /**
-   * ETP-6733 — declines, from "Mis empresas", an invitation addressed to the signed-in account.
-   * The invitation becomes {@code DECLINED} (its email link stops working) and the inactive
-   * {@code AD_User} it was created for stops showing as a live member or taking a seat: the user is
-   * deactivated unless it is the company's owner or already joined through another invitation.
-   * Declining twice answers success again; declining an accepted, expired or revoked invitation is
-   * refused.
-   *
-   * @param invitationId the {@code ETGO_INVITATION_ID}, as {@code /company-invitations/mine}
-   *     lists it
-   * @param authenticatedAccount the caller's already-resolved Etendo Go account
-   * @return response JSON with {@code status: success} and the company name, or an error
-   * @throws JSONException when the response cannot be serialized
-   */
-  public JSONObject declineInvitationForAccount(String invitationId, Account authenticatedAccount)
-      throws JSONException {
-    JSONObject rejection = rejectAnswer(invitationId, authenticatedAccount);
-    if (rejection != null) {
-      return rejection;
-    }
-    return withAdminMode(() -> {
-      Invitation invitation = findOwnInvitation(invitationId, authenticatedAccount);
-      if (invitation == null) {
-        return invitationNotFound();
-      }
-      return declineInvitation(invitation);
-    });
-  }
-
-  private JSONObject declineInvitation(Invitation invitation) throws JSONException {
-    String companyName = companyName(invitation);
-    if (STATUS_ACCEPTED.equalsIgnoreCase(invitation.getStatus())) {
-      return errorResponse(409, CODE_INVITATION_ALREADY_ACCEPTED,
-          "This invitation was already accepted");
-    }
-    if (!STATUS_DECLINED.equalsIgnoreCase(invitation.getStatus())) {
-      if (isClosedInvitation(invitation)) {
-        return errorResponse(400, CODE_INVITATION_CLOSED,
-            "This invitation has expired or has been revoked");
-      }
-      invitation.setStatus(STATUS_DECLINED);
-      OBDal.getInstance().save(invitation);
-      deactivateDeclinedUser(invitation);
-      OBDal.getInstance().flush();
-      OBDal.getInstance().commitAndClose();
-    }
-
-    JSONObject result = new JSONObject();
-    result.put(FIELD_STATUS, FIELD_SUCCESS);
-    result.put(FIELD_MESSAGE, "Invitation declined");
-    result.put(FIELD_CLIENT_NAME, companyName);
-    return result;
-  }
-
-  /**
-   * Deactivates the {@code AD_User} a declined invitation was issued to, so the inviting company
-   * does not keep a member nobody will ever use (nor count it as a seat). Never touches the
-   * company's owner, nor a user that already joined through an earlier accepted invitation: for
-   * those the decline only closes this invitation.
-   */
-  private static void deactivateDeclinedUser(Invitation invitation) {
-    User user = invitation.getUser();
-    if (user == null || !Boolean.TRUE.equals(user.isActive()) || invitation.getClient() == null) {
-      return;
-    }
-    if (OwnerSupport.isOwner(user.getId())
-        || CompanyInvitationDalHelper.existsAcceptedInvitation(invitation.getClient().getId(),
-            user.getId(), StringUtils.defaultString(invitation.getEmail()))) {
-      return;
-    }
-    user.setActive(false);
-    OBDal.getInstance().save(user);
-  }
-
-  /** The checks both in-app answers share, before any lookup; {@code null} when they pass. */
-  private static JSONObject rejectAnswer(String invitationId, Account authenticatedAccount)
-      throws JSONException {
-    if (authenticatedAccount == null || StringUtils.isBlank(authenticatedAccount.getEmail())) {
-      return errorResponse(401, CODE_AUTHENTICATION_REQUIRED, "Authentication required");
-    }
-    if (StringUtils.isBlank(invitationId)) {
-      return errorResponse(400, CODE_MISSING_INVITATION_ID, "Invitation id is required");
-    }
-    if (SupportAccessGuard.isSupportAccount(authenticatedAccount)) {
-      // ETP-5351 (T5): the technical support account never joins a company.
-      return errorResponse(403, SupportAccessGuard.ERROR_CODE_FORBIDDEN,
-          SupportAccessGuard.MESSAGE_FORBIDDEN);
-    }
-    return null;
-  }
-
-  /**
-   * The active invitation {@code invitationId} when it is addressed to {@code account}'s email, or
-   * {@code null}: someone else's invitation and a missing one look the same to the caller.
-   */
-  private static Invitation findOwnInvitation(String invitationId, Account account) {
-    Invitation invitation = OBDal.getInstance().get(Invitation.class, invitationId.trim());
-    if (invitation == null || !Boolean.TRUE.equals(invitation.isActive())
-        || !StringUtils.equalsIgnoreCase(StringUtils.trimToEmpty(invitation.getEmail()),
-            account.getEmail().trim())) {
-      return null;
-    }
-    return invitation;
-  }
-
-  private static JSONObject invitationNotFound() throws JSONException {
-    return errorResponse(404, CODE_INVITATION_NOT_FOUND, "Invitation not found");
-  }
-
-  private static String companyName(Invitation invitation) {
+  static String companyName(Invitation invitation) {
     return invitation.getClient() != null ? invitation.getClient().getName() : "";
   }
 
@@ -1015,7 +734,7 @@ public class CompanyInvitationService {
     if (acceptedResponse != null) {
       return acceptedResponse;
     }
-    if (isClosedInvitation(invitation)) {
+    if (CompanyInvitationStatus.isClosed(invitation)) {
       return errorResponse(400, CODE_EXPIRED_TOKEN, MESSAGE_EXPIRED_TOKEN);
     }
 
@@ -1092,11 +811,11 @@ public class CompanyInvitationService {
   // --- Internal helpers ---
 
   @FunctionalInterface
-  private interface InvitationOperation {
+  interface InvitationOperation {
     JSONObject execute() throws JSONException;
   }
 
-  private JSONObject withAdminMode(InvitationOperation operation) throws JSONException {
+  static JSONObject withAdminMode(InvitationOperation operation) throws JSONException {
     OBContext.setOBContext("0", "0", "0", "0");
     OBContext.setAdminMode(true);
     try {
@@ -1108,14 +827,6 @@ public class CompanyInvitationService {
 
   private Invitation findInvitation(String rawToken) {
     return CompanyInvitationDalHelper.findInvitationByTokenHash(hashToken(rawToken));
-  }
-
-  private boolean isClosedInvitation(Invitation invitation) {
-    return STATUS_REVOKED.equalsIgnoreCase(invitation.getStatus())
-        || STATUS_EXPIRED.equalsIgnoreCase(invitation.getStatus())
-        || STATUS_DECLINED.equalsIgnoreCase(invitation.getStatus())
-        || STATUS_LEFT.equalsIgnoreCase(invitation.getStatus())
-        || (invitation.getExpiresAt() != null && invitation.getExpiresAt().before(new Date()));
   }
 
   private JSONObject acceptedInvitationResponse(Invitation invitation, String companyName)
@@ -1175,7 +886,7 @@ public class CompanyInvitationService {
     return null;
   }
 
-  private static JSONObject errorResponse(int status, String code, String message)
+  static JSONObject errorResponse(int status, String code, String message)
       throws JSONException {
     JSONObject json = new JSONObject();
     json.put(FIELD_ERROR, true);
@@ -1185,7 +896,7 @@ public class CompanyInvitationService {
     return json;
   }
 
-  private static class InviterContext {
+  static class InviterContext {
     final Client client;
     final Organization org;
     final User user;

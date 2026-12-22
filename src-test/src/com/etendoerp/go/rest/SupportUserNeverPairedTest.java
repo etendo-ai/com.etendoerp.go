@@ -37,6 +37,9 @@ import com.etendoerp.go.supportaccess.SupportAccessGuard;
 /**
  * ETP-5351 (Vigia H1) — the tenant's "Soporte Etendo" user is never paired with a GO account,
  * even when its email or username is changed to the account's. No database: the DAL is mocked.
+ *
+ * @covers com.etendoerp.go.rest.EtendoGoJwtSupport
+ * @covers com.etendoerp.go.rest.EtendoGoJwtDalHelper
  */
 class SupportUserNeverPairedTest {
 

@@ -26,20 +26,20 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.ad.access.Role;
 
-import com.etendoerp.go.rest.CompanyInvitationService;
+import com.etendoerp.go.rest.CompanyInvitationRevocation;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.webhookevents.services.BaseWebhookService;
 
 /**
  * ETP-6733 — admin-triggered "Revoke invitation" webhook, backing the action of the same name on
  * the {@code user} window's detail header. Withdraws the invitation the user has not answered and
- * switches the user off, freeing its seat; see {@link CompanyInvitationService#revokeInvitation}
+ * switches the user off, freeing its seat; see {@link CompanyInvitationRevocation#revokeInvitation}
  * for the rules. This class only marshals the parameter and gates access, like
  * {@link SFResendInvitation}.
  *
  * <p><b>Reached through the NEO pseudo-spec bridge</b> ({@code docs/neo-headless.md} §4.10–4.11).
  * The admin/client-admin role check in {@link #get} is the access boundary;
- * {@link CompanyInvitationService#revokeInvitation} also scopes the user to the caller's client.
+ * {@link CompanyInvitationRevocation#revokeInvitation} also scopes the user to the caller's client.
  *
  * <p><b>Endpoint:</b> {@code GET /sws/neo/revokeinvitation?AdUserId=...}, a write reached as
  * {@code GET} like every other configuration webhook on this bridge.
@@ -61,19 +61,19 @@ public class SFRevokeInvitation extends BaseWebhookService {
   private static final String FIELD_ERROR = "error";
   private static final String FIELD_MESSAGE = "message";
 
-  private final CompanyInvitationService service;
+  private final CompanyInvitationRevocation revocation;
 
   /**
    * No-arg constructor the webhook engine actually instantiates in production; delegates to the
-   * package-private constructor below with a real {@link CompanyInvitationService} so tests can
+   * package-private constructor below with a real {@link CompanyInvitationRevocation} so tests can
    * inject a mock instead.
    */
   public SFRevokeInvitation() {
-    this(new CompanyInvitationService());
+    this(new CompanyInvitationRevocation());
   }
 
-  SFRevokeInvitation(CompanyInvitationService service) {
-    this.service = service;
+  SFRevokeInvitation(CompanyInvitationRevocation revocation) {
+    this.revocation = revocation;
   }
 
   @Override
@@ -87,7 +87,7 @@ public class SFRevokeInvitation extends BaseWebhookService {
     String userId = StringUtils.trimToEmpty(parameter.get(PARAM_AD_USER_ID));
     try {
       OBContext obContext = OBContext.getOBContext();
-      JSONObject result = service.revokeInvitation(obContext, userId);
+      JSONObject result = revocation.revokeInvitation(obContext, userId);
       responseVars.put(RESPONSE_VAR_RESULT, result.toString());
     } catch (JSONException e) {
       log.error("Error building SFRevokeInvitation response for AdUserId {}", userId, e);

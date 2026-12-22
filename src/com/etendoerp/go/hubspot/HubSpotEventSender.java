@@ -116,6 +116,7 @@ class HubSpotEventSender {
   // A path of the HubSpot API, appended to the configurable base URL (java:S1075 does not apply).
   private static final String DEALS_PATH = "/crm/v3/objects/deals"; // NOSONAR
   private static final String COMPANIES_PATH = "/crm/v3/objects/companies"; // NOSONAR
+  private static final String METHOD_PATCH = "PATCH";
   private static final String PROPERTIES_QUERY = "?properties=";
   private static final String DEAL_STAGE = "dealstage";
   private static final String PLAN = "etendo_plan";
@@ -378,7 +379,7 @@ class HubSpotEventSender {
 
   /** The contact's flag only: the deal is activated by what the owner does, not by entering. */
   private Outcome sendDemoEntered(PendingEvent event) throws CallFailed, JSONException {
-    call("PATCH", "/crm/v3/objects/contacts/" + encode(event.email()) + "?idProperty=email",
+    call(METHOD_PATCH, "/crm/v3/objects/contacts/" + encode(event.email()) + "?idProperty=email",
         new JSONObject().put(PROPERTIES, new JSONObject().put("etendo_prueba_activada", "si")));
     return Outcome.sent(null);
   }
@@ -703,13 +704,14 @@ class HubSpotEventSender {
         HubSpotOutbox.FIELD_PREVIOUS_NAME, ""));
     String companyId = dealCompany(dealId);
     if (companyId != null && previousName != null) {
-      String companyPath = COMPANIES_PATH + "/" + encode(companyId);
+      String companyPath = COMPANIES_PATH + "/" // NOSONAR - a HubSpot API path (S1075)
+          + encode(companyId);
       JSONObject company = call("GET", companyPath + PROPERTIES_QUERY + "name", null);
       JSONObject properties = company.optJSONObject(PROPERTIES);
       String current = properties == null || properties.isNull("name") ? null
           : StringUtils.trimToNull(properties.optString("name", ""));
       if (previousName.equalsIgnoreCase(current)) {
-        call("PATCH", companyPath, new JSONObject().put(PROPERTIES,
+        call(METHOD_PATCH, companyPath, new JSONObject().put(PROPERTIES,
             new JSONObject().put("name", newName)));
       }
     }
@@ -744,7 +746,7 @@ class HubSpotEventSender {
 
   private void updateDeal(String dealId, JSONObject properties)
       throws CallFailed, JSONException {
-    call("PATCH", DEALS_PATH + "/" + encode(dealId),
+    call(METHOD_PATCH, DEALS_PATH + "/" + encode(dealId),
         new JSONObject().put(PROPERTIES, properties));
   }
 

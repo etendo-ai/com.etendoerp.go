@@ -1182,7 +1182,7 @@ Datadog rules on the lowercase `email` attribute. Locally `etendo.go.flags.compa
 - `POST /sws/go/company-invitations/mine/accept` and `/mine/decline`;
 - `POST /sws/go/companies/rename` and `/companies/leave` (so no `COMPANY_RENAMED` reaches the
   HubSpot outbox either);
-- `GET /sws/neo/revokeinvitation` (`CompanyInvitationService#revokeInvitation`);
+- `GET /sws/neo/revokeinvitation` (`CompanyInvitationRevocation#revokeInvitation`);
 - the resend of a `REVOKED` invitation, which answers its pre-ETP-6733 400
   `INVITATION_NOT_RESENDABLE`.
 

@@ -54,7 +54,7 @@ import com.etendoerp.go.supportaccess.SupportAccessGuard;
 /**
  * ETP-6733 — renaming and leaving a company from "Mis empresas".
  *
- * @covers CompanyMembershipService
+ * @covers com.etendoerp.go.rest.CompanyMembershipService
  */
 class CompanyMembershipServiceTest {
 

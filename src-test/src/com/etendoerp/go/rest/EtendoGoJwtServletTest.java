@@ -36,6 +36,7 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.BufferedReader;
@@ -192,6 +193,114 @@ public class EtendoGoJwtServletTest {
     assertEquals("Invalid or expired token",
         new JSONObject(resp.body()).getJSONObject("error").getString("message"));
     verify(invitationService, never()).listInvitationsForAccount(any());
+  }
+
+  // ===================== POST /company-invitations/mine/*, /companies/* (ETP-6733) =====================
+
+  @Test
+  public void companyActionsReachTheirServiceWithTheFlagOn() throws Exception {
+    Account account = companyActionsAccount();
+    EtendoGoJwtServlet endpointServlet = companyActionsServlet(new JSONObject().put("status", "success"));
+    JSONObject invitation = new JSONObject().put("invitationId", " inv-1 ");
+    JSONObject company = new JSONObject().put("clientId", " client-1 ").put("name", "Acme");
+
+    assertEquals(200, postCompanyAction(endpointServlet, "/company-invitations/mine/accept",
+        invitation, account, true).status);
+    assertEquals(200, postCompanyAction(endpointServlet, "/company-invitations/mine/decline",
+        invitation, account, true).status);
+    assertEquals(200, postCompanyAction(endpointServlet, "/companies/rename", company, account,
+        true).status);
+    assertEquals(200, postCompanyAction(endpointServlet, "/companies/leave", company, account,
+        true).status);
+
+    verify(endpointServlet.companyInvitationAnswers).accept("inv-1", account);
+    verify(endpointServlet.companyInvitationAnswers).decline("inv-1", account);
+    verify(endpointServlet.companyMembershipService).renameCompany("client-1", "Acme", account);
+    verify(endpointServlet.companyMembershipService).leaveCompany("client-1", account);
+  }
+
+  @Test
+  public void companyActionsAreRefusedWithTheFlagOff() throws Exception {
+    Account account = companyActionsAccount();
+    EtendoGoJwtServlet endpointServlet = companyActionsServlet(new JSONObject());
+
+    for (String path : COMPANY_ACTION_PATHS) {
+      ResponseCapture resp = postCompanyAction(endpointServlet, path, new JSONObject(), account, false);
+
+      assertEquals(path, 403, resp.status);
+      assertEquals(path, "feature_disabled",
+          new JSONObject(resp.body()).getJSONObject("error").getString("code"));
+    }
+    verifyNoInteractions(endpointServlet.companyInvitationAnswers,
+        endpointServlet.companyMembershipService);
+  }
+
+  @Test
+  public void companyActionsReportTheRefusalOfTheirService() throws Exception {
+    Account account = companyActionsAccount();
+    EtendoGoJwtServlet endpointServlet = companyActionsServlet(new JSONObject().put("error", true)
+        .put("httpStatus", 409).put("code", "REFUSED").put("message", "Not now"));
+
+    for (String path : COMPANY_ACTION_PATHS) {
+      ResponseCapture resp = postCompanyAction(endpointServlet, path, new JSONObject(), account, true);
+
+      assertEquals(path, 409, resp.status);
+      JSONObject error = new JSONObject(resp.body()).getJSONObject("error");
+      assertEquals(path, "REFUSED", error.getString("code"));
+      assertEquals(path, "Not now", error.getString("message"));
+    }
+  }
+
+  @Test
+  public void companyActionsRejectAMalformedBody() throws Exception {
+    for (String path : COMPANY_ACTION_PATHS) {
+      ResponseCapture resp = mockResponse();
+      HttpServletRequest req = authenticatedRequest(path, "valid-token");
+      when(req.getContentType()).thenReturn("application/json");
+      when(req.getReader()).thenReturn(new BufferedReader(new StringReader("{not json")));
+
+      servlet.doPost(req, resp.response);
+
+      assertEquals(path, 400, resp.status);
+    }
+  }
+
+  private static final String[] COMPANY_ACTION_PATHS = { "/company-invitations/mine/accept",
+      "/company-invitations/mine/decline", "/companies/rename", "/companies/leave" };
+
+  private static Account companyActionsAccount() {
+    Account account = mock(Account.class);
+    when(account.getEmail()).thenReturn("member@example.com");
+    return account;
+  }
+
+  /** A servlet whose company services all answer {@code result}. */
+  private static EtendoGoJwtServlet companyActionsServlet(JSONObject result) throws Exception {
+    EtendoGoJwtServlet endpointServlet = new EtendoGoJwtServlet();
+    endpointServlet.companyInvitationAnswers = mock(CompanyInvitationAnswers.class);
+    endpointServlet.companyMembershipService = mock(CompanyMembershipService.class);
+    when(endpointServlet.companyInvitationAnswers.accept(any(), any())).thenReturn(result);
+    when(endpointServlet.companyInvitationAnswers.decline(any(), any())).thenReturn(result);
+    when(endpointServlet.companyMembershipService.renameCompany(any(), any(), any()))
+        .thenReturn(result);
+    when(endpointServlet.companyMembershipService.leaveCompany(any(), any())).thenReturn(result);
+    return endpointServlet;
+  }
+
+  private static ResponseCapture postCompanyAction(EtendoGoJwtServlet endpointServlet, String path,
+      JSONObject body, Account account, boolean flagOn) throws Exception {
+    ResponseCapture resp = mockResponse();
+    HttpServletRequest req = authenticatedJsonRequest(path, "valid-token", body);
+    try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+         MockedStatic<CompanyActionsFlag> flagMock = mockStatic(CompanyActionsFlag.class);
+         MockedStatic<EtendoGoJwtDalHelper> dalMock = mockStatic(EtendoGoJwtDalHelper.class)) {
+      flagMock.when(() -> CompanyActionsFlag.isEnabledFor("member@example.com")).thenReturn(flagOn);
+      dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByBearerToken("valid-token"))
+          .thenReturn(account);
+
+      endpointServlet.doPost(req, resp.response);
+    }
+    return resp;
   }
 
   // ===================== POST /register =====================
