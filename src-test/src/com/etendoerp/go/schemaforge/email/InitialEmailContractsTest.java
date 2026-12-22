@@ -56,6 +56,7 @@ import com.etendoerp.go.payment.DemoTrialNotice;
 import com.etendoerp.go.payment.DemoTrialNoticeRecord;
 import com.etendoerp.go.payment.DemoTrialNoticeSource;
 import com.etendoerp.go.payment.TenantPlanService;
+import com.etendoerp.go.rest.ServerEmailScope;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.email.contracts.CoreEmailContractProvider;
 import com.etendoerp.go.schemaforge.email.contracts.GoodsShipmentSendEmailContract;
@@ -121,6 +122,46 @@ public class InitialEmailContractsTest {
   @After
   public void releaseProductivePlan() {
     productivePlan.close();
+  }
+
+  /**
+   * ETP-6784 — the account-link and invitation contracts accept only the server's own sender.
+   * These tests exercise what that sender gets; {@code contractsRefuseACallerThatIsNotTheServer}
+   * pins the refusal.
+   */
+  private MockedStatic<ServerEmailScope> serverSender;
+
+  @Before
+  public void runAsServerSender() {
+    serverSender = mockStatic(ServerEmailScope.class);
+    serverSender.when(ServerEmailScope::isActive).thenReturn(true);
+  }
+
+  @After
+  public void releaseServerSender() {
+    serverSender.close();
+  }
+
+  @Test
+  public void contractsRefuseACallerThatIsNotTheServer() throws Exception {
+    serverSender.when(ServerEmailScope::isActive).thenReturn(false);
+
+    for (String contractName : Arrays.asList("company-invitation", "reset-password",
+        "set-password", "new-account", "verify-email", "new-account-invitee")) {
+      FakeProviderAdapter adapter = new FakeProviderAdapter();
+      JSONObject command = baseCommand();
+      command.put("company-invitation".equals(contractName)
+          ? EmailContractCommandSupport.FIELD_RECORD_ID
+          : EmailContractCommandSupport.FIELD_ACCOUNT_ID, "account-1");
+      command.put(EmailContractCommandSupport.FIELD_LINK, "https://other.example.test/x");
+
+      NeoResponse response = service(adapter).send(contractName, command);
+
+      assertEquals(contractName, 403, response.getHttpStatus());
+      assertEquals(contractName, TransactionalEmailService.STATUS_UNAUTHORIZED,
+          responseData(response).getString("status"));
+      assertEquals(contractName, 0, adapter.getSendCount());
+    }
   }
 
   @After

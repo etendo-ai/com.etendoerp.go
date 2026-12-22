@@ -33,6 +33,13 @@ Rejected provider passthrough shape:
 }
 ```
 
+### Server-only contracts
+
+`company-invitation`, `reset-password`, `set-password`, `new-account`, `verify-email` and
+`new-account-invitee` take their link from the command, so this endpoint answers them with 403
+`UNAUTHORIZED` (ETP-6784). They are accepted only inside `ServerEmailScope`, which
+`TransactionalAuthEmailSender` sets after building the link server side.
+
 ## Runtime Components
 
 | Component | Responsibility |

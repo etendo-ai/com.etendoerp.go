@@ -29,6 +29,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.Optional;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
 import org.junit.Test;
@@ -36,10 +37,18 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.system.Client;
 
 import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.data.Account;
+import com.etendoerp.go.payment.DemoTrialNoticeSource;
+import com.etendoerp.go.schemaforge.email.contracts.CoreEmailContractProvider;
+import com.etendoerp.go.schemaforge.email.EmailProviderResponse;
+import com.etendoerp.go.schemaforge.email.EmailProviderAdapter;
+import com.etendoerp.go.schemaforge.email.EmailContractDataResolver;
+import com.etendoerp.go.schemaforge.email.EmailContactRecord;
+import com.etendoerp.go.schemaforge.data.Invitation;
 import com.etendoerp.go.schemaforge.email.EmailContractCommandSupport;
 import com.etendoerp.go.schemaforge.email.TransactionalEmailService;
 
@@ -265,6 +274,43 @@ public class TransactionalAuthEmailSenderTest {
 
     assertBaseCommand(command);
     assertEquals("es_ES", command.getString(EmailContractCommandSupport.FIELD_LANGUAGE));
+  }
+
+  @Test
+  public void theServersAccountAndInvitationMailsStillGoOut() throws Exception {
+    EmailContractDataResolver resolver = mock(EmailContractDataResolver.class);
+    when(resolver.findAccountContact("account-1")).thenReturn(
+        Optional.of(new EmailContactRecord("Lucas", "account@example.com")));
+    EmailProviderAdapter adapter = mock(EmailProviderAdapter.class);
+    when(adapter.isConfigured()).thenReturn(true);
+    when(adapter.send(any())).thenReturn(new EmailProviderResponse(202, "{}"));
+    CoreEmailContractProvider contracts = new CoreEmailContractProvider(resolver,
+        mock(DemoTrialNoticeSource.class));
+    TransactionalAuthEmailSender sender = new TransactionalAuthEmailSender(
+        new TransactionalEmailService(name -> contracts.getContracts().stream()
+            .filter(contract -> contract.getName().equals(name))
+            .findFirst(), adapter));
+    Invitation invitation = mock(Invitation.class);
+    when(invitation.getId()).thenReturn("invitation-1");
+    when(invitation.getEmail()).thenReturn("invited@example.com");
+    Client system = mock(Client.class);
+    when(system.getId()).thenReturn("0");
+    OBContext context = mock(OBContext.class);
+    when(context.getCurrentClient()).thenReturn(system);
+    OBDal dal = mock(OBDal.class);
+    when(dal.get(Invitation.class, "invitation-1")).thenReturn(invitation);
+
+    try (MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      contextMock.when(OBContext::getOBContext).thenReturn(context);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      assertTrue(sender.sendCompanyInvitation(invitation,
+          "https://app.example.test/invite/abc"));
+      assertTrue(sender.sendPasswordReset(account("account-1"), "hash",
+          "https://app.example.test/reset?token=abc"));
+    }
+    assertFalse("the scope must not outlive the send", ServerEmailScope.isActive());
   }
 
   @Test
