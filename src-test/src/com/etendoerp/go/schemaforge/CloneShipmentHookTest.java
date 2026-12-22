@@ -32,6 +32,7 @@ import java.util.List;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.openbravo.base.model.Entity;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.ad.access.User;
@@ -98,7 +99,7 @@ public class CloneShipmentHookTest {
       ShipmentInOut original = mock(ShipmentInOut.class);
       ShipmentInOut clone = mock(ShipmentInOut.class);
 
-      ShipmentInOutLine clonedLine = mock(ShipmentInOutLine.class);
+      ShipmentInOutLine clonedLine = lineWithIntrastat(false);
       // shouldCopyChildren=true means DalUtil already populated clone's line list before postCopy runs
       List<ShipmentInOutLine> cloneLines = new ArrayList<>();
       cloneLines.add(clonedLine);
@@ -135,7 +136,7 @@ public class CloneShipmentHookTest {
       when(obCtx.getUser()).thenReturn(mock(User.class));
 
       ShipmentInOut clone = mock(ShipmentInOut.class);
-      ShipmentInOutLine clonedLine = mock(ShipmentInOutLine.class);
+      ShipmentInOutLine clonedLine = lineWithIntrastat(false);
       List<ShipmentInOutLine> cloneLines = new ArrayList<>();
       cloneLines.add(clonedLine);
       when(clone.getMaterialMgmtShipmentInOutLineList()).thenReturn(cloneLines);
@@ -145,6 +146,41 @@ public class CloneShipmentHookTest {
       verify(clonedLine).setInvoiceQuantity(java.math.BigDecimal.ZERO);
       verify(clonedLine).setReinvoice(false);
     }
+  }
+
+  /**
+   * The database creates the Intrastat detail of a new line, and allows one per line: the copy
+   * must not carry the source's.
+   */
+  @Test
+  public void testPostCopyDropsTheCopiedIntrastatDetails() {
+    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class)) {
+      OBContext obCtx = mock(OBContext.class);
+      ctxMock.when(OBContext::getOBContext).thenReturn(obCtx);
+      when(obCtx.getUser()).thenReturn(mock(User.class));
+
+      List<BaseOBObject> copiedDetails = new ArrayList<>();
+      copiedDetails.add(mock(BaseOBObject.class));
+      ShipmentInOutLine clonedLine = lineWithIntrastat(true);
+      when(clonedLine.get(CloneShipmentHook.PROPERTY_INTRASTAT_DETAILS)).thenReturn(copiedDetails);
+      ShipmentInOut clone = mock(ShipmentInOut.class);
+      List<ShipmentInOutLine> cloneLines = new ArrayList<>();
+      cloneLines.add(clonedLine);
+      when(clone.getMaterialMgmtShipmentInOutLineList()).thenReturn(cloneLines);
+
+      new CloneShipmentHook().postCopy(mock(ShipmentInOut.class), clone);
+
+      assertTrue(copiedDetails.isEmpty());
+    }
+  }
+
+  /** A copied line of an instance with or without the Intrastat module. */
+  private static ShipmentInOutLine lineWithIntrastat(boolean installed) {
+    Entity entity = mock(Entity.class);
+    when(entity.hasProperty(CloneShipmentHook.PROPERTY_INTRASTAT_DETAILS)).thenReturn(installed);
+    ShipmentInOutLine line = mock(ShipmentInOutLine.class);
+    when(line.getEntity()).thenReturn(entity);
+    return line;
   }
 
   /**
