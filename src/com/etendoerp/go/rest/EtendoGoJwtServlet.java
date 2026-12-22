@@ -3671,9 +3671,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * <p>Idempotent by design. Following the same link twice — which people do constantly, and which
    * mail clients do on their own when they prefetch — answers 200 both times instead of showing a
    * scary "invalid token" on the second click. That is why
-   * {@link EtendoGoJwtDalHelper#consumeEmailVerification} leaves the token hash in place: once the
-   * address is confirmed the token grants nothing, so replaying it within its TTL is a no-op rather
-   * than something worth defending against.
+   * {@link EmailVerificationDalHelper#consumeEmailVerification} leaves the token hash in place for
+   * a confirmation-only link: once the address is confirmed the token grants nothing, so replaying
+   * it within its TTL is a no-op rather than something worth defending against.
+   *
+   * <p>ETP-6791: the token of the welcome/resend mail is also the one-time login link, and is
+   * single-use for both endpoints. Spending it here clears the login link too, so a second call
+   * here answers {@code EMAIL_VERIFY_INVALID} and {@code /session/link} answers
+   * {@code LOGIN_LINK_INVALID}.
    */
   private void handleVerifyEmail(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
@@ -3703,15 +3708,17 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     try {
       OBContext.setOBContext("0", "0", "0", "0");
       OBContext.setAdminMode(true);
-      Account account = EmailVerificationDalHelper.findAccountByVerifyTokenHash(
-          hashAuthToken(verifyToken), new Date());
+      String tokenHash = hashAuthToken(verifyToken);
+      Account account = EmailVerificationDalHelper.findAccountByVerifyTokenHash(tokenHash,
+          new Date());
       if (account == null) {
         writeError(response, HttpServletResponse.SC_BAD_REQUEST, CODE_EMAIL_VERIFY_INVALID,
             EMAIL_VERIFY_INVALID_MESSAGE, EMAIL_VERIFY_INVALID_MESSAGE);
         return;
       }
-      if (!EmailVerificationDalHelper.isEmailVerified(account)) {
-        EmailVerificationDalHelper.consumeEmailVerification(account, new Date());
+      boolean confirming = !EmailVerificationDalHelper.isEmailVerified(account);
+      EmailVerificationDalHelper.consumeEmailVerification(account, new Date(), tokenHash);
+      if (confirming) {
         reportConfirmedAccount(account);
       }
 

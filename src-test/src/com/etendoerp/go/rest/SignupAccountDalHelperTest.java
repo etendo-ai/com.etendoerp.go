@@ -135,6 +135,35 @@ class SignupAccountDalHelperTest {
   }
 
   @Test
+  void spendingTheLinkAlsoSpendsTheConfirmationTokenItShares() {
+    when(account.get(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH)).thenReturn("h");
+    when(account.get(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH)).thenReturn("h");
+
+    SignupAccountDalHelper.consumeLoginLink(account, new Date());
+
+    verify(account).set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH, null);
+    verify(account).set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_EXPIRES, null);
+  }
+
+  @Test
+  void spendingTheLinkKeepsAnUnrelatedConfirmationToken() {
+    when(account.get(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH)).thenReturn("link");
+    when(account.get(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH)).thenReturn("verify");
+
+    SignupAccountDalHelper.consumeLoginLink(account, new Date());
+
+    verify(account, never()).set(eq(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH), any());
+    verify(account, never()).set(eq(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_EXPIRES), any());
+  }
+
+  @Test
+  void spendingTheLinkNeverClearsAPendingConfirmationWhenBothHashesAreNull() {
+    SignupAccountDalHelper.consumeLoginLink(account, new Date());
+
+    verify(account, never()).set(eq(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH), any());
+  }
+
+  @Test
   void spendingTheLinkKeepsAnEarlierConfirmation() {
     when(account.get(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED)).thenReturn(new Date(0));
 
