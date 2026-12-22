@@ -187,23 +187,6 @@ public final class GoFeatureFlags {
       "environment-access-enforcement-off";
 
   /**
-   * ETP-5676 — kill switch for the per-batch redundant-callout skip. <b>Inverted on purpose:</b>
-   * every flag resolves to {@code false} when it is missing or evaluation fails, so unset or
-   * {@code false} must be the normal state, in which a batch sent with
-   * {@code _skipRedundantCallouts: true} may skip a
-   * create-cascade callout whose outputs an earlier operation of the same batch proved discarded.
-   * {@code true} turns the skip off for every batch, whatever the request asks, so each callout
-   * runs as on a batch without the option. Live within one ConfigCat poll where
-   * {@value #CONFIGCAT_SDK_KEY_PROPERTY} is set; otherwise read from
-   * {@code etendo.go.flags.batch-callout-skip-disabled} and needs a restart.
-   *
-   * <p><b>Environment level and backend-only.</b> Evaluated with an empty context, once per batch,
-   * by {@code NeoBatchScope}, its only caller; nothing in the browser reads it. Retire it (keeping
-   * the skip) once the skip has run in production without a wrong default.
-   */
-  public static final String FLAG_BATCH_CALLOUT_SKIP_DISABLED = "batch-callout-skip-disabled";
-
-  /**
    * ETP-5791 — contact types driven by the contact category. On, a contact category
    * ({@code C_BP_Group}) must declare Customer and/or Vendor/Creditor, a new contact inherits
    * those types from its category unless the request sends them explicitly, a contact cannot be
@@ -271,8 +254,7 @@ public final class GoFeatureFlags {
    * request before it shipped (TTL 2026-11-15 — by then the feature must be live, or this flag is
    * reclassified as a permanent toggle).
    *
-   * <p><b>Positive polarity, not inverted</b> — unlike
-   * {@link #FLAG_BATCH_CALLOUT_SKIP_DISABLED}. {@code true} = feature visible/active; the default
+   * <p><b>Positive polarity, not inverted.</b> {@code true} = feature visible/active; the default
    * ({@code false}, every failure of this class) is "hidden", which is the required pre-launch
    * state.
    *

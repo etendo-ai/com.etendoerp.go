@@ -1114,15 +1114,7 @@ in `NeoBatchScope`; it never affects REST single or MCP `etendo_create`.
 **Opt-in: `_skipRedundantCallouts` — a batch skips callouts whose output it already saw thrown
 away.** Optional top-level boolean of the batch request (REST body, MCP `etendo_batch` argument),
 default `false`: **without it every batch runs every callout, exactly as before ETP-5676.** The
-products/contacts import sends it; OCR and every other caller do not. The server-side kill switch
-`batch-callout-skip-disabled` (`GoFeatureFlags#FLAG_BATCH_CALLOUT_SKIP_DISABLED`, environment level,
-backend-only) overrides the request: unset or `false` honours the opt-in, `true` turns the skip off
-for every batch. It is evaluated once per batch, when `NeoBatchScope` opens.
-To flip it: set it to `true` in ConfigCat (live within one 60 s poll). The local value
-(`etendo.go.flags.batch-callout-skip-disabled=true` in `Openbravo.properties`, or
-`ETGO_FLAG_BATCH_CALLOUT_SKIP_DISABLED=true`, plus a Tomcat restart) is read **only where no
-ConfigCat SDK key is configured**: `GoFeatureFlags#createProvider()` installs one provider, ConfigCat
-when `etendo.go.configcat.sdkKey` resolves, `PropertiesFeatureProvider` otherwise, never both.
+products/contacts import sends it; OCR and every other caller do not.
 
 The create path runs
 the callout of every field present in the body (§ callout cascade). On a uniform import most of that
