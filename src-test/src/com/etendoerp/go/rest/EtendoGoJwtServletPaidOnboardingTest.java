@@ -481,10 +481,7 @@ public class EtendoGoJwtServletPaidOnboardingTest extends EtendoGoJwtServletTest
     when(request.getHeader("Authorization")).thenReturn("Bearer valid-token");
     CheckoutRequestStore store = mock(CheckoutRequestStore.class);
     servlet.checkoutRequestStore = store;
-    CheckoutRequest owners = mock(CheckoutRequest.class);
-    when(owners.getClientName()).thenReturn("Acme");
     // The store only gives the request to the account and email that created it.
-    when(store.find("purchase-1", "account-1", "owner@test.com")).thenReturn(owners);
     when(store.find("purchase-1", "account-2", "other@test.com")).thenReturn(null);
     when(store.deriveProvisioningStatus(any())).thenCallRealMethod();
     when(store.isProvisioningRetryAllowed(any())).thenCallRealMethod();
