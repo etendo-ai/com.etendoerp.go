@@ -100,22 +100,24 @@ public final class AttributeListQuery {
   }
 
   /**
-   * The attribute filter of a {@code ?_distinct=<field>} value fetch (ETP-6832): the same {@code exists} predicate
-   * and binds the list page ANDs onto core's query ({@link AttributeListHql}), so the values offered are those of
-   * the rows the list returns. The attribute sort does not apply: the values have their own order. The caller ran
-   * the toggle point ({@link CustomFieldsFlag#refusalForListParameters}) first.
+   * The attribute filter of a read over the list's filtered set other than the page itself: a
+   * {@code ?_distinct=<field>} value fetch (ETP-6832), a {@code _summary} fetch and the list's whole-set aggregates
+   * (ETP-6833). It is the same {@code exists} predicate and binds the list page ANDs onto core's query
+   * ({@link AttributeListHql}), so the values and totals are those of the rows the list returns. The attribute sort
+   * does not apply: neither has a row order. The caller ran the toggle point
+   * ({@link CustomFieldsFlag#refusalForListParameters}) first.
    *
-   * @param context the {@code _distinct} fetch context
+   * @param context the list read context
    * @return the predicate and its binds, or {@link NeoListNarrowing#none()} when the request names no attribute
    *     filter
    * @throws NeoRefusalException (400, keyed and worded in the request language) when an attribute parameter is
    *     invalid
    */
-  public static NeoListNarrowing distinctNarrowing(NeoContext context) {
+  public static NeoListNarrowing narrowing(NeoContext context) {
     if (!AttributeListRequest.applies(context.getQueryParams())) {
       return NeoListNarrowing.none();
     }
-    // The window check already ran at the toggle point (CustomFieldsListContributor#distinctNarrowing).
+    // The window check already ran at the toggle point (CustomFieldsListContributor#listNarrowing).
     AttributeListHql hql = hql(context);
     return NeoListNarrowing.of(hql.getPredicate(), hql.getCountBinds());
   }

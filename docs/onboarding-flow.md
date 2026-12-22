@@ -905,8 +905,42 @@ The register form asks for name, email and, optionally, a phone. No password.
 - **Resend.** "Send the link again" (`/verify-email/resend`) mails a fresh login link in the
   `verify-email` message; a send that fails puts back the previous token and link, so the one
   already in the inbox keeps working.
+- **Confirming ends the sign-up sessions (ETP-6778).** The session `register` opens carries no
+  proof of who typed the address, so the first confirmation ends it, along with everything else
+  issued before the proof. Whoever registered somebody else's address therefore does not keep
+  access when the owner confirms. Confirming revokes **every cookie session** of the account
+  (`GoSessionService.revokeAllForAccount`) and clears the **legacy token**, any **password** set
+  before the confirmation (at register, or enrolled from the sign-up session) and any pending
+  **reset token** (`EmailVerificationDalHelper.dropUnprovenCredentials`). It happens on the three
+  paths that set `EMAIL_VERIFIED`, only after the link token or the provider assertion has been
+  validated, so a wrong token signs nobody out, and in one transaction with the confirmation:
+  - `POST /session/link` (the welcome mail's button) and an SSO sign-in on a pending address open
+    their own session *after* the revocation, so the browser that confirmed stays signed in and
+    every other one is signed out;
+  - `POST /verify-email` (the older link) opens no session, so it signs out **every** browser,
+    including the one that clicked, which signs in again from the login screen;
+  - following the link again, or a login link of an account already confirmed, revokes nothing.
+
+  A browser left waiting on another device (registered on a desktop, confirmed on a phone) lands on
+  the login screen, from where "Forgot password?" is the way back. follow-up: Tell the waiting
+  browser the address was confirmed elsewhere. Password reset does not yet end sessions (ETP-6789);
+  it reuses `revokeAllForAccount`.
+- **No tenant before the address is proven (ETP-6778).** Environments are matched to an account by
+  email only, and an `AD_User` can exist before its person registers (an employee a company admin
+  invited). Without a gate, a pending sign-up session could enter that tenant and mint credentials
+  that outlive any session revocation: a raw Etendo JWT (`GET /login`), OAuth2 tokens, API-key
+  clients and the MCP access they give. So while the address is pending, `GET /environments`
+  returns an empty list and `POST /session/environment` and `GET /login` answer 403
+  `EMAIL_NOT_VERIFIED`. An account that is not pending (confirmed, created by
+  `register-and-accept`, or older than ETP-4798) is unaffected. A pending account that accepts a
+  company invitation must confirm its address first; follow-up: Treat accepting a company
+  invitation as proof of the address. Credentials a pending account minted before this change
+  shipped are not revoked retroactively; ops can review the OAuth2 tokens and clients of accounts
+  still pending at deploy time.
 - **Coming back later.** The link works once. Afterwards the account signs in through "Forgot
   password?", which for an account with no password mails `set-password` and lets it create one.
+  A password set before confirming is dropped at confirmation (above), so this is also the way
+  back for an account that registered with one.
   The login screen says so under that action ("Created your account without a password?"). A
   password sign-in of a passwordless account still answers `INVALID_CREDENTIALS`, the same as a
   wrong password, so the screen does not reveal which addresses have an account.

@@ -48,6 +48,15 @@ public final class SupportFeatureFlags {
   /** JSON key of the user-features capability (Epic ETP-3504, 12-15). */
   public static final String CAPABILITY_SUPPORT_USER_FEATURES = "supportUserFeatures";
 
+  /** JSON key: the tenant runs in a trial (demo) environment. The AI BFF applies stricter usage limits (ETP-6785). */
+  public static final String CAPABILITY_TRIAL = "trial";
+
+  /** JSON key: the AD user id of the caller, the key of the AI BFF's per-account usage limits. */
+  public static final String CAPABILITY_ACCOUNT = "account";
+
+  /** JSON key: the client id of the caller, the key of the AI BFF's per-tenant usage limits. */
+  public static final String CAPABILITY_TENANT = "tenant";
+
   private SupportFeatureFlags() {
   }
 
