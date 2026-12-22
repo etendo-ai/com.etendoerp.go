@@ -13844,7 +13844,7 @@ year, not a point-in-time snapshot. Both handlers' `orgId` uses ORG-TREE semanti
 (`ad_isorgincluded`), unlike `report-trial-balance`/`report-journal-entries`'s exact-match `orgId`.
 
 **`generate_profit_loss`: dates without a year, and month/quarter columns (ETP-5850).** Two
-P&L-only parameters, so an agent can answer "how did we do this quarter" and "each month of the
+parameters (`breakdown` also on the balance sheet since ETP-6292, below), so an agent can answer "how did we do this quarter" and "each month of the
 quarter" the way the SPA's interactive report shows them (ETP-6239's Total / Month / Quarter views):
 - `yearId` is optional when BOTH `dateFrom` and `dateTo` are given: the dates alone bound the
   range (no year bind in the SQL). An agent often cannot pick the year id itself: a tenant can have
@@ -13860,6 +13860,22 @@ quarter" the way the SPA's interactive report shows them (ETP-6239's Total / Mon
   (`breakdown_with_compare`), more than 24 periods (`breakdown_too_many_periods`, each period is
   one more query), or an inverted or empty range (`breakdown_range_invalid`).
 - The SPA's Node report engines are untouched: the breakdown is computed in Java for this tool.
+
+**Balance Sheet `breakdown` (ETP-6292).** The balance sheet takes the same `breakdown` (and the same
+400s), as the SPA's Mes / Trimestre columns of the balance do: each column is the **balance as of
+the period's last day**, not the activity inside it. The hooks are `supportsBreakdown()` (default:
+`hasLowerDateBounds()`, so only the P&L had it) and `slicePeriods(TreeQuery)` (default: the slice's
+dates, no year) in `AbstractAccountTreeReportHandler`; `BalanceSheetReportHandler` overrides both.
+- The range runs from `dateFrom` (default: `yearId`'s first period start) to `dateTo` (default:
+  its last period end). `dateFrom` still has no effect on the balance itself; with a breakdown it is
+  validated (`dateFrom_invalid`) and only starts the first column. `yearId` stays required.
+- The balance SQL is bound to a year (its end caps the amounts, its start splits the result
+  between 129 and 120, ETP-6405), so each column is queried with the fiscal year that holds its
+  end date, taken from `yearId`'s own calendar (a tenant may have several calendars with years of
+  the same dates). The calendar's years are read in one query. A range may cross fiscal years; a
+  column whose end date is in no year of that calendar is refused with 400
+  `breakdown_no_fiscal_year`.
+- Cost: one query per column, as the P&L (measured on prod data at 76–335 ms a column).
 
 **Request ids are scoped to the tenant (ETP-5793).** The report handlers run in admin mode, where a
 bare `OBDal.get` applies no client predicate. So `orgId` (every SQL report and the aging reports),
