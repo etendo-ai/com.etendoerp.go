@@ -286,8 +286,8 @@ final class InvoiceInboxConfirmWork {
       BusinessPartner supplier = OBDal.getInstance().get(BusinessPartner.class, vendorId);
       supplier.setPOPaymentTerms(paymentTerm);
       if (InvoiceInboxPaymentMethods.savesOnNewVendor(header)) {
-        // The method the document printed (or the user chose) is the new vendor's card (ETP-6890);
-        // an existing vendor's card is never touched, and a default is not stored as the vendor's.
+        // ETP-6890: the new vendor keeps, as its card, the method the document printed or the person
+        // chose. An existing vendor's card is never touched, and a default is not stored.
         supplier.setPOPaymentMethod(paymentMethod);
       }
       OBDal.getInstance().save(supplier);

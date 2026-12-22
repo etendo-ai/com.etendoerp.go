@@ -24,6 +24,7 @@ import static org.junit.Assert.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 import org.junit.Test;
@@ -62,6 +63,8 @@ public class PaymentMethodResolverTest {
   }
 
   private static Resolution resolve(PaymentMethodPoolFake fake, String printed) {
+    // The resolver reads the pool the open fake scripts: it must be the caller's live one.
+    Objects.requireNonNull(fake);
     return PaymentMethodResolver.resolve(CLIENT, ORG, null, printed, null, Optional::empty);
   }
 
@@ -567,6 +570,7 @@ public class PaymentMethodResolverTest {
   // ── Chain: memory, card, default ────────────────────────────────────────────────────────────
 
   private static Resolution chain(PaymentMethodPoolFake fake, String vendor, String defaultId) {
+    Objects.requireNonNull(fake);
     return PaymentMethodResolver.resolve(CLIENT, ORG, vendor, null, null,
         () -> Optional.ofNullable(defaultId));
   }

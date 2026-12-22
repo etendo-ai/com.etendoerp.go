@@ -116,7 +116,9 @@ class NeoSingleFieldDefaultTest {
       java.util.function.Predicate<String> accept, java.util.List<Integer> scans) throws Exception {
     try (MockedStatic<OBContext> context = mockStatic(OBContext.class);
         MockedStatic<NeoDefaultsCascadeHelper> cascade = mockStatic(NeoDefaultsCascadeHelper.class);
-        MockedStatic<NeoDefaultsService> defaults = mockStatic(NeoDefaultsService.class)) {
+        MockedStatic<NeoDefaultsService> defaults = mockStatic(NeoDefaultsService.class);
+        MockedStatic<NeoSingleFieldDefault> self = mockStatic(NeoSingleFieldDefault.class,
+            org.mockito.Mockito.CALLS_REAL_METHODS)) {
       cascade.when(() -> NeoDefaultsCascadeHelper.resolveDalEntity(f.sfEntity))
           .thenReturn(f.dalEntity);
       cascade.when(() -> NeoDefaultsCascadeHelper.resolvePropertyName(f.dalEntity,
@@ -133,7 +135,7 @@ class NeoSingleFieldDefaultTest {
             }
             return null;
           });
-      defaults.when(() -> NeoDefaultsService.comboOptionIds(any(), any(), any(), anyInt()))
+      self.when(() -> NeoSingleFieldDefault.comboOptionIds(any(), any(), any(), anyInt()))
           .thenAnswer(inv -> {
             scans.add(inv.getArgument(3));
             return options;

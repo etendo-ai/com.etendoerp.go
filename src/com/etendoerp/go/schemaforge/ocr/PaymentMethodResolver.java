@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -91,7 +92,14 @@ public final class PaymentMethodResolver {
   public record Resolution(Method method, String source, String raw, List<Method> candidates,
       Integer similarity, List<Suggestion> suggestions) {
 
-    /** A resolution without similarity data. */
+    /**
+     * A resolution without similarity data.
+     *
+     * @param method     the resolved method, {@code null} when none
+     * @param source     where it came from
+     * @param raw        the printed text echoed back
+     * @param candidates the methods the text may mean
+     */
     public Resolution(Method method, String source, String raw, List<Method> candidates) {
       this(method, source, raw, candidates, null, List.of());
     }
@@ -201,13 +209,14 @@ public final class PaymentMethodResolver {
       Map.entry("GB", 22), Map.entry("NL", 18), Map.entry("BE", 16), Map.entry("IE", 22),
       Map.entry("AT", 20), Map.entry("CH", 21), Map.entry("LU", 20), Map.entry("PL", 28),
       Map.entry("SE", 24), Map.entry("DK", 18), Map.entry("NO", 15), Map.entry("FI", 18));
+  private static final String TARJETA = "tarjeta";
   private static final int IBAN_MAX = 34;
   private static final int IBAN_MIN = 15;
   private static final int GROUP_MAX = 4;
   private static final Pattern DIACRITICS = Pattern.compile("\\p{M}+");
   private static final Pattern NON_ALNUM = Pattern.compile("[^a-z0-9]+");
   private static final Pattern LINE_BREAK = Pattern.compile("[\\r\\n\\u2028\\u2029]+");
-  private static final Pattern CONTROL = Pattern.compile("(?:[^\\P{Cntrl}\\n]|\\p{Cf})+");
+  private static final Pattern CONTROL = Pattern.compile("[[\\p{Cntrl}\\p{Cf}]&&[^\\n]]+");
   private static final Pattern WORD = Pattern.compile("[\\p{L}][\\p{L}\\p{N}]*");
   private static final Pattern CLAUSE = Pattern.compile("[.;:,\\n\\r|()]+");
   private static final Pattern DIRECT_DEBIT_PHRASE = Pattern.compile(
@@ -309,12 +318,38 @@ public final class PaymentMethodResolver {
    * @return the echo, {@code null} for a blank text
    */
   public static String echo(String text) {
-    String clean = clean(text).replaceAll("\\s*\\n\\s*", " ");
+    String clean = collapseLineBreaks(clean(text));
     if (clean.isEmpty()) {
       return null;
     }
     return clean.length() <= MAX_ECHO ? clean : clean.substring(0, MAX_ECHO - 1).stripTrailing()
         + "\u2026";
+  }
+
+  /** Every run of whitespace that holds a line break becomes one space (no regex backtracking). */
+  private static String collapseLineBreaks(String text) {
+    StringBuilder out = new StringBuilder(text.length());
+    int i = 0;
+    while (i < text.length()) {
+      if (!isRegexSpace(text.charAt(i))) {
+        out.append(text.charAt(i++));
+        continue;
+      }
+      int end = i;
+      boolean lineBreak = false;
+      while (end < text.length() && isRegexSpace(text.charAt(end))) {
+        lineBreak |= text.charAt(end) == '\n';
+        end++;
+      }
+      out.append(lineBreak ? " " : text.substring(i, end));
+      i = end;
+    }
+    return out.toString();
+  }
+
+  /** The characters of the regex {@code \s}: space, tab, line feed, vertical tab, form feed, CR. */
+  private static boolean isRegexSpace(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\u000B' || c == '\f' || c == '\r';
   }
 
   /**
@@ -401,36 +436,10 @@ public final class PaymentMethodResolver {
     int last = 0;
     while (start.find(last)) {
       int begin = start.start();
-      int limit = IBAN_LENGTH.getOrDefault(text.substring(begin, begin + 2).toUpperCase(Locale.ROOT),
-          IBAN_MAX);
-      int consumed = 4;
-      int end = start.end();
-      int pos = end;
-      while (consumed < limit && pos < text.length()) {
-        int tokenStart = pos;
-        if (text.charAt(tokenStart) == ' ' || text.charAt(tokenStart) == '-') {
-          tokenStart++;
-        }
-        int tokenEnd = tokenStart;
-        while (tokenEnd < text.length() && Character.isLetterOrDigit(text.charAt(tokenEnd))) {
-          tokenEnd++;
-        }
-        String token = text.substring(tokenStart, tokenEnd);
-        boolean letters = !token.isEmpty() && token.chars().allMatch(Character::isLetter);
-        if (token.isEmpty() || (letters && token.length() > GROUP_MAX)) {
-          break;
-        }
-        int take = Math.min(token.length(), limit - consumed);
-        if (take < token.length() && letters) {
-          break;
-        }
-        consumed += take;
-        pos = tokenStart + take;
-        end = pos;
-      }
-      if (consumed >= IBAN_MIN) {
+      IbanSpan span = ibanSpan(text, begin, start.end());
+      if (span.consumed() >= IBAN_MIN) {
         out.append(text, last, begin).append(' ');
-        last = end;
+        last = span.end();
       } else {
         out.append(text, last, begin + 4);
         last = begin + 4;
@@ -440,6 +449,57 @@ public final class PaymentMethodResolver {
       }
     }
     return last >= text.length() ? out.toString() : out.append(text.substring(last)).toString();
+  }
+
+  /** How much of the text an IBAN candidate covers: its length in characters and where it ends. */
+  private record IbanSpan(int consumed, int end) {
+  }
+
+  /** The next group of an IBAN: where it ends and how many of its characters count. */
+  private record IbanGroup(int end, int take) {
+  }
+
+  private static IbanSpan ibanSpan(String text, int begin, int afterStart) {
+    int limit = IBAN_LENGTH.getOrDefault(text.substring(begin, begin + 2).toUpperCase(Locale.ROOT),
+        IBAN_MAX);
+    int consumed = 4;
+    int end = afterStart;
+    while (consumed < limit && end < text.length()) {
+      IbanGroup group = nextIbanGroup(text, end, limit - consumed);
+      if (group == null) {
+        break;
+      }
+      consumed += group.take();
+      end = group.end();
+    }
+    return new IbanSpan(consumed, end);
+  }
+
+  /**
+   * The group of letters and digits at {@code pos} (after an optional space or hyphen), cut to the
+   * {@code remaining} characters the IBAN still has room for; {@code null} when it cannot be part
+   * of it: nothing there, or a plain word of letters longer than four, or one that the length would
+   * cut in the middle.
+   */
+  private static IbanGroup nextIbanGroup(String text, int pos, int remaining) {
+    int tokenStart = pos;
+    if (text.charAt(tokenStart) == ' ' || text.charAt(tokenStart) == '-') {
+      tokenStart++;
+    }
+    int tokenEnd = tokenStart;
+    while (tokenEnd < text.length() && Character.isLetterOrDigit(text.charAt(tokenEnd))) {
+      tokenEnd++;
+    }
+    String token = text.substring(tokenStart, tokenEnd);
+    boolean letters = !token.isEmpty() && token.chars().allMatch(Character::isLetter);
+    if (token.isEmpty() || (letters && token.length() > GROUP_MAX)) {
+      return null;
+    }
+    int take = Math.min(token.length(), remaining);
+    if (take < token.length() && letters) {
+      return null;
+    }
+    return new IbanGroup(tokenStart + take, take);
   }
 
   /** The text without the clauses that negate something ("No se admite efectivo"). */
@@ -651,13 +711,16 @@ public final class PaymentMethodResolver {
     List<String> kept = new ArrayList<>();
     for (int i = 0; i < words.size(); i++) {
       String word = words.get(i);
-      boolean card = word.startsWith("tarjeta") || word.equals("card");
-      if (card && nonPaymentNear(words, i)) {
+      if (isCardWord(word) && nonPaymentNear(words, i)) {
         continue;
       }
       kept.add(word);
     }
     return kept;
+  }
+
+  private static boolean isCardWord(String word) {
+    return word.startsWith(TARJETA) || word.equals("card");
   }
 
   /**
@@ -666,7 +729,7 @@ public final class PaymentMethodResolver {
    * club" still has one payment card.
    */
   private static boolean nonPaymentNear(List<String> words, int index) {
-    boolean spanish = words.get(index).startsWith("tarjeta");
+    boolean spanish = words.get(index).startsWith(TARJETA);
     int step = spanish ? 1 : -1;
     for (int k = 1; k <= CARD_WINDOW; k++) {
       int j = index + step * k;
@@ -677,7 +740,7 @@ public final class PaymentMethodResolver {
       if (NON_PAYMENT_CARD.contains(word)) {
         return true;
       }
-      if (word.startsWith("tarjeta") || word.equals("card")) {
+      if (isCardWord(word)) {
         return false;
       }
     }
@@ -728,7 +791,7 @@ public final class PaymentMethodResolver {
    * @return the shared method id, {@code null} when memory does not apply
    */
   static String shared(List<String> lastThree) {
-    if (lastThree.size() < MEMORY_SIZE || lastThree.stream().anyMatch(id -> id == null)) {
+    if (lastThree.size() < MEMORY_SIZE || lastThree.stream().anyMatch(Objects::isNull)) {
       return null;
     }
     String first = lastThree.get(0);

@@ -237,23 +237,8 @@ final class InvoiceInboxReprocessMerge {
         || !same(cur.opt(K_DISCOUNT), base.opt(K_DISCOUNT));
     mergeVendor(out, cur.optJSONObject(K_VENDOR), base.optJSONObject(K_VENDOR),
         otherBase == null ? null : otherBase.optJSONObject(K_VENDOR), header);
-    if (CURRENCY_MANUAL.equals(cur.optString(K_CURRENCY_SOURCE, ""))
-        && cur.has(K_CURRENCY_ID)) {
-      header.put(K_CURRENCY_ID, cur.get(K_CURRENCY_ID)).put(K_CURRENCY_SOURCE, CURRENCY_MANUAL);
-      out.anyEdit = true;
-    }
-    if ((InboxDocument.PM_MANUAL.equals(cur.optString(InboxDocument.K_PAYMENT_METHOD_SOURCE, ""))
-        || cur.optBoolean(InboxDocument.K_PAYMENT_METHOD_CLEARED, false))
-        && cur.has(InboxDocument.K_PAYMENT_METHOD)) {
-      // The payment method the person chose or cleared (ETP-6890); independent of the payment terms
-      // group.
-      for (String key : PAYMENT_METHOD_KEYS) {
-        if (cur.has(key)) {
-          header.put(key, cur.get(key));
-        }
-      }
-      out.anyEdit = true;
-    }
+    carryCurrency(out, cur, header);
+    carryPaymentMethod(out, cur, header);
     if (paymentEdited(cur)) {
       for (String key : PAYMENT_KEYS) {
         if (cur.has(key)) {
@@ -264,6 +249,34 @@ final class InvoiceInboxReprocessMerge {
       }
       out.anyEdit = true;
     }
+  }
+
+  private static void carryCurrency(Result out, JSONObject cur, JSONObject header)
+      throws JSONException {
+    if (CURRENCY_MANUAL.equals(cur.optString(K_CURRENCY_SOURCE, "")) && cur.has(K_CURRENCY_ID)) {
+      header.put(K_CURRENCY_ID, cur.get(K_CURRENCY_ID)).put(K_CURRENCY_SOURCE, CURRENCY_MANUAL);
+      out.anyEdit = true;
+    }
+  }
+
+  /**
+   * The payment method the person chose or cleared (ETP-6890), independent of the payment terms
+   * group.
+   */
+  private static void carryPaymentMethod(Result out, JSONObject cur, JSONObject header)
+      throws JSONException {
+    boolean edited = InboxDocument.PM_MANUAL.equals(
+        cur.optString(InboxDocument.K_PAYMENT_METHOD_SOURCE, ""))
+        || cur.optBoolean(InboxDocument.K_PAYMENT_METHOD_CLEARED, false);
+    if (!edited || !cur.has(InboxDocument.K_PAYMENT_METHOD)) {
+      return;
+    }
+    for (String key : PAYMENT_METHOD_KEYS) {
+      if (cur.has(key)) {
+        header.put(key, cur.get(key));
+      }
+    }
+    out.anyEdit = true;
   }
 
   /**

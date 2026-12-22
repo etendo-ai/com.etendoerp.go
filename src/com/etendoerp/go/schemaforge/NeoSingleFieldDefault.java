@@ -17,8 +17,14 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.function.Predicate;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.model.Entity;
@@ -39,6 +45,8 @@ import com.etendoerp.go.schemaforge.data.SFField;
  * repeating the chain or its ordering query.</p>
  */
 final class NeoSingleFieldDefault {
+
+  private static final Logger log = LogManager.getLogger(NeoSingleFieldDefault.class);
 
   private NeoSingleFieldDefault() {
   }
@@ -97,7 +105,7 @@ final class NeoSingleFieldDefault {
     }
     OBContext.setAdminMode();
     try {
-      for (String id : NeoDefaultsService.comboOptionIds(sfField.getADColumn(), ctx, parentId,
+      for (String id : comboOptionIds(sfField.getADColumn(), ctx, parentId,
           scan)) {
         if (accept.test(id)) {
           return id;
@@ -106,6 +114,52 @@ final class NeoSingleFieldDefault {
       return null;
     } finally {
       OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * The ids of the first options of a combo column, in the order the selector lists them, scoped
+   * the same way as {@link NeoDefaultsService#resolveFirstComboOption}. Generic: it names no
+   * entity. Empty when the column is not a combo, is excluded from the session fallback, or the
+   * selector answers nothing.
+   *
+   * @param col      the column
+   * @param ctx      the context the options are scoped by
+   * @param parentId the parent record id, or {@code null}
+   * @param limit    the most options to read
+   * @return the option ids, in selector order
+   */
+  static List<String> comboOptionIds(Column col, NeoContext ctx, String parentId, int limit) {
+    if (NeoDefaultsService.isUserSessionFallbackExcludedColumn(col)) {
+      return List.of();
+    }
+    try {
+      String baseRefId = NeoSelectorService.getBaseReferenceId(col);
+      if (!NeoDefaultsService.isFICComboReference(baseRefId)
+          || NeoSelectorService.hasObuiselSelector(col)) {
+        return List.of();
+      }
+      Map<String, String> contextParams =
+          NeoDefaultsService.buildFICComboContextParams(ctx, parentId);
+      NeoResponse selectorResp = NeoSelectorService.querySelectorByColumn(
+          col, col.getDBColumnName(), null, limit, 0, contextParams);
+      if (selectorResp == null || selectorResp.getHttpStatus() != 200
+          || selectorResp.getBody() == null) {
+        return List.of();
+      }
+      JSONArray items = selectorResp.getBody().optJSONArray("items");
+      List<String> ids = new ArrayList<>();
+      for (int i = 0; items != null && i < items.length(); i++) {
+        String id = items.getJSONObject(i).optString("id", null);
+        if (id != null && !id.isEmpty()) {
+          ids.add(id);
+        }
+      }
+      return ids;
+    } catch (Exception e) {
+      log.debug("Could not resolve combo options for {}: {}", col.getDBColumnName(),
+          e.getMessage());
+      return List.of();
     }
   }
 }

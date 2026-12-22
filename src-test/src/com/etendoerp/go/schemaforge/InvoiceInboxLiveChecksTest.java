@@ -71,7 +71,6 @@ class InvoiceInboxLiveChecksTest {
   private OcrLookups lookups;
   private IncomingDocument row;
   private NativeQuery<?> countriesQuery;
-  private com.etendoerp.go.schemaforge.ocr.PaymentMethodPoolFake methods;
 
   @BeforeEach
   @SuppressWarnings({ "unchecked", "rawtypes" })
@@ -90,7 +89,7 @@ class InvoiceInboxLiveChecksTest {
     when(session.createNativeQuery(anyString())).thenReturn((NativeQuery) countriesQuery);
     when(((NativeQuery) countriesQuery).list()).thenReturn(List.<Object[]>of(
         new Object[] { "C_ES", "ES", "Spain" }, new Object[] { "C_FR", "FR", "France" }));
-    methods = com.etendoerp.go.schemaforge.ocr.PaymentMethodPoolFake.onSession(session)
+    com.etendoerp.go.schemaforge.ocr.PaymentMethodPoolFake.onSession(session)
         .method("M1", "Efectivo").method("M2", "Tarjeta");
     dalStatic = mockStatic(OBDal.class);
     dalStatic.when(OBDal::getInstance).thenReturn(dal);

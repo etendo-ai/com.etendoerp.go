@@ -5948,7 +5948,7 @@ public class NeoDefaultsServiceTest {
           .thenReturn(optionsResponse("A", "", "B", "C"));
 
       assertEquals(java.util.List.of("A", "B", "C"),
-          NeoDefaultsService.comboOptionIds(column, null, null, 3));
+          NeoSingleFieldDefault.comboOptionIds(column, null, null, 3));
     }
   }
 
@@ -5960,7 +5960,7 @@ public class NeoDefaultsServiceTest {
     when(column.getTable()).thenReturn(table);
     when(column.getDBColumnName()).thenReturn("Default_Ad_Role_ID");
     try (MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
-      assertTrue(NeoDefaultsService.comboOptionIds(column, null, null, 5).isEmpty());
+      assertTrue(NeoSingleFieldDefault.comboOptionIds(column, null, null, 5).isEmpty());
       selector.verifyNoInteractions();
     }
   }
@@ -5971,22 +5971,22 @@ public class NeoDefaultsServiceTest {
     try (MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
       selector.when(() -> NeoSelectorService.getBaseReferenceId(column)).thenReturn("10");
       assertTrue("a String reference is no combo",
-          NeoDefaultsService.comboOptionIds(column, null, null, 5).isEmpty());
+          NeoSingleFieldDefault.comboOptionIds(column, null, null, 5).isEmpty());
 
       selector.when(() -> NeoSelectorService.getBaseReferenceId(column)).thenReturn("17");
       selector.when(() -> NeoSelectorService.hasObuiselSelector(column)).thenReturn(true);
-      assertTrue(NeoDefaultsService.comboOptionIds(column, null, null, 5).isEmpty());
+      assertTrue(NeoSingleFieldDefault.comboOptionIds(column, null, null, 5).isEmpty());
 
       selector.when(() -> NeoSelectorService.hasObuiselSelector(column)).thenReturn(false);
       selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), anyString(), any(),
           anyInt(), anyInt(), any())).thenReturn(NeoResponse.error(500, "boom"));
       assertTrue("a non-200 answer is no options",
-          NeoDefaultsService.comboOptionIds(column, null, null, 5).isEmpty());
+          NeoSingleFieldDefault.comboOptionIds(column, null, null, 5).isEmpty());
 
       selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), anyString(), any(),
           anyInt(), anyInt(), any())).thenThrow(new IllegalStateException("db"));
       assertTrue("a throwing selector is total",
-          NeoDefaultsService.comboOptionIds(column, null, null, 5).isEmpty());
+          NeoSingleFieldDefault.comboOptionIds(column, null, null, 5).isEmpty());
     }
   }
 

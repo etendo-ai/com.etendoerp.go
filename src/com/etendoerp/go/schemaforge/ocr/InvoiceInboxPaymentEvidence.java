@@ -38,7 +38,13 @@ public record InvoiceInboxPaymentEvidence(String raw, LocalDate dueDate, boolean
     String methodRaw) {
   private static final int MAX_DEADLINES = 32;
 
-  /** Evidence without a printed method. */
+  /**
+   * Evidence without a printed method.
+   *
+   * @param raw     the payment CONDITION text as printed
+   * @param dueDate the earliest resolved deadline
+   * @param mixed   whether the schedule has several installments
+   */
   public InvoiceInboxPaymentEvidence(String raw, LocalDate dueDate, boolean mixed) {
     this(raw, dueDate, mixed, "");
   }

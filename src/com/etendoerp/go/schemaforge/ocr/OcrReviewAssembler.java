@@ -110,10 +110,13 @@ public final class OcrReviewAssembler {
       decisions.add(paymentMethodDecision(method));
     }
     decisions.addAll(lines.decisions());
+    String methodId = null;
+    if (method != null) {
+      methodId = method.method() == null ? "" : method.method().id();
+    }
     JSONObject header = OcrBatchTemplate.header(type.getSpec(),
         chosenVendor == null ? null : chosenVendor.id(),
-        chosenVendor == null ? null : locationId,
-        method == null ? null : method.method() == null ? "" : method.method().id());
+        chosenVendor == null ? null : locationId, methodId);
     return finish(answer, new JSONArray(decisions), notices,
         OcrBatchTemplate.wrap(header, lines.operations()))
         .put(KEY_DOCUMENT_DATA, documentData(extraction, lines.documentLines()));

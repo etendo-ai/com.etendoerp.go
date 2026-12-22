@@ -87,6 +87,8 @@ final class InvoiceInboxPaymentMethods {
         false);
   }
 
+  private static final String NAME = "name";
+  private static final String SIMILARITY = "similarity";
   private static final int MAX_LISTED = 10;
   private static final int MAX_PERCENT = 100;
 
@@ -125,21 +127,29 @@ final class InvoiceInboxPaymentMethods {
     }
     for (int i = 0; i < list.length() && clean.length() < MAX_LISTED; i++) {
       JSONObject item = list.optJSONObject(i);
-      Object id = item == null ? null : item.opt(K_ID);
-      Object name = item == null ? null : item.opt("name");
-      Object similarity = item == null ? null : item.opt("similarity");
-      boolean valid = id instanceof String && !((String) id).isBlank() && name instanceof String
-          && (!withSimilarity || (similarity instanceof Number number
-              && number.doubleValue() == number.intValue()));
-      if (valid) {
-        JSONObject out = new JSONObject().put(K_ID, id).put("name", name);
+      if (validItem(item, withSimilarity)) {
+        JSONObject out = new JSONObject().put(K_ID, item.get(K_ID)).put(NAME, item.get(NAME));
         if (withSimilarity) {
-          out.put("similarity", ((Number) similarity).intValue());
+          out.put(SIMILARITY, item.getInt(SIMILARITY));
         }
         clean.put(out);
       }
     }
     return clean;
+  }
+
+  /** A stored list item: a non-blank string id, a string name and, when asked, a whole percent. */
+  private static boolean validItem(JSONObject item, boolean withSimilarity) {
+    if (item == null) {
+      return false;
+    }
+    boolean named = item.opt(K_ID) instanceof String id && !id.isBlank()
+        && item.opt(NAME) instanceof String;
+    return named && (!withSimilarity || isWholeNumber(item.opt(SIMILARITY)));
+  }
+
+  private static boolean isWholeNumber(Object value) {
+    return value instanceof Number number && number.doubleValue() == number.intValue();
   }
 
   /**
@@ -331,8 +341,8 @@ final class InvoiceInboxPaymentMethods {
     JSONArray suggestions = new JSONArray();
     if (resolution.suggestions() != null) {
       for (PaymentMethodResolver.Suggestion suggestion : resolution.suggestions()) {
-        suggestions.put(new JSONObject().put(K_ID, suggestion.id()).put("name", suggestion.name())
-            .put("similarity", suggestion.similarity()));
+        suggestions.put(new JSONObject().put(K_ID, suggestion.id()).put(NAME, suggestion.name())
+            .put(SIMILARITY, suggestion.similarity()));
       }
     }
     header.put(K_PAYMENT_METHOD_SUGGESTIONS, suggestions);
@@ -344,6 +354,6 @@ final class InvoiceInboxPaymentMethods {
   }
 
   private static JSONObject json(Method method) throws JSONException {
-    return new JSONObject().put(K_ID, method.id()).put("name", method.name());
+    return new JSONObject().put(K_ID, method.id()).put(NAME, method.name());
   }
 }
