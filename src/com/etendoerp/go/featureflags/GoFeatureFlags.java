@@ -407,7 +407,7 @@ public final class GoFeatureFlags {
    * Epic ETP-3504 (11-26) — <b>unified help and support</b>: the Copilot (AI BFF) is the one help and
    * support window. It answers support questions through ValerIA (the BFF's {@code consult_support}
    * tool, one support case per Copilot chat, handed to the person once one takes it), "Ayuda y
-   * soporte" opens it, the floating support and page-help bubbles go away, and a closed case shows
+   * soporte" opens it, the floating support bubble goes away, and a closed case shows
    * its satisfaction survey inside the chat. It also turns on the app context sent with each support
    * message (screen, last actions, failed calls with their request id) and, through the ADK session
    * state, ValerIA's own diagnostics (server log, GitHub, known errors).
