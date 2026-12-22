@@ -913,7 +913,7 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_USER_FEATURES,
           SupportFeatureFlags.supportUserFeatures(accountEmail, ctx.clientId));
       // Usage limits of the AI BFF (ETP-6785): who the counters belong to, and whether the tenant is a trial.
-      result.put(SupportFeatureFlags.CAPABILITY_TRIAL, isTrialTenant(ctx.clientId));
+      putTrial(result, ctx.clientId);
       result.put(SupportFeatureFlags.CAPABILITY_ACCOUNT, ctx.userId);
       result.put(SupportFeatureFlags.CAPABILITY_TENANT, ctx.clientId);
       writeJson(store, response, HttpServletResponse.SC_OK, result);
@@ -922,6 +922,15 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, MSG_INTERNAL_ERROR);
     } finally {
       restoreTenantContext(previous);
+    }
+  }
+
+  /** Adds `trial`; when the environment cannot be resolved it is left out (the BFF then applies the trial limits) and the other capabilities are still published. */
+  private void putTrial(JSONObject result, String clientId) {
+    try {
+      result.put(SupportFeatureFlags.CAPABILITY_TRIAL, isTrialTenant(clientId));
+    } catch (Exception e) {
+      log.warn("Could not resolve the environment type for the trial capability", e);
     }
   }
 
