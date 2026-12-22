@@ -41,8 +41,8 @@ import com.etendoerp.webhookevents.services.BaseWebhookService;
  * The admin/client-admin role check in {@link #get} is the access boundary;
  * {@link CompanyInvitationRevocation#revokeInvitation} also scopes the user to the caller's client.
  *
- * <p><b>Endpoint:</b> {@code GET /sws/neo/revokeinvitation?AdUserId=...}, a write reached as
- * {@code GET} like every other configuration webhook on this bridge.
+ * <p><b>Endpoint:</b> {@code POST /sws/neo/revokeinvitation?AdUserId=...}. POST-only, so the
+ * session Origin/X-Go-CSRF check applies (ETP-6777).
  *
  * <pre>{@code
  * // success:

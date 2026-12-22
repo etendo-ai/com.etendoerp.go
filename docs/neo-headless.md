@@ -1032,9 +1032,9 @@ context client is not `0`:
   "zero rows" (without the guard a `null` first row resolves to `null` — the default is empty
   either way, only `metadata.notes` differs);
 - a row it cannot find by primary key is accepted, and a failed lookup falls back to the first
-  row. On PostgreSQL a lookup that fails with an SQL error also aborts the transaction, exactly as
-  a failure of the default query itself would; the lookup reads only the primary key and
-  `AD_Client_ID` with names from the DAL model, so this is not expected in practice.
+  row. A lookup that fails with an SQL error is rolled back to the savepoint of the default
+  query ("NEO defaults: failure logging and SQL isolation", below), so it no longer aborts the transaction; the lookup reads only the primary key
+  and `AD_Client_ID` with names from the DAL model, so this is not expected in practice.
 
 The rule is structural (a default may never point at another tenant's row) and names no entity.
 A window can still pin the exact value with a client-scoped `defaultExpr` in its `decisions.json`
@@ -1048,6 +1048,49 @@ Tests: `NeoDefaultTenantGuardTest` (applicability, ordering, batching across the
 unknown ids, lookup failure, null rows) and the `testResolveSqlDefaultOutcomeTenantGuard*` cases in
 `NeoDefaultsServiceTest`. Background and the list of known unscoped defaults:
 `etendo_schema_forge` `docs/etendo-ad/unscoped-sql-defaults.md`.
+
+#### NEO defaults: failure logging and SQL isolation (ETP-6702)
+
+**Failure log.** When `/defaults` (and the MCP defaults tool, `McpSchemaResponseHints`,
+`NeoBackgroundDefaultsService`, `NeoReferenceSelectorValidation`) fails in
+`NeoDefaultsService.resolveDefaults`, the ERROR line keeps its Datadog fingerprint prefix and
+appends the context after it:
+
+```
+Error resolving defaults: <message> | entity <SFEntity id> table <table> tab <AD_Tab id>
+  stage <stage> column <column> | root cause: <root message> (SQLState <state>)
+```
+
+`stage` is one of `init`, `aux-inputs`, `load-fields`, `pass1`, `doctype`, `pass2`, `record-context`,
+`cascade`, `hidden-mandatory`, `canonicalize`. `column` is the column being resolved in pass 1 / 2
+(`sfField:<id>` while the field's column is still being read) and empty elsewhere. Only ids and
+names are logged, never values. The HTTP code (500) and the body (`Failed to resolve defaults:
+<message>`) are unchanged.
+
+**SQL isolation.** The raw JDBC of `NeoDefaultsSqlHelper` (`@SQL=` defaults and auxiliary inputs,
+`resolveDbColumnDefault`, `resolveFirstOrgForClient`) runs under a savepoint. A failing statement
+(e.g. an `@SQL=` that names a column missing from the environment's schema) is rolled back to it,
+so PostgreSQL does not abort the request's transaction: the field is simply left without a value
+(`SqlDefaultOutcome.unresolved()`) and a WARN names the column, the table and the SQLState (never
+the bound values). When a savepoint cannot be created the statement runs as before. A failure
+inside a Hibernate model query (AD/DAL vs physical schema mismatch) is not covered: it still
+returns 500, now with the stage and column in the log.
+
+**Swallowed per-field failures.** Pass 1 and pass 2 catch each field's failure and leave the field
+unresolved. When that failure carries an SQLState it is logged as a WARN
+(`SQL failure resolving the default of column <column>: <message> (SQLState <state>)`), any other
+failure stays at DEBUG. This matters because an SQL failure there still aborts the transaction:
+the 500 that follows reports SQLState `25P02` (`current transaction is aborted`) and the stage
+where it surfaced, so the WARN is the line that names the statement that actually failed. Read the
+two together: a `25P02` ERROR is never the cause.
+
+The production occurrence behind etendo-ai/etendo-ai#343 (2026-12-14, `sales-invoice` and
+`purchase-invoice` header) was not a broken default: during a deploy the `ETGO_SF_FIELD` rows of a
+new column were imported about 8 minutes before its `AD_COLUMN` row, while the old task kept
+serving. It stopped when the task rotated.
+
+Tests: the `resolveDefaultsFailureLog*`, `resolveDefaultsWarnsWithSqlState*`, `resolveDefaultsKeepsNonSql*` and `resolve*Savepoint*` cases in `NeoDefaultsServiceTest`.
+
 #### 4.3.6 Bulk writes through `/sws/neo/batch` — per-row cost options (ETP-5676)
 
 Measured on the products import (1000 products in 10-row chunks, 4 operations per row —
@@ -1525,7 +1568,11 @@ usable and the affected filter can fall back to the original selector results.
 
 **The refusal.** REST and MCP answer **422** `REFERENCE_NOT_ALLOWED` (`NeoInvalidReferenceResponse`,
 `McpNotOfferedReference`) with `field`, `value`, `detail` and a `hint` to query the selector again
-with the record's current context.
+with the record's current context. REST also sends `messageKeys`
+(`ETGO_ReferenceNotOffered`, `ETGO_ReferenceNotOfferedUnnamed`) and `messageParams.name`, the
+record's identifier when its organization is readable for the user (checked explicitly: NEO runs in admin mode), so the SPA explains the refusal in the user's
+language without the id (ETP-6510). Only when the selector answered: a check that failed, or two
+different ids or parents, carries `detail` alone.
 
 **Which fields.** Only references the request sets: a stored value the request does not touch is not
 re-validated, unless the selector reads a field the update changes. Then the stored dependent is
@@ -1534,6 +1581,14 @@ context did not change is skipped, so legacy data does not start failing.
 
 **The context** is the merged record: the parent, overlaid by the stored row, overlaid by the
 incoming values, plus the tab's literal auxiliary inputs (ETP-6381).
+
+**The window's direction and the partner role (ETP-6510).** When the record does not say it, the
+window's `IsSOTrx` fills the direction flags. It also adds the partner role (`isCustomer=Y` /
+`isVendor=Y`), but only when the tab's table has an active `IsSOTrx` column
+(`DocumentDirection.isDeclaredBy`): orders, invoices, shipments and receipts. A journal, payment,
+asset, user or bank statement line takes any partner, as its own picker does. MCP
+(`McpSelectorContextHelper`) follows the same rule, for `etendo_selectors` and for names resolved on
+a write; a direction the caller or the parent record sends still adds the role on any table.
 
 **An update is judged under the STORED parent.** When the record exists and has a stored link to
 its parent, that parent decides the context, whatever `parentId` or the link value of the body say.
@@ -1548,9 +1603,9 @@ skipped by the selector check on a create, and on an update that keeps the store
 channel. The app never offers it in a
 picker: it fills it with the record the user is standing on. Its selector belongs to the header
 field and filters for that use, so judging the link refused legitimate parents: the Business Partner
-window is a sales window, so the merged context gets `isCustomer=Y` from the window direction, and
-the default business-partner selector (`ContextParamSelectorPolicy`) then lists customers only.
-Creating an address (`C_BPartner_Location`) under a vendor-only partner from the SPA Contacts
+window is a sales window, so at the time the merged context got `isCustomer=Y` from the window
+direction (no longer, see ETP-6510 above), and the default business-partner selector
+(`ContextParamSelectorPolicy`) then listed customers only. Creating an address (`C_BPartner_Location`) under a vendor-only partner from the SPA Contacts
 window answered 422 `REFERENCE_NOT_ALLOWED`. The link still decides the parent of the merged context.
 Nothing about the parent goes unchecked: `NeoReferenceOwnership` refuses a link value or `parentId`
 of another tenant before this check (`NeoWritePreflight` for REST single and `/batch`, the MCP
@@ -5229,20 +5284,26 @@ remains available.
 GET /sws/neo/listmenu[?q=<term>]
 GET /sws/neo/windowaccessmap
 GET /sws/neo/rolesoverview
-GET /sws/neo/assignuserroles?UserId=<id>&TemplateRoleIds=<id1,id2,...>
+POST /sws/neo/assignuserroles?UserId=<id>&TemplateRoleIds=<id1,id2,...>
 GET /sws/neo/userroleassignments[?UserId=<id>]
 GET /sws/neo/systemroletemplates
 GET /sws/neo/debuginvitationbypass?Action=forceAccept&Email=<email>       (dev/QA only — §8g)
 GET /sws/neo/debuginvitationbypass?Action=forceStatus&Email=<email>&Status=<status>  (dev/QA only — §8g)
-GET /sws/neo/resendinvitation?AdUserId=<id>                               (§8h)
-GET /sws/neo/revokeinvitation?AdUserId=<id>                               (§8h, ETP-6733)
-GET /sws/neo/promoteuserrole?UserId=<id>&Mode=promote|demote              (§8i)
+POST /sws/neo/resendinvitation?AdUserId=<id>                               (§8h)
+POST /sws/neo/revokeinvitation?AdUserId=<id>                               (§8h.1, ETP-6733)
+POST /sws/neo/promoteuserrole?UserId=<id>&Mode=promote|demote              (§8i)
 GET /sws/neo/documentemailhistory?recordId=<id>[&specName=<spec>]         (§8j)
 GET /sws/neo/acctprocessmonitor[?Limit=<n>][&Action=trigger]              (§8k)
 GET /sws/neo/refreshtoken                                                 (§8l)
 GET /sws/neo/costingcadence[?scope=client|all]                            (§8m)
 Authorization: Bearer {token}
 ```
+
+`assignuserroles`, `resendinvitation`, `revokeinvitation` and `promoteuserrole` change who can do what
+in a company, so they are **POST-only** (ETP-6777): any other verb gets `405` before the webhook runs. As unsafe
+requests they get the session Origin and `X-Go-CSRF` checks of `GoSessionAuthenticator`, which GET
+skips; the parameters stay in the query string. `refreshtoken` stays GET on purpose (no persistent
+write; its response is unreadable cross-site).
 
 `NeoGoWebhookBridge` runs `SFListMenu`/`SFWindowAccessMap`/`SFRolesOverview`/`SFAssignUserRoles`/
 `SFUserRoleAssignments`/`SFSystemRoleTemplates`/`SFDebugInvitationBypass`/`SFResendInvitation`/
@@ -5316,6 +5377,14 @@ pattern (a different extension point — request enrichment/validation hooks on 
 specs — not a replacement for this one).
 
 ---
+
+**State-changing bridged webhooks are POST-only (ETP-6777).** A bridged webhook that writes must
+be routed with `NeoPseudoSpecDispatcher#dispatchGoWebhookWrite`, never as GET: the session cookie
+is `SameSite=Lax`, GET skips the Origin and `X-Go-CSRF` checks, so a forged link clicked by a logged-in
+admin would run it. Three bridged webhooks still write over GET (`acctprocessmonitor?Action=trigger`,
+`costingcadence`, `debuginvitationbypass`): follow-up: Move the remaining state-changing NEO bridge
+webhooks to POST. The other `/sws` endpoints are not audited yet: follow-up: Audit every /sws endpoint
+for state changes over safe methods.
 
 ### 4.13 Document Template Configuration — `doctemplateconfig` (ETP-5988)
 
@@ -8830,7 +8899,7 @@ blocks work already done or hides a real gap.
 | step | `etendo_create` | `etendo_batch` | evidence |
 |---|---|---|---|
 | `validateMandatoryFields` | yes | **yes** | a batch omitting `businessPartner` on `sales-order/header` is refused 422 with `missingFields:["businessPartner"]` and rolled back. The shared `NeoCrudHandler.executePostCreate` validates after the full resolution chain, so batch is not more permissive here |
-| `stripContactsPreCreateBillingDefaults` | yes | **yes** | idem — `executePostCreate` |
+| the contacts pre-create billing strip (`BusinessPartnerHandler` through `ContactCreateBillingDefaults`, ETP-6822: was `NeoCrudHandler#stripContactsPreCreateBillingDefaults`) | yes | **yes** | the pre-hook clears the billing preferences the caller did not send, on both verbs; `etendo_batch` also clears in `completeFilteredWrite` (`executePostCreate`) what its defaults pass added. Both keep the keys in `ATTR_CLIENT_PROVIDED_FIELDS` |
 | `handler.protectedCreateCalloutFields` | yes | **yes** | idem — `executePostCreate`, resolved statically so a null-servlet batch reaches it |
 | the entity pre-hook | yes | **yes** | `BatchService` calls `handleWithHooks` when a qualifier exists |
 
@@ -8972,7 +9041,7 @@ Other MCP-only refusals declared in §4.12.6:
 | a user's roles (ETP-5852, M-201) | the Users window's role chips (`SFUserRoleAssignments`) | read-only declared action `user/user` → `roles`: `{userId, administrator, roles:[{id,name}]}` (applied template roles + client admin), administrators only (403 otherwise); assigning stays in the app (`UserRolesReadAction`) |
 | a report spec's `AGENT_PROMPT` (ETP-5852, M-228) | n/a | in the report's `etendo_discover({spec})` entry (`agentPrompt`), as a window's does. Until ETP-6568 it was appended to the `generate_<report>` tool description; the one `etendo_report` tool carries no per-report text, only one catalog line per report (§4.12.48) |
 | organization signing certificate status (ETP-5852, M-170) | the fiscal configuration's expiry warning (`GET /sws/neo/certificate`) | read-only declared action `organization/organization` → `certificate`: `{exists, validTo, daysLeft}`, never the file or its password; an organization outside the role's readable organizations answers 404 (`OrganizationCertificateAction`, `@NeoExtension`; both read `NeoCertificateHelper#activeCertificateExpiry`, and both return `validTo` as ISO `yyyy-MM-dd` — the REST endpoint returned a localized `dd/MM/yyyy` until ETP-6053, which the browser read month-first; the day is the calendar day of the stored instant in the server's default timezone on both paths, so servers in different zones can differ by one day at a UTC-midnight edge — decided and kept, pinned by `NeoCertificateHelperTest`) |
-| billing preferences sent on a contact create (ETP-5852, M-106) — `priceList`, `paymentTerms`, `paymentMethod`, `account`, `customerBlocking` and their purchase twins | cleared by `BusinessPartnerHandler` (the form fills them after the contact exists) | a value the agent itself sent is kept, the defaults pass's are still cleared; the handler declares them in `NeoHandler#createUnsetFields`, so `view:"create"` no longer marks them `serverDefaulted` and `etendo_defaults` no longer offers them (`McpServerResolvedFields#unsetOnCreate`, `McpDefaultsView#withoutExcluded`) |
+| billing preferences sent on a contact create (ETP-5852, M-106; ETP-6822) — `priceList`, `paymentTerms`, `paymentMethod`, `account`, `customerBlocking` and their purchase twins | **converged since ETP-6822**: on REST single, REST batch and the public API a value the caller sent is saved too (it was dropped without a word); the pre-hook records the keys the body carried (`ContactCreateBillingDefaults#ATTR_CALLER_BILLING_FIELDS`) and `completeFilteredWrite` clears, after the defaults pass and the callouts, only the ones the caller did not send. The SPA contact form (with `BillingPreferencesForm` mounted) sends a billing preference on create only when the user changed it; the new-contact popup's fallback form, used only when the Contacts window module fails to load (`RecordCreateModal#buildRecordCreatePayload`), sends every key `/defaults` returned, and those count as sent, as for any client that posts `/defaults` back. An explicit `null` counts as not sent on every channel, so the column default applies (`customerBlocking` / `vendorBlocking` are NOT NULL, default `N`) | a value the agent itself sent is kept, the defaults pass's are still cleared; the handler declares them in `NeoHandler#createUnsetFields`, so `view:"create"` no longer marks them `serverDefaulted` and `etendo_defaults` no longer offers them (`McpServerResolvedFields#unsetOnCreate`, `McpDefaultsView#withoutExcluded`). MCP without `ATTR_CLIENT_PROVIDED_FIELDS` still keeps none |
 | `etendo_defaults` on a field the agent surface excludes, e.g. `goods-receipt/goodsReceiptLine.operativeUOM` (field `MCP_CONFIG` `included:false`) (ETP-5852, M-119) | served with every included field | dropped, with its `$_identifier` (`McpDefaultsView#withoutExcluded`): a field the agent may not send is not a default to offer |
 | a handler's 403 refusal, e.g. an aging report the role may not run (ETP-5852, M-154) | `403` with the handler's body | `error:"forbidden"` (`McpSupportInternals#errorCodeForStatus`, also for batch rows); it read `validation_error`, as if the request could be fixed |
 | `etendo_action` refused because the period is not open (`PeriodNotAvailable` / `PeriodNotValid`) (ETP-5852, M-193) | the refusal text only | also `period`: the record's `accountingDate` and the period that covers it in the calendar of the organization that controls periods — `id` (the `open-close-period-control/periodControl` record), `name`, `documentCategory` and its `status` for that category (`open`, `closed`, `neverOpened`, `permanentlyClosed`), or `exists:false` (`McpPeriodRefusal`); the keyed hint points at `period.id` |
@@ -9922,7 +9991,7 @@ answer the same question differently, on purpose, and nothing in an MCP response
 | Valuation | quantity at the date x cost at the date | `m_storage_detail` quantity x `ETGO_PRODUCT_COST` |
 | Org scope | Natural tree of `orgId` (its descendants and its parents, org `0` included), warehouses limited to the role's orgs | Natural tree of the org (`getNaturalTree`) |
 | Zero stock | Counts a product with no stock in the KPIs ("without stock", "of N") even when the table leaves it out (`includeZeroStock` off); negative stock counts as stock | Lists zero-stock products only with `includeZeroStock` 
-| Never-moved products (ETP-6711) | Every active stockable product (`isstocked = 'Y'` and `producttype = 'I'`) of the scope counts, even with no `m_transaction` at all; with `includeZeroStock` they list in a "no stock history" group | With `includeZeroStock`, the same stockable products that never had a movement in any warehouse are listed too, in a second query: `warehouse` null, `qtyOnHand` 0, `unitCost` / `totalValuation` null, `noStockHistory: true` (every other row carries `noStockHistory: false`). The warehouse filter does not hide them (they belong to no warehouse). A requested one is still reported under `requested.products.noStock`. Without `includeZeroStock` the response is unchanged |
+| Never-moved products (ETP-6711) | Every active stockable product (`isstocked = 'Y'` and `producttype = 'I'`) of the scope counts, even with no `m_transaction` at all; with `includeZeroStock` they list in a "no stock history" group | With `includeZeroStock`, the same stockable products that never had a movement in any warehouse are listed too, in a second query: `warehouse` null, `qtyOnHand` 0, `unitCost` = `etgo_product_cost` and `totalValuation` 0 (both null when the product has no cost), `noStockHistory: true` (every other row carries `noStockHistory: false`). The warehouse filter does not hide them (they belong to no warehouse). A requested one is still reported under `requested.products.noStock`. Without `includeZeroStock` the response is unchanged |
 
 For **today** the two agree to the cent (units and value): `ETGO_PRODUCT_COST_AT` with today's date reads
 the same cutoff as `ETGO_PRODUCT_COST`. For any other date only the SQL contract can answer, and an agent
@@ -14209,7 +14278,7 @@ reach the same handler:
 
 ## 8d. Compose User Roles From Templates (SFAssignUserRoles Webhook, ETP-4852)
 
-`SFAssignUserRoles` (`GET /sws/neo/assignuserroles?UserId=<id>&TemplateRoleIds=<id1,id2,...>`
+`SFAssignUserRoles` (`POST /sws/neo/assignuserroles?UserId=<id>&TemplateRoleIds=<id1,id2,...>`
 — reached ONLY through the NEO pseudo-spec bridge, §4.10/§4.11; there is no legacy
 `/webhooks/SFAssignUserRoles` path since this webhook was authored after the bridge pattern was
 already established) backs the reworked "assign roles to user" UI: instead of picking ONE shared
@@ -15198,7 +15267,7 @@ of which frontend build happens to be pointed at this backend.
 
 ## 8h. Resend Invitation (SFResendInvitation Webhook, ETP-4830)
 
-`SFResendInvitation` (`GET /sws/neo/resendinvitation?AdUserId=<id>` — reached ONLY through the NEO
+`SFResendInvitation` (`POST /sws/neo/resendinvitation?AdUserId=<id>` — reached ONLY through the NEO
 pseudo-spec bridge, §4.10/§4.11; no legacy `/webhooks/*` path) is the admin-side counterpart to the
 create-time invite flow (§8a-equivalent — `CompanyInvitationService#createInvitationForNewlyCreatedUser`):
 lets an admin re-trigger an invitation for an existing `AD_User` from the `user` window's detail-header
@@ -15254,7 +15323,7 @@ inventing a new shape for this one webhook). See that repo's `docs/generated-cus
 
 ### 8h.1 Revoke Invitation (SFRevokeInvitation Webhook, ETP-6733)
 
-`SFRevokeInvitation` (`GET /sws/neo/revokeinvitation?AdUserId=<id>`, NEO pseudo-spec bridge only, same
+`SFRevokeInvitation` (`POST /sws/neo/revokeinvitation?AdUserId=<id>`, NEO pseudo-spec bridge only, same
 admin/client-admin gate as `SFResendInvitation`) backs "Anular invitación" on the `user` detail header.
 Behind the `company-actions` flag (`CompanyActionsFlag`, per account): off, it answers 403
 `feature_disabled` and a `REVOKED` invitation is not resendable.
@@ -15269,7 +15338,7 @@ since reactivating a revoked-only user passed the reactivation check without tak
 
 ## 8i. Promote/Demote User Role (SFPromoteUserRole Webhook, ETP-5019)
 
-`SFPromoteUserRole` (`GET /sws/neo/promoteuserrole?UserId=<id>&Mode=promote|demote` — reached ONLY
+`SFPromoteUserRole` (`POST /sws/neo/promoteuserrole?UserId=<id>&Mode=promote|demote` — reached ONLY
 through the NEO pseudo-spec bridge, §4.10/§4.11; no legacy `/webhooks/*` path) backs the admin
 "Promote to Admin" / "Demote from Admin" actions on the `user` window's detail-header: lets the
 owner or a current Admin flip an invited user between their composed personal role
@@ -15946,6 +16015,7 @@ The module includes unit tests that run without a backend:
 | `UserRoleAssignmentHandlerTest` (owner-protection additions, ETP-4830) | -- | `rejectNonOwnerEditingOwner` (§7 item 10's path (a)): a non-owner's PATCH/PUT on an `EM_ETGO_Is_Owner`-flagged record is rejected with `400` regardless of which field it touches (separate cases for `name`, `email`, and `active`, the last two proving the owner guard's own message wins over the ALSO-400 email-immutability/self-lockout guards it runs before — and that `OBDal` is never even reached for those); the owner editing their own record is a no-op that falls through to the other guards unchanged; a target NOT flagged as owner is unaffected regardless of caller (baseline); and an `OwnerSupport.isOwner` lookup failure fails CLOSED (`500`), same convention as every other guard in this handler. Every PRE-EXISTING PUT/PATCH test in this file also gained a `MockedStatic<OwnerSupport>` stub (`isOwner` → `false`) plus, where the test did not already mock it, a matching `MockedStatic<OBContext>` stub — the new guard's own `OBContext.setAdminMode`/`OwnerSupport.isOwner` calls run unconditionally on every PUT/PATCH now, ahead of the email/deactivation guards those tests actually target. **ETP-4830 item #4 additions (`attachOwnerFlag`):** `isOwner` attached `true`/`false` per row on a list GET (`OwnerSupport.isOwner` mocked statically, one stub per row id); attached on a single-record GET the same way; attached with NO `obContext`/`clientId` at all (unlike `invitationStatus`, confirming the two attach steps are independently scoped); and left unattached (best-effort, no field written, `afterHandle` itself never throws) when `OwnerSupport.isOwner` throws. |
 
 | `SFAcctProcessMonitorTest` (ETP-5269) | -- | Unit test (31 tests) for §8k, `OBDal`/`OBContext`/`OBScheduler`/`NeoAccessHelper` as Mockito static mocks. Access gate: non-admin, no role, and a restricted role that explicitly asks to trigger are all refused without reading or scheduling; client-admin and System Administrator are allowed. Action semantics: a bare GET never reaches the scheduler, an unrelated `Action` value is treated as a read, matching is case-insensitive. The trigger's two load-bearing invariants: **the one-shot `ProcessBundle` is built from the CALLING client, not the recurring System row**, and **its channel is `BACKGROUND`, never `DIRECT`** (the defect that would have made a run report success while posting nothing) — plus a System-context caller refused with `systemClientNotScopable` and nothing scheduled, and an assertion that triggering never writes or mutates the recurring request. Scope: history is the caller's client PLUS System and nobody else; the in-progress probe shares that scope; the pending-one-shot guard is caller's-client-only. Lookup determinism: the recurring query excludes both one-shot channels (so it cannot pick up our own run) and is ordered, so `setMaxResults(1)` picks the same row every time. Non-exposure: the run log and report never reach the response. Plus `lastRun`/history ordering, the `manual` label derived from the owning request's channel, the four refusal paths (`alreadyRunning` from a run in progress and from a queued one-shot, `schedulerUnavailable`, `notScheduled`, `scheduleFailed`), `notInstalled` on an instance with no accounting process, and the post-trigger read ORDER — history and the in-progress flag are both captured after scheduling, exactly once, so the response's fields agree with each other. |
+| `NeoPseudoSpecDispatcherTest#assignUserRoles*`/`promoteUserRole*`/`resendInvitation*`/`revokeInvitation*` (ETP-6777) | -- | §4.10/§8d/§8h/§8h.1/§8i routing: a `POST` dispatches through `NeoGoWebhookBridge` with the matching `SF*` instance; GET/HEAD/PUT/DELETE return `405 "<Name> endpoint only supports POST"` and never reach the bridge, so a forged cross-site GET cannot change roles. |
 | `NeoPseudoSpecDispatcherTest#acctProcessMonitor*` (ETP-5269) | -- | §8k routing: a `GET` on `acctprocessmonitor` dispatches through `NeoGoWebhookBridge` with a real `SFAcctProcessMonitor` instance (captured and type-asserted) and writes the bridge's response; a non-`GET` returns `405 "Acctprocessmonitor endpoint only supports GET"` with the bridge never invoked. |
 
 Tests are located in `src-test/src/com/etendoerp/go/schemaforge/` (including its `webhooks/`

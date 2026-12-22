@@ -885,6 +885,46 @@ public class NeoReferenceSelectorValidationTest {
     assertNull(context.get("IsReceipt"));
   }
 
+  /**
+   * ETP-6510 repro: a journal has no {@code IsSOTrx}, so its window's flag is not a direction and
+   * must not narrow the partners to vendors (its own picker lists them all). The flag itself stays:
+   * document type and payment method rules read it.
+   */
+  @Test
+  public void testWindowDirectionAddsNoPartnerRoleWithoutADirectionColumn() throws Exception {
+    givenWindowDirection(false);
+    offers(Boolean.TRUE);
+
+    check(new JSONObject().put(ADDRESS, ADDRESS_ID));
+
+    Map<String, String> context = contextFor(ADDRESS);
+    assertEquals("N", context.get("IsSOTrx"));
+    assertNull(context.get("isVendor"));
+    assertNull(context.get("isCustomer"));
+  }
+
+  /** ETP-6510: an order, invoice or shipment keeps the partner role of its window. */
+  @Test
+  public void testWindowDirectionAddsThePartnerRoleOfADocumentTable() throws Exception {
+    givenWindowDirection(true);
+    List<Column> columns = Arrays.asList(column(ADDRESS_COLUMN), column("C_BPartner_ID"),
+        column("IsSOTrx"));
+    when(tab.getTable().getADColumnList()).thenReturn(columns);
+    offers(Boolean.TRUE);
+
+    check(new JSONObject().put(ADDRESS, ADDRESS_ID));
+
+    Map<String, String> context = contextFor(ADDRESS);
+    assertEquals("Y", context.get("isCustomer"));
+    assertNull(context.get("isVendor"));
+  }
+
+  private void givenWindowDirection(boolean sales) {
+    Window window = mock(Window.class);
+    when(window.isSalesTransaction()).thenReturn(sales);
+    when(tab.getWindow()).thenReturn(window);
+  }
+
   private static SFEntity sfEntity() {
     return mock(SFEntity.class);
   }
