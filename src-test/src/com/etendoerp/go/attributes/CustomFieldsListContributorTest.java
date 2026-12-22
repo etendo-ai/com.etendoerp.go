@@ -27,8 +27,13 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Consumer;
 
+import org.codehaus.jettison.json.JSONException;
+import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -37,6 +42,8 @@ import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.model.Property;
 import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.ui.Tab;
 
@@ -163,11 +170,112 @@ public class CustomFieldsListContributorTest {
 
   @Test
   public void anAttributeSortAloneNarrowsNothing() {
+    withAUsableDefinition("N", list -> {
+      NeoContext context = NeoContext.builder().specName("sales-order").entityName("header").httpMethod("GET")
+          .queryParams(params("attrSortDef", DEFINITION, "attrSortDir", "desc")).adTab(list.getAdTab())
+          .sfEntity(list.getSfEntity()).build();
+
+      NeoListNarrowing narrowing = contributor.listNarrowing(context);
+
+      assertNull(narrowing.getPredicate());
+      assertTrue(narrowing.getParams().isEmpty());
+    });
+  }
+
+  // ---- ETP-6828: a condition inside criteria ----
+
+  @Test
+  public void theContributorServesTheAttrFilterCriteriaKey() {
+    assertEquals("attrFilter", contributor.criteriaKey());
+  }
+
+  @Test
+  public void aCriteriaConditionWithTheFlagOffIsRefusedWith403() throws Exception {
+    on = false;
+    NeoContext context = context("sales-order", "header", params());
+
+    NeoRefusalException refusal = thrown(NeoRefusalException.class,
+        () -> contributor.criteriaPredicate(context, condition("isNull"), 0));
+
+    assertEquals(403, refusal.getResponse().getHttpStatus());
+    assertEquals("feature_disabled", codeOf(refusal));
+  }
+
+  @Test
+  public void aCriteriaConditionOutsideTheAllowlistOrOnAReadByIdIsRefused() throws Exception {
+    NeoRefusalException window = thrown(NeoRefusalException.class, () -> contributor.criteriaPredicate(
+        context("bank-statement", "header", params()), condition("isNull"), 0));
+    NeoRefusalException byId = thrown(NeoRefusalException.class, () -> contributor.criteriaPredicate(
+        context("sales-order", "header", params("criteria", "{\"attrFilter\":{}}", "id", "REC1")),
+        condition("isNull"), 0));
+
+    assertEquals("custom_fields_window_not_allowed", codeOf(window));
+    assertEquals("custom_fields_with_record_id", codeOf(byId));
+  }
+
+  @Test
+  public void theTwentyFirstCriteriaConditionIsRefusedAndTheTwentiethIsNot() throws Exception {
+    withAUsableDefinition("N", context -> {
+      assertTrue(contributor.criteriaPredicate(context, condition("isNull"), 19).getPredicate()
+          .contains("not exists"));
+
+      NeoRefusalException refusal = thrown(NeoRefusalException.class,
+          () -> contributor.criteriaPredicate(context, condition("isNull"), 20));
+
+      assertEquals(400, refusal.getResponse().getHttpStatus());
+      assertEquals("ETGO_CustomFieldsTooManyFilters", refusal.getMessageKey());
+    });
+  }
+
+  @Test
+  public void anOperatorThatDoesNotFitTheTypeIsRefused() {
+    withAUsableDefinition("N", context -> {
+      NeoRefusalException refusal = thrown(NeoRefusalException.class,
+          () -> contributor.criteriaPredicate(context, condition("iContains"), 0));
+
+      assertEquals(400, refusal.getResponse().getHttpStatus());
+      assertEquals("ETGO_CustomFieldsOperatorNotForType", refusal.getMessageKey());
+    });
+  }
+
+  @Test
+  public void theBindsOfCriteriaConditionsNeverCollideWithThoseOfAttrFilters() {
+    withAUsableDefinition("N", context -> {
+      NeoListNarrowing first = contributor.criteriaPredicate(context, condition("isNull"), 0);
+      NeoListNarrowing second = contributor.criteriaPredicate(context, condition("isNull"), 1);
+      Map<String, String> twentyFilters = params("attrFilters", "[" + String.join(",",
+          java.util.Collections.nCopies(20, String.valueOf(condition("isNull")))) + "]");
+      AttributeListHql entries = AttributeListHql.build(AttributeListRequest.parse(twentyFilters,
+          id -> new AttributeListRequest.Definition(id, true)), java.util.List.of("ORG"));
+
+      Set<String> fromCriteria = new HashSet<>(first.getParams().keySet());
+      fromCriteria.addAll(second.getParams().keySet());
+      Set<String> shared = new HashSet<>(fromCriteria);
+      shared.retainAll(entries.getCountBinds().keySet());
+      assertEquals("only the organizations, with the same value, are shared", 1, shared.size());
+      String organizations = shared.iterator().next();
+      assertEquals(entries.getCountBinds().get(organizations), first.getParams().get(organizations));
+      Set<String> ownFirst = new HashSet<>(first.getParams().keySet());
+      ownFirst.retainAll(second.getParams().keySet());
+      assertEquals(shared, ownFirst);
+    });
+  }
+
+  private static JSONObject condition(String operator) {
+    try {
+      JSONObject condition = new JSONObject().put("definitionId", DEFINITION).put("operator", operator);
+      return operator.startsWith("is") && operator.endsWith("Null") ? condition : condition.put("value", "1");
+    } catch (JSONException e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  /** Runs {@code test} with a sales-order header list whose one definition, of {@code dataType}, is usable. */
+  private static void withAUsableDefinition(String dataType, Consumer<NeoContext> test) {
     try (MockedStatic<ModelProvider> models = mockStatic(ModelProvider.class);
         MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
-        MockedStatic<org.openbravo.dal.service.OBDal> dal = mockStatic(org.openbravo.dal.service.OBDal.class)) {
-      NeoContext context = distinctContextOnAResolvableTab(params("attrSortDef", DEFINITION, "attrSortDir", "desc"),
-          models);
+        MockedStatic<OBDal> dal = mockStatic(OBDal.class)) {
+      NeoContext context = distinctContextOnAResolvableTab(params(), models);
       OBContext current = mock(OBContext.class);
       when(current.getReadableOrganizations()).thenReturn(new String[] { "ORG" });
       when(current.getReadableClients()).thenReturn(new String[] { "CLI" });
@@ -175,20 +283,16 @@ public class CustomFieldsListContributorTest {
       ETGOAttrDef definition = mock(ETGOAttrDef.class);
       when(definition.isActive()).thenReturn(true);
       when(definition.getId()).thenReturn(DEFINITION);
-      when(definition.getDataType()).thenReturn("N");
+      when(definition.getDataType()).thenReturn(dataType);
       SFSpec spec = context.getSfEntity().getETGOSFSpec();
       when(definition.getSpec()).thenReturn(spec);
-      org.openbravo.model.ad.system.Client client = mock(org.openbravo.model.ad.system.Client.class);
+      Client client = mock(Client.class);
       when(client.getId()).thenReturn("CLI");
       when(definition.getClient()).thenReturn(client);
-      org.openbravo.dal.service.OBDal instance = mock(org.openbravo.dal.service.OBDal.class);
+      OBDal instance = mock(OBDal.class);
       when(instance.get(ETGOAttrDef.class, DEFINITION)).thenReturn(definition);
-      dal.when(org.openbravo.dal.service.OBDal::getInstance).thenReturn(instance);
-
-      NeoListNarrowing narrowing = contributor.listNarrowing(context);
-
-      assertNull(narrowing.getPredicate());
-      assertTrue(narrowing.getParams().isEmpty());
+      dal.when(OBDal::getInstance).thenReturn(instance);
+      test.accept(context);
     }
   }
 

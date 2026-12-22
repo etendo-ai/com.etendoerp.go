@@ -1417,6 +1417,54 @@ class NeoCrudHandlerTest {
       }
     }
 
+    /** {@code buildDalParams} of a request whose criteria is one leaf a contributor serves (ETP-6828). */
+    private Object buildWithALeaf(String method, NeoContext[] seen) throws Exception {
+      Tab adTab = tab(null);
+      Map<String, String> query = new HashMap<>();
+      query.put("criteria", "{\"attrFilter\":{\"definitionId\":\"d\"}}");
+      NeoContext context = buildContext(method, null, adTab, mock(SFEntity.class), null, query);
+      seen[0] = context;
+      NeoListContributor contributor = mock(NeoListContributor.class);
+      when(contributor.criteriaKey()).thenReturn("attrFilter");
+      when(contributor.criteriaPredicate(any(), any(), anyInt()))
+          .thenReturn(NeoListNarrowing.of("exists (x)", Map.of()));
+      try (MockedStatic<NeoContributorDiscovery> discovery = mockStatic(NeoContributorDiscovery.class);
+           MockedStatic<NeoTabDefaultSort> sort = mockStatic(NeoTabDefaultSort.class);
+           MockedStatic<ModelProvider> models = mockStatic(ModelProvider.class)) {
+        discovery.when(() -> NeoContributorDiscovery.instances(NeoListContributor.class))
+            .thenReturn(List.of(contributor));
+        models.when(ModelProvider::getInstance).thenReturn(mock(ModelProvider.class));
+        return invokePrivate(handler, "buildDalParams",
+            new Class<?>[] { NeoContext.class, Tab.class, String.class }, context, adTab, "FIN_Payment");
+      }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "POST", "PUT", "PATCH", "DELETE" })
+    @DisplayName("ETP-6828: a contributed criteria leaf on a write is refused, not rewritten")
+    void aContributedLeafOnAWriteIsRefused(String method) {
+      java.lang.reflect.InvocationTargetException thrown = org.junit.jupiter.api.Assertions.assertThrows(
+          java.lang.reflect.InvocationTargetException.class, () -> buildWithALeaf(method, new NeoContext[1]));
+
+      NeoRefusalException refusal = (NeoRefusalException) thrown.getCause();
+      assertEquals(400, refusal.getResponse().getHttpStatus());
+      assertEquals(NeoQueryParamGuard.MSG_REFUSED, refusal.getMessageKey());
+    }
+
+    @Test
+    @DisplayName("ETP-6828: on a GET the leaf is rewritten to a marker core can read")
+    void aContributedLeafOnAGetIsRewritten() throws Exception {
+      NeoContext[] context = new NeoContext[1];
+
+      @SuppressWarnings("unchecked")
+      Map<String, String> params = (Map<String, String>) buildWithALeaf("GET", context);
+
+      JSONObject marker = new JSONObject(params.get("criteria"));
+      assertEquals("id", marker.getString("fieldName"));
+      assertFalse(params.get("criteria").contains("attrFilter"));
+      assertTrue(NeoContributedCriteria.of(context[0]) != null);
+    }
+
     @Test
     @DisplayName("the server's own where clause and default sort are not refused; the ETP-5568 strip holds")
     void serverAddedDefaultsAreNotRefusedAndTheWhereStripHolds() throws Exception {

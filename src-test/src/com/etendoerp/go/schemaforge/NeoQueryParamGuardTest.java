@@ -21,13 +21,18 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
+import org.mockito.MockedStatic;
 
 /**
  * The shape rules of the list parameters core would splice into the HQL text. Values are inert
@@ -125,6 +130,59 @@ public class NeoQueryParamGuardTest {
     assertNull(refused(CRITERIA, "[{\"operator\":\"and\",\"criteria\":[]}]"));
     assertNull(refused(CRITERIA, ""));
     assertNull(NeoQueryParamGuard.findRefusedParameter(null));
+  }
+
+  // ─── criteria: leaves a list contributor serves (ETP-6828) ───────────────────
+
+  private static final String LEAF = "{\"attrFilter\":{\"definitionId\":\"d\",\"operator\":\"isNull\"}}";
+
+  /** Whether the request check accepts {@code criteria} when one contributor serves {@code attrFilter}. */
+  private static boolean acceptedOnRequest(String criteria) {
+    NeoListContributor contributor = mock(NeoListContributor.class);
+    when(contributor.criteriaKey()).thenReturn("attrFilter");
+    try (MockedStatic<NeoContributorDiscovery> discovery = mockStatic(NeoContributorDiscovery.class)) {
+      discovery.when(() -> NeoContributorDiscovery.instances(NeoListContributor.class))
+          .thenReturn(List.of(contributor));
+      return NeoQueryParamGuard.isAcceptableOnRequest(CRITERIA, criteria);
+    }
+  }
+
+  @Test
+  public void theRequestCheckAcceptsAServedLeafAtAnyDepthAndTheStrictOneRefusesIt() {
+    String nested = "{\"operator\":\"or\",\"criteria\":[{\"fieldName\":\"name\",\"operator\":\"equals\",\"value\":\"a\"},"
+        + "{\"operator\":\"not\",\"criteria\":[" + LEAF + "]}]}";
+    for (String criteria : new String[] { LEAF, "[" + LEAF + "]", nested }) {
+      assertTrue(criteria, acceptedOnRequest(criteria));
+      assertEquals(criteria, CRITERIA, refused(CRITERIA, criteria));
+      assertFalse(criteria, NeoQueryParamGuard.isAcceptable(CRITERIA, criteria));
+    }
+  }
+
+  @Test
+  public void aLeafIsOnlyTheExactSingleKeyObjectOfAContributor() {
+    assertFalse(acceptedOnRequest("{\"otherFilter\":{}}"));
+    assertFalse(acceptedOnRequest("{\"attrFilter\":\"x\"}"));
+    assertFalse(acceptedOnRequest("{\"attrFilter\":[]}"));
+    assertFalse(acceptedOnRequest("{\"attrFilter\":{},\"other\":1}"));
+    assertFalse(acceptedOnRequest("{\"attrFilter\":{},\"operator\":\"equals\"}"));
+    assertFalse(acceptedOnRequest("{\"operator\":\"or\",\"criteria\":[{\"unknown\":{}}]}"));
+  }
+
+  @Test
+  public void existsIsRefusedInsideALeafAndAnywhereAroundIt() {
+    String exists = "{\"operator\":\"exists\",\"existsQuery\":\"x\",\"value\":[]}";
+    assertFalse(acceptedOnRequest("{\"attrFilter\":{\"operator\":\" EXISTS \"}}"));
+    assertFalse(acceptedOnRequest("{\"attrFilter\":{\"ExistsQuery\":\"x\"}}"));
+    assertFalse(acceptedOnRequest("{\"attrFilter\":{},\"existsQuery\":\"x\"}"));
+    assertFalse(acceptedOnRequest("[" + LEAF + "," + exists + "]"));
+    assertFalse(acceptedOnRequest("{\"operator\":\"or\",\"criteria\":[" + LEAF
+        + ",{\"operator\":\"and\",\"criteria\":[" + exists + "]}]}"));
+    assertFalse(acceptedOnRequest("[{\"attrFilter\":{},\"criteria\":[" + exists + "]}]"));
+  }
+
+  @Test
+  public void withoutAContributorALeafIsRefusedOnTheRequestToo() {
+    assertFalse(NeoQueryParamGuard.isAcceptableOnRequest(CRITERIA, LEAF));
   }
 
   // ─── _sortBy / _orderBy ──────────────────────────────────────────────────────

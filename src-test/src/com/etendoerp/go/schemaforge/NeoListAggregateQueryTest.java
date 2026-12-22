@@ -599,4 +599,67 @@ public class NeoListAggregateQueryTest {
     assertFalse(row.has("a"));
     assertTrue(row.getBoolean("isGridSummary"));
   }
+
+  // ---- contributed criteria conditions (ETP-6828) ----
+
+  private static final String INNER_JOIN = " as e  inner join e.brand as join_0 ";
+
+  /** Runs the criteria rewrite for one served leaf, and stubs core's compilation of its marker. */
+  private Map<String, String> withOneLeaf(NeoContext context) {
+    NeoListContributor contributor = mock(NeoListContributor.class);
+    when(contributor.criteriaKey()).thenReturn("attrFilter");
+    when(contributor.criteriaPredicate(any(), any(), org.mockito.ArgumentMatchers.anyInt()))
+        .thenReturn(NeoListNarrowing.of("exists (x = :attrV20)", Map.of("attrV20", "v")));
+    Map<String, String> params = new HashMap<>(Map.of("criteria", "{\"attrFilter\":{}}"));
+    try (MockedStatic<NeoContributorDiscovery> discovery = mockStatic(NeoContributorDiscovery.class)) {
+      discovery.when(() -> NeoContributorDiscovery.instances(NeoListContributor.class))
+          .thenReturn(List.of(contributor));
+      NeoContributedCriteria.rewrite(context, params);
+    }
+    String token = params.get("criteria").replaceAll(".*\"value\":\"([0-9a-f]{32})\".*", "$1");
+    when(builder.getJoinClause()).thenReturn(INNER_JOIN);
+    when(builder.getWhereClause()).thenReturn(" where (join_0.name = :alias_0 or e.id = :alias_1) ");
+    when(builder.getNamedParameters()).thenAnswer(inv -> new HashMap<>(Map.of("alias_0", "B", "alias_1", token)));
+    when(builder.getOrderByClause()).thenReturn("");
+    return params;
+  }
+
+  private static final String RESOLVED =
+      " as e  left join e.brand as join_0  where (join_0.name = :alias_0 or (exists (x = :attrV20))) ";
+
+  @Test
+  public void withAContributedConditionThePageUsesLeftJoinsAndItsPredicate() {
+    NeoContext context = ctx();
+    Map<String, String> params = withOneLeaf(context);
+    when(query.list()).thenReturn(List.of());
+
+    NeoListAggregateQuery.forParams(params, context).idsPage(null, null, null, null, 0, 5);
+
+    assertEquals(RESOLVED, hql());
+    assertEquals(Map.of("alias_0", "B", "attrV20", "v"), boundParams());
+  }
+
+  @Test
+  public void theOrderedAndTheCountedSetsOfARememberedReadResolveTheConditionToo() {
+    NeoContext context = ctx();
+    NeoListAggregateQuery.remember(context, withOneLeaf(context));
+    when(query.list()).thenReturn(List.of());
+
+    NeoListAggregateQuery.of(context).orderedIds("e.name", 0, 5);
+    NeoListAggregateQuery.sortedOf(context).count();
+
+    ArgumentCaptor<String> where = ArgumentCaptor.forClass(String.class);
+    verify(dal, times(2)).createQuery(org.mockito.ArgumentMatchers.eq(ENTITY), where.capture());
+    assertEquals(List.of(RESOLVED + " order by e.name", RESOLVED), where.getAllValues());
+  }
+
+  @Test
+  public void withoutAContributedConditionCoresInnerJoinsStay() {
+    when(builder.getJoinClause()).thenReturn(INNER_JOIN);
+    when(query.list()).thenReturn(List.of());
+
+    NeoListAggregateQuery.forParams(Map.of("criteria", "{}"), ctx()).idsPage(null, null, null, null, 0, 5);
+
+    assertEquals(INNER_JOIN, hql());
+  }
 }

@@ -422,6 +422,7 @@ com.etendoerp.go.schemaforge.NeoCertificateHelperTest
 com.etendoerp.go.schemaforge.NeoCommercialDocumentFactoryTest
 com.etendoerp.go.schemaforge.NeoCommercialLinePolicyTest
 com.etendoerp.go.schemaforge.NeoContextTest
+com.etendoerp.go.schemaforge.NeoContributedCriteriaTest
 com.etendoerp.go.schemaforge.NeoContributorDiscoveryTest
 com.etendoerp.go.schemaforge.NeoConversionHelperTest
 com.etendoerp.go.schemaforge.NeoCrudHandlerBatchQualifierTest

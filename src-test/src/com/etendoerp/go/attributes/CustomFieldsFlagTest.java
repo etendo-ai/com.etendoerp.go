@@ -181,6 +181,21 @@ public class CustomFieldsFlagTest {
   }
 
   @Test
+  public void aCriteriaAttributeConditionIsAListParameterAndNativeCriteriaIsNot() throws Exception {
+    on = false;
+
+    assertNull(CustomFieldsFlag.refusalForListParameters(
+        context("sales-order", "header", params("criteria", "{\"fieldName\":\"name\"}"))));
+    assertTrue("native criteria never reads the flag", keys.isEmpty());
+
+    NeoResponse refused = CustomFieldsFlag.refusalForListParameters(
+        context("sales-order", "header", params("criteria", "{\"attrFilter\":{}}")));
+
+    assertEquals(403, refused.getHttpStatus());
+    assertEquals("feature_disabled", errorCode(refused));
+  }
+
+  @Test
   public void theListParametersAreExactlyTheGridAndTheFilterAndSortOnes() {
     assertEquals(9, CustomFieldsFlag.LIST_PARAMETERS.size());
     for (String parameter : new String[] { "attrGrid", "attrFilters", "attrFilterDef", "attrFilterMin",
