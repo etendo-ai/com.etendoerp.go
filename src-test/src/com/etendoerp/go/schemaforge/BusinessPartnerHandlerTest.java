@@ -78,7 +78,8 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  * <p>Covers the full decision tree of {@code handle()} and {@code afterHandle()}:
  * method guards (GET/non-write returns null), the wiring of the person/company identity rules
  * (ETP-6175; the rules themselves are specified in {@code ContactIdentityRulesTest}),
- * searchKey injection, pre-create billing field stripping, and the post-save
+ * searchKey injection, pre-create billing field stripping (through the handler, plus the
+ * caller-sent rule of {@code ContactCreateBillingDefaults} directly), and the post-save
  * searchKey synchronisation from {@code em_etgo_identifier}.
  *
  * <p>Tests that touch the database use {@code mockStatic(OBDal.class)} to provide a
@@ -91,6 +92,7 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  * them, behind the {@code sepa-remittances} flag.
  *
  * @covers com.etendoerp.go.schemaforge.BusinessPartnerHandler
+ * @covers com.etendoerp.go.schemaforge.ContactCreateBillingDefaults
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -457,7 +459,7 @@ class BusinessPartnerHandlerTest {
     assertEquals("PRICE_LIST_ID", body.optString("priceList", null));
     assertEquals("Lista de venta", body.optString("priceList$_identifier", null));
     assertEquals("PM_ID", body.optString("paymentMethod", null));
-    verify(ctx).setAttribute(BusinessPartnerHandler.ATTR_CALLER_BILLING_FIELDS,
+    verify(ctx).setAttribute(ContactCreateBillingDefaults.ATTR_CALLER_BILLING_FIELDS,
         java.util.Set.of("priceList", "paymentMethod"));
   }
 
@@ -546,7 +548,7 @@ class BusinessPartnerHandlerTest {
     assertFalse(body.has("vendorBlocking"));
     assertFalse(body.has("priceList"));
     assertEquals("PM_ID", body.optString("paymentMethod", null));
-    verify(ctx).setAttribute(BusinessPartnerHandler.ATTR_CALLER_BILLING_FIELDS,
+    verify(ctx).setAttribute(ContactCreateBillingDefaults.ATTR_CALLER_BILLING_FIELDS,
         java.util.Set.of("paymentMethod"));
   }
 
@@ -561,7 +563,7 @@ class BusinessPartnerHandlerTest {
         .put("paymentTerms", "PT_ID");
 
     assertEquals(java.util.Set.of("paymentTerms"),
-        BusinessPartnerHandler.callerSentBillingFields(batch, body));
+        ContactCreateBillingDefaults.callerSentBillingFields(batch, body));
   }
 
   /** A billing preference inside a {@code {"data": {...}}} envelope counts as sent too. */
@@ -572,7 +574,7 @@ class BusinessPartnerHandlerTest {
     NeoContext rest = NeoContext.builder().httpMethod("POST").build();
 
     assertEquals(java.util.Set.of("customerBlocking"),
-        BusinessPartnerHandler.callerSentBillingFields(rest, body));
+        ContactCreateBillingDefaults.callerSentBillingFields(rest, body));
   }
 
   // ── completeFilteredWrite() — POST: billing defaults added after the pre-hook (ETP-6822) ──
@@ -584,7 +586,7 @@ class BusinessPartnerHandlerTest {
   @Test
   void testCompleteFilteredWriteClearsOnlyDefaultedBillingFields() throws Exception {
     NeoContext rest = NeoContext.builder().httpMethod("POST").build();
-    rest.setAttribute(BusinessPartnerHandler.ATTR_CALLER_BILLING_FIELDS,
+    rest.setAttribute(ContactCreateBillingDefaults.ATTR_CALLER_BILLING_FIELDS,
         java.util.Set.of("paymentMethod"));
     JSONObject body = new JSONObject();
     body.put("name", "Empresa Test");
@@ -705,7 +707,7 @@ class BusinessPartnerHandlerTest {
     assertEquals("PL_ID", body.getString("priceList"));
     assertTrue(body.getBoolean("customerBlocking"));
     assertEquals("PT_ID", body.getString("paymentTerms"));
-    assertNull(update.getAttribute(BusinessPartnerHandler.ATTR_CALLER_BILLING_FIELDS));
+    assertNull(update.getAttribute(ContactCreateBillingDefaults.ATTR_CALLER_BILLING_FIELDS));
   }
 
   // ── handle() — POST: org currency injection (ETP-4649) ───────────────────────

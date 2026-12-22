@@ -17,10 +17,7 @@
 package com.etendoerp.go.schemaforge;
 
 import java.util.ArrayList;
-import java.util.Collection;
-import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -155,14 +152,6 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
   private static final Logger log = LogManager.getLogger(BusinessPartnerHandler.class);
   private static final String RESPONSE_KEY = "response";
 
-  private static final Set<String> PRECREATE_BILLING_FIELDS = Set.of("priceList", "paymentMethod", "paymentTerms",
-      "account", "customerBlocking", "purchasePricelist", "pOPaymentMethod", "pOPaymentTerms", "pOFinancialAccount",
-      "vendorBlocking");
-  /**
-   * ETP-6822: the {@code Set<String>} of billing preferences the caller sent on a create, recorded
-   * by the pre-hook for {@link #completeFilteredWrite} on the same request context.
-   */
-  static final String ATTR_CALLER_BILLING_FIELDS = "BusinessPartnerHandler.callerBillingFields";
   private static final String FIELD_FIRSTNAME = "etgoFirstname";
   private static final String FIELD_LASTNAME = "etgoLastname";
   private static final String FIELD_EMAIL = "etgoEmail";
@@ -317,11 +306,11 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
 
   /**
    * ETP-5852 (M-106): the billing preferences a new contact is saved without (see
-   * {@link #stripPreCreateBillingDefaults}), so the MCP does not call them server-defaulted.
+   * {@link ContactCreateBillingDefaults#strip}), so the MCP does not call them server-defaulted.
    */
   @Override
   public Set<String> createUnsetFields() {
-    return PRECREATE_BILLING_FIELDS;
+    return ContactCreateBillingDefaults.BILLING_FIELDS;
   }
 
   /**
@@ -458,7 +447,7 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
       ContactSepaMandateDefaults.apply(ctx, body);
 
       if ("POST".equals(method)) {
-        stripPreCreateBillingDefaults(ctx, body);
+        ContactCreateBillingDefaults.strip(ctx, body);
         ContactSearchKey.putPlaceholder(body);
         injectOrgCurrency(ctx, body);
       }
@@ -765,79 +754,12 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
   }
 
   /**
-   * Clears the billing preferences from a create body: the app fills them in after the contact
-   * exists, and its form clears the prefilled ones before saving. A value the caller itself sent
-   * is kept on every channel — ETP-5852 (M-106) for MCP, ETP-6822 for REST single, REST batch and
-   * the public API, where it was dropped without a word — while a value a defaults pass put in is
-   * still cleared, as in the app.
-   *
-   * <p>The keys the caller sent are recorded on the context ({@link #ATTR_CALLER_BILLING_FIELDS}),
-   * because on REST the defaults pass and the callouts run after this pre-hook: the second half of
-   * the strip, {@link #completeFilteredWrite}, clears what they added and needs this answer, which
-   * the body can no longer give by then.
-   */
-  static void stripPreCreateBillingDefaults(NeoContext ctx, JSONObject body) {
-    Set<String> callerSent = callerSentBillingFields(ctx, body);
-    ctx.setAttribute(ATTR_CALLER_BILLING_FIELDS, callerSent);
-    for (JSONObject section : ContactSepaMandateDefaults.writeSections(body)) {
-      removeBillingKeys(section, callerSent);
-    }
-  }
-
-  /**
-   * The billing preferences the caller itself chose on this create. When the channel ran a defaults
-   * pass before this pre-hook it hands over the keys the caller sent
-   * ({@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS}: MCP {@code etendo_create}, {@code etendo_batch})
-   * and that set decides; MCP without it keeps none, as before ETP-6822. Otherwise (REST single,
-   * REST batch, public API) the body is what the caller sent, so key presence decides. Either way an
-   * explicit {@code null} is not a choice: it is stripped like an absent key, so the column default
-   * applies ({@code customerBlocking} and {@code vendorBlocking} are NOT NULL, default 'N').
-   */
-  static Set<String> callerSentBillingFields(NeoContext ctx, JSONObject body) {
-    Object provided = ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS);
-    if (provided == null && ctx.isMcpOrigin()) {
-      return Collections.emptySet();
-    }
-    JSONObject section = ContactIdentityRules.persistedSection(body);
-    Set<String> sent = new HashSet<>();
-    for (String key : PRECREATE_BILLING_FIELDS) {
-      boolean named = provided instanceof Collection<?> sentKeys
-          ? sentKeys.contains(key)
-          : section.has(key);
-      boolean chosen = named && !section.isNull(key);
-      if (chosen) {
-        sent.add(key);
-      }
-    }
-    return sent;
-  }
-
-  /**
-   * ETP-6822: second half of {@link #stripPreCreateBillingDefaults} on the REST create path (single
-   * and batch), which fills mandatory defaults and runs the callouts after the pre-hook — they may
-   * put a billing preference back. Clears every one the caller did not send. Until ETP-6822 this
-   * ran in {@code NeoCrudHandler} under a spec-name check and cleared the caller's values too. An
-   * update is never touched; MCP {@code etendo_create} does not call this hook (its pre-hook already
-   * runs after its defaults pass).
+   * ETP-6822: second half of the contact's pre-create billing strip on the REST create path (single
+   * and batch), see {@link ContactCreateBillingDefaults#clearDefaulted}. An update is never touched.
    */
   @Override
   public void completeFilteredWrite(NeoContext context, JSONObject body) {
-    if (context == null || body == null || !"POST".equals(context.getHttpMethod())) {
-      return;
-    }
-    Object recorded = context.getAttribute(ATTR_CALLER_BILLING_FIELDS);
-    Collection<?> callerSent = recorded instanceof Collection<?> recordedKeys
-        ? recordedKeys : Collections.emptySet();
-    removeBillingKeys(body, callerSent);
-  }
-
-  private static void removeBillingKeys(JSONObject section, Collection<?> keep) {
-    for (String key : PRECREATE_BILLING_FIELDS) {
-      if (!keep.contains(key)) {
-        section.remove(key);
-        section.remove(key + "$_identifier");
-      }
-    }
+    ContactCreateBillingDefaults.clearDefaulted(context, body);
   }
 
   @Override
