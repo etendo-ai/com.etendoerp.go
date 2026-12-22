@@ -19,11 +19,14 @@ package com.etendoerp.go.schemaforge;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.apache.commons.lang3.StringUtils;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
@@ -43,6 +46,8 @@ import com.etendoerp.go.common.BoundedJsonParser;
  */
 final class NeoContributedCriteria {
 
+  private static final Logger log = LogManager.getLogger(NeoContributedCriteria.class);
+
   /** Context attribute holding the contributed conditions of the read being served. */
   private static final String ATTRIBUTE = NeoContributedCriteria.class.getName();
   private static final String CRITERIA = NeoQueryParamGuard.CRITERIA;
@@ -50,6 +55,7 @@ final class NeoContributedCriteria {
   private final Map<String, NeoListNarrowing> predicateByToken = new LinkedHashMap<>();
   private final Map<String, Object> binds = new LinkedHashMap<>();
   private final NeoContext context;
+  private final Map<String, NeoListContributor> contributors = NeoListContributors.criteriaContributors();
 
   private NeoContributedCriteria(NeoContext context) {
     this.context = context;
@@ -99,6 +105,49 @@ final class NeoContributedCriteria {
     }
   }
 
+  /** The member of {@code clause} that is one of the contributors' {@code keys}, or {@code null}. */
+  static String keyOf(JSONObject clause, Set<String> keys) {
+    for (String key : keys) {
+      if (clause.has(key)) {
+        return key;
+      }
+    }
+    return null;
+  }
+
+  /** Whether {@code clause} is exactly {@code {"<key>": {...}}}. */
+  static boolean isLeaf(JSONObject clause, String key) {
+    return clause.length() == 1 && clause.opt(key) instanceof JSONObject;
+  }
+
+  /** See {@link NeoListContributors#criteriaNames}. */
+  static boolean names(String criteria, String key) {
+    if (StringUtils.isBlank(criteria)) {
+      return false;
+    }
+    try {
+      return criteria.startsWith("[") ? anyNames(BoundedJsonParser.parseArray(criteria), key)
+          : clauseNames(BoundedJsonParser.parseObject(criteria), key);
+    } catch (JSONException e) {
+      return false; // the guard refuses it
+    }
+  }
+
+  private static boolean anyNames(JSONArray clauses, String key) {
+    for (int i = 0; i < clauses.length(); i++) {
+      JSONObject clause = clauses.optJSONObject(i);
+      if (clause != null && clauseNames(clause, key)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean clauseNames(JSONObject clause, String key) {
+    JSONArray nested = clause.optJSONArray(CRITERIA);
+    return clause.has(key) || (nested != null && anyNames(nested, key));
+  }
+
   private void rewriteClauses(JSONArray clauses) throws JSONException {
     for (int i = 0; i < clauses.length(); i++) {
       JSONObject clause = clauses.optJSONObject(i);
@@ -109,10 +158,11 @@ final class NeoContributedCriteria {
   }
 
   private JSONObject rewriteClause(JSONObject clause) throws JSONException {
-    NeoListContributor owner = NeoListContributors.criteriaOwner(clause);
-    if (owner != null) {
-      return marker(owner.criteriaPredicate(context, clause.getJSONObject(owner.criteriaKey()),
-          predicateByToken.size()));
+    String key = keyOf(clause, contributors.keySet());
+    if (key != null) {
+      // Any other shape is left in place: the guard refuses it.
+      return isLeaf(clause, key) ? marker(contributors.get(key).criteriaPredicate(context,
+          clause.getJSONObject(key), predicateByToken.size())) : clause;
     }
     JSONArray nested = clause.optJSONArray(CRITERIA);
     if (nested != null) {
@@ -139,7 +189,8 @@ final class NeoContributedCriteria {
    * @param hql   the query text core compiled the rewritten criteria into
    * @param named core's named parameters for that text; modified in place
    * @return the text with the predicates
-   * @throws IllegalStateException when a marker is not in the text and the parameters exactly once
+   * @throws NeoRefusalException (400) when a marker is not in the text and the parameters exactly once: core did not
+   *     compile the leaf, e.g. because it hangs from a clause that is not a group
    */
   String resolve(String hql, Map<String, Object> named) {
     String resolved = hql;
@@ -180,7 +231,8 @@ final class NeoContributedCriteria {
     return found;
   }
 
-  private static IllegalStateException unresolved() {
-    return new IllegalStateException("A contributed criteria marker is not in the list query exactly once");
+  private static NeoRefusalException unresolved() {
+    log.warn("A contributed criteria marker is not in the list query exactly once: the read is refused");
+    return NeoQueryParamGuard.refusalException(CRITERIA);
   }
 }

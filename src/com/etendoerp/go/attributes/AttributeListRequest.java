@@ -24,7 +24,6 @@ import java.util.Map;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
-import java.util.regex.Pattern;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -32,6 +31,7 @@ import org.codehaus.jettison.json.JSONObject;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoErrorResponses;
+import com.etendoerp.go.schemaforge.NeoListContributors;
 import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoRefusalException;
 import com.etendoerp.go.schemaforge.NeoResponse;
@@ -52,8 +52,6 @@ public final class AttributeListRequest {
   static final String SORT_DIR = "attrSortDir";
   /** ETP-6828: the key of an attribute condition inside the list's {@code criteria} tree. */
   static final String CRITERIA_FILTER = "attrFilter";
-  /** The key as a JSON member name: a string value that merely contains it is written with escaped quotes. */
-  private static final Pattern CRITERIA_FILTER_MEMBER = Pattern.compile("\"" + CRITERIA_FILTER + "\"\\s*+:");
   static final int MAX_FILTERS = 20;
   private static final String OPERAND_MIN = "min";
   private static final String OPERAND_MAX = "max";
@@ -209,11 +207,10 @@ public final class AttributeListRequest {
    * Whether the list's {@code criteria} holds an attribute condition ({@value #CRITERIA_FILTER}, ETP-6828).
    *
    * @param params the request query parameters
-   * @return true when one of its members is named {@value #CRITERIA_FILTER}
+   * @return true when one of its clauses has a member named {@value #CRITERIA_FILTER}
    */
   static boolean carriesCriteriaFilter(Map<String, String> params) {
-    String criteria = params.get("criteria");
-    return criteria != null && CRITERIA_FILTER_MEMBER.matcher(criteria).find();
+    return NeoListContributors.criteriaNames(params.get("criteria"), CRITERIA_FILTER);
   }
 
   /**
@@ -255,7 +252,12 @@ public final class AttributeListRequest {
    */
   public static NeoResponse refusalWithRecordId(NeoContext context) {
     boolean withId = context != null && applies(context.getQueryParams()) && context.isReadById();
-    return withId ? error(CODE_WITH_RECORD_ID, MSG_WITH_RECORD_ID) : null;
+    return withId ? recordIdRefusal() : null;
+  }
+
+  /** The 400 {@code custom_fields_with_record_id} itself, for a caller that knows the request narrows a read by id. */
+  static NeoResponse recordIdRefusal() {
+    return error(CODE_WITH_RECORD_ID, MSG_WITH_RECORD_ID);
   }
 
   private static NeoResponse error(String code, String key, Object... args) {

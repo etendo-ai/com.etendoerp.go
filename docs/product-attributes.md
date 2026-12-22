@@ -259,8 +259,8 @@ included, plus the read predicate), see "NEO contract".
 
   It applies to the list, its count and export, `_distinct`, `_summary` and the whole-set totals, under the same flag,
   window and read-by-id checks as `attrFilters`. At most 20 such leaves per request (`…TooManyFilters`), besides the 20
-  of `attrFilters`. The leaf holds only its `attrFilter` key: next to any other key it is not an attribute condition,
-  and the request fails. How it reaches the query: `docs/neo-headless.md`, *List parameters core reads as query
+  of `attrFilters`. The leaf holds only its `attrFilter` key: next to any other key, or
+  inside a clause that is not a group, the request answers 400 `query_parameter_refused`. How it reaches the query: `docs/neo-headless.md`, *List parameters core reads as query
   text*. The app sends it only for an advanced filter joined with OR; the public API has no OR and never sends it.
 - Semantics shared by both forms:
   - Only an **active** value row counts. `isNull` = the record has no active value row for the definition

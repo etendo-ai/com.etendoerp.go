@@ -86,7 +86,7 @@ public interface NeoListContributor {
 
   /**
    * The key of the conditions this contributor serves inside the {@code criteria} tree (ETP-6828): a leaf
-   * {@code {"<key>": {...}}}, at any depth, so it can be ORed with native conditions
+   * {@code {"<key>": {...}}}, at any depth and with no other member, so it can be ORed with native conditions
    * ({@link NeoContributedCriteria}). A contributor that serves them must also take the list page over
    * ({@link #listPage}), since core cannot fetch it.
    *

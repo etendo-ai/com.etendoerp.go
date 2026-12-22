@@ -73,7 +73,7 @@ public final class AttributeListQuery {
     // A query-string id makes this a read by id, which carries no list read predicate
     // (NeoReadPredicates.forRestListGet): the page and its count must not run without it.
     if (context.isReadById()) {
-      throw new NeoRefusalException(AttributeListRequest.refusalWithRecordId(context),
+      throw new NeoRefusalException(AttributeListRequest.recordIdRefusal(),
           AttributeListRequest.MSG_WITH_RECORD_ID);
     }
     if (!CustomFieldTargets.isHeaderRequest(context)) {

@@ -77,7 +77,7 @@ public class CustomFieldsListContributor implements NeoListContributor {
   public NeoListNarrowing criteriaPredicate(NeoContext context, JSONObject condition, int index) {
     if (index == 0) {
       // The toggle point answers for the whole request: once is enough.
-      requireAccepted(CustomFieldsFlag.refusalForListRead(context));
+      requireAccepted(CustomFieldsFlag.refusalForCriteriaCondition(context));
     }
     return AttributeListQuery.criteriaPredicate(context, condition, index);
   }

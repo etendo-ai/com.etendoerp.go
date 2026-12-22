@@ -17,7 +17,8 @@
 
 package com.etendoerp.go.schemaforge;
 
-import org.codehaus.jettison.json.JSONObject;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /** Runs the {@link NeoListContributor}s discovered by CDI; the only way shared NEO code reaches them. */
 public final class NeoListContributors {
@@ -87,26 +88,27 @@ public final class NeoListContributors {
     return narrowing;
   }
 
-  /**
-   * The contributor that serves a criteria clause (ETP-6828): the clause is exactly
-   * {@code {"<its criteriaKey>": {...}}}.
-   *
-   * @param clause one clause of a {@code criteria} tree
-   * @return the contributor, or {@code null} for any other clause
-   */
-  static NeoListContributor criteriaOwner(JSONObject clause) {
-    if (clause.length() != 1) {
-      return null;
-    }
-    String key = String.valueOf(clause.keys().next());
-    if (!(clause.opt(key) instanceof JSONObject)) {
-      return null;
-    }
+  /** The contributors that serve conditions of the {@code criteria} tree (ETP-6828), by their key. */
+  static Map<String, NeoListContributor> criteriaContributors() {
+    Map<String, NeoListContributor> byKey = new LinkedHashMap<>();
     for (NeoListContributor contributor : NeoContributorDiscovery.instances(NeoListContributor.class)) {
-      if (key.equals(contributor.criteriaKey())) {
-        return contributor;
+      if (contributor.criteriaKey() != null) {
+        byKey.put(contributor.criteriaKey(), contributor);
       }
     }
-    return null;
+    return byKey;
+  }
+
+  /**
+   * Whether a clause of a {@code criteria} text has a member named {@code key} (ETP-6828). The text is parsed as the
+   * guard and {@link NeoContributedCriteria#rewrite} parse it, so the three always agree, however the name is spelled.
+   *
+   * @param criteria the {@code criteria} value as received; may be {@code null}
+   * @param key      a contributor's {@link NeoListContributor#criteriaKey}
+   * @return {@code true} when some clause names it; {@code false} also for a text that does not parse, which the guard
+   *     refuses
+   */
+  public static boolean criteriaNames(String criteria, String key) {
+    return NeoContributedCriteria.names(criteria, key);
   }
 }

@@ -8751,7 +8751,14 @@ this fix.
 > `query_parameter_refused` (§7, *List parameters core reads as query text*). MCP `etendo_list`
 > applies the same sort rule to `orderBy`, and the full check to the maps `etendo_widget` and the
 > read providers forward, answering its `422 validation_error` as every MCP argument refusal does.
-> MCP has no `criteria` or `_summary` argument of its own; batch reads nothing.
+> MCP has no `criteria` or `_summary` argument of its own; batch reads nothing. One `criteria` form
+> is answered differently: the leaf a list contributor serves (next note).
+
+> **Conditions a list contributor serves are REST only (ETP-6828).** A REST list `GET` accepts the
+> `criteria` leaf `{"<key>": {...}}` of a `NeoListContributor` (today `attrFilter`, custom fields;
+> §7, *List parameters core reads as query text*). MCP never does: `etendo_list` has no argument for
+> it, so an agent cannot filter by a custom field, and a map `etendo_widget` or a read provider
+> forwards with that leaf is refused with the `422` above.
 
 > **Cuentas list summary is whole-set on REST, page-based on MCP (ETP-6815).** On a REST list of
 > `financial-account/account`, `response.summary` is one grouped query over the whole filtered set
@@ -13380,12 +13387,15 @@ native marker, `id equals <random token>`, in its place, and only then the stric
 one on a write, on an MCP call or on a list no contributor serves, is therefore refused with the same `400`. Core
 compiles the tree with its own joins and nesting, and `NeoListAggregateQuery` swaps each compiled marker
 (`e.id = :alias_N`) for the predicate in every query it builds: page, count, `_distinct`, `_summary` and `groupBy`. A
-marker that is not found exactly once fails the read. Two details:
+marker that is not found exactly once (the leaf hangs from a clause core does not read as a group, e.g. one with a
+`fieldName` or a `value` of its own) refuses the read with the same `400`. The key is always looked for in the parsed
+tree (`NeoListContributors#criteriaNames` for a contributor's own checks), never in the raw text, where JSON allows
+other spellings of it; a clause that has the key plus any other member is refused. Two details:
 
 - The rows of the page are read by id without the `criteria`: the ids already meet it and a marker matches no row.
 - Core inner joins a reference used in a nested OR, which drops the rows whose reference is empty even when another
   branch matches. With a contributed condition in the tree those joins become left joins. A purely native OR is left
-  as core builds it.
+  as core builds it. With left joins, "does not contain" on a reference also matches the rows whose reference is empty.
 
 **Long values.** The 1024-character cap on a sort value and a summary key is about ten times the
 longest real one. It bounds the work the gate does on input that fits in a GET query string; the
