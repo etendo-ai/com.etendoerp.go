@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge.email;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -34,8 +35,8 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.ad.access.User;
 
 import com.etendoerp.go.common.ConfigPropertyReader;
-import com.etendoerp.go.portal.PortalDocumentKind;
 import com.etendoerp.go.payment.TenantPlanService;
+import com.etendoerp.go.portal.PortalDocumentKind;
 import com.etendoerp.go.portal.PortalLinkService;
 import com.etendoerp.go.schemaforge.email.render.EmailContent;
 import com.etendoerp.go.schemaforge.email.render.EmailDates;
@@ -466,7 +467,7 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
         BusinessPartnerContactEmails.comparableKeys(contactEmails(document)));
     allowed.addAll(BusinessPartnerContactEmails.comparableKeys(baseTo));
     allowed.addAll(BusinessPartnerContactEmails.comparableKeys(
-        java.util.Collections.singletonList(operatorEmail())));
+        Collections.singletonList(operatorEmail())));
     int refused = 0;
     for (String address : added) {
       if (!allowed.contains(BusinessPartnerContactEmails.key(address))) {
@@ -516,16 +517,22 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
       return new ArrayList<>();
     }
     try {
-      OBContext.setAdminMode(false);
-      try {
-        return BusinessPartnerContactEmails.find(document.getClientId(),
-            document.getBusinessPartnerId());
-      } finally {
-        OBContext.restorePreviousMode();
-      }
+      return readContactsAsAdmin(document);
     } catch (RuntimeException e) {
+      // Safe to continue: the empty list refuses every added address (fail closed), and the send
+      // itself does not read through this session.
       log.warn("Could not read the contacts of the document's business partner: {}", e.getMessage());
       return new ArrayList<>();
+    }
+  }
+
+  private static List<String> readContactsAsAdmin(EmailDocumentRecord document) {
+    OBContext.setAdminMode(false);
+    try {
+      return BusinessPartnerContactEmails.find(document.getClientId(),
+          document.getBusinessPartnerId());
+    } finally {
+      OBContext.restorePreviousMode();
     }
   }
 

@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge.email;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.mockito.Mockito.mockStatic;
 
 import org.junit.After;
@@ -28,6 +29,8 @@ import com.etendoerp.go.common.ConfigPropertyReader;
 
 /**
  * Unit tests for the per-environment throttle ceilings of the document-send family (ETP-5003).
+ *
+ * @covers com.etendoerp.go.schemaforge.email.DefaultDocumentSendEmailContract
  */
 public class DocumentEmailThrottleConfigTest {
 
@@ -142,6 +145,6 @@ public class DocumentEmailThrottleConfigTest {
 
   @Test
   public void payingTenantHasNoDailyCeiling() {
-    assertEquals(null, dailyTenantRule(policyFor(false)));
+    assertNull(dailyTenantRule(policyFor(false)));
   }
 }

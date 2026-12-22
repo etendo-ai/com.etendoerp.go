@@ -23,7 +23,6 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 
 import org.apache.commons.lang3.StringUtils;
@@ -106,7 +105,7 @@ public final class PortalRenewalRecipients {
    * @return the key, {@code ""} for a blank address
    */
   static String normalize(String email) {
-    return StringUtils.trimToEmpty(email).toLowerCase(Locale.ROOT);
+    return BusinessPartnerContactEmails.key(email);
   }
 
   private static Set<String> distinctKeys(List<String> first, List<String> second) {

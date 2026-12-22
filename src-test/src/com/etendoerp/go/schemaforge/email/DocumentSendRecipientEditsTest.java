@@ -42,6 +42,10 @@ import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 /**
  * Tests for editable To/CC recipients in the document-send contract family (ETP-4226).
  * Covers proposal section 9 edge cases 3-8, 12, and 13b.
+ *
+ * @covers com.etendoerp.go.schemaforge.email.DefaultDocumentSendEmailContract
+ * @covers com.etendoerp.go.schemaforge.email.EmailRecipientResolution
+ * @covers com.etendoerp.go.schemaforge.email.TransactionalEmailService
  */
 public class DocumentSendRecipientEditsTest {
 
@@ -366,7 +370,7 @@ public class DocumentSendRecipientEditsTest {
     TransactionalEmailService service = service(contract, adapter);
 
     NeoResponse response = service.send(CONTRACT, command(
-        "{\"to\":{\"add\":[\"contact@x.com\"],\"remove\":[\"nobody@x.com\"]}}"));
+        "{\"to\":{\"remove\":[\"nobody@x.com\"]}}"));
 
     assertSent(response);
   }

@@ -23,6 +23,7 @@ import static org.junit.Assert.assertTrue;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 
 import org.junit.Test;
@@ -139,7 +140,7 @@ public class PortalRenewalRecipientsTest {
 
   @Test
   public void comparableKeysSplitTrimAndLowerCaseEveryStoredAddress() {
-    assertEquals(new java.util.HashSet<>(Arrays.asList("a@x.com", "b@x.com", "c@x.com")),
+    assertEquals(new HashSet<>(Arrays.asList("a@x.com", "b@x.com", "c@x.com")),
         BusinessPartnerContactEmails.comparableKeys(
             Arrays.asList(" A@X.com; b@x.com", "C@x.COM,\tc@x.com")));
   }

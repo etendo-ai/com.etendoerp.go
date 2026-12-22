@@ -47,6 +47,9 @@ import org.openbravo.model.materialmgmt.transaction.ShipmentInOut;
 /**
  * Unit tests for purchase and shipment document email contract wiring and
  * purchase family accept logic.
+ *
+ * @covers com.etendoerp.go.schemaforge.email.contracts.DalPurchaseOrderEmailDocumentResolver
+ * @covers com.etendoerp.go.schemaforge.email.contracts.DalShipmentEmailDocumentResolver
  */
 public class DocumentSendEmailContractsTest {
 
