@@ -33,6 +33,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -58,6 +59,8 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.openbravo.base.exception.OBException;
+import org.openbravo.base.model.Entity;
+import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.weld.WeldUtils;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
@@ -68,6 +71,7 @@ import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.model.ad.ui.Window;
 
 import com.etendoerp.go.schemaforge.AmortizationPlanService;
+import com.etendoerp.go.schemaforge.BusinessPartnerHandler;
 import com.etendoerp.go.schemaforge.NeoActionRecordGuard;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoDefaultsService;
@@ -79,8 +83,10 @@ import com.etendoerp.go.schemaforge.NeoSelectorService;
 import com.etendoerp.go.schemaforge.NeoVectorSearchEndpoint;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 import com.etendoerp.go.schemaforge.util.NeoButtonActionHelper;
+import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
 import com.etendoerp.go.schemaforge.util.NeoReportCallability;
 import com.etendoerp.go.schemaforge.util.NeoReportParam;
 
@@ -104,6 +110,7 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * @covers com.etendoerp.go.mcp.McpReportTool
  * @covers com.etendoerp.go.mcp.McpUploadTools
  * @covers com.etendoerp.go.mcp.McpSupersededTools
+ * @covers com.etendoerp.go.schemaforge.BusinessPartnerHandler
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -500,6 +507,96 @@ class McpToolRouterRouteTest {
       assertFalse(text.contains("Access denied"),
           "etendo_get must not be blocked by access control for a read-only role, got: " + text);
       assertTrue(text.contains("id"));
+    }
+  }
+
+  // ── etendo_batch → BatchService → BusinessPartnerHandler (ETP-6822) ────────
+
+  /**
+   * The real chain from {@code handleBatch} to the contacts pre-hook: the MCP preprocessor records
+   * the keys the agent sent, BatchService hands them to the write context, and the real
+   * {@code BusinessPartnerHandler} keeps those billing fields and clears one added afterwards. The
+   * body is read where the generic write would receive it.
+   */
+  @Test
+  @DisplayName("etendo_batch keeps the agent's paymentTerms and clears an injected priceList")
+  @SuppressWarnings("unchecked")
+  void batchContactCreateKeepsOnlyTheAgentBillingFields() throws Exception {
+    SFSpec spec = mock(SFSpec.class);
+    when(spec.getId()).thenReturn(SPEC_ID);
+    when(spec.getName()).thenReturn("contacts");
+    when(spec.getSpecType()).thenReturn("W");
+    Tab tab = mockTab();
+    SFEntity entity = mock(SFEntity.class);
+    when(entity.getName()).thenReturn("businessPartner");
+    when(entity.getADTab()).thenReturn(tab);
+    when(entity.isPost()).thenReturn(true);
+    setupSpecLookup(spec);
+    setupEntityLookup(entity, tab);
+    OBCriteria<SFSpec> specCriteria = mock(OBCriteria.class);
+    when(specCriteria.list()).thenReturn(Collections.singletonList(spec));
+    when(mockOBDal.createCriteria(SFSpec.class)).thenReturn(specCriteria);
+    OBCriteria<SFEntity> entityCriteria = mock(OBCriteria.class);
+    when(entityCriteria.list()).thenReturn(Collections.singletonList(entity));
+    when(mockOBDal.createCriteria(SFEntity.class)).thenReturn(entityCriteria);
+    ModelProvider provider = mock(ModelProvider.class);
+    when(provider.getEntityByTableId(TABLE_ID)).thenReturn(mock(Entity.class));
+
+    List<JSONObject> written = new ArrayList<>();
+    // NeoCrudHandler is package-private in schemaforge; its default write step is intercepted.
+    Class<Object> crudHandler =
+        (Class<Object>) Class.forName("com.etendoerp.go.schemaforge.NeoCrudHandler");
+
+    try (MockedConstruction<Object> crud = mockConstruction(crudHandler,
+            context -> withSettings().defaultAnswer(invocation -> {
+              if (!"handleDefault".equals(invocation.getMethod().getName())) {
+                return null;
+              }
+              NeoContext write = invocation.getArgument(0);
+              written.add(new JSONObject(write.getRequestBody().toString()));
+              return NeoResponse.error(400, "stopped at the DAL write");
+            }));
+         MockedStatic<NeoExtensionIndex> index = mockStatic(NeoExtensionIndex.class);
+         MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
+         MockedStatic<NeoAccountingAccessPolicy> accounting =
+             mockStatic(NeoAccountingAccessPolicy.class);
+         MockedStatic<ModelProvider> model = mockStatic(ModelProvider.class);
+         MockedStatic<McpWriteRequestSupport> writeSupport =
+             mockStatic(McpWriteRequestSupport.class);
+         MockedStatic<McpFkResolver> fkResolver = mockStatic(McpFkResolver.class);
+         MockedStatic<McpSelectorContextHelper> selectorContext =
+             mockStatic(McpSelectorContextHelper.class);
+         MockedStatic<McpParentSelectorContext> parentContext =
+             mockStatic(McpParentSelectorContext.class);
+         MockedStatic<McpBillToInjector> billTo = mockStatic(McpBillToInjector.class);
+         MockedStatic<McpLinePriceInjector> linePrice = mockStatic(McpLinePriceInjector.class);
+         MockedStatic<McpImageFieldSupport> images = mockStatic(McpImageFieldSupport.class);
+         MockedStatic<McpRecordUrls> urls = mockStatic(McpRecordUrls.class)) {
+      index.when(() -> NeoExtensionIndex.resolve(eq("contacts"), eq("businessPartner"), any()))
+          .thenReturn(new BusinessPartnerHandler());
+      access.when(() -> NeoAccessHelper.hasWindowAccessForSpec(any(), any())).thenReturn(true);
+      accounting.when(() -> NeoAccountingAccessPolicy.isEntityNameAllowed(any(), any()))
+          .thenReturn(true);
+      model.when(ModelProvider::getInstance).thenReturn(provider);
+      writeSupport.when(() -> McpWriteRequestSupport.getAdTabOrThrow(any(), any()))
+          .thenReturn(tab);
+      // A preprocessor step that puts a price list in AFTER the agent's keys were recorded.
+      fkResolver.when(() -> McpFkResolver.resolveFkNames(any(), any(), any(), any(), any()))
+          .thenAnswer(invocation -> {
+            ((JSONObject) invocation.getArgument(0)).put("priceList", "INJECTED_PL");
+            return null;
+          });
+      JSONObject operation = new JSONObject().put("id", "bp").put("spec", "contacts")
+          .put("entity", "businessPartner")
+          .put("body", new JSONObject().put("name", "Empresa Test").put("paymentTerms", "PT_AGENT"));
+
+      router.handleBatch(new JSONObject().put("async", false)
+          .put("operations", new JSONArray().put(operation)));
+
+      fkResolver.verify(() -> McpFkResolver.resolveFkNames(any(), any(), any(), any(), any()));
+      assertEquals(1, written.size(), "the operation must reach the write step");
+      assertEquals("PT_AGENT", written.get(0).optString("paymentTerms", null));
+      assertFalse(written.get(0).has("priceList"), written.get(0).toString());
     }
   }
 
