@@ -41,7 +41,11 @@ import com.etendoerp.go.supportaccess.SupportAccessGuard;
 /**
  * ETP-5351 (T6) — the tenant's "Soporte Etendo" user is never offered by an {@code AD_User}
  * selector: the HQL route ({@link SupportUserSelectorPolicy}, wired in {@link NeoSelectorPolicy})
- * and the SQL-rule combo route ({@link ComboRowSelectorPolicy}). No database.
+ * and the SQL-rule combo route ({@link ComboRowSelectorPolicy}). ETP-6787 (pentest M9): the HQL
+ * route also hides the platform (client 0) users from a tenant session. No database.
+ *
+ * @covers com.etendoerp.go.schemaforge.selector.policy.SupportUserSelectorPolicy
+ * @covers com.etendoerp.go.schemaforge.selector.policy.ComboRowSelectorPolicy
  */
 class SupportUserSelectorPolicyTest {
 

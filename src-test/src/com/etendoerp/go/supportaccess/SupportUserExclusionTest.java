@@ -35,7 +35,10 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.ad.system.Client;
 
 /**
- * ETP-5351 (T6) — unit tests for {@link SupportUserExclusion}: pure logic, no database.
+ * ETP-5351 (T6) — unit tests for {@link SupportUserExclusion}: pure logic, no database. ETP-6787
+ * adds the platform (client 0) user exclusion.
+ *
+ * @covers com.etendoerp.go.supportaccess.SupportUserExclusion
  */
 class SupportUserExclusionTest {
 

@@ -30,6 +30,7 @@ import static org.mockito.Mockito.when;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.List;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
@@ -48,6 +49,7 @@ import com.etendoerp.go.rest.CompanyInvitationEmailCorrection;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.util.OwnerSupport;
+import com.etendoerp.go.supportaccess.SupportAccessGuard;
 
 /**
  * Unit tests for {@link ContactHandler} (ETP-4156).
@@ -427,14 +429,12 @@ class ContactHandlerTest {
   @Test
   void readPredicatesHidePlatformUsersFromATenant() {
     Client client = mock(Client.class);
-    when(client.getId()).thenReturn("4028E6C72959682B01295A070852010D");
+    when(client.getId()).thenReturn(CLIENT_ID);
     OBContext obContext = mock(OBContext.class);
     when(obContext.getCurrentClient()).thenReturn(client);
     when(ctx.getObContext()).thenReturn(obContext);
 
-    assertEquals(java.util.List.of(
-        "e.id <> '" + com.etendoerp.go.supportaccess.SupportAccessGuard
-            .supportUserIdFor("4028E6C72959682B01295A070852010D") + "'",
+    assertEquals(List.of("e.id <> '" + SupportAccessGuard.supportUserIdFor(CLIENT_ID) + "'",
         "e.client.id <> '0'"), handler.readPredicates(ctx));
   }
 
