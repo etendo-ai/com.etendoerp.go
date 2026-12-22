@@ -89,14 +89,12 @@ public final class AttributeListHql {
     String order = null;
     if (request.getSortDefinition() != null) {
       join = "left join ETGO_Attr_Record_Value " + SORT_ALIAS + " with " + SORT_ALIAS + ".recordId = e.id and "
-          + SORT_ALIAS + ".attributeDefinition.id = :attrSortDef and " + SORT_ALIAS + ".client.id = e.client.id and "
-          + SORT_ALIAS + ".organization.id in (:" + ORGS + ") and " + SORT_ALIAS + ".active = true";
+          + SORT_ALIAS + ".attributeDefinition.id = :attrSortDef and " + scope(SORT_ALIAS);
       if (request.getSortDefinition().isEnumeration()) {
         // At most one row: an option key is unique within its definition (ETGO_ADO_DEF_VALUE_UQ).
         join += " left join ETGO_Attr_Def_Option " + SORT_OPTION_ALIAS + " with " + SORT_OPTION_ALIAS
             + ".attributeDefinition.id = :attrSortDef and " + SORT_OPTION_ALIAS + ".value = " + SORT_ALIAS
-            + ".textValue and " + SORT_OPTION_ALIAS + ".client.id = e.client.id and " + SORT_OPTION_ALIAS
-            + ".organization.id in (:" + ORGS + ") and " + SORT_OPTION_ALIAS + ".active = true";
+            + ".textValue and " + scope(SORT_OPTION_ALIAS);
       }
       binds.put("attrSortDef", request.getSortDefinition().getId());
       binds.put(ORGS, orgs);
@@ -104,6 +102,12 @@ public final class AttributeListHql {
           + " nulls last";
     }
     return new AttributeListHql(join, predicate, order, binds, countBinds);
+  }
+
+  /** The rows of {@code alias} that count: active, of the record's client and a readable organization. */
+  private static String scope(String alias) {
+    return alias + ".client.id = e.client.id and " + alias + ".organization.id in (:" + ORGS + ") and " + alias
+        + ".active = true";
   }
 
   /**
@@ -128,8 +132,7 @@ public final class AttributeListHql {
     String definitionBind = "attrDef" + index;
     binds.put(definitionBind, filter.getDefinition().getId());
     String row = "select 1 from ETGO_Attr_Record_Value " + alias + " where " + alias + ".recordId = e.id"
-        + AND + alias + ".client.id = e.client.id and " + alias + ".organization.id in (:" + ORGS + ") and "
-        + alias + ".active = true and " + alias + ".attributeDefinition.id = :" + definitionBind;
+        + AND + scope(alias) + AND + alias + ".attributeDefinition.id = :" + definitionBind;
     String operator = filter.getOperator();
     if (AttributeListRequest.OP_IS_NULL.equals(operator)) {
       return "not exists (" + row + ")";
