@@ -1293,7 +1293,7 @@ public class EtendoGoJwtServletTest {
       servlet.doPost(req, resp.response);
 
       verifyMock.verify(() -> EmailVerificationDalHelper.consumeEmailVerification(
-          eq(account), any(Date.class), anyString()));
+          eq(account), any(Date.class), eq(AccountRegistrationService.hashAuthToken("good-token"))));
       // ETP-6082: confirming the address is what makes the sign-up a HubSpot lead.
       hubSpot.verify(() -> HubSpotOutbox.accountCreated(account));
     }
@@ -1330,7 +1330,7 @@ public class EtendoGoJwtServletTest {
       // The call is still made, with the token hash: a shared token is spent here too, and the
       // helper writes nothing for a confirmation-only one.
       verifyMock.verify(() -> EmailVerificationDalHelper.consumeEmailVerification(
-          eq(account), any(Date.class), anyString()));
+          eq(account), any(Date.class), eq(AccountRegistrationService.hashAuthToken("good-token"))));
     }
 
     assertEquals(200, resp.status);
