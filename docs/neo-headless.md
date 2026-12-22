@@ -11139,6 +11139,24 @@ searchable pickers of report parameters (`currency`, `bpartner`, `bpartner-custo
 `?q=&limit=20&offset=0` and answers `{ items: [{ id, name, label }], totalCount, hasMore }`; the optional
 `selectedOrgId`, `selectedAcctSchemaId` and `warehouseIds` narrow some types (see the class Javadoc); `categoryIds` narrows the `product` / `product-all` / `product-stockable` pickers to those categories (ETP-6417).
 
+**Role access (ETP-6786).** A selector is readable only when the role can open a report that uses it, by the
+same `ReportAccessCatalog` tiers as §8b.1 (any tier; admin/client-admin bypass). Otherwise, and for a user
+with no role, the answer is `403` and no query runs. The mapping lives only in
+`ReportAccessCatalog.SELECTOR_REPORTS`; a new selector type, or a report that starts using one, must be added
+there or it is refused.
+
+| Selector | Readable with any of |
+|---|---|
+| `bpartner` | the five financial reports, `tax-report` |
+| `bpartner-customer` / `bpartner-vendor` | `aging-receivable` / `aging-payable` |
+| `product`, `product-stockable`, `warehouse`, `product-category` | `inventory-stock-report` |
+| `product-all` | the five financial reports |
+| `account`, `project`, `costcenter` | `report-general-ledger`, `report-journal-entries`, `report-trial-balance` |
+| `currency`, `tax`, `tax-category` | `tax-report` |
+| `org`, `acctschema` / `accounting`, `year` | any catalog report |
+
+The five financial reports are `balance-sheet`, `profit-loss` and the three `report-*` ones above.
+
 **`ids` - resolve exactly these records.** A report restored from a link (the SPA keeps its selections in
 the URL, `docs/dynamic-reports.md` in the functional repo) carries ids only. To label the chips it asks for
 those rows and nothing else, however many there are (a plain search would only see the first page):
@@ -13651,8 +13669,11 @@ Folder nodes are never filtered directly: their children are filtered first (pos
 
 ```json
 {"reportAccess": {"report-general-ledger": "full", "profit-loss": "read-only"},
- "governed": ["profit-loss", "report-general-ledger", "report-journal-entries", "..."]}
+ "governed": ["profit-loss", "report-general-ledger", "report-journal-entries", "..."],
+ "selectors": ["account", "acctschema", "bpartner", "..."]}
 ```
+
+`selectors` (every answer, empty with no role) lists the report selector types the role can read (§4.18); the report-server and the dev engine refuse a selector missing from it, and refuse every selector if the field is absent.
 
 `governed` (every answer, including the no-role one) is the id list of `ReportAccessCatalog.ROWS`. The report-server (`assertReportAccess` in `schema_forge_core`) refuses `/render` and `/query` with `403 REPORT_ACCESS_DENIED` for a governed report missing from `reportAccess`; a report outside `governed` is not checked. An older module that omits `governed` is not enforced by the report-server. Core reference: `docs/report-query.md` in `schema_forge_core`.
 
