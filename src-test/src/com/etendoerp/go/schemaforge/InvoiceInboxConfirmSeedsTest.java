@@ -233,6 +233,450 @@ class InvoiceInboxConfirmSeedsTest {
     assertNull(InvoiceInboxConfirmSeeds.countryId("Spain", List.of()));
   }
 
+
+  // ---- ETP-6843 (CP-30): the name of the address
+
+  @Test
+  @DisplayName("ETP-6843 CP-30: the name is `city, address line 1`, each part only when printed, never starting with a dot")
+  void theLocationNameIsTheCityAndTheLine() {
+    assertEquals("Madrid, Calle Mayor 1", InvoiceInboxConfirmSeeds.locationName("Madrid", "Calle Mayor 1"));
+    assertEquals("Madrid", InvoiceInboxConfirmSeeds.locationName("Madrid", ""));
+    assertEquals("Madrid", InvoiceInboxConfirmSeeds.locationName(" Madrid ", null));
+    assertEquals("Calle Mayor 1", InvoiceInboxConfirmSeeds.locationName("", "Calle Mayor 1"));
+    assertEquals("Calle Mayor 1", InvoiceInboxConfirmSeeds.locationName(null, " Calle Mayor 1 "));
+    assertEquals("", InvoiceInboxConfirmSeeds.locationName("", ""));
+    assertEquals("", InvoiceInboxConfirmSeeds.locationName("  ", null));
+    assertEquals("Madrid, Calle 1", InvoiceInboxConfirmSeeds.locationName(".Madrid", "Calle 1"),
+        "a leading dot never reaches the name (the core trigger would double it)");
+    assertEquals("Santa Cruz de Tenerife, Av. Anaga 3",
+        InvoiceInboxConfirmSeeds.locationName("Santa Cruz de Tenerife", "Av. Anaga 3"),
+        "a dot inside the name is kept");
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30: the QA case keeps the whole printed line in the name (flag off)")
+  void theQaCaseNameKeepsTheWholeLine() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(false)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Pol\u00edgono La Cerrada, parcela, 9").put("city", "Malia\u00f1o")
+          .put("postalCode", "39600"), "C_ES");
+
+      assertEquals("Malia\u00f1o, Pol\u00edgono La Cerrada, parcela, 9", body.getString("name"));
+      assertEquals("Pol\u00edgono La Cerrada, parcela, 9", body.getString("addressLine1"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30: flag ON, the name is built from the line as it is saved (street, number, building name)")
+  void theNameFollowsTheStructuredLine() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(true)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject split = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor 45").put("city", "Madrid"), "C_ES");
+      JSONObject explicit = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor").put("buildingNumber", "7B").put("city", "Madrid"), "C_ES");
+      JSONObject noCity = InvoiceInboxConfirmSeeds.addressBody(
+          new JSONObject().put("address", "Calle Mayor 45"), "C_ES");
+      JSONObject noLine = InvoiceInboxConfirmSeeds.addressBody(
+          new JSONObject().put("city", "Oslo"), "C_NO");
+
+      // the line as it is saved with the flag on: street and number composed by the address composer
+      assertEquals("Madrid, Calle Mayor, 45", split.getString("name"));
+      assertEquals("Madrid, Calle Mayor, 7B", explicit.getString("name"));
+      assertEquals("Calle Mayor, 45", noCity.getString("name"));
+      assertEquals("Oslo", noLine.getString("name"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30: nothing printed to name the address by, no name is sent (and never a dot)")
+  void noNameWithoutCityAndLine() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(false)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(
+          new JSONObject().put("postalCode", "28001"), "C_ES");
+
+      assertFalse(body.has("name"));
+    }
+  }
+
+  // ---- one-line values and the vendor-name fallback of the address name
+
+  private static void assertNoControlCharacters(JSONObject body) throws Exception {
+    java.util.Iterator<?> keys = body.keys();
+    while (keys.hasNext()) {
+      String key = (String) keys.next();
+      String value = body.get(key).toString();
+      assertTrue(value.codePoints().noneMatch(Character::isISOControl),
+          key + " is one line: " + value.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t"));
+    }
+  }
+
+  @Test
+  @DisplayName("singleLine turns each run of control characters and the blanks around it into one space; plain blanks stay")
+  void singleLineNormalizesControlRunsOnly() {
+    assertEquals("a b", InvoiceInboxConfirmSeeds.singleLine("a\r\nb"));
+    assertEquals("a b", InvoiceInboxConfirmSeeds.singleLine("a\nb"));
+    assertEquals("a b", InvoiceInboxConfirmSeeds.singleLine("a\tb"));
+    assertEquals("a b", InvoiceInboxConfirmSeeds.singleLine("a  \r\n \t\n  b"),
+        "the blanks around a run go with it");
+    assertEquals("a b c", InvoiceInboxConfirmSeeds.singleLine("\n a\r\nb\tc \r\n"));
+    assertEquals("a   b", InvoiceInboxConfirmSeeds.singleLine("a   b"),
+        "plain spaces without a control character are untouched");
+    assertEquals("a  b", InvoiceInboxConfirmSeeds.singleLine("  a  b  "), "only trimmed");
+    assertEquals("", InvoiceInboxConfirmSeeds.singleLine("\r\n\t"));
+    assertEquals("", InvoiceInboxConfirmSeeds.singleLine(null));
+  }
+
+  @Test
+  @DisplayName("flag OFF: line breaks and tabs in the address, city, postal code and address 2 never reach the body or the name")
+  void controlCharactersAreNormalizedInTheFlatAddress() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(false)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor\r\n 12").put("address2", "Piso\n\n2\t").put("city", "San\r\nSebasti\u00e1n\n")
+          .put("postalCode", "20\t001"), "C_ES");
+
+      assertEquals("Calle Mayor 12", body.getString("addressLine1"));
+      assertEquals("Piso 2", body.getString("addressLine2"));
+      assertEquals("San Sebasti\u00e1n", body.getString("cityName"));
+      assertEquals("20 001", body.getString("postalCode"));
+      assertEquals("San Sebasti\u00e1n, Calle Mayor 12", body.getString("name"));
+      assertNoControlCharacters(body);
+    }
+  }
+
+  @Test
+  @DisplayName("flag ON: the same one-line values feed the split and the composer, so street, number, building name and name are one line")
+  void controlCharactersAreNormalizedInTheStructuredAddress() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(true)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject split = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor\r\n45").put("city", "Ma\r\ndrid\n").put("postalCode", "280\t01"), "C_ES");
+      JSONObject explicit = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle\nMayor").put("buildingNumber", "7\t\r\nB").put("buildingName", "Piso\r\n 2")
+          .put("city", "Madrid"), "C_ES");
+
+      assertEquals("Calle Mayor", split.getString("streetName"));
+      assertEquals("45", split.getString("buildingNumber"));
+      assertEquals("Ma drid", split.getString("cityName"));
+      assertEquals("280 01", split.getString("postalCode"));
+      assertEquals("Ma drid, Calle Mayor, 45", split.getString("name"));
+      assertEquals("Calle Mayor", explicit.getString("streetName"));
+      assertEquals("7 B", explicit.getString("buildingNumber"));
+      assertEquals("Piso 2", explicit.getString("buildingName"));
+      assertTrue(explicit.getString("name").startsWith("Madrid, Calle Mayor"), explicit.getString("name"));
+      assertNoControlCharacters(split);
+      assertNoControlCharacters(explicit);
+    }
+  }
+
+  @Test
+  @DisplayName("the 60-character cap applies AFTER the normalization: breaks that make a line look long do not cut it, a really long one still does")
+  void theCapIsAppliedToTheNormalizedName() {
+    // raw "Madrid, " + 45 + 7 control/blank characters + 5 is 65; normalized it is 59
+    String breaksOnly = "x".repeat(45) + "\r\n\r\n   \t" + "y".repeat(5);
+    assertEquals("Madrid, " + "x".repeat(45) + " " + "y".repeat(5),
+        InvoiceInboxConfirmSeeds.locationName("Madrid", breaksOnly));
+    assertEquals(59, InvoiceInboxConfirmSeeds.locationName("Madrid", breaksOnly).length());
+
+    // normalized it is 71 characters: the city stays, the line is cut to the 52 that are left
+    String reallyLong = "x".repeat(40) + "\r\n" + "y".repeat(30);
+    String name = InvoiceInboxConfirmSeeds.locationName("Madrid", reallyLong);
+    assertEquals("Madrid, " + "x".repeat(40) + " " + "y".repeat(11), name);
+    assertEquals(60, name.length());
+
+    // breaks inside the city count the same way
+    assertEquals("San Sebasti\u00e1n, Calle 1",
+        InvoiceInboxConfirmSeeds.locationName("San\r\nSebasti\u00e1n", "Calle\t1"));
+  }
+
+  @Test
+  @DisplayName("a new vendor with no usable address and city is named by the vendor's name, flag off and on")
+  void theVendorNameNamesAnAddressWithNothingToNameItBy() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+      for (boolean enabled : new boolean[] {false, true}) {
+        try (MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(enabled)) {
+          for (String[] blank : new String[][] {{"", ""}, {".,", ""}, {",", ""}, {"", "."}, {" ", ",."},
+              {"\r\n", "\t"}, {"..", ",,"}}) {
+            JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+                .put("address", blank[0]).put("city", blank[1]).put("postalCode", "28001")
+                .put("name", "Acme S.L."), "C_ES");
+            assertEquals("Acme S.L.", body.getString("name"),
+                "flag " + enabled + ", address '" + blank[0] + "', city '" + blank[1] + "'");
+          }
+          JSONObject noKeys = InvoiceInboxConfirmSeeds.addressBody(
+              new JSONObject().put("postalCode", "28001").put("name", "Acme S.L."), "C_ES");
+          assertEquals("Acme S.L.", noKeys.getString("name"), "no address and no city at all, flag " + enabled);
+        }
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("the vendor name fallback is capped to 60, never starts with a dot and is one line")
+  void theVendorNameFallbackIsCappedAndClean() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(false)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject longName = InvoiceInboxConfirmSeeds.addressBody(
+          new JSONObject().put("name", "V".repeat(70)).put("address", ","), "C_ES");
+      JSONObject dotted = InvoiceInboxConfirmSeeds.addressBody(
+          new JSONObject().put("name", ".Acme Foods").put("address", "."), "C_ES");
+      JSONObject multiLine = InvoiceInboxConfirmSeeds.addressBody(
+          new JSONObject().put("name", "Acme\r\nFoods S.L.").put("address", ""), "C_ES");
+
+      assertEquals("V".repeat(60), longName.getString("name"));
+      assertEquals("Acme Foods", dotted.getString("name"));
+      assertEquals("Acme Foods S.L.", multiLine.getString("name"));
+    }
+  }
+
+  @Test
+  @DisplayName("no name is sent when neither the address, the city nor the vendor's name give a letter or a digit")
+  void noNameWhenTheVendorNameIsEmptyToo() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(false)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      for (String vendorName : new String[] {"", "  ", "...", ",.", "\r\n"}) {
+        JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+            .put("name", vendorName).put("address", ".,").put("city", ","), "C_ES");
+        assertFalse(body.has("name"), "vendor name '" + vendorName + "' leaves no name to send");
+      }
+      assertFalse(InvoiceInboxConfirmSeeds.addressBody(new JSONObject().put("postalCode", "28001"), "C_ES")
+          .has("name"), "no vendor name at all");
+    }
+  }
+
+  @Test
+  @DisplayName("an address or a city with a letter or digit wins over the vendor name")
+  void thePrintedAddressWinsOverTheVendorName() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(false)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject cityOnly = InvoiceInboxConfirmSeeds.addressBody(
+          new JSONObject().put("name", "Acme").put("city", "Oslo").put("address", ""), "C_NO");
+      JSONObject lineOnly = InvoiceInboxConfirmSeeds.addressBody(
+          new JSONObject().put("name", "Acme").put("address", "Calle 1"), "C_ES");
+
+      JSONObject cityAndPunctuationLine = InvoiceInboxConfirmSeeds.addressBody(
+          new JSONObject().put("name", "Acme").put("city", "Oslo").put("address", ","), "C_NO");
+
+      assertEquals("Oslo", cityOnly.getString("name"));
+      assertEquals("Calle 1", lineOnly.getString("name"));
+      assertEquals("Oslo", cityAndPunctuationLine.getString("name"),
+          "a punctuation-only line is no part of the name");
+    }
+  }
+
+  @Test
+  @DisplayName("a name part with no letter or digit is dropped, so a lone separator never reaches the name")
+  void aPartWithNoLetterOrDigitIsDropped() {
+    assertEquals("Oslo", InvoiceInboxConfirmSeeds.locationName("Oslo", ","));
+    assertEquals("Calle 1", InvoiceInboxConfirmSeeds.locationName(",", "Calle 1"));
+    assertEquals("", InvoiceInboxConfirmSeeds.locationName(".,", ","));
+    assertEquals("Oslo", InvoiceInboxConfirmSeeds.locationName("Oslo", "\r\n.,\t"));
+  }
+
+  // ---- ETP-6843: a printed country with the words that dress it
+
+  private static List<CountryRow> americas() {
+    return List.of(new CountryRow("106", "ES", "Spain"), new CountryRow("106", "ES", "Espa\u00f1a"),
+        new CountryRow("119", "AR", "Argentina"), new CountryRow("119", "AR", "Argentina"),
+        new CountryRow("DO", "DO", "Rep\u00fablica Dominicana"),
+        new CountryRow("DO", "DO", "Dominican Republic"),
+        new CountryRow("CZ", "CZ", "Rep\u00fablica Checa"), new CountryRow("CZ", "CZ", "Czech Republic"),
+        new CountryRow("CD", "CD", "Rep\u00fablica Democr\u00e1tica del Congo"),
+        new CountryRow("CD", "CD", "Congo, The Democratic Republic of the"),
+        new CountryRow("CG", "CG", "Congo"), new CountryRow("PE", "PE", "Per\u00fa"),
+        new CountryRow("MX", "MX", "M\u00e9xico"), new CountryRow("UY", "UY", "Uruguay"));
+  }
+
+  @Test
+  @DisplayName("ETP-6843: Rep\u00fablica / Rep. / Republic of / Reino de dressing a country name resolves to it")
+  void aDressedCountryNameResolves() {
+    List<CountryRow> list = americas();
+
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica Argentina", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("REP\u00daBLICA ARGENTINA", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("Republica Argentina", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("Rep. Argentina", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("Rep Argentina", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("Republic of Argentina", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica de Argentina", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica Federal de Argentina", list));
+    assertEquals("PE", InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica del Per\u00fa", list));
+    assertEquals("MX", InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica de M\u00e9xico", list));
+    assertEquals("UY", InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica Oriental del Uruguay", list));
+    assertEquals("106", InvoiceInboxConfirmSeeds.countryId("Reino de Espa\u00f1a", list));
+  }
+
+  @Test
+  @DisplayName("ETP-6843: a country that comes after a city on the printed line is read from its last segment")
+  void theLastSegmentOfALineIsTheCountry() {
+    List<CountryRow> list = americas();
+
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId(
+        "Luj\u00e1n de Cuyo (Mendoza) \u00b7 Rep\u00fablica Argentina", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("Mendoza, Rep\u00fablica Argentina", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("Buenos Aires, Argentina", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("Buenos Aires \u00b7 Argentina", list));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Mendoza, Narnia", list), "a last segment that is nobody");
+  }
+
+  @Test
+  @DisplayName("ETP-6843: real names that start with Rep\u00fablica keep resolving exactly, never through the prefix")
+  void realRepublicNamesResolveExactly() {
+    List<CountryRow> list = americas();
+
+    assertEquals("DO", InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica Dominicana", list));
+    assertEquals("CZ", InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica Checa", list));
+    assertEquals("CD", InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica Democr\u00e1tica del Congo", list));
+    assertEquals("DO", InvoiceInboxConfirmSeeds.countryId("republica dominicana", list));
+    assertEquals("DO", InvoiceInboxConfirmSeeds.countryId("Dominican Republic", list));
+  }
+
+  @Test
+  @DisplayName("ETP-6843: the relaxed reading needs exactly one country: an ambiguous or unknown name is nothing")
+  void anAmbiguousOrUnknownDressedNameIsNothing() {
+    List<CountryRow> twoGuineas = List.of(new CountryRow("G1", "GN", "Guinea"),
+        new CountryRow("G2", "GQ", "Guinea"), new CountryRow("106", "ES", "Spain"));
+
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica Guinea", twoGuineas));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica Narnia", americas()));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica", americas()), "the dressing alone is no name");
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Rep.", americas()));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica Argentina", List.of()));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica Argentina",
+        List.of(new CountryRow("106", "ES", "Spain"))));
+  }
+
+  @Test
+  @DisplayName("ETP-6843: the same country listed under several translations is one match; blank and id: markers are unchanged")
+  void blankAndMarkersAreUnchangedByTheRelaxedReading() {
+    List<CountryRow> list = americas();
+
+    assertEquals("106", InvoiceInboxConfirmSeeds.countryId("", list), "blank is Spain");
+    assertEquals("106", InvoiceInboxConfirmSeeds.countryId("   ", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("id:119", list));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("id:999", list));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("id:Rep\u00fablica Argentina", list),
+        "a marker is exact: nothing is read tolerantly out of it");
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("Argentina", list), "the exact name is still first");
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("ar", list));
+  }
+
+  @Test
+  @DisplayName("a name that fits the 60 characters of the column is never touched, exactly 60 included")
+  void aLocationNameThatFitsIsUnchanged() {
+    String line52 = "a".repeat(52);
+    assertEquals("Madrid, Calle 1", InvoiceInboxConfirmSeeds.locationName("Madrid", "Calle 1"));
+    String exactly60 = InvoiceInboxConfirmSeeds.locationName("Madrid", line52);
+    assertEquals(60, exactly60.length());
+    assertEquals("Madrid, " + line52, exactly60);
+  }
+
+  @Test
+  @DisplayName("a name over 60 keeps the city and cuts the line to what is left, without a dangling separator")
+  void aLongLocationNameCutsTheLineWithoutDanglingSeparators() {
+    // room = 60 - 6 - 2 = 52 characters of line
+    String endsInComma = "a".repeat(51) + ",bbbb";
+    String endsInSpaceComma = "a".repeat(50) + " ,zz";
+    String endsInSpace = "a".repeat(51) + " bbbb";
+
+    String comma = InvoiceInboxConfirmSeeds.locationName("Madrid", endsInComma);
+    String spaceComma = InvoiceInboxConfirmSeeds.locationName("Madrid", endsInSpaceComma);
+    String space = InvoiceInboxConfirmSeeds.locationName("Madrid", endsInSpace);
+
+    assertEquals("Madrid, " + "a".repeat(51), comma);
+    assertEquals("Madrid, " + "a".repeat(50), spaceComma);
+    assertEquals("Madrid, " + "a".repeat(51), space);
+    assertTrue(("Madrid, " + endsInComma).length() > 60, "the input really was over the column");
+    assertEquals(60, InvoiceInboxConfirmSeeds.locationName("Madrid", "a".repeat(80)).length());
+  }
+
+  @Test
+  @DisplayName("a city that alone fills the column is cut to 60 and the line is dropped")
+  void aCityThatFillsTheColumnDropsTheLine() {
+    String city70 = "c".repeat(70);
+    String city58 = "c".repeat(58);
+    String city59SpaceAt60 = "c".repeat(59) + " d";
+
+    assertEquals("c".repeat(60), InvoiceInboxConfirmSeeds.locationName(city70, "Calle 1"));
+    assertEquals(city58, InvoiceInboxConfirmSeeds.locationName(city58, "Calle 1"),
+        "no room is left for \", \" plus a character");
+    assertEquals("c".repeat(59), InvoiceInboxConfirmSeeds.locationName(city59SpaceAt60, "Calle 1"),
+        "the space the cut leaves at the end goes");
+  }
+
+  @Test
+  @DisplayName("a line that the cut leaves empty is dropped with its separator; no city cuts the line to 60; never a leading dot")
+  void aLineThatCutsToNothingAndTheBlankCityCases() {
+    String city52 = "c".repeat(52);
+
+    assertEquals(city52, InvoiceInboxConfirmSeeds.locationName(city52, ",".repeat(11)),
+        "6 characters of room hold only commas: the line and its \", \" are gone");
+    assertEquals("a".repeat(58),
+        InvoiceInboxConfirmSeeds.locationName("", "a".repeat(58) + "  " + "b".repeat(10)));
+    assertEquals(60, InvoiceInboxConfirmSeeds.locationName(null, "a".repeat(90)).length());
+    assertEquals("Calle", InvoiceInboxConfirmSeeds.locationName("", "..Calle"));
+    assertEquals("", InvoiceInboxConfirmSeeds.locationName("...", ""));
+  }
+
+  @Test
+  @DisplayName("a country is a NAME: a bare ISO code, a short name or a China-like name is never read out of dressing")
+  void theRelaxedCountryReadingIsNamesOnly() {
+    List<CountryRow> list = new ArrayList<>(americas());
+    list.add(new CountryRow("CN", "CN", "China"));
+    list.add(new CountryRow("TW", "TW", "Taiwan"));
+    list.add(new CountryRow("AB", "AB", "Ab"));
+
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Buenos Aires, BA", list), "a bare code is not a country");
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Rep. ES", list));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Rep. Ab", list), "a name of 2 characters is below the minimum");
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica de China", list),
+        "stripped it would read China, but that name belongs to another country");
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Rep de China", list));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Republic of China", list));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("Narnia", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica Argentina", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId("Rep. Argentina.", list),
+        "the trailing dot is dropped");
+    assertEquals("106", InvoiceInboxConfirmSeeds.countryId("Kingdom of Spain", list));
+    assertEquals("DO", InvoiceInboxConfirmSeeds.countryId("Rep\u00fablica Dominicana", list));
+    assertEquals("119", InvoiceInboxConfirmSeeds.countryId(
+        "Luj\u00e1n de Cuyo (Mendoza) \u00b7 Rep\u00fablica Argentina", list));
+  }
+
+  @Test
+  @DisplayName("the vendor body sends the tax id key only when it is a valid one")
+  void theVendorBodyCarriesAValidTaxIdKey() throws Exception {
+    JSONObject withKey = InvoiceInboxConfirmSeeds.vendorBody(
+        new JSONObject().put("name", "Acme").put("taxIdKey", "4"), false, "CAT");
+    JSONObject invalid = InvoiceInboxConfirmSeeds.vendorBody(
+        new JSONObject().put("name", "Acme").put("taxIdKey", "9"), false, "CAT");
+    JSONObject legacy = InvoiceInboxConfirmSeeds.vendorBody(new JSONObject().put("name", "Acme"), false, "CAT");
+
+    assertEquals("4", withKey.getString("oBTIKTaxIDKey"));
+    assertFalse(invalid.has("oBTIKTaxIDKey"));
+    assertFalse(legacy.has("oBTIKTaxIDKey"), "the confirmation adds the suggestion for a legacy block");
+  }
+
   /** Stubs {@code StructuredAddressComposer.isEnabled} (via its {@code GoFeatureFlags} backend) to
    * the given value, regardless of account — mirrors the pattern used by
    * {@code StructuredAddressComposerTest}. */
@@ -262,8 +706,11 @@ class InvoiceInboxConfirmSeedsTest {
       assertEquals("Madrid", full.getString("cityName"));
       assertFalse(full.has("streetName"), "the flag is off: no structured fields are sent");
       assertFalse(full.has("buildingNumber"), "the flag is off: no structured fields are sent");
-      assertEquals(2, onlyCity.length());
+      assertEquals(3, onlyCity.length(), "country, city and the name made of the city");
+      assertEquals("Oslo", onlyCity.getString("name"));
       assertFalse(onlyCity.has("addressLine1"));
+      assertEquals("Madrid, Calle 1", full.getString("name"),
+          "ETP-6843 CP-30: the name is the city and the line, as the app's address editor builds it");
       assertFalse(full.has("region"), "no region is seeded unless the caller passes a checked one");
     }
   }
@@ -319,6 +766,42 @@ class InvoiceInboxConfirmSeedsTest {
 
       assertEquals("Calle Mayor", body.getString("streetName"));
       assertFalse(body.has("buildingNumber"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-19: flag ON, a kilometre line is the whole streetName, no buildingNumber, and the name is "
+      + "the city and the whole line")
+  void aKilometreLineIsTheWholeStreetWhenStructuredAddressIsEnabled() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(true)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Ruta Provincial 15 km 29,5").put("city", "Agrelo, Luj\u00e1n de Cuyo (Mendoza)"),
+          "C_AR");
+
+      assertEquals("Ruta Provincial 15 km 29,5", body.getString("streetName"));
+      assertFalse(body.has("buildingNumber"), "the empty number turns into s/n downstream");
+      assertFalse(body.has("buildingName"));
+      assertEquals("Agrelo, Luj\u00e1n de Cuyo (Mendoza), Ruta Provincial 15 km 29,5", body.getString("name"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-19: flag OFF, a kilometre line is sent as it is (unchanged)")
+  void aKilometreLineIsUnchangedWhenStructuredAddressIsDisabled() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(false)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Ruta Provincial 15 km 29,5").put("city", "Agrelo"), "C_AR");
+
+      assertEquals("Ruta Provincial 15 km 29,5", body.getString("addressLine1"));
+      assertFalse(body.has("streetName"));
+      assertFalse(body.has("buildingNumber"));
+      assertEquals("Agrelo, Ruta Provincial 15 km 29,5", body.getString("name"));
     }
   }
 

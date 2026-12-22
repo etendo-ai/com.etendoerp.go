@@ -204,7 +204,7 @@ without the flag. Errors: 422 `invalid_value` (too long), 422 `unknown_region`, 
 `region_country_mismatch` (`error.field = region`). They are stored in `vendor.extracted` together with
 `regionName` and echoed in the document read. On confirm, with the flag ON and an explicit `buildingNumber`,
 the contact address uses it instead of splitting the address line (a `buildingName` alone still splits the
-line into street and number and is sent as typed); `region` is always seeded when it is
+line into street and number and is sent as typed; the address is also sent with `name` = `"<city>, <address line 1>"` as the app's editor does, so it is never stored as `.`, ETP-6843 CP-30; capped at 60 characters, the `C_BPartner_Location.NAME` length: when the joined text is longer, the city is kept and the line is cut to `60 - len(city) - 2` characters, trailing spaces and commas removed, the line is dropped with its separator when nothing is left, a city of 58+ characters is cut to 60, no city: the line cut to 60. `InvoiceInboxConfirmSeeds.locationName`; the SPA mirror is `purchaseInvoiceDescriptor.js`); `region` is always seeded when it is
 still valid for the country (a stale one is left out). The country is the typed `countryName` (else the
 read `country`). `countryName` accepts, exactly: the ISO code, the (translated) name or label as before, or the explicit
 marker `id:<c_country_id>` with the exact id of an ACTIVE country (what the SPA stores for a country whose
@@ -212,7 +212,18 @@ label maps to no ISO code, locale independent; e.g. `id:105`). The marker is cas
 whole, with nothing between `id:` and the id. A BARE id (`106`, `100`, a postal fragment) is NOT a country:
 the core ids are numeric and an OCR-read number must never become one. No prefix or fuzzy matching: an
 unknown id or any other text resolves to no country (the address is then missing `countryName`, and a region
-of that country is `region_country_mismatch`).
+of that country is `region_country_mismatch`). One relaxation (ETP-6843 CP-19), tried ONLY when the exact ISO code
+and the exact name match nothing, the twin of `tolerantCountryIso` of the app (`invoiceInboxCountry.js`): for the whole text
+and then, when there is more than one segment, for its LAST segment after a comma or `·`, the candidate is folded (case,
+accents) and trailing `[ .,;:]` dropped; a leading `república [federal|oriental|bolivariana|islámica] [de|del|de la|de los|de
+las]`, `rep[.] [de|del|de la|de los|de las]`, `republic of [the]`, `reino de|del|de la|de los|de las` or `kingdom of [the]` is
+dropped and the rest tried, then the candidate as it is; each is matched against the NAME only (never a bare ISO code:
+`Buenos Aires, BA` is not Bosnia and `Rep. ES` is not Spain) and only from 3 characters. Names whose stripped form is another
+country are never stripped (`República de China`, `Republic of China`, `Rep. de China`, `Rep de China`). The result is accepted
+only when it is exactly ONE active country (counted by id), never by similarity. `República Argentina` and `Luján de Cuyo (Mendoza) · República
+Argentina` are Argentina; `República Dominicana`, `República Checa` and `República Democrática del Congo` keep
+matching exactly. One shared resolver (`InvoiceInboxConfirmSeeds.countryId`) serves the live validation, the
+vendor similarity and the confirm.
 
 Length caps (the `C_Location` columns, with and without the flag): `fields.address` max 60, `fields.city`
 max 60, `fields.postalCode` max 10; longer is 422 `invalid_value` (`error.field` = the key), like
@@ -234,10 +245,46 @@ detail:
 `fields` use the keys of `vendor.extracted` (`address`, `city`, `countryName`); `require` is always `all`
 (every field listed must be filled). A printed country that matches no country is `countryName`.
 `missingDetail` is absent when no code carries a detail (flag OFF, or a linked vendor with a missing address).
+For a LINKED vendor the `vendorAddress` code is judged on the address the vendor has NOW (ETP-6843 CP-01), not on the
+stored `vendor.addressState`. The review GET never writes: it answers the live `addressState` / `locationId` in memory.
+The stored stamp is refreshed only by the write paths (`apply`, `selectVendor` incl. a re-pick of the linked vendor,
+`mark-reviewed`, confirm), which move the `updated` token as any edit does; no master data is written.
+
+**A linked vendor with no address at all (ETP-6843 CP-01).** The review answer adds to `header.vendor` of a LINKED vendor:
+`addressCreatable` (boolean, read-time) and, while it has no bill-to address, `addressMissingKind` (`noLocation` | `notBillTo`,
+read-time); and, stored, `addressDraft` while the vendor has NO active location at all and the document prints an address:
+
+```json
+"vendor": { "state": "linked", "id": "V1", "addressState": "MISSING", "locationId": null,
+            "addressMissingKind": "noLocation", "addressCreatable": true,
+            "addressDraft": { "address": "Ruta Provincial 15 km 29,5", "postalCode": "M5509",
+                              "city": "Agrelo, Luján de Cuyo (Mendoza)", "country": "República Argentina" } }
+```
+
+The draft has the keys of `vendor.extracted` (`address`, `address2`, `postalCode`, `city`, `country`, `countryName`,
+`region`, `regionName`, `buildingNumber`, `buildingName`; only the filled ones), is split with the structured flag ON
+exactly as a new vendor's, and is judged by the gap rule of a new vendor: complete, `vendorAddress` is not in `missing`;
+with a gap, `missing: ["vendorAddress"]` and, flag ON, `missingDetail.vendorAddress = {structured, require, fields}` with
+the keys of the draft. Edit it with the new apply operation:
+
+```json
+{ "op": "linkedVendorAddress", "fields": { "address": "Ruta Provincial 15 km 29,5", "city": "Agrelo", "region": "<c_region id>" } }
+```
+
+`fields` is required; keys `address`, `address2`, `postalCode`, `city`, `countryName`, `buildingNumber`, `buildingName`,
+`region` (same lengths and region rules as `newVendor.fields`; building number/name honoured only with the flag ON).
+Marks `ADJUSTED` when a value differs from the stored draft (as `newVendor` when a field differs from the extracted
+one); no change, no write. 422 `address_not_editable` when the vendor is not linked, has an address or locations, or has
+no draft. At confirm the location is created for the existing vendor in the same unit as the invoice (the new vendor's
+address pipeline, `name` = `"<city>, <address line 1>"`, default ship-to / bill-to flags), becomes the invoice's bill-to and
+the answer adds `createdVendorAddress: true`; the gap rules of a new vendor apply (`422 vendor_address_incomplete`
+`{fields, require}` with the flag ON, `422 vendor_address_missing` with it OFF). A vendor that has locations but no bill-to
+one is refused `422 vendor_address_not_bill_to` (nothing is marked or created); without a draft it is `422
+vendor_address_missing`.
 The same `missingDetail` is in the `not_valid` refusal body, and `mark-reviewed` is gated by the same
 address rule server-side (422 `not_valid`, `vendorAddress` in `missing`). Confirm refused for the structured
 gap: 422 `vendor_address_incomplete` (`error.fields`, `error.require`, message key
-`ETGO_InvoiceInboxVendorAddressIncomplete`); `vendor_address_missing` stays for a linked vendor and for flag
+`ETGO_InvoiceInboxVendorAddressIncomplete`); `vendor_address_missing` stays for a linked vendor without a usable address (see the ETP-6843 rules below) and for flag
 OFF. If creating the address still fails with the flag ON, the row gets `ERROR_DETAIL`
 `{"code":"vendor_address_incomplete","params":{"fields":[..],"require":"all"}}` (`confirm_failed` envelope:
 `error.detailCode` / `error.detailParams`) instead of `step_failed` with the raw
@@ -250,6 +297,23 @@ the uploader's account: with the flag ON, a new vendor whose OCR printed only po
 Resending an untouched stored value (e.g. an OCR address longer than its cap) in `newVendor.fields` is a
 no-op; only a NEW value over the cap is refused.
 
+### 7.3.1 `taxIdKey` (ETP-6843)
+
+`vendor.extracted.taxIdKey` (string `"1"`..`"7"`) is present in the review of every document built from now on and, for an
+older one, in the answer of the GET (in memory, nothing stored). `newVendor.fields.taxIdKey` edits it: other values,
+blank and `null` are 422 `invalid_value` `{field: taxIdKey}`. Seed (the same rule the SPA may use to preview it): country
+Spain / blank / not resolved -> `"1"`, unless the tax id (spaces, dots and dashes dropped) starts with the VAT prefix of
+another EU country (`AT BE BG CY CZ DE DK EE EL GR FI FR HR HU IE IT LT LU LV MT NL PL PT RO SE SI SK`) -> `"2"`; an EU
+country other than Spain (`C_Country.EM_Eucntry_IsEuCountry`) -> `"2"`; any other country -> `"4"`. Changing `countryName`
+or `taxId` in a patch without `taxIdKey` re-seeds the key only while the stored one still equals the seed of the previous
+values; a key the person set is kept. Confirm sends it as `oBTIKTaxIDKey` (Spanish vendors: `"1"`, as before).
+
+Known limit (org `*`, ETP-6843 CP-01): a linked vendor whose organization the user cannot write (always `*`, or an
+organization outside the role) is not given an address from the inbox. The review answers `vendor.addressCreatable: false`
+and `vendor.addressMissingKind: "noLocation"` with no `addressDraft`, `validation.missing` has the bare `vendorAddress`,
+`linkedVendorAddress` is 422 `address_not_editable`, and confirm is 422 `vendor_address_missing` as a safety net. The
+address is added in Contacts. See `OcrLookups.vendorOrganizationWritable`.
+
 ### 7.4 Known limitations (follow-up)
 
 - The vendor similarity query scans every active vendor of the tenant and normalizes each name on the fly (no functional `pg_trgm` index): fine for thousands of vendors, to be revisited for very large catalogs (W7).
@@ -257,3 +321,36 @@ no-op; only a NEW value over the cap is refused.
 - (S2) The Java and SQL normalizers can diverge on databases with C/POSIX collation for non-ASCII letters outside the fold map (e.g. `ł`, `ø`, `ß`), lowering the score; a DB test comparing `VendorNameNormalizer.sqlExpression` with `normalize()` would pin the pair.
 - (S5) When two vendors normalize to the same name (e.g. "ACME SA" vs "ACME SL" after suffix stripping) the tie-break pre-selects one at 100 % and the SPA shows it collapsed; consider expanding the list when the top two similarities are equal.
 - (S6) The SPA's `extractedCountry` uses `countryName ?? country` while the backend skips a blank `countryName`; they diverge only if `countryName` is stored as `""` (the picker never sends that today).
+
+## 8. Confirm-time re-check of the vendor and the products (ETP-6843)
+
+The matching above runs at extraction, so two documents of the same NEW supplier read together both store
+`vendor.state = new` and `product.state = new`. `confirm` therefore asks again, under a per-vendor and per-product
+advisory lock, just before it creates anything (full rules: `neo-headless.md`, *Confirm-time re-check*).
+
+| Found at confirm time | Block | Result |
+|-----------------------|-------|--------|
+| nothing | any | created as before |
+| one vendor / product | decided by the matcher (no `userCreated`) | linked silently, the confirmation goes on; `200` carries `linkedAtConfirm: {vendor, products}` |
+| one vendor | `userCreated` | not confirmed: the link is stored, `409 vendor_exists` |
+| any product | `userCreated` ("Crear nuevo") | never looked at: created as the person asked |
+| several vendors / several same-name stale products | any | not confirmed, nothing stored for that part, `409 vendor_exists` / `409 product_exists` listing the candidates |
+
+If a later check (duplicate invoice, vendor address, ...) refuses after silent links were stored, that 4xx also carries
+`error.updated` and `error.documentStatus`. A silent correction keeps a `READY` document `READY` while it still validates.
+
+```json
+{ "error": { "code": "vendor_exists", "status": 409, "message": "...", "messageKeys": ["ETGO_InvoiceInboxVendorExists"],
+             "updated": "2026-12-17T10:15:30.123Z", "documentStatus": "PENDING_REVIEW",
+             "vendor": { "linked": true, "id": "V1", "name": "Acme SL", "addressState": "PRESENT" },
+             "products": [{ "index": 0, "linked": true, "id": "P1", "name": "Shared item" }] } }
+```
+
+`vendor.addressState` (`PRESENT` / `MISSING` / `UNKNOWN`, ETP-6843 CP-01) is the linked vendor's address read now; with
+`MISSING` the person has to give the vendor an address (Contacts) before the document can be confirmed.
+`vendor` is `{linked: false, candidates: [{id, name}]}` when several vendors share the tax id, and is absent when only
+products are involved (`product_exists`). A product entry with several same-name products is
+`{index, linked: false, candidates: [{id, name}]}`. After the confirmation of a document that created a vendor, the
+other pending documents with that tax id are re-linked (same vendor; only confident product links: the vendor's
+history or the one exact name, never a similarity); see
+`neo-headless.md`, *Pending siblings re-linked after the commit*.
