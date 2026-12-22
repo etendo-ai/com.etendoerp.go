@@ -17,6 +17,8 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.function.Predicate;
+
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.model.Entity;
@@ -69,6 +71,39 @@ final class NeoSingleFieldDefault {
       NeoDefaultsService.applyDefaultWithComboFallback(request, sfField,
           NeoDefaultsService.resolveFieldDefault(request), resolved, propertyName, dalEntity);
       return resolved.opt(propertyName);
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * Resolves the default of one field, but only to a value the caller accepts: the endpoint's own
+   * value when it passes {@code accept}, otherwise the first combo option that does (options are
+   * filtered BEFORE the first is taken). Generic: the caller owns the acceptance rule.
+   *
+   * @param ctx      see {@link #resolve}
+   * @param sfField  see {@link #resolve}
+   * @param parentId see {@link #resolve}
+   * @param accept   whether a value (an id for a foreign key) is usable
+   * @param scan     how many combo options to read when the endpoint's value is not accepted
+   * @return the accepted value, or {@code null} when there is none
+   * @throws JSONException never in practice; declared by the shared fallback
+   */
+  static Object resolveAccepted(NeoContext ctx, SFField sfField, String parentId,
+      Predicate<String> accept, int scan) throws JSONException {
+    Object value = resolve(ctx, sfField, parentId);
+    if (value != null && accept.test(value.toString())) {
+      return value;
+    }
+    OBContext.setAdminMode();
+    try {
+      for (String id : NeoDefaultsService.comboOptionIds(sfField.getADColumn(), ctx, parentId,
+          scan)) {
+        if (accept.test(id)) {
+          return id;
+        }
+      }
+      return null;
     } finally {
       OBContext.restorePreviousMode();
     }

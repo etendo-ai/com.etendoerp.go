@@ -71,6 +71,7 @@ class InvoiceInboxLiveChecksTest {
   private OcrLookups lookups;
   private IncomingDocument row;
   private NativeQuery<?> countriesQuery;
+  private com.etendoerp.go.schemaforge.ocr.PaymentMethodPoolFake methods;
 
   @BeforeEach
   @SuppressWarnings({ "unchecked", "rawtypes" })
@@ -89,6 +90,8 @@ class InvoiceInboxLiveChecksTest {
     when(session.createNativeQuery(anyString())).thenReturn((NativeQuery) countriesQuery);
     when(((NativeQuery) countriesQuery).list()).thenReturn(List.<Object[]>of(
         new Object[] { "C_ES", "ES", "Spain" }, new Object[] { "C_FR", "FR", "France" }));
+    methods = com.etendoerp.go.schemaforge.ocr.PaymentMethodPoolFake.onSession(session)
+        .method("M1", "Efectivo").method("M2", "Tarjeta");
     dalStatic = mockStatic(OBDal.class);
     dalStatic.when(OBDal::getInstance).thenReturn(dal);
     currencyUtils = mockStatic(OBCurrencyUtils.class);
@@ -117,7 +120,7 @@ class InvoiceInboxLiveChecksTest {
   }
 
   private static final String PAYMENT_CHOICE = ",paymentTerms:{id:'PT1',name:'Net 1',days:1},"
-      + "dueDate:'2026-11-03'";
+      + "dueDate:'2026-11-03',paymentMethod:{id:'M1',name:'Efectivo'}";
 
   private static JSONObject document(String vendorJson, String headerExtra) throws Exception {
     return new JSONObject("{header:{vendor:" + vendorJson + ",invoiceDate:'2026-11-02'"
@@ -467,5 +470,45 @@ class InvoiceInboxLiveChecksTest {
     rateIs(new BigDecimal("1.08"));
     assertTrue(InvoiceInboxLiveChecks.extraMissing(
         document(LINKED_OK, ",currencyId:'USD',currencySource:'manual'"), row).isEmpty());
+  }
+
+  // ------------------------------------------------------------------ the payment method
+
+  private static final String NO_METHOD =
+      "{header:{vendor:{state:'linked',id:'V1',addressState:'PRESENT'},invoiceDate:'2026-11-02',"
+          + "paymentTerms:{id:'PT1',name:'Net 1',days:1},dueDate:'2026-11-03',%s},lines:[]}";
+
+  @Test
+  @DisplayName("a usable method adds nothing; an empty one adds paymentMethod")
+  void anEmptyPaymentMethodAddsTheCode() throws Exception {
+    currencies("EUR", "EUR");
+
+    assertTrue(InvoiceInboxLiveChecks.extraMissing(
+        document(LINKED_OK, ""), row).isEmpty());
+    assertEquals(List.of("paymentMethod"), InvoiceInboxLiveChecks.extraMissing(
+        new JSONObject(String.format(NO_METHOD, "paymentMethod:null")), row));
+    assertEquals(List.of("paymentMethod"), InvoiceInboxLiveChecks.extraMissing(
+        new JSONObject(String.format(NO_METHOD, "x:1")), row));
+  }
+
+  @Test
+  @DisplayName("a stored method that is no longer selectable (inactive, payout N, other client) is missing")
+  void anUnusableStoredMethodAddsTheCode() throws Exception {
+    currencies("EUR", "EUR");
+
+    assertEquals(List.of("paymentMethod"), InvoiceInboxLiveChecks.extraMissing(
+        new JSONObject(String.format(NO_METHOD,
+            "paymentMethod:{id:'GONE',name:'Deactivated'},paymentMethodSource:'printed'")), row));
+  }
+
+  @Test
+  @DisplayName("the method code comes after the term and before the address and the rate")
+  void thePaymentMethodCodeComesBeforeTheAddressAndRate() throws Exception {
+    currencies("EUR", "USD");
+    rateIs(null);
+
+    assertEquals(List.of("paymentMethod", "vendorAddress", "exchangeRate"),
+        InvoiceInboxLiveChecks.extraMissing(new JSONObject(String.format(NO_METHOD,
+            "paymentMethod:null").replace("addressState:'PRESENT'", "addressState:'MISSING'")), row));
   }
 }

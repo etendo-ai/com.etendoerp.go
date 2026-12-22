@@ -368,7 +368,8 @@ class InvoiceInboxReviewTest {
     assertEquals("unknown", header.getJSONObject("duplicate").getString("state"));
     assertEquals("absent", header.getJSONObject("receiver").getString("check"));
     assertFalse(document.getJSONObject("validation").getBoolean("valid"));
-    assertEquals(new JSONArray(List.of("vendor", "invoiceDate", "lines", "paymentTerms")).toString(),
+    assertEquals(new JSONArray(List.of("vendor", "invoiceDate", "lines", "paymentTerms",
+        "paymentMethod")).toString(),
         document.getJSONObject("validation").getJSONArray("missing").toString());
   }
 
@@ -771,6 +772,7 @@ class InvoiceInboxReviewTest {
     when(row.getCurrentData()).thenReturn("{\"version\":1,\"header\":{\"vendor\":{\"state\":"
         + "\"linked\",\"id\":\"V1\"},\"invoiceDate\":\"2026-11-02\",\"totalAmount\":-121,"
         + "\"paymentTerms\":{\"id\":\"PT1\"},\"dueDate\":\"2026-11-03\","
+        + "\"paymentMethod\":{\"id\":\"M1\",\"name\":\"Efectivo\"},"
         + "\"receiver\":{\"check\":\"absent\"}},\"lines\":[{\"index\":0,\"quantity\":-2,"
         + "\"unitPrice\":50,\"product\":{\"state\":\"linked\",\"id\":\"P1\"},"
         + "\"tax\":{\"state\":\"resolved\",\"id\":\"T21\"}}]}");
@@ -917,7 +919,8 @@ class InvoiceInboxReviewTest {
     when(lookups.currencyById("USD-ID")).thenReturn(Optional.of(
         new OcrLookups.DocCurrency("USD-ID", "USD", "$", 2)));
     when(row.getCurrentData()).thenReturn("{\"version\":1,\"header\":{\"vendor\":{\"state\":"
-        + "\"none\"},\"currencyId\":\"USD-ID\"" + headerExtra + "},\"lines\":[]}");
+        + "\"none\"},\"currencyId\":\"USD-ID\"" + headerExtra
+        + ",\"paymentMethod\":{\"id\":\"M1\",\"name\":\"Efectivo\"}},\"lines\":[]}");
     try (MockedStatic<OBCurrencyUtils> utils = mockStatic(
         OBCurrencyUtils.class);
         MockedStatic<DocumentCurrencyRate> rates = mockStatic(DocumentCurrencyRate.class)) {
@@ -1022,7 +1025,8 @@ class InvoiceInboxReviewTest {
         new OcrLookups.DocCurrency("EUR-ID", "EUR", "E", 2)));
     when(row.getCurrentData()).thenReturn("{\"version\":1,\"header\":{\"vendor\":" + vendorJson
         + ",\"currencyId\":\"" + currencyId + "\",\"invoiceDate\":\"" + invoiceDate
-        + "\",\"paymentTerms\":{\"id\":\"PT1\"},\"dueDate\":\"2026-11-03\"},\"lines\":[]}");
+        + "\",\"paymentTerms\":{\"id\":\"PT1\"},\"dueDate\":\"2026-11-03\","
+        + "\"paymentMethod\":{\"id\":\"M1\",\"name\":\"Efectivo\"}},\"lines\":[]}");
     org.openbravo.dal.service.OBDal dal = mock(org.openbravo.dal.service.OBDal.class);
     Currency eur = currency("EUR-ID", "EUR", "E");
     when(dal.get(Currency.class, "EUR-ID")).thenReturn(eur);

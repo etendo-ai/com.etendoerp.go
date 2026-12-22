@@ -5918,6 +5918,98 @@ public class NeoDefaultsServiceTest {
     }
   }
 
+  // ── comboOptionIds: the first N options of a combo, shared with resolveFirstComboOption ────
+
+  private static Column comboColumn() {
+    Column column = mock(Column.class);
+    Table table = mock(Table.class);
+    when(table.getDBTableName()).thenReturn("C_Order");
+    when(column.getTable()).thenReturn(table);
+    when(column.getDBColumnName()).thenReturn("FIN_Paymentmethod_ID");
+    return column;
+  }
+
+  private static NeoResponse optionsResponse(String... ids) throws Exception {
+    JSONArray items = new JSONArray();
+    for (String id : ids) {
+      items.put(new JSONObject().put("id", id));
+    }
+    return NeoResponse.ok(new JSONObject().put("items", items));
+  }
+
+  @Test
+  public void comboOptionIdsListsTheOptionsInSelectorOrderAskingForTheLimit() throws Exception {
+    Column column = comboColumn();
+    try (MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
+      selector.when(() -> NeoSelectorService.getBaseReferenceId(column)).thenReturn("17");
+      selector.when(() -> NeoSelectorService.hasObuiselSelector(column)).thenReturn(false);
+      selector.when(() -> NeoSelectorService.querySelectorByColumn(eq(column),
+          eq("FIN_Paymentmethod_ID"), eq(null), eq(3), eq(0), any()))
+          .thenReturn(optionsResponse("A", "", "B", "C"));
+
+      assertEquals(java.util.List.of("A", "B", "C"),
+          NeoDefaultsService.comboOptionIds(column, null, null, 3));
+    }
+  }
+
+  @Test
+  public void comboOptionIdsIsEmptyForAnExcludedColumnWithoutAskingTheSelector() {
+    Column column = mock(Column.class);
+    Table table = mock(Table.class);
+    when(table.getDBTableName()).thenReturn("AD_User");
+    when(column.getTable()).thenReturn(table);
+    when(column.getDBColumnName()).thenReturn("Default_Ad_Role_ID");
+    try (MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
+      assertTrue(NeoDefaultsService.comboOptionIds(column, null, null, 5).isEmpty());
+      selector.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  public void comboOptionIdsIsEmptyForANonComboOrAnObuiselSelectorOrAFailure() throws Exception {
+    Column column = comboColumn();
+    try (MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
+      selector.when(() -> NeoSelectorService.getBaseReferenceId(column)).thenReturn("10");
+      assertTrue("a String reference is no combo",
+          NeoDefaultsService.comboOptionIds(column, null, null, 5).isEmpty());
+
+      selector.when(() -> NeoSelectorService.getBaseReferenceId(column)).thenReturn("17");
+      selector.when(() -> NeoSelectorService.hasObuiselSelector(column)).thenReturn(true);
+      assertTrue(NeoDefaultsService.comboOptionIds(column, null, null, 5).isEmpty());
+
+      selector.when(() -> NeoSelectorService.hasObuiselSelector(column)).thenReturn(false);
+      selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), anyString(), any(),
+          anyInt(), anyInt(), any())).thenReturn(NeoResponse.error(500, "boom"));
+      assertTrue("a non-200 answer is no options",
+          NeoDefaultsService.comboOptionIds(column, null, null, 5).isEmpty());
+
+      selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), anyString(), any(),
+          anyInt(), anyInt(), any())).thenThrow(new IllegalStateException("db"));
+      assertTrue("a throwing selector is total",
+          NeoDefaultsService.comboOptionIds(column, null, null, 5).isEmpty());
+    }
+  }
+
+  @Test
+  public void resolveFirstComboOptionIsTheFirstOfTheListAndNullWhenThereIsNone() throws Exception {
+    Column column = comboColumn();
+    try (MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
+      selector.when(() -> NeoSelectorService.getBaseReferenceId(column)).thenReturn("17");
+      selector.when(() -> NeoSelectorService.hasObuiselSelector(column)).thenReturn(false);
+      selector.when(() -> NeoSelectorService.querySelectorByColumn(eq(column),
+          eq("FIN_Paymentmethod_ID"), eq(null), eq(1), eq(0), any()))
+          .thenReturn(optionsResponse("A", "B"));
+      assertEquals("A", invokePrivate("resolveFirstComboOption",
+          new Class<?>[]{ Column.class, NeoContext.class, String.class }, column, null, null));
+
+      selector.when(() -> NeoSelectorService.querySelectorByColumn(eq(column),
+          eq("FIN_Paymentmethod_ID"), eq(null), eq(1), eq(0), any()))
+          .thenReturn(optionsResponse());
+      assertNull(invokePrivate("resolveFirstComboOption",
+          new Class<?>[]{ Column.class, NeoContext.class, String.class }, column, null, null));
+    }
+  }
+
   // ETP-5745 CP-17 note: applyDefaultWithComboFallback is now also gated on the column being
   // mandatory, mirroring the identical gate the tryInjectFirstFromLookup method of
   // NeoMandatoryDefaultsService already applies on the CREATE path from ETP-4274. The /defaults

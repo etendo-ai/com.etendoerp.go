@@ -25,9 +25,23 @@ import java.util.TreeSet;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 
-/** The printed payment evidence of a purchase invoice. */
-public record InvoiceInboxPaymentEvidence(String raw, LocalDate dueDate, boolean mixed) {
+/**
+ * The printed payment evidence of a purchase invoice.
+ *
+ * @param raw       the payment CONDITION text as printed (days, dates), never the method
+ * @param dueDate   the earliest resolved deadline
+ * @param mixed     whether the schedule has several installments
+ * @param methodRaw the payment METHOD text as printed (ETP-6890: transfer, direct debit, card...),
+ *                  empty when the document prints none
+ */
+public record InvoiceInboxPaymentEvidence(String raw, LocalDate dueDate, boolean mixed,
+    String methodRaw) {
   private static final int MAX_DEADLINES = 32;
+
+  /** Evidence without a printed method. */
+  public InvoiceInboxPaymentEvidence(String raw, LocalDate dueDate, boolean mixed) {
+    this(raw, dueDate, mixed, "");
+  }
 
   /**
    * Reads the printed payment evidence of a stored extraction. Each entry is ONE installment: its
@@ -42,14 +56,15 @@ public record InvoiceInboxPaymentEvidence(String raw, LocalDate dueDate, boolean
    */
   public static InvoiceInboxPaymentEvidence read(JSONObject extraction, LocalDate invoiceDate) {
     if (extraction == null) {
-      return new InvoiceInboxPaymentEvidence("", null, false);
+      return new InvoiceInboxPaymentEvidence("", null, false, "");
     }
     TreeSet<LocalDate> resolved = new TreeSet<>();
     int undated = collectDeadlines(extraction, invoiceDate, resolved);
     boolean mixed = extraction.optBoolean("mixed_payment_schedule", false)
         || resolved.size() + undated > 1;
     return new InvoiceInboxPaymentEvidence(OcrJson.str(extraction, "payment_terms_raw"),
-        resolved.isEmpty() ? null : resolved.first(), mixed);
+        resolved.isEmpty() ? null : resolved.first(), mixed,
+        OcrJson.str(extraction, "payment_method_raw"));
   }
 
   /**

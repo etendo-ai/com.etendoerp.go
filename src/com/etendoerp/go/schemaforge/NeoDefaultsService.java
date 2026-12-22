@@ -1478,41 +1478,50 @@ public class NeoDefaultsService {
     // protected by construction, with no per-call-site check to remember or forget. Any FUTURE
     // caller of this method — the whole reason to guard it here instead of at each call site —
     // is covered the same way, automatically.
+    List<String> ids = comboOptionIds(col, ctx, parentId, 1);
+    return ids.isEmpty() ? null : ids.get(0);
+  }
+
+  /**
+   * The ids of the first options of a combo column, in the order the selector lists them, scoped
+   * the same way as {@link #resolveFirstComboOption}. Generic: it names no entity. Empty when the
+   * column is not a combo, is excluded from the session fallback, or the selector answers nothing.
+   *
+   * @param col      the column
+   * @param ctx      the context the options are scoped by
+   * @param parentId the parent record id, or {@code null}
+   * @param limit    the most options to read
+   * @return the option ids, in selector order
+   */
+  static List<String> comboOptionIds(Column col, NeoContext ctx, String parentId, int limit) {
     if (isUserSessionFallbackExcludedColumn(col)) {
-      return null;
+      return List.of();
     }
     try {
       String baseRefId = NeoSelectorService.getBaseReferenceId(col);
-      if (!isFICComboReference(baseRefId)) {
-        return null;
-      }
-      if (NeoSelectorService.hasObuiselSelector(col)) {
-        return null;
+      if (!isFICComboReference(baseRefId) || NeoSelectorService.hasObuiselSelector(col)) {
+        return List.of();
       }
       Map<String, String> contextParams = buildFICComboContextParams(ctx, parentId);
       NeoResponse selectorResp = NeoSelectorService.querySelectorByColumn(
-          col, col.getDBColumnName(), null, 1, 0, contextParams);
-      if (selectorResp == null || selectorResp.getHttpStatus() != 200) {
-        return null;
+          col, col.getDBColumnName(), null, limit, 0, contextParams);
+      if (selectorResp == null || selectorResp.getHttpStatus() != 200
+          || selectorResp.getBody() == null) {
+        return List.of();
       }
-      JSONObject body = selectorResp.getBody();
-      if (body == null) {
-        return null;
+      JSONArray items = selectorResp.getBody().optJSONArray("items");
+      List<String> ids = new ArrayList<>();
+      for (int i = 0; items != null && i < items.length(); i++) {
+        String id = items.getJSONObject(i).optString("id", null);
+        if (id != null && !id.isEmpty()) {
+          ids.add(id);
+        }
       }
-      JSONArray items = body.optJSONArray("items");
-      if (items == null || items.length() == 0) {
-        return null;
-      }
-      JSONObject first = items.getJSONObject(0);
-      String id = first.optString("id", null);
-      if (id == null || id.isEmpty()) {
-        return null;
-      }
-      return id;
+      return ids;
     } catch (Exception e) {
-      log.debug("Could not resolve first combo option for {}: {}",
-          col.getDBColumnName(), e.getMessage());
-      return null;
+      log.debug("Could not resolve combo options for {}: {}", col.getDBColumnName(),
+          e.getMessage());
+      return List.of();
     }
   }
 

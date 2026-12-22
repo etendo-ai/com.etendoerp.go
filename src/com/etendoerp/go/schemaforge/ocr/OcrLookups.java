@@ -719,6 +719,20 @@ public interface OcrLookups extends OcrSupplierMemory, OcrVendorAddressLookups {
     return documentCurrency(vendorId);
   }
 
+  /**
+   * The payment method the purchase invoice header defaults give a document of the organization
+   * (ETP-6890): the last step of the payment method chain, shared by the invoice inbox and the MCP
+   * review so both propose the same method.
+   *
+   * <p>Default: none.</p>
+   *
+   * @param organizationId the organization of the document, {@code null} for the session's
+   * @return the method id, empty when the header shows none or it cannot be resolved
+   */
+  default Optional<String> defaultPaymentMethodId(String organizationId) {
+    return Optional.empty();
+  }
+
   /** The purchase price list that prices a document: id and whether it includes tax. */
   record PurchasePriceList(String id, boolean includesTax) {
   }

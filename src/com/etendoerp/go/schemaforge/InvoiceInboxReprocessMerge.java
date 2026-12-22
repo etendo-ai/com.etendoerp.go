@@ -62,6 +62,7 @@ import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
 import com.etendoerp.go.schemaforge.ocr.InboxAddressDraft;
+import com.etendoerp.go.schemaforge.ocr.InboxDocument;
 import com.etendoerp.go.schemaforge.ocr.InboxTaxIdKey;
 import com.etendoerp.go.schemaforge.ocr.ReceiverTaxIdCheck;
 
@@ -115,6 +116,15 @@ final class InvoiceInboxReprocessMerge {
       InvoiceInboxPaymentTerms.SHIFTED, InvoiceInboxPaymentTerms.PRINTED_UNREACHABLE,
       InvoiceInboxPaymentTerms.REACTIVATE, InvoiceInboxPaymentTerms.PAYMENT_ERROR,
       InvoiceInboxPaymentTerms.ORIGINAL, InvoiceInboxPaymentTerms.NOTICE };
+
+  /**
+   * The header keys of the payment method (ETP-6890), carried together when the person chose it or
+   * cleared it. The printed text ({@code paymentMethodRaw}) is NOT carried: it belongs to the new
+   * reading and is read again from it.
+   */
+  private static final String[] PAYMENT_METHOD_KEYS = { InboxDocument.K_PAYMENT_METHOD,
+      InboxDocument.K_PAYMENT_METHOD_SOURCE, InboxDocument.K_PAYMENT_METHOD_CANDIDATES,
+      InboxDocument.K_PAYMENT_METHOD_CLEARED };
 
   private InvoiceInboxReprocessMerge() {
   }
@@ -230,6 +240,18 @@ final class InvoiceInboxReprocessMerge {
     if (CURRENCY_MANUAL.equals(cur.optString(K_CURRENCY_SOURCE, ""))
         && cur.has(K_CURRENCY_ID)) {
       header.put(K_CURRENCY_ID, cur.get(K_CURRENCY_ID)).put(K_CURRENCY_SOURCE, CURRENCY_MANUAL);
+      out.anyEdit = true;
+    }
+    if ((InboxDocument.PM_MANUAL.equals(cur.optString(InboxDocument.K_PAYMENT_METHOD_SOURCE, ""))
+        || cur.optBoolean(InboxDocument.K_PAYMENT_METHOD_CLEARED, false))
+        && cur.has(InboxDocument.K_PAYMENT_METHOD)) {
+      // The payment method the person chose or cleared (ETP-6890); independent of the payment terms
+      // group.
+      for (String key : PAYMENT_METHOD_KEYS) {
+        if (cur.has(key)) {
+          header.put(key, cur.get(key));
+        }
+      }
       out.anyEdit = true;
     }
     if (paymentEdited(cur)) {

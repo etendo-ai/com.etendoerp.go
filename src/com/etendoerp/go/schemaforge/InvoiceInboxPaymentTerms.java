@@ -155,8 +155,18 @@ final class InvoiceInboxPaymentTerms {
   private InvoiceInboxPaymentTerms() {
   }
 
-  /** Decorates old rows lazily. Presence of both keys also records a deliberate clear. */
+  /**
+   * Decorates old rows lazily: the payment terms and, independently, the payment method
+   * ({@link InvoiceInboxPaymentMethods}).
+   */
   static void initialize(JSONObject document, IncomingDocument row) throws JSONException {
+    initializeTerms(document, row);
+    InvoiceInboxPaymentMethods.initialize(document, row);
+  }
+
+  /** Decorates old rows lazily. Presence of both keys also records a deliberate clear. */
+  private static void initializeTerms(JSONObject document, IncomingDocument row)
+      throws JSONException {
     document.remove(LEGACY_HISTORY);
     JSONObject header = document.optJSONObject(K_HEADER);
     if (header == null || header.has(PAYMENT_TERMS)) {
