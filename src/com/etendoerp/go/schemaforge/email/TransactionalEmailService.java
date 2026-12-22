@@ -291,7 +291,7 @@ public class TransactionalEmailService {
           : HttpServletResponse.SC_BAD_REQUEST;
       return observedResponse(startedAtNanos, command, null,
           ResponseOutcome.of(status, STATUS_VALIDATION_FAILED, normalizedContract, recipientError,
-              null));
+              recipient == null ? null : recipient.getExtra()));
     }
     return null;
   }

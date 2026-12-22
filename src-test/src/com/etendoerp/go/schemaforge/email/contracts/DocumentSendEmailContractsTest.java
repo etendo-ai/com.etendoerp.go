@@ -115,6 +115,7 @@ public class DocumentSendEmailContractsTest {
     when(currency.getISOCode()).thenReturn("USD");
     BusinessPartner businessPartner = mock(BusinessPartner.class);
     when(businessPartner.getEtgoEmail()).thenReturn("vendor@example.com");
+    when(businessPartner.getId()).thenReturn("bp-1");
 
     Order order = mock(Order.class);
     when(order.isActive()).thenReturn(Boolean.TRUE);
@@ -134,6 +135,7 @@ public class DocumentSendEmailContractsTest {
 
       assertTrue(result.isPresent());
       assertEquals("vendor@example.com", result.get().getRecipientEmail());
+      assertEquals("bp-1", result.get().getBusinessPartnerId());
     }
   }
 
@@ -148,6 +150,7 @@ public class DocumentSendEmailContractsTest {
     when(currency.getISOCode()).thenReturn("USD");
     BusinessPartner businessPartner = mock(BusinessPartner.class);
     when(businessPartner.getEtgoEmail()).thenReturn("vendor@example.com");
+    when(businessPartner.getId()).thenReturn("bp-1");
     DocumentType documentType = mock(DocumentType.class);
     when(documentType.isReturn()).thenReturn(Boolean.TRUE);
 
@@ -169,6 +172,7 @@ public class DocumentSendEmailContractsTest {
 
       assertTrue(result.isPresent());
       assertEquals("vendor@example.com", result.get().getRecipientEmail());
+      assertEquals("bp-1", result.get().getBusinessPartnerId());
     }
   }
 
@@ -202,6 +206,7 @@ public class DocumentSendEmailContractsTest {
     when(client.getId()).thenReturn("0");
     BusinessPartner businessPartner = mock(BusinessPartner.class);
     when(businessPartner.getEtgoEmail()).thenReturn("customer@example.com");
+    when(businessPartner.getId()).thenReturn("bp-1");
 
     ShipmentInOut shipment = mock(ShipmentInOut.class);
     when(shipment.isActive()).thenReturn(Boolean.TRUE);
@@ -218,6 +223,7 @@ public class DocumentSendEmailContractsTest {
 
       assertTrue(result.isPresent());
       assertEquals("customer@example.com", result.get().getRecipientEmail());
+      assertEquals("bp-1", result.get().getBusinessPartnerId());
     }
   }
 
@@ -655,6 +661,7 @@ public class DocumentSendEmailContractsTest {
     when(client.getId()).thenReturn("0");
     BusinessPartner businessPartner = mock(BusinessPartner.class);
     when(businessPartner.getEtgoEmail()).thenReturn("vendor@example.com");
+    when(businessPartner.getId()).thenReturn("bp-1");
     DocumentType documentType = mock(DocumentType.class);
     when(documentType.isReturn()).thenReturn(Boolean.TRUE);
 
@@ -674,6 +681,7 @@ public class DocumentSendEmailContractsTest {
 
       assertTrue(result.isPresent());
       assertEquals("vendor@example.com", result.get().getRecipientEmail());
+      assertEquals("bp-1", result.get().getBusinessPartnerId());
     }
   }
 

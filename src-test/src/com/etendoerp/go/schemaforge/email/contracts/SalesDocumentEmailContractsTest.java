@@ -261,6 +261,7 @@ public class SalesDocumentEmailContractsTest {
         assertEquals(Arrays.toString(c), c[4], resolved.getDocumentTypeVariant());
         assertEquals("CO", resolved.getDocumentStatus());
         assertEquals("INV-001", resolved.getDocumentNumber());
+        assertNull(resolved.getBusinessPartnerId());
       }
     }
   }

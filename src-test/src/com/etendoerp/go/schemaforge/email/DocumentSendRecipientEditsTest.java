@@ -24,7 +24,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mockStatic;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Optional;
 
 import org.codehaus.jettison.json.JSONObject;
@@ -275,6 +278,125 @@ public class DocumentSendRecipientEditsTest {
     return new FakeProviderAdapter();
   }
 
+  private static TestDocumentContract trialContract(String operator, String... contacts) {
+    return new TestDocumentContract("contact@x.com", true, 10).onTrialTenant(operator, contacts);
+  }
+
+  private void assertRefusedAsNotContact(FakeProviderAdapter adapter, NeoResponse response)
+      throws Exception {
+    JSONObject data = responseData(response);
+    assertEquals(400, response.getHttpStatus());
+    assertEquals(TransactionalEmailService.STATUS_VALIDATION_FAILED, data.getString("status"));
+    assertEquals("RECIPIENT_NOT_CONTACT", data.getString("reasonCode"));
+    assertFalse(data.toString().contains("evil.test"));
+    assertFalse(adapter.wasSendCalled());
+  }
+
+  @Test
+  public void trialTenantCannotAddRecipientOutsideDocumentContacts() throws Exception {
+    FakeProviderAdapter adapter = capableAdapter();
+    TransactionalEmailService service = service(trialContract("me@x.com", "contact@x.com"),
+        adapter);
+
+    NeoResponse response = service.send(CONTRACT, command(
+        "{\"to\":{\"add\":[\"attacker@evil.test\"]}}"));
+
+    assertRefusedAsNotContact(adapter, response);
+  }
+
+  @Test
+  public void trialTenantCannotAddNonContactAsCc() throws Exception {
+    FakeProviderAdapter adapter = capableAdapter();
+    TransactionalEmailService service = service(trialContract("me@x.com", "contact@x.com"),
+        adapter);
+
+    NeoResponse response = service.send(CONTRACT, command(
+        "{\"cc\":{\"add\":[\"attacker@evil.test\"]}}"));
+
+    assertRefusedAsNotContact(adapter, response);
+  }
+
+  @Test
+  public void trialTenantOneBadAddressAmongNineRefusesTheWholeSend() throws Exception {
+    FakeProviderAdapter adapter = capableAdapter();
+    String[] contacts = new String[8];
+    StringBuilder add = new StringBuilder();
+    for (int i = 0; i < 8; i++) {
+      contacts[i] = "c" + i + "@x.com";
+      add.append("\"c").append(i).append("@x.com\",");
+    }
+    add.append("\"attacker@evil.test\"");
+    TransactionalEmailService service = service(trialContract("me@x.com", contacts), adapter);
+
+    NeoResponse response = service.send(CONTRACT, command("{\"to\":{\"add\":[" + add + "]}}"));
+
+    assertRefusedAsNotContact(adapter, response);
+  }
+
+  @Test
+  public void trialTenantMatchesMultiAddressContactFieldCaseInsensitively() throws Exception {
+    FakeProviderAdapter adapter = capableAdapter();
+    TransactionalEmailService service = service(
+        trialContract("me@x.com", "A@X.com; b@x.com"), adapter);
+
+    NeoResponse response = service.send(CONTRACT, command(
+        "{\"to\":{\"add\":[\"a@x.com\"]},\"cc\":{\"add\":[\"B@X.COM\"]}}"));
+
+    assertSent(response);
+  }
+
+  @Test
+  public void trialTenantMayCopyTheOperatorsOwnAddress() throws Exception {
+    FakeProviderAdapter adapter = capableAdapter();
+    TransactionalEmailService service = service(trialContract("Me@x.com", "contact@x.com"),
+        adapter);
+
+    NeoResponse response = service.send(CONTRACT, command(
+        "{\"cc\":{\"add\":[\"me@x.com\"]}}"));
+
+    assertSent(response);
+    assertEquals(Collections.singletonList("me@x.com"),
+        adapter.getLastRequest().getRecipients().getCc());
+  }
+
+  @Test
+  public void trialTenantMayRemoveRecipientsWithoutAdding() throws Exception {
+    FakeProviderAdapter adapter = capableAdapter();
+    TestDocumentContract contract = trialContract("me@x.com", "contact@x.com");
+    TransactionalEmailService service = service(contract, adapter);
+
+    NeoResponse response = service.send(CONTRACT, command(
+        "{\"to\":{\"add\":[\"contact@x.com\"],\"remove\":[\"nobody@x.com\"]}}"));
+
+    assertSent(response);
+  }
+
+  @Test
+  public void trialTenantWithUnreadableContactsStillAllowsTheBaseAddress() throws Exception {
+    FakeProviderAdapter adapter = capableAdapter();
+    TransactionalEmailService service = service(trialContract("me@x.com"), adapter);
+
+    NeoResponse untouched = service.send(CONTRACT, command(null));
+    assertSent(untouched);
+    FakeProviderAdapter second = capableAdapter();
+    NeoResponse refused = service(trialContract("me@x.com"), second).send(CONTRACT,
+        command("{\"to\":{\"add\":[\"other@x.com\"]}}"));
+
+    assertEquals(400, refused.getHttpStatus());
+    assertFalse(second.wasSendCalled());
+  }
+
+  @Test
+  public void payingTenantCanStillAddAnyAddress() throws Exception {
+    FakeProviderAdapter adapter = capableAdapter();
+    TransactionalEmailService service = service(contract(true), adapter);
+
+    NeoResponse response = service.send(CONTRACT, command(
+        "{\"to\":{\"add\":[\"anyone@elsewhere.test\"]}}"));
+
+    assertSent(response);
+  }
+
   private static DefaultDocumentSendEmailContract contract(boolean editingEnabled) {
     return new TestDocumentContract("contact@x.com", editingEnabled, 10);
   }
@@ -290,6 +412,9 @@ public class DocumentSendRecipientEditsTest {
   private static final class TestDocumentContract extends DefaultDocumentSendEmailContract {
     private final boolean editingEnabled;
     private final int maxTotal;
+    private boolean trial;
+    private List<String> contacts = new ArrayList<>();
+    private String operator;
 
     TestDocumentContract(String baseEmail, boolean editingEnabled, int maxTotal) {
       super(CONTRACT, "Sales Order",
@@ -297,6 +422,28 @@ public class DocumentSendRecipientEditsTest {
               "SO-1", "10.00 USD", "https://app.example.test/doc/order-1", "tenant-1")));
       this.editingEnabled = editingEnabled;
       this.maxTotal = maxTotal;
+    }
+
+    TestDocumentContract onTrialTenant(String operatorEmail, String... contactEmails) {
+      this.trial = true;
+      this.operator = operatorEmail;
+      this.contacts = new ArrayList<>(Arrays.asList(contactEmails));
+      return this;
+    }
+
+    @Override
+    protected boolean isRecipientRestrictedTenant(String clientId) {
+      return trial;
+    }
+
+    @Override
+    protected List<String> contactEmails(EmailDocumentRecord document) {
+      return contacts;
+    }
+
+    @Override
+    protected String operatorEmail() {
+      return operator;
     }
 
     @Override

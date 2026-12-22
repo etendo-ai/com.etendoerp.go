@@ -24,6 +24,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
@@ -44,6 +45,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.openbravo.base.session.OBPropertiesProvider;
 import org.openbravo.dal.core.OBContext;
@@ -53,6 +55,7 @@ import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.payment.DemoTrialNotice;
 import com.etendoerp.go.payment.DemoTrialNoticeRecord;
 import com.etendoerp.go.payment.DemoTrialNoticeSource;
+import com.etendoerp.go.payment.TenantPlanService;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.email.contracts.CoreEmailContractProvider;
 import com.etendoerp.go.schemaforge.email.contracts.GoodsShipmentSendEmailContract;
@@ -98,6 +101,26 @@ public class InitialEmailContractsTest {
   @After
   public void releaseWriteTier() {
     writeTierGranted.close();
+  }
+
+  /**
+   * ETP-6784 — a document send reads the tenant's plan (a trial tenant has its recipients
+   * restricted and a daily cap). These tests exercise the paying-tenant path, so every plan read
+   * answers productive; the trial rule is pinned in {@code DocumentSendRecipientEditsTest} and
+   * {@code DocumentEmailThrottleConfigTest}.
+   */
+  private MockedConstruction<TenantPlanService> productivePlan;
+
+  @Before
+  public void resolveProductivePlan() {
+    productivePlan = mockConstruction(TenantPlanService.class,
+        (mock, context) -> when(mock.resolvePlan(any()))
+            .thenReturn(TenantPlanService.PLAN_PRODUCTIVE));
+  }
+
+  @After
+  public void releaseProductivePlan() {
+    productivePlan.close();
   }
 
   @After

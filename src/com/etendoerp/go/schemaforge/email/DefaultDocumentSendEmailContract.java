@@ -18,7 +18,9 @@
 package com.etendoerp.go.schemaforge.email;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Optional;
 import java.util.Objects;
 
@@ -28,9 +30,12 @@ import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.exception.OBException;
+import org.openbravo.dal.core.OBContext;
+import org.openbravo.model.ad.access.User;
 
 import com.etendoerp.go.common.ConfigPropertyReader;
 import com.etendoerp.go.portal.PortalDocumentKind;
+import com.etendoerp.go.payment.TenantPlanService;
 import com.etendoerp.go.portal.PortalLinkService;
 import com.etendoerp.go.schemaforge.email.render.EmailContent;
 import com.etendoerp.go.schemaforge.email.render.EmailDates;
@@ -105,6 +110,21 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
   public static final String ENV_MAX_PER_RECORD = "ETGO_EMAIL_THROTTLE_MAX_PER_RECORD";
   public static final String ENV_MAX_PER_RECIPIENT = "ETGO_EMAIL_THROTTLE_MAX_PER_RECIPIENT";
   public static final String ENV_MAX_PER_DOMAIN = "ETGO_EMAIL_THROTTLE_MAX_PER_DOMAIN";
+
+  /**
+   * ETP-6784: a trial (free-plan) tenant also has a daily ceiling per tenant, on top of the hourly
+   * ones, because a trial account must not be able to send hundreds of emails in Etendo's name.
+   * Paying tenants have no daily ceiling.
+   */
+  static final int DEFAULT_MAX_PER_TENANT_FREE_DAILY = 30;
+  private static final int DAILY_WINDOW_SECONDS = 86400;
+  public static final String PROP_MAX_PER_TENANT_FREE_DAILY =
+      "etendo.go.email.throttle.maxPerTenantFreeDaily";
+  public static final String ENV_MAX_PER_TENANT_FREE_DAILY =
+      "ETGO_EMAIL_THROTTLE_MAX_PER_TENANT_FREE_DAILY";
+
+  /** {@code reasonCode} of a send refused because a recipient is not a contact (ETP-6784). */
+  public static final String REASON_RECIPIENT_NOT_CONTACT = "RECIPIENT_NOT_CONTACT";
 
   private static final String DOCUMENT_RECORD_NOT_FOUND = "Email document record was not found";
 
@@ -408,6 +428,11 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
       }
       return EmailRecipientResolution.serverResolved(baseTo.get(0));
     }
+    EmailRecipientResolution notContact = refuseNonContactRecipients(command, document.get(),
+        edits.get(), baseTo);
+    if (notContact != null) {
+      return notContact;
+    }
     EmailRecipientSet finalSet = edits.get().applyTo(baseTo);
     if (finalSet.isToEmpty()) {
       return EmailRecipientResolution.noRecipient("Final recipient list is empty");
@@ -417,6 +442,110 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
           "Recipient count exceeds the maximum of " + maxRecipientsTotal());
     }
     return EmailRecipientResolution.serverResolved(finalSet);
+  }
+
+  /**
+   * ETP-6784: on a trial tenant, a caller can add only the document's contacts or its own address.
+   *
+   * <p>The allowed set is the business partner's contacts, the operator's own address and the base
+   * address already on the record. One address outside it refuses the whole send, so nothing goes
+   * out partially. Removals are not checked: they only narrow the list. The refusal names no
+   * address, so it is not an oracle to learn which addresses are contacts. Paying tenants are not
+   * restricted.</p>
+   *
+   * @return the rejection, or {@code null} when the edits may go on
+   */
+  private EmailRecipientResolution refuseNonContactRecipients(EmailContractCommand command,
+      EmailDocumentRecord document, EmailRecipientEdits edits, List<String> baseTo) {
+    List<String> added = new ArrayList<>(edits.getToAdd());
+    added.addAll(edits.getCcAdd());
+    if (added.isEmpty() || !isRecipientRestrictedTenant(document.getClientId())) {
+      return null;
+    }
+    Set<String> allowed = new HashSet<>(
+        BusinessPartnerContactEmails.comparableKeys(contactEmails(document)));
+    allowed.addAll(BusinessPartnerContactEmails.comparableKeys(baseTo));
+    allowed.addAll(BusinessPartnerContactEmails.comparableKeys(
+        java.util.Collections.singletonList(operatorEmail())));
+    int refused = 0;
+    for (String address : added) {
+      if (!allowed.contains(BusinessPartnerContactEmails.key(address))) {
+        refused++;
+      }
+    }
+    if (refused == 0) {
+      return null;
+    }
+    // follow-up: Alert on document email abuse signals. No address, subject or message in the log.
+    log.warn("Document email refused: recipient not a contact (tenant={}, user={}, contract={},"
+        + " count={})", document.getClientId(), currentUserId(), name, refused);
+    JSONObject extra = new JSONObject();
+    try {
+      extra.put("reasonCode", REASON_RECIPIENT_NOT_CONTACT);
+    } catch (JSONException e) {
+      extra = null; // degrade to no extra rather than fail the rejection
+    }
+    // follow-up: Verify non-contact recipient addresses for trial tenants
+    return EmailRecipientResolution.rejected(400,
+        "Recipient is not a contact of the document's business partner", extra);
+  }
+
+  /**
+   * Whether this tenant is on a trial (free) plan, so its recipients and daily volume are limited.
+   *
+   * <p>Fails closed: {@link TenantPlanService#resolvePlan} degrades to free when the plan cannot be
+   * read. Overridable so unit tests can exercise the rule without the DAL.</p>
+   *
+   * @param clientId the document's tenant
+   * @return {@code true} when the tenant is on the free plan
+   */
+  protected boolean isRecipientRestrictedTenant(String clientId) {
+    return TenantPlanService.PLAN_FREE.equals(new TenantPlanService().resolvePlan(clientId));
+  }
+
+  /**
+   * The addresses of the document's business partner: its own email and its active contacts.
+   * Empty when they cannot be read, so the restriction then allows only the base address and the
+   * operator's own. Overridable for unit tests.
+   *
+   * @param document the document being sent
+   * @return the addresses as stored; never {@code null}
+   */
+  protected List<String> contactEmails(EmailDocumentRecord document) {
+    if (document == null) {
+      return new ArrayList<>();
+    }
+    try {
+      OBContext.setAdminMode(false);
+      try {
+        return BusinessPartnerContactEmails.find(document.getClientId(),
+            document.getBusinessPartnerId());
+      } finally {
+        OBContext.restorePreviousMode();
+      }
+    } catch (RuntimeException e) {
+      log.warn("Could not read the contacts of the document's business partner: {}", e.getMessage());
+      return new ArrayList<>();
+    }
+  }
+
+  /**
+   * The session user's own login address, which a trial user may copy. It is the user name the
+   * account signed up with, not {@code AD_User.EMAIL}, which the user can change.
+   * Overridable for unit tests.
+   *
+   * @return the address, or {@code null} when the user name is not an email address
+   */
+  protected String operatorEmail() {
+    OBContext context = OBContext.getOBContext();
+    User user = context == null ? null : context.getUser();
+    String login = user == null ? null : StringUtils.trimToNull(user.getUsername());
+    return EmailContractCommandSupport.isValidEmail(login) ? login : null;
+  }
+
+  private static String currentUserId() {
+    OBContext context = OBContext.getOBContext();
+    return context == null || context.getUser() == null ? null : context.getUser().getId();
   }
 
   @Override
@@ -514,7 +643,11 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
     return EmailDeliveryPolicy.serverDerived(
         resolveSendIdempotencyKey(tenantId, documentRecordId, finalRecipients,
             EmailMessageEdits.fromBodyQuietly(command == null ? null : command.getBody())),
-        java.util.Arrays.asList(
+        throttleRules(tenantId));
+  }
+
+  private List<EmailThrottleRule> throttleRules(String tenantId) {
+    List<EmailThrottleRule> rules = new ArrayList<>(java.util.Arrays.asList(
             EmailThrottleRule.perTenant(maxAttempts(PROP_MAX_PER_TENANT, ENV_MAX_PER_TENANT,
                 DEFAULT_MAX_PER_TENANT), THROTTLE_WINDOW_SECONDS),
             EmailThrottleRule.perUser(maxAttempts(PROP_MAX_PER_USER, ENV_MAX_PER_USER,
@@ -526,6 +659,12 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
             EmailThrottleRule.perDomain(maxAttempts(PROP_MAX_PER_DOMAIN, ENV_MAX_PER_DOMAIN,
                 DEFAULT_MAX_PER_DOMAIN), THROTTLE_WINDOW_SECONDS),
             EmailThrottleRule.global(DEFAULT_MAX_GLOBAL, GLOBAL_WINDOW_SECONDS)));
+    if (isRecipientRestrictedTenant(tenantId)) {
+      rules.add(EmailThrottleRule.perTenant(maxAttempts(PROP_MAX_PER_TENANT_FREE_DAILY,
+          ENV_MAX_PER_TENANT_FREE_DAILY, DEFAULT_MAX_PER_TENANT_FREE_DAILY),
+          DAILY_WINDOW_SECONDS));
+    }
+    return rules;
   }
 
   /**

@@ -27,12 +27,15 @@ import java.util.List;
 
 import org.junit.Test;
 
+import com.etendoerp.go.schemaforge.email.BusinessPartnerContactEmails;
+
 /**
  * Unit tests for {@link PortalRenewalRecipients}: which of an expired portal link's To and CC a
  * renewal may go to, given the customer's current addresses (its own email and its active contact
  * persons'). Pure: real {@link PortalLink} values, no mocks.
  *
  * @covers com.etendoerp.go.portal.PortalRenewalRecipients
+ * @covers com.etendoerp.go.schemaforge.email.BusinessPartnerContactEmails
  */
 public class PortalRenewalRecipientsTest {
 
@@ -132,5 +135,20 @@ public class PortalRenewalRecipientsTest {
     return new PortalLink("LINK-1", "CLIENT-1", "Acme", "ORG-1", "BP-1", "Customer SL",
         PortalDocumentKind.INVOICE, "INV-1", PortalLink.ORIGIN_SEND, null, "LINK-1",
         "sales-invoice-send", to, cc, "es_ES", null, null, true, false);
+  }
+
+  @Test
+  public void comparableKeysSplitTrimAndLowerCaseEveryStoredAddress() {
+    assertEquals(new java.util.HashSet<>(Arrays.asList("a@x.com", "b@x.com", "c@x.com")),
+        BusinessPartnerContactEmails.comparableKeys(
+            Arrays.asList(" A@X.com; b@x.com", "C@x.COM,\tc@x.com")));
+  }
+
+  @Test
+  public void comparableKeysIgnoreBlankAndNullInput() {
+    assertTrue(BusinessPartnerContactEmails.comparableKeys(null).isEmpty());
+    assertTrue(BusinessPartnerContactEmails.comparableKeys(Arrays.asList(null, "", "  ; ,"))
+        .isEmpty());
+    assertEquals("", BusinessPartnerContactEmails.key(null));
   }
 }

@@ -87,4 +87,61 @@ public class DocumentEmailThrottleConfigTest {
 
     assertEquals(3, DefaultDocumentSendEmailContract.maxAttempts(PROP, ENV, 3));
   }
+
+  private static EmailThrottleRule dailyTenantRule(EmailDeliveryPolicy policy) {
+    return policy.getThrottleRules().stream()
+        .filter(r -> EmailThrottleRule.SCOPE_TENANT.equals(r.getScope())
+            && r.getWindowSeconds() == 86400)
+        .findFirst().orElse(null);
+  }
+
+  private static EmailDeliveryPolicy policyFor(boolean trial) {
+    DefaultDocumentSendEmailContract contract = new DefaultDocumentSendEmailContract(
+        "throttle-test", "Sales Order",
+        recordId -> java.util.Optional.of(new EmailDocumentRecord("Acme", "a@x.com", "order-1",
+            "SO-1", "1.00 USD", "https://app.example.test/doc/order-1", "tenant-1"))) {
+      @Override
+      protected boolean isRecipientRestrictedTenant(String clientId) {
+        return trial;
+      }
+    };
+    org.codehaus.jettison.json.JSONObject body = new org.codehaus.jettison.json.JSONObject();
+    try {
+      body.put(EmailContractCommandSupport.FIELD_RECORD_ID, "order-1");
+    } catch (org.codehaus.jettison.json.JSONException e) {
+      throw new AssertionError(e);
+    }
+    return contract.deliveryPolicy(new EmailContractCommand("throttle-test", body),
+        EmailRecipientResolution.serverResolved("a@x.com"), null);
+  }
+
+  @Test
+  public void trialTenantHasADailyCeilingOnTopOfTheHourlyOnes() {
+    try (MockedStatic<ConfigPropertyReader> reader = mockStatic(ConfigPropertyReader.class)) {
+      reader.when(() -> ConfigPropertyReader.readConfigValue(
+          DefaultDocumentSendEmailContract.PROP_MAX_PER_TENANT_FREE_DAILY,
+          DefaultDocumentSendEmailContract.ENV_MAX_PER_TENANT_FREE_DAILY, null)).thenReturn(null);
+
+      EmailThrottleRule daily = dailyTenantRule(policyFor(true));
+
+      assertEquals(DefaultDocumentSendEmailContract.DEFAULT_MAX_PER_TENANT_FREE_DAILY,
+          daily.getMaxAttempts());
+    }
+  }
+
+  @Test
+  public void trialDailyCeilingHonoursAnOverride() {
+    String prop = DefaultDocumentSendEmailContract.PROP_MAX_PER_TENANT_FREE_DAILY;
+    System.setProperty(prop, "2");
+    try {
+      assertEquals(2, dailyTenantRule(policyFor(true)).getMaxAttempts());
+    } finally {
+      System.clearProperty(prop);
+    }
+  }
+
+  @Test
+  public void payingTenantHasNoDailyCeiling() {
+    assertEquals(null, dailyTenantRule(policyFor(false)));
+  }
 }
