@@ -41,10 +41,12 @@ import java.util.Optional;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.ad.access.User;
 
+import com.etendoerp.go.payment.TenantPlanService;
 import com.etendoerp.go.portal.PortalDocumentKind;
 import com.etendoerp.go.portal.PortalLinkService;
 import com.etendoerp.go.schemaforge.email.render.EmailContent;
@@ -61,6 +63,7 @@ import com.etendoerp.go.schemaforge.email.render.EmailFooter;
  * @covers com.etendoerp.go.schemaforge.email.DefaultDocumentSendEmailContract
  * @covers com.etendoerp.go.schemaforge.email.DocumentSendPortalLink
  * @covers com.etendoerp.go.schemaforge.email.DocumentSendCopy
+ * @covers com.etendoerp.go.payment.TenantPlanService
  * @covers com.etendoerp.go.schemaforge.email.EmailDocumentRecord
  */
 public class DefaultDocumentSendEmailContractTest {
@@ -410,6 +413,37 @@ public class DefaultDocumentSendEmailContractTest {
     assertTrue(body, body.contains("Hola, <strong>Cliente</strong>:<br><br>Te enviamos tu "
         + "Documento <strong>doc-1</strong>."));
     assertTrue(body, body.contains(DOWNLOAD_LINK));
+  }
+
+  @Test
+  public void operatorEmailIsTheLoginAndIgnoresTheEditableProfileEmail() {
+    assertEquals("login@example.com", operatorEmailFor("login@example.com", "other@example.com"));
+    assertNull(operatorEmailFor("not-an-email", "profile@example.com"));
+  }
+
+  @Test
+  public void onlyAFreePlanTenantIsRestrictedToContacts() {
+    assertTrue(restrictedOn(TenantPlanService.PLAN_FREE));
+    assertFalse(restrictedOn("productive"));
+  }
+
+  private static String operatorEmailFor(String username, String profileEmail) {
+    User user = mock(User.class);
+    when(user.getUsername()).thenReturn(username);
+    when(user.getEmail()).thenReturn(profileEmail);
+    OBContext context = mock(OBContext.class);
+    when(context.getUser()).thenReturn(user);
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      obContext.when(OBContext::getOBContext).thenReturn(context);
+      return contract(CONTRACT_NAME).operatorEmail();
+    }
+  }
+
+  private static boolean restrictedOn(String plan) {
+    try (MockedConstruction<TenantPlanService> ignored = org.mockito.Mockito.mockConstruction(
+        TenantPlanService.class, (mock, ctx) -> when(mock.resolvePlan("client-1")).thenReturn(plan))) {
+      return contract(CONTRACT_NAME).isRecipientRestrictedTenant("client-1");
+    }
   }
 
   private static DefaultDocumentSendEmailContract contract(String contractName) {

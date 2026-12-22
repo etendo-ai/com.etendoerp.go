@@ -119,8 +119,10 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
    */
   static final int DEFAULT_MAX_PER_TENANT_FREE_DAILY = 30;
   private static final int DAILY_WINDOW_SECONDS = 86400;
+  /** System property that overrides the trial tenant's daily ceiling. */
   public static final String PROP_MAX_PER_TENANT_FREE_DAILY =
       "etendo.go.email.throttle.maxPerTenantFreeDaily";
+  /** Environment variable that overrides the trial tenant's daily ceiling. */
   public static final String ENV_MAX_PER_TENANT_FREE_DAILY =
       "ETGO_EMAIL_THROTTLE_MAX_PER_TENANT_FREE_DAILY";
 
@@ -519,8 +521,9 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
     try {
       return readContactsAsAdmin(document);
     } catch (RuntimeException e) {
-      // Safe to continue: the empty list refuses every added address (fail closed), and the send
-      // itself does not read through this session.
+      // Safe to continue: the empty list refuses every added address (fail closed). This is a
+      // plain SELECT, so nothing of ours is pending on the session; if the session were left
+      // unusable, the audit write that precedes the provider call would fail and nothing is sent.
       log.warn("Could not read the contacts of the document's business partner: {}", e.getMessage());
       return new ArrayList<>();
     }

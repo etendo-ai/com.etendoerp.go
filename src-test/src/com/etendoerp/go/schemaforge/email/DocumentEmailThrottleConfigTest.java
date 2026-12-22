@@ -21,6 +21,10 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.mockito.Mockito.mockStatic;
 
+import java.util.Optional;
+
+import org.codehaus.jettison.json.JSONException;
+import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
 import org.junit.Test;
 import org.mockito.MockedStatic;
@@ -101,17 +105,17 @@ public class DocumentEmailThrottleConfigTest {
   private static EmailDeliveryPolicy policyFor(boolean trial) {
     DefaultDocumentSendEmailContract contract = new DefaultDocumentSendEmailContract(
         "throttle-test", "Sales Order",
-        recordId -> java.util.Optional.of(new EmailDocumentRecord("Acme", "a@x.com", "order-1",
+        recordId -> Optional.of(new EmailDocumentRecord("Acme", "a@x.com", "order-1",
             "SO-1", "1.00 USD", "https://app.example.test/doc/order-1", "tenant-1"))) {
       @Override
       protected boolean isRecipientRestrictedTenant(String clientId) {
         return trial;
       }
     };
-    org.codehaus.jettison.json.JSONObject body = new org.codehaus.jettison.json.JSONObject();
+    JSONObject body = new JSONObject();
     try {
       body.put(EmailContractCommandSupport.FIELD_RECORD_ID, "order-1");
-    } catch (org.codehaus.jettison.json.JSONException e) {
+    } catch (JSONException e) {
       throw new AssertionError(e);
     }
     return contract.deliveryPolicy(new EmailContractCommand("throttle-test", body),

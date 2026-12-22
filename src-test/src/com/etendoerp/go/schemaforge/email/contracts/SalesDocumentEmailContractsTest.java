@@ -56,7 +56,9 @@ import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.enterprise.DocumentType;
+import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.invoice.Invoice;
+import org.openbravo.model.common.order.Order;
 
 /**
  * Unit tests for sales document email contract wiring and recipient resolution, and for which
@@ -264,6 +266,68 @@ public class SalesDocumentEmailContractsTest {
         assertNull(resolved.getBusinessPartnerId());
       }
     }
+  }
+
+  @Test
+  public void invoiceResolverCarriesTheBusinessPartnerId() {
+    Invoice invoice = invoice(invoiceDocumentType("ARI", false, null), BigDecimal.TEN);
+    BusinessPartner customer = businessPartner();
+    when(invoice.getBusinessPartner()).thenReturn(customer);
+    OBDal obDal = mock(OBDal.class);
+    when(obDal.get(Invoice.class, "inv-1")).thenReturn(invoice);
+
+    try (MockedStatic<OBDal> dal = mockStatic(OBDal.class)) {
+      dal.when(OBDal::getInstance).thenReturn(obDal);
+
+      EmailDocumentRecord resolved = new DalInvoiceEmailDocumentResolver().resolve("inv-1").get();
+
+      assertEquals("bp-1", resolved.getBusinessPartnerId());
+    }
+  }
+
+  @Test
+  public void orderResolverCarriesTheBusinessPartnerIdForOrdersAndQuotations() {
+    assertOrderCarriesBusinessPartner(DalOrderEmailDocumentResolver.SalesOrderDocumentFamily
+        .SALES_ORDER, "SO");
+    assertOrderCarriesBusinessPartner(DalOrderEmailDocumentResolver.SalesOrderDocumentFamily
+        .SALES_QUOTATION, "OB");
+  }
+
+  private static void assertOrderCarriesBusinessPartner(
+      DalOrderEmailDocumentResolver.SalesOrderDocumentFamily family, String subtype) {
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn("0");
+    Currency currency = mock(Currency.class);
+    when(currency.getISOCode()).thenReturn("USD");
+    DocumentType documentType = mock(DocumentType.class);
+    when(documentType.getSOSubType()).thenReturn(subtype);
+    Order order = mock(Order.class);
+    when(order.isActive()).thenReturn(Boolean.TRUE);
+    when(order.isSalesTransaction()).thenReturn(Boolean.TRUE);
+    when(order.getTransactionDocument()).thenReturn(documentType);
+    when(order.getClient()).thenReturn(client);
+    when(order.getCurrency()).thenReturn(currency);
+    when(order.getGrandTotalAmount()).thenReturn(BigDecimal.TEN);
+    BusinessPartner customer = businessPartner();
+    when(order.getBusinessPartner()).thenReturn(customer);
+    OBDal obDal = mock(OBDal.class);
+    when(obDal.get(Order.class, "ord-1")).thenReturn(order);
+
+    try (MockedStatic<OBDal> dal = mockStatic(OBDal.class)) {
+      dal.when(OBDal::getInstance).thenReturn(obDal);
+
+      EmailDocumentRecord resolved = new DalOrderEmailDocumentResolver(family).resolve("ord-1")
+          .orElseThrow(() -> new AssertionError(family.name()));
+
+      assertEquals(family.name(), "bp-1", resolved.getBusinessPartnerId());
+    }
+  }
+
+  private static BusinessPartner businessPartner() {
+    BusinessPartner businessPartner = mock(BusinessPartner.class);
+    when(businessPartner.getId()).thenReturn("bp-1");
+    when(businessPartner.getEtgoEmail()).thenReturn("customer@example.com");
+    return businessPartner;
   }
 
   private static DocumentType invoiceDocumentType(String category, boolean hasFlag,
