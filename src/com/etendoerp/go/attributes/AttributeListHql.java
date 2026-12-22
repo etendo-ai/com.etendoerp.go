@@ -44,6 +44,7 @@ public final class AttributeListHql {
   private static final String AND = " and ";
   private static final String ORGS = "attrOrgs";
   private static final String SORT_ALIAS = "attrv";
+  private static final String SORT_OPTION_ALIAS = "attro";
   private static final String GTE_PARAM = " >= :";
   private static final String LIKE = " like ";
   private static final String LIKE_ESCAPE = " escape '!'";
@@ -65,7 +66,7 @@ public final class AttributeListHql {
 
   /**
    * Builds the attribute filter predicate (AND of every filter) and, when the request names a sort definition,
-   * the left join on its value row and the leading order expression.
+   * the left join on its value row (plus, for a list, on the value's option) and the leading order expression.
    *
    * @param request the parsed request
    * @param orgs    the readable organization ids of the session; a value row is read only from them
@@ -90,12 +91,28 @@ public final class AttributeListHql {
       join = "left join ETGO_Attr_Record_Value " + SORT_ALIAS + " with " + SORT_ALIAS + ".recordId = e.id and "
           + SORT_ALIAS + ".attributeDefinition.id = :attrSortDef and " + SORT_ALIAS + ".client.id = e.client.id and "
           + SORT_ALIAS + ".organization.id in (:" + ORGS + ") and " + SORT_ALIAS + ".active = true";
+      if (request.getSortDefinition().isEnumeration()) {
+        // At most one row: an option key is unique within its definition (ETGO_ADO_DEF_VALUE_UQ).
+        join += " left join ETGO_Attr_Def_Option " + SORT_OPTION_ALIAS + " with " + SORT_OPTION_ALIAS
+            + ".attributeDefinition.id = :attrSortDef and " + SORT_OPTION_ALIAS + ".value = " + SORT_ALIAS
+            + ".textValue and " + SORT_OPTION_ALIAS + ".client.id = e.client.id and " + SORT_OPTION_ALIAS
+            + ".organization.id in (:" + ORGS + ") and " + SORT_OPTION_ALIAS + ".active = true";
+      }
       binds.put("attrSortDef", request.getSortDefinition().getId());
       binds.put(ORGS, orgs);
-      order = valueColumn(SORT_ALIAS, request.getSortDefinition()) + (request.isDescending() ? " desc" : " asc")
+      order = sortColumn(request.getSortDefinition()) + (request.isDescending() ? " desc" : " asc")
           + " nulls last";
     }
     return new AttributeListHql(join, predicate, order, binds, countBinds);
+  }
+
+  /**
+   * What the sort orders by: the value, or for a list what the grid shows, the option's label, else the stored key
+   * when no readable active option has it.
+   */
+  private static String sortColumn(AttributeListRequest.Definition definition) {
+    String value = valueColumn(SORT_ALIAS, definition);
+    return definition.isEnumeration() ? "coalesce(" + SORT_OPTION_ALIAS + ".name, " + value + ")" : value;
   }
 
   /** The value column of {@code alias} that holds the definition's values. */
@@ -245,7 +262,7 @@ public final class AttributeListHql {
     return value.replace("!", "!!").replace("%", "!%").replace("_", "!_");
   }
 
-  /** The left join on the sort definition's value row, or {@code null} without an attribute sort. */
+  /** The left join on the sort's value row (and, for a list, its option), or {@code null} without an attribute sort. */
   public String getJoin() {
     return join;
   }
