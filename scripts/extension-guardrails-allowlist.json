@@ -102,9 +102,6 @@
     ],
     "src/com/etendoerp/go/schemaforge/NeoBuiltInEndpointHandler.java": [
       "amortization"
-    ],
-    "src/com/etendoerp/go/schemaforge/NeoCrudHandler.java": [
-      "contacts"
     ]
   }
 }

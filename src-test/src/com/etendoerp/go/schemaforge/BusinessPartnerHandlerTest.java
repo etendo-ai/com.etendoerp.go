@@ -55,6 +55,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -77,7 +78,8 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  * <p>Covers the full decision tree of {@code handle()} and {@code afterHandle()}:
  * method guards (GET/non-write returns null), the wiring of the person/company identity rules
  * (ETP-6175; the rules themselves are specified in {@code ContactIdentityRulesTest}),
- * searchKey injection, pre-create billing field stripping, and the post-save
+ * searchKey injection, pre-create billing field stripping (through the handler, plus the
+ * caller-sent rule of {@code ContactCreateBillingDefaults} directly), and the post-save
  * searchKey synchronisation from {@code em_etgo_identifier}.
  *
  * <p>Tests that touch the database use {@code mockStatic(OBDal.class)} to provide a
@@ -90,6 +92,7 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  * them, behind the {@code sepa-remittances} flag.
  *
  * @covers com.etendoerp.go.schemaforge.BusinessPartnerHandler
+ * @covers com.etendoerp.go.schemaforge.ContactCreateBillingDefaults
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -435,11 +438,13 @@ class BusinessPartnerHandlerTest {
   // ── handle() — PATCH: name derivation from persisted parts ───────────────────
 
   /**
-   * Billing-related defaults (priceList, paymentMethod, etc.) must be stripped from
-   * the POST body before the record is saved to avoid premature association.
+   * ETP-6822: on REST (single, batch, public API) the pre-hook body is what the caller sent, so a
+   * billing preference in it was chosen by the caller and is saved — it was dropped without a
+   * word. The keys are recorded for {@code completeFilteredWrite}, which clears what the defaults
+   * pass adds later.
    */
   @Test
-  void testHandlePostStripsBillingDefaults() throws Exception {
+  void testHandlePostKeepsBillingFieldsTheCallerSentOverRest() throws Exception {
     JSONObject body = new JSONObject();
     body.put("name", "Empresa Test");
     body.put("priceList", "PRICE_LIST_ID");
@@ -447,12 +452,15 @@ class BusinessPartnerHandlerTest {
     body.put("paymentMethod", "PM_ID");
     when(ctx.getHttpMethod()).thenReturn("POST");
     when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.isMcpOrigin()).thenReturn(false);
 
     handler.handle(ctx);
 
-    assertNull(body.optString("priceList", null));
-    assertNull(body.optString("priceList$_identifier", null));
-    assertNull(body.optString("paymentMethod", null));
+    assertEquals("PRICE_LIST_ID", body.optString("priceList", null));
+    assertEquals("Lista de venta", body.optString("priceList$_identifier", null));
+    assertEquals("PM_ID", body.optString("paymentMethod", null));
+    verify(ctx).setAttribute(ContactCreateBillingDefaults.ATTR_CALLER_BILLING_FIELDS,
+        java.util.Set.of("priceList", "paymentMethod"));
   }
 
   /**
@@ -479,21 +487,227 @@ class BusinessPartnerHandlerTest {
     assertNull(body.optString("priceList", null));
   }
 
-  /** The same body from the app's REST channel is cleared whole: the form never sends them. */
+  /**
+   * ETP-6822: {@code etendo_batch} hands a non-MCP pre-hook the keys the agent sent; that set
+   * decides, so a value its preprocessor or defaults put in is cleared and the agent's is kept.
+   */
   @Test
-  void testHandlePostStripsSentBillingFieldsOutsideMcp() throws Exception {
+  void testHandlePostUsesProvidedFieldsOutsideMcp() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
+    body.put("paymentTerms", "PT_ID");
+    body.put("priceList", "INJECTED_PL");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.isMcpOrigin()).thenReturn(false);
+    when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS))
+        .thenReturn(java.util.Set.of("name", "paymentTerms"));
+
+    handler.handle(ctx);
+
+    assertEquals("PT_ID", body.optString("paymentTerms", null));
+    assertNull(body.optString("priceList", null));
+  }
+
+  /** MCP without the provided-keys witness keeps none, as before ETP-6822: it cannot tell. */
+  @Test
+  void testHandlePostStripsAllBillingFieldsOverMcpWithoutProvidedFields() throws Exception {
     JSONObject body = new JSONObject();
     body.put("name", "Empresa Test");
     body.put("paymentTerms", "PT_ID");
     when(ctx.getHttpMethod()).thenReturn("POST");
     when(ctx.getRequestBody()).thenReturn(body);
-    when(ctx.isMcpOrigin()).thenReturn(false);
-    org.mockito.Mockito.lenient().when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS))
-        .thenReturn(java.util.Set.of("name", "paymentTerms"));
+    when(ctx.isMcpOrigin()).thenReturn(true);
+    when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS)).thenReturn(null);
 
     handler.handle(ctx);
 
     assertNull(body.optString("paymentTerms", null));
+  }
+
+  /**
+   * ETP-6822 (review W1): an explicit {@code null} on create is not a choice. {@code customerBlocking}
+   * and {@code vendorBlocking} are NOT NULL with default 'N', so a kept null would reach the save;
+   * it is stripped, the default applies, and it is not recorded as sent.
+   */
+  @Test
+  void testHandlePostStripsExplicitNullBillingFields() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
+    body.put("customerBlocking", JSONObject.NULL);
+    body.put("vendorBlocking", JSONObject.NULL);
+    body.put("priceList", JSONObject.NULL);
+    body.put("paymentMethod", "PM_ID");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.isMcpOrigin()).thenReturn(false);
+
+    handler.handle(ctx);
+
+    assertFalse(body.has("customerBlocking"));
+    assertFalse(body.has("vendorBlocking"));
+    assertFalse(body.has("priceList"));
+    assertEquals("PM_ID", body.optString("paymentMethod", null));
+    verify(ctx).setAttribute(ContactCreateBillingDefaults.ATTR_CALLER_BILLING_FIELDS,
+        java.util.Set.of("paymentMethod"));
+  }
+
+  /** The same rule when the channel hands over the keys the caller sent ({@code etendo_batch}). */
+  @Test
+  void testCallerSentBillingFieldsIgnoresNullEvenWhenProvided() throws Exception {
+    NeoContext batch = NeoContext.builder().httpMethod("POST").build();
+    batch.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,
+        java.util.Set.of("customerBlocking", "paymentTerms"));
+    JSONObject body = new JSONObject()
+        .put("customerBlocking", JSONObject.NULL)
+        .put("paymentTerms", "PT_ID");
+
+    assertEquals(java.util.Set.of("paymentTerms"),
+        ContactCreateBillingDefaults.callerSentBillingFields(batch, body));
+  }
+
+  /** A billing preference inside a {@code {"data": {...}}} envelope counts as sent too. */
+  @Test
+  void testCallerSentBillingFieldsReadsTheDataEnvelope() throws Exception {
+    JSONObject inner = new JSONObject().put("customerBlocking", true);
+    JSONObject body = new JSONObject().put("data", inner);
+    NeoContext rest = NeoContext.builder().httpMethod("POST").build();
+
+    assertEquals(java.util.Set.of("customerBlocking"),
+        ContactCreateBillingDefaults.callerSentBillingFields(rest, body));
+  }
+
+  // ── completeFilteredWrite() — POST: billing defaults added after the pre-hook (ETP-6822) ──
+
+  /**
+   * On the REST create path the defaults pass and the callouts run after the pre-hook and may put
+   * billing preferences back: every one the caller did not send is cleared, its own are kept.
+   */
+  @Test
+  void testCompleteFilteredWriteClearsOnlyDefaultedBillingFields() throws Exception {
+    NeoContext rest = NeoContext.builder().httpMethod("POST").build();
+    rest.setAttribute(ContactCreateBillingDefaults.ATTR_CALLER_BILLING_FIELDS,
+        java.util.Set.of("paymentMethod"));
+    JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
+    body.put("paymentMethod", "PM_ID");
+    body.put("paymentMethod$_identifier", "Transferencia");
+    body.put("priceList", "DEFAULT_PL");
+    body.put("priceList$_identifier", "Tarifa");
+    body.put("vendorBlocking", false);
+
+    handler.completeFilteredWrite(rest, body);
+
+    assertEquals("PM_ID", body.optString("paymentMethod", null));
+    assertEquals("Transferencia", body.optString("paymentMethod$_identifier", null));
+    assertFalse(body.has("priceList"));
+    assertFalse(body.has("priceList$_identifier"));
+    assertFalse(body.has("vendorBlocking"));
+    assertEquals("Empresa Test", body.optString("name", null));
+  }
+
+  /** Without the pre-hook's record (it did not run) every billing preference is cleared. */
+  @Test
+  void testCompleteFilteredWriteClearsAllWithoutRecordedFields() throws Exception {
+    NeoContext rest = NeoContext.builder().httpMethod("POST").build();
+    JSONObject body = new JSONObject().put("paymentTerms", "PT_ID").put("name", "X");
+
+    handler.completeFilteredWrite(rest, body);
+
+    assertFalse(body.has("paymentTerms"));
+    assertTrue(body.has("name"));
+  }
+
+  /** An update is never touched: a billing preference sent on PATCH is the caller's. */
+  @Test
+  void testCompleteFilteredWriteLeavesUpdatesAlone() throws Exception {
+    NeoContext patch = NeoContext.builder().httpMethod("PATCH").build();
+    JSONObject body = new JSONObject().put("paymentTerms", "PT_ID");
+
+    handler.completeFilteredWrite(patch, body);
+    handler.completeFilteredWrite(null, body);
+    handler.completeFilteredWrite(patch, null);
+
+    assertEquals("PT_ID", body.optString("paymentTerms", null));
+  }
+
+  // ── handle() → completeFilteredWrite() on one request context (ETP-6822) ─────
+
+  /** What the defaults pass and the callouts may put in the body between the two hooks. */
+  private static void addDefaultedBillingFields(JSONObject body) throws Exception {
+    body.put("priceList", "DEFAULT_PL");
+    body.put("priceList$_identifier", "Tarifa");
+    body.put("paymentTerms", "PT_DEF");
+    body.put("paymentTerms$_identifier", "30 días");
+    body.put("vendorBlocking", false);
+  }
+
+  private static void assertOnlyPaymentMethodSurvived(JSONObject body) {
+    assertEquals("PM", body.optString("paymentMethod", null));
+    for (String key : List.of("priceList", "paymentTerms", "vendorBlocking")) {
+      assertFalse(body.has(key), key);
+      assertFalse(body.has(key + "$_identifier"), key);
+    }
+  }
+
+  /**
+   * The two hooks share their answer through the request context: what the caller sent with a value
+   * stays, what arrives later is cleared, and a field sent as {@code null} counts as not sent.
+   */
+  @Test
+  void testCreateKeepsOnlyTheCallerFieldsAcrossBothHooks() throws Exception {
+    NeoContext rest = NeoContext.builder().httpMethod("POST").endpointType(NeoEndpointType.CRUD)
+        .requestBody(new JSONObject().put("name", "Empresa Test").put("paymentMethod", "PM")
+            .put("priceList", JSONObject.NULL))
+        .build();
+    JSONObject body = rest.getRequestBody();
+
+    assertNull(handler.handle(rest));
+    addDefaultedBillingFields(body);
+    handler.completeFilteredWrite(rest, body);
+
+    assertOnlyPaymentMethodSurvived(body);
+  }
+
+  /**
+   * With the channel's witness of the keys the caller sent ({@code etendo_batch}), only its non-null
+   * ones survive, even for a value already in the body when the pre-hook ran.
+   */
+  @Test
+  void testCreateKeepsOnlyTheNonNullProvidedKeysAcrossBothHooks() throws Exception {
+    NeoContext batch = NeoContext.builder().httpMethod("POST").endpointType(NeoEndpointType.CRUD)
+        .requestBody(new JSONObject().put("name", "Empresa Test").put("paymentMethod", "PM")
+            .put("priceList", JSONObject.NULL).put("account", "INJECTED_ACCOUNT"))
+        .build();
+    batch.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,
+        java.util.Set.of("name", "paymentMethod", "priceList"));
+    JSONObject body = batch.getRequestBody();
+
+    assertNull(handler.handle(batch));
+    assertFalse(body.has("account"));
+    addDefaultedBillingFields(body);
+    handler.completeFilteredWrite(batch, body);
+
+    assertOnlyPaymentMethodSurvived(body);
+  }
+
+  /** The strip is a create rule: an update keeps every billing preference and records nothing. */
+  @ParameterizedTest
+  @ValueSource(strings = { "PATCH", "PUT" })
+  void testHandleUpdateKeepsBillingFieldsAndRecordsNothing(String method) throws Exception {
+    NeoContext update = NeoContext.builder().httpMethod(method).endpointType(NeoEndpointType.CRUD)
+        .recordId("REC_001")
+        .requestBody(new JSONObject().put("priceList", "PL_ID").put("customerBlocking", true)
+            .put("paymentTerms", "PT_ID"))
+        .build();
+    JSONObject body = update.getRequestBody();
+
+    assertNull(handler.handle(update));
+
+    assertEquals("PL_ID", body.getString("priceList"));
+    assertTrue(body.getBoolean("customerBlocking"));
+    assertEquals("PT_ID", body.getString("paymentTerms"));
+    assertNull(update.getAttribute(ContactCreateBillingDefaults.ATTR_CALLER_BILLING_FIELDS));
   }
 
   // ── handle() — POST: org currency injection (ETP-4649) ───────────────────────
