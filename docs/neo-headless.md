@@ -1032,9 +1032,9 @@ context client is not `0`:
   "zero rows" (without the guard a `null` first row resolves to `null` — the default is empty
   either way, only `metadata.notes` differs);
 - a row it cannot find by primary key is accepted, and a failed lookup falls back to the first
-  row. On PostgreSQL a lookup that fails with an SQL error also aborts the transaction, exactly as
-  a failure of the default query itself would; the lookup reads only the primary key and
-  `AD_Client_ID` with names from the DAL model, so this is not expected in practice.
+  row. A lookup that fails with an SQL error is rolled back to the savepoint of the default
+  query ("NEO defaults: failure logging and SQL isolation", below), so it no longer aborts the transaction; the lookup reads only the primary key
+  and `AD_Client_ID` with names from the DAL model, so this is not expected in practice.
 
 The rule is structural (a default may never point at another tenant's row) and names no entity.
 A window can still pin the exact value with a client-scoped `defaultExpr` in its `decisions.json`
@@ -1048,6 +1048,49 @@ Tests: `NeoDefaultTenantGuardTest` (applicability, ordering, batching across the
 unknown ids, lookup failure, null rows) and the `testResolveSqlDefaultOutcomeTenantGuard*` cases in
 `NeoDefaultsServiceTest`. Background and the list of known unscoped defaults:
 `etendo_schema_forge` `docs/etendo-ad/unscoped-sql-defaults.md`.
+
+#### NEO defaults: failure logging and SQL isolation (ETP-6702)
+
+**Failure log.** When `/defaults` (and the MCP defaults tool, `McpSchemaResponseHints`,
+`NeoBackgroundDefaultsService`, `NeoReferenceSelectorValidation`) fails in
+`NeoDefaultsService.resolveDefaults`, the ERROR line keeps its Datadog fingerprint prefix and
+appends the context after it:
+
+```
+Error resolving defaults: <message> | entity <SFEntity id> table <table> tab <AD_Tab id>
+  stage <stage> column <column> | root cause: <root message> (SQLState <state>)
+```
+
+`stage` is one of `init`, `aux-inputs`, `load-fields`, `pass1`, `doctype`, `pass2`, `record-context`,
+`cascade`, `hidden-mandatory`, `canonicalize`. `column` is the column being resolved in pass 1 / 2
+(`sfField:<id>` while the field's column is still being read) and empty elsewhere. Only ids and
+names are logged, never values. The HTTP code (500) and the body (`Failed to resolve defaults:
+<message>`) are unchanged.
+
+**SQL isolation.** The raw JDBC of `NeoDefaultsSqlHelper` (`@SQL=` defaults and auxiliary inputs,
+`resolveDbColumnDefault`, `resolveFirstOrgForClient`) runs under a savepoint. A failing statement
+(e.g. an `@SQL=` that names a column missing from the environment's schema) is rolled back to it,
+so PostgreSQL does not abort the request's transaction: the field is simply left without a value
+(`SqlDefaultOutcome.unresolved()`) and a WARN names the column, the table and the SQLState (never
+the bound values). When a savepoint cannot be created the statement runs as before. A failure
+inside a Hibernate model query (AD/DAL vs physical schema mismatch) is not covered: it still
+returns 500, now with the stage and column in the log.
+
+**Swallowed per-field failures.** Pass 1 and pass 2 catch each field's failure and leave the field
+unresolved. When that failure carries an SQLState it is logged as a WARN
+(`SQL failure resolving the default of column <column>: <message> (SQLState <state>)`), any other
+failure stays at DEBUG. This matters because an SQL failure there still aborts the transaction:
+the 500 that follows reports SQLState `25P02` (`current transaction is aborted`) and the stage
+where it surfaced, so the WARN is the line that names the statement that actually failed. Read the
+two together: a `25P02` ERROR is never the cause.
+
+The production occurrence behind etendo-ai/etendo-ai#343 (2026-12-14, `sales-invoice` and
+`purchase-invoice` header) was not a broken default: during a deploy the `ETGO_SF_FIELD` rows of a
+new column were imported about 8 minutes before its `AD_COLUMN` row, while the old task kept
+serving. It stopped when the task rotated.
+
+Tests: the `resolveDefaultsFailureLog*`, `resolveDefaultsWarnsWithSqlState*`, `resolveDefaultsKeepsNonSql*` and `resolve*Savepoint*` cases in `NeoDefaultsServiceTest`.
+
 #### 4.3.6 Bulk writes through `/sws/neo/batch` — per-row cost options (ETP-5676)
 
 Measured on the products import (1000 products in 10-row chunks, 4 operations per row —
