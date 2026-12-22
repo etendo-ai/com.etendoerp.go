@@ -86,8 +86,29 @@ class SupportUserSelectorPolicyTest {
     String filter = new SupportUserSelectorPolicy()
         .resolveFilter(ENTITY_USER, Collections.emptyMap(), "u");
 
-    assertEquals("u.id <> :etgoSupportUserId", filter);
+    assertEquals("(u.id <> :etgoSupportUserId and u.client.id <> '0')", filter);
     assertFalse(filter.contains(SUPPORT_USER));
+  }
+
+  @Test
+  void filterHidesPlatformUsersFromATenantSession() {
+    // ETP-6787 (pentest M9): the DAL readable clients of a tenant are {tenant, '0'}
+    String filter = new SupportUserSelectorPolicy()
+        .resolveFilter(ENTITY_USER, Collections.emptyMap(), "e");
+
+    assertTrue(filter.contains("e.client.id <> '0'"));
+  }
+
+  @Test
+  void filterKeepsPlatformUsersForAPlatformClientSession() {
+    Client system = mock(Client.class);
+    when(system.getId()).thenReturn("0");
+    OBContext context = mock(OBContext.class);
+    when(context.getCurrentClient()).thenReturn(system);
+    obContextMock.when(OBContext::getOBContext).thenReturn(context);
+
+    assertEquals("e.id <> :etgoSupportUserId", new SupportUserSelectorPolicy()
+        .resolveFilter(ENTITY_USER, Collections.emptyMap(), "e"));
   }
 
   @Test
@@ -100,7 +121,7 @@ class SupportUserSelectorPolicyTest {
 
   @Test
   void registryDispatchesUserSelectors() {
-    assertEquals("e.id <> :etgoSupportUserId",
+    assertEquals("(e.id <> :etgoSupportUserId and e.client.id <> '0')",
         NeoSelectorPolicy.resolveContextParamFilter(ENTITY_USER, Collections.emptyMap(), "e"));
   }
 

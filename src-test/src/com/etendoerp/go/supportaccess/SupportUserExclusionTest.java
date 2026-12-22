@@ -44,6 +44,8 @@ class SupportUserExclusionTest {
   private static final String SUPPORT_USER = SupportAccessGuard.supportUserIdFor(CLIENT);
   private static final String REAL_ADMIN = "A0000000000000000000000000000001";
   private static final String EXPECTED_PREDICATE = "e.id <> '" + SUPPORT_USER + "'";
+  /** ETP-6787 — platform (client 0) users are hidden from a tenant too. */
+  private static final String SYSTEM_PREDICATE = "e.client.id <> '0'";
 
   private static OBContext contextOf(String clientId) {
     Client client = mock(Client.class);
@@ -92,8 +94,21 @@ class SupportUserExclusionTest {
   }
 
   @Test
+  void hqlSystemClientPredicateExcludesPlatformUsersOnTheGivenAlias() {
+    assertEquals("e.client.id <> '0'", SupportUserExclusion.hqlNotSystemClientUser("e", CLIENT));
+  }
+
+  @Test
+  void hqlSystemClientPredicateIsNullWithoutAliasWithoutClientOrForThePlatformClient() {
+    assertNull(SupportUserExclusion.hqlNotSystemClientUser(" ", CLIENT));
+    assertNull(SupportUserExclusion.hqlNotSystemClientUser("e", null));
+    assertNull(SupportUserExclusion.hqlNotSystemClientUser("e", ""));
+    assertNull(SupportUserExclusion.hqlNotSystemClientUser("e", "0"));
+  }
+
+  @Test
   void userReadPredicatesUseTheReadContextClient() {
-    assertEquals(List.of(EXPECTED_PREDICATE),
+    assertEquals(List.of(EXPECTED_PREDICATE, SYSTEM_PREDICATE),
         SupportUserExclusion.userReadPredicates(contextOf(CLIENT)));
   }
 
@@ -103,7 +118,7 @@ class SupportUserExclusionTest {
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
       obContext.when(OBContext::getOBContext).thenReturn(current);
 
-      assertEquals(List.of(EXPECTED_PREDICATE),
+      assertEquals(List.of(EXPECTED_PREDICATE, SYSTEM_PREDICATE),
           SupportUserExclusion.userReadPredicates(null));
     }
   }

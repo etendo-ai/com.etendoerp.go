@@ -16,6 +16,7 @@
  */
 package com.etendoerp.go.supportaccess;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.regex.Pattern;
@@ -40,11 +41,24 @@ import org.openbravo.dal.core.OBContext;
  *       channels that have no bind mechanism ({@code NeoHandler#readPredicates}). The literal is
  *       the server-derived hex id, re-validated before it is returned, never request input.</li>
  * </ul>
+ *
+ * <p>ETP-6787 (pentest PR291026.1 M9): the same two read channels also keep the platform
+ * (client 0) accounts out of a tenant's user lists and selectors, through
+ * {@link #hqlNotSystemClientUser(String, String)}. The DAL readable-clients filter of a tenant
+ * session is {@code {tenant, '0'}}, so without it every tenant admin would list {@code admin},
+ * {@code System} and the other platform users. The predicate is structural (the user's client),
+ * never keyed by a user name or id. Sessions of the platform client itself are not filtered.</p>
+ *
+ * <p>follow-up: Harden platform (client 0) accounts and block their backoffice login from the
+ * public host</p>
  */
 public final class SupportUserExclusion {
 
   /** Named HQL parameter carrying the current client's support user id. */
   public static final String HQL_PARAM = "etgoSupportUserId";
+
+  /** {@code AD_Client_ID} of the platform (system) client. */
+  public static final String SYSTEM_CLIENT_ID = "0";
 
   /** Shape of an id {@link SupportAccessGuard#supportUserIdFor(String)} produces. */
   private static final Pattern DERIVED_ID = Pattern.compile("^[0-9A-F]{32}$");
@@ -101,15 +115,40 @@ public final class SupportUserExclusion {
    *
    * @param obContext the read's context; when null or without a client, the current
    *                  {@link OBContext} is used
-   * @return a one-element list with the exclusion over alias {@code e}, or an empty list when no
-   *     client can be resolved
+   * @return the support-user and platform-user exclusions over alias {@code e}; the platform one
+   *     is omitted for a platform-client session, and both are omitted when no client can be resolved
    */
   public static List<String> userReadPredicates(OBContext obContext) {
     String clientId = obContext != null && obContext.getCurrentClient() != null
         ? obContext.getCurrentClient().getId()
         : currentClientId();
-    String predicate = hqlNotSupportUser(ENTITY_ALIAS, clientId);
-    return predicate != null ? List.of(predicate) : List.of();
+    List<String> predicates = new ArrayList<>(2);
+    String supportPredicate = hqlNotSupportUser(ENTITY_ALIAS, clientId);
+    if (supportPredicate != null) {
+      predicates.add(supportPredicate);
+    }
+    String systemPredicate = hqlNotSystemClientUser(ENTITY_ALIAS, clientId);
+    if (systemPredicate != null) {
+      predicates.add(systemPredicate);
+    }
+    return predicates;
+  }
+
+  /**
+   * An HQL predicate that keeps the platform (client 0) users out of a read over {@code AD_User}
+   * made by a tenant. Structural: it looks at the user's client, not at who the user is.
+   *
+   * @param alias    the HQL alias of the {@code AD_User} being read (for example {@code e})
+   * @param clientId the tenant being read
+   * @return {@code <alias>.client.id <> '0'}, or {@code null} when the alias is blank or the
+   *     client is unknown or is the platform client itself
+   */
+  public static String hqlNotSystemClientUser(String alias, String clientId) {
+    if (StringUtils.isBlank(alias) || StringUtils.isBlank(clientId)
+        || SYSTEM_CLIENT_ID.equals(clientId)) {
+      return null;
+    }
+    return alias + ".client.id <> '" + SYSTEM_CLIENT_ID + "'";
   }
 
   /**
