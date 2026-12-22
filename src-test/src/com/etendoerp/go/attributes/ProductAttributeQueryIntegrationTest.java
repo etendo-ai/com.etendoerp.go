@@ -110,6 +110,8 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
   private static final String CLIENT_A = "23C59575B9CF467C9620760EB255B389";
   /** QA Testing sample client: another tenant, never readable from client A. */
   private static final String CLIENT_B = "4028E6C72959682B01295A070852010D";
+  /** An organization of client B (QA Testing sample data), so client A's session cannot read it. */
+  private static final String ORG_B = "43D590B4814049C6B85C6545E8264E37";
   private static final Path OUT = Path.of("build", "poc");
   private static final int PAGE = 50;
   private static final int MATCHING_PRODUCTS = PAGE * 4;
@@ -478,9 +480,10 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
   // ---- ETP-6835: a list sorts by the option label ----
 
   /**
-   * Keys run against labels (k3 = apple, k1 = cherry), so a sort by key fails. An inactive or missing option sorts by
-   * its key (the DAL refuses both for a used option, hence SQL), records without a value are last in both directions,
-   * a relabel moves its records, and a filter on the same field still matches keys.
+   * Keys run against labels (k3 = apple, k1 = cherry), so a sort by key fails. An inactive or missing option, or one of
+   * an organization the session cannot read, sorts by its key (the DAL refuses these states, hence SQL), records
+   * without a value are last in both directions, a relabel moves its records, and a filter on the same field still
+   * matches keys.
    */
   @Test
   public void aListSortFollowsTheOptionLabelWhileItsFilterMatchesTheKey() {
@@ -490,11 +493,13 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     newOption(definition, "k1", "cherry");
     String inactiveOption = newOption(definition, "blueberry", "zulu");
     String missingOption = newOption(definition, "avocado", "yankee");
+    String unreadableOption = newOption(definition, "apricot", "xigua");
     String apple = newListProduct("LS_APPLE", definition, "k3");
     String banana = newListProduct("LS_BANANA", definition, "k2");
     String cherry = newListProduct("LS_CHERRY", definition, "k1");
     String inactive = newListProduct("LS_INACTIVE", definition, "blueberry");
     String missing = newListProduct("LS_MISSING", definition, "avocado");
+    String unreadable = newListProduct("LS_UNREADABLE", definition, "apricot");
     List<String> empty = new ArrayList<>(List.of(newProduct("LS_EMPTY_1"), newProduct("LS_EMPTY_2")));
     // Records without a value tie, so they follow the list's own order: id descending.
     empty.sort(Collections.reverseOrder());
@@ -502,11 +507,15 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     OBDal.getInstance().commitAndClose();
     exec("update etgo_attr_def_option set isactive = 'N' where etgo_attr_def_option_id = '" + inactiveOption + "'");
     exec("delete from etgo_attr_def_option where etgo_attr_def_option_id = '" + missingOption + "'");
+    exec("update etgo_attr_def_option set ad_org_id = '" + ORG_B + "' where etgo_attr_def_option_id = '"
+        + unreadableOption + "'");
     asClientA();
+    assertFalse("the option's organization must be unreadable",
+        Arrays.asList(OBContext.getOBContext().getReadableOrganizations()).contains(ORG_B));
 
-    assertEquals(concat(List.of(apple, missing, banana, inactive, cherry), empty),
+    assertEquals(concat(List.of(apple, unreadable, missing, banana, inactive, cherry), empty),
         sortedIds(definition, "asc", "LS_", 0, 49));
-    assertEquals(concat(List.of(cherry, inactive, banana, missing, apple), empty),
+    assertEquals(concat(List.of(cherry, inactive, banana, missing, unreadable, apple), empty),
         sortedIds(definition, "desc", "LS_", 0, 49));
 
     Map<String, String> filtered = sortParams(definition, "asc", "LS_", 0, 49);
@@ -521,7 +530,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     OBDal.getInstance().commitAndClose();
     asClientA();
 
-    assertEquals(concat(List.of(missing, banana, inactive, cherry, apple), empty),
+    assertEquals(concat(List.of(unreadable, missing, banana, inactive, cherry, apple), empty),
         sortedIds(definition, "asc", "LS_", 0, 49));
   }
 
