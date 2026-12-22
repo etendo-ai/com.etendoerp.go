@@ -63,7 +63,6 @@ import com.etendoerp.go.schemaforge.email.render.EmailFooter;
  * @covers com.etendoerp.go.schemaforge.email.DefaultDocumentSendEmailContract
  * @covers com.etendoerp.go.schemaforge.email.DocumentSendPortalLink
  * @covers com.etendoerp.go.schemaforge.email.DocumentSendCopy
- * @covers com.etendoerp.go.payment.TenantPlanService
  * @covers com.etendoerp.go.schemaforge.email.EmailDocumentRecord
  */
 public class DefaultDocumentSendEmailContractTest {
@@ -425,6 +424,23 @@ public class DefaultDocumentSendEmailContractTest {
   public void onlyAFreePlanTenantIsRestrictedToContacts() {
     assertTrue(restrictedOn(TenantPlanService.PLAN_FREE));
     assertFalse(restrictedOn("productive"));
+  }
+
+  @Test
+  public void unreadableContactsGiveAnEmptyListAndAdminModeIsRestored() {
+    EmailDocumentRecord document = new EmailDocumentRecord("Cliente", RECIPIENT_EMAIL, RECORD_ID,
+        DOCUMENT_NUMBER, null, DOWNLOAD_LINK, "client-1").withBusinessPartnerId("bp-1");
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<BusinessPartnerContactEmails> contacts = mockStatic(
+            BusinessPartnerContactEmails.class)) {
+      contacts.when(() -> BusinessPartnerContactEmails.find("client-1", "bp-1"))
+          .thenThrow(new IllegalStateException("db down"));
+
+      assertTrue(contract(CONTRACT_NAME).contactEmails(document).isEmpty());
+
+      obContext.verify(() -> OBContext.setAdminMode(false));
+      obContext.verify(OBContext::restorePreviousMode);
+    }
   }
 
   private static String operatorEmailFor(String username, String profileEmail) {

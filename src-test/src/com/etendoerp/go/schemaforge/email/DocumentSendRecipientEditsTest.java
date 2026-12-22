@@ -380,8 +380,12 @@ public class DocumentSendRecipientEditsTest {
     FakeProviderAdapter adapter = capableAdapter();
     TransactionalEmailService service = service(trialContract("me@x.com"), adapter);
 
-    NeoResponse untouched = service.send(CONTRACT, command(null));
-    assertSent(untouched);
+    // The base address ("contact@x.com") added explicitly, in another case and as CC, is allowed.
+    NeoResponse viaCc = service.send(CONTRACT, command("{\"cc\":{\"add\":[\"contact@x.com\"]}}"));
+    assertSent(viaCc);
+    NeoResponse viaTo = service(trialContract("me@x.com"), capableAdapter()).send(CONTRACT,
+        command("{\"to\":{\"add\":[\"CONTACT@x.com\"]}}"));
+    assertSent(viaTo);
     FakeProviderAdapter second = capableAdapter();
     NeoResponse refused = service(trialContract("me@x.com"), second).send(CONTRACT,
         command("{\"to\":{\"add\":[\"other@x.com\"]}}"));
