@@ -1376,6 +1376,51 @@
       }
     },
     {
+      "id": "support-ticket-followup",
+      "flagKey": "support-ticket-followup",
+      "symbols": [
+        "FLAG_SUPPORT_TICKET_FOLLOWUP",
+        "ETGO_FLAG_SUPPORT_TICKET_FOLLOWUP",
+        "etendo.go.flags.support-ticket-followup",
+        "supportTicketFollowup",
+        "CAPABILITY_SUPPORT_TICKET_FOLLOWUP",
+        "SupportTicketsEndpoint",
+        "SupportTicketOwnership",
+        "SupportJiraTickets",
+        "previousTicket"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportTicketsEndpoint.java",
+        "src/com/etendoerp/go/support/SupportTicketOwnership.java",
+        "src/com/etendoerp/go/support/SupportJiraTickets.java",
+        "src/com/etendoerp/go/support/SupportEscalationEndpoint.java",
+        "src/com/etendoerp/go/support/SupportEscalationJob.java",
+        "src/com/etendoerp/go/support/SupportJiraEscalation.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java",
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportTicketsEndpointTest.java",
+            "expected": true,
+            "note": "Who may read and add to a ticket (conversation and reporter ownership, the integration and shared accounts, another client, email mismatch), only public team replies, Jira down, closed ticket, repeats, linking, previousTicket on the escalation, flag off."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support and the roadmap tool on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "The supportTicketFollowup capability."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
       "id": "support-ticket-on-escalation-only",
       "flagKey": "support-ticket-on-escalation-only",
       "symbols": [
