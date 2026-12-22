@@ -24,6 +24,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
@@ -65,6 +67,32 @@ class InboundMimeMessageTest {
     assertArrayEquals("%PDF-1.4".getBytes(StandardCharsets.US_ASCII),
         message.attachments().get(0).read(64));
     assertEquals(4, message.attachments().get(0).read(3).length);
+  }
+
+  @Test
+  void readsBase64AcrossBufferBoundariesAndKeepsOneByteToDetectOverflow() throws Exception {
+    byte[] content = new byte[45_071];
+    for (int i = 0; i < content.length; i++) {
+      content[i] = (byte) (i ^ (i >>> 8));
+    }
+    String encoded = Base64.getMimeEncoder(76, new byte[] {'\n'}).encodeToString(content);
+    InboundMimeMessage.Attachment attachment = parse("""
+        From: supplier@example.org
+        MIME-Version: 1.0
+        Content-Type: multipart/mixed; boundary=outer
+
+        --outer
+        Content-Type: application/pdf
+        Content-Disposition: attachment; filename=invoice.pdf
+        Content-Transfer-Encoding: base64
+
+        %s
+        --outer--
+        """.formatted(encoded)).attachments().get(0);
+
+    assertArrayEquals(content, attachment.read(content.length));
+    assertArrayEquals(Arrays.copyOf(content, 8193), attachment.read(8192));
+    assertArrayEquals(Arrays.copyOf(content, 16385), attachment.read(16384));
   }
 
   @Test
