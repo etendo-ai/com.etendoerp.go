@@ -63,11 +63,29 @@ public class CustomFieldsListContributor implements NeoListContributor {
    */
   @Override
   public NeoListNarrowing listNarrowing(NeoContext context) {
-    NeoResponse refusal = CustomFieldsFlag.refusalForListParameters(context);
+    requireAccepted(CustomFieldsFlag.refusalForListParameters(context));
+    return AttributeListQuery.narrowing(context);
+  }
+
+  /** ETP-6828: an attribute condition inside {@code criteria}, so it can be ORed with native ones. */
+  @Override
+  public String criteriaKey() {
+    return AttributeListRequest.CRITERIA_FILTER;
+  }
+
+  @Override
+  public NeoListNarrowing criteriaPredicate(NeoContext context, JSONObject condition, int index) {
+    if (index == 0) {
+      // The toggle point answers for the whole request: once is enough.
+      requireAccepted(CustomFieldsFlag.refusalForListRead(context));
+    }
+    return AttributeListQuery.criteriaPredicate(context, condition, index);
+  }
+
+  private static void requireAccepted(NeoResponse refusal) {
     if (refusal != null) {
       throw new NeoRefusalException(refusal, messageKeyOf(refusal));
     }
-    return AttributeListQuery.narrowing(context);
   }
 
   /** The first {@code messageKeys} entry of a refusal body, or its {@code code}. */

@@ -13371,6 +13371,22 @@ they name no spec, entity or field. `NeoQueryParamGuard` holds them:
 | `_sortBy`, `_orderBy` | comma-separated property paths (`.` or `$`, so `x$_identifier` too), each optionally prefixed with `-` and/or followed by one space and `asc`/`desc` (any case); blank tokens are skipped | anything else: brackets, functions, operators, extra words; a value longer than 1024 characters |
 | `_summary` | `{"<property path>": "sum" \| "avg" \| "min" \| "max" \| "count"}` (lowercase) | any other function (or another case of these), a key that is not a property path or is longer than 1024 characters, a value that is not a string |
 
+**Conditions a list contributor serves (ETP-6828).** One more `criteria` leaf is accepted on a list `GET`:
+`{"<key>": {...}}`, its only key being the `criteriaKey()` of a `NeoListContributor` (today `attrFilter`, custom
+fields). It exists so a condition core cannot express can be ORed with native ones; `exists` / `existsQuery` stay
+refused, inside the leaf too. `NeoServlet` accepts it (`isAcceptableOnRequest`); `buildDalParams` then runs
+`NeoContributedCriteria#rewrite`, which asks the contributor for its predicate (constant text, bound values) and puts a
+native marker, `id equals <random token>`, in its place, and only then the strict check above. A leaf nobody took, or
+one on a write, on an MCP call or on a list no contributor serves, is therefore refused with the same `400`. Core
+compiles the tree with its own joins and nesting, and `NeoListAggregateQuery` swaps each compiled marker
+(`e.id = :alias_N`) for the predicate in every query it builds: page, count, `_distinct`, `_summary` and `groupBy`. A
+marker that is not found exactly once fails the read. Two details:
+
+- The rows of the page are read by id without the `criteria`: the ids already meet it and a marker matches no row.
+- Core inner joins a reference used in a nested OR, which drops the rows whose reference is empty even when another
+  branch matches. With a contributed condition in the tree those joins become left joins. A purely native OR is left
+  as core builds it.
+
 **Long values.** The 1024-character cap on a sort value and a summary key is about ten times the
 longest real one. It bounds the work the gate does on input that fits in a GET query string; the
 path pattern itself uses possessive quantifiers, so matching is iterative and a long path cannot

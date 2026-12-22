@@ -546,6 +546,10 @@ class NeoCrudHandler {
     }
 
     normalizeBooleanCriteria(params, dalEntityName);
+    if ("GET".equals(context.getHttpMethod())) {
+      // ETP-6828: before the guard below, which refuses a contributed leaf that is still there.
+      NeoContributedCriteria.rewrite(context, params);
+    }
     // ETP-6712: NeoServlet already refused these for every REST request; checked again here, on
     // the map core reads, for the callers that reach this without one. Before the server's own
     // where clause and default sort are added: those are not the client's. Writes are checked too:
@@ -1360,7 +1364,7 @@ class NeoCrudHandler {
       NeoListNarrowing narrowing = NeoListNarrowing.of(searchPredicate, searchParams)
           .and(NeoListContributors.listNarrowing(context));
       // fetch one extra row to detect hasMore
-      List<Object> results = NeoListAggregateQuery.forParams(params)
+      List<Object> results = NeoListAggregateQuery.forParams(params, context)
           .distinctValues(projection, narrowing.getPredicate(),
               narrowing.getPredicate() == null ? null : narrowing.getParams(), startRow, pageSize + 1);
       boolean hasMore = results.size() > pageSize;

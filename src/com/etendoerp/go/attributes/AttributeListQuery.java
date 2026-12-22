@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
+import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 
@@ -122,14 +123,45 @@ public final class AttributeListQuery {
     return NeoListNarrowing.of(hql.getPredicate(), hql.getCountBinds());
   }
 
+  /**
+   * The predicate of one attribute condition of the list's {@code criteria} tree (ETP-6828), which core ORs or ANDs
+   * with the native ones around it. The caller ran the toggle point first.
+   *
+   * @param context   the list read context
+   * @param condition the condition, in the form of an {@code attrFilters} entry
+   * @param index     zero-based position among the request's criteria conditions
+   * @return the predicate and its binds
+   * @throws NeoRefusalException (400, keyed and worded in the request language) when it is invalid or one too many
+   */
+  static NeoListNarrowing criteriaPredicate(NeoContext context, JSONObject condition, int index) {
+    if (index >= AttributeListRequest.MAX_FILTERS) {
+      throw AttributeListRequest.invalid(AttributeListRequest.MSG_TOO_MANY_FILTERS,
+          AttributeListRequest.CRITERIA_FILTER, AttributeListRequest.MAX_FILTERS);
+    }
+    requireClientAndOrganization(context);
+    SFSpec targetSpec = context.getSfEntity().getETGOSFSpec();
+    AttributeListRequest.Filter filter = AttributeListRequest.parseFilterObject(condition,
+        AttributeListRequest.CRITERIA_FILTER, id -> definition(id, targetSpec));
+    AttributeListHql hql = AttributeListHql.ofCriteria(filter, index, readableOrganizations());
+    return NeoListNarrowing.of(hql.getPredicate(), hql.getCountBinds());
+  }
+
+  /** The fragments read {@code e.client} and {@code e.organization}: the listed table must carry them. */
+  private static void requireClientAndOrganization(NeoContext context) {
+    AttributeTargetResolver.entity(context.getAdTab() == null ? null : context.getAdTab().getTable());
+  }
+
+  private static List<String> readableOrganizations() {
+    return Arrays.asList(OBContext.getOBContext().getReadableOrganizations());
+  }
+
   /** The attribute fragments of a header list request: its definitions resolved, its parameters parsed. */
   private static AttributeListHql hql(NeoContext context) {
-    // The fragments read e.client and e.organization: the listed table must carry them.
-    AttributeTargetResolver.entity(context.getAdTab() == null ? null : context.getAdTab().getTable());
+    requireClientAndOrganization(context);
     SFSpec targetSpec = context.getSfEntity().getETGOSFSpec();
     AttributeListRequest request = AttributeListRequest.parse(context.getQueryParams(),
         id -> definition(id, targetSpec));
-    return AttributeListHql.build(request, Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
+    return AttributeListHql.build(request, readableOrganizations());
   }
 
   /** The definition must be active, belong to the request's window (spec) and to a readable client. */

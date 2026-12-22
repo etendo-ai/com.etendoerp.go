@@ -17,6 +17,8 @@
 
 package com.etendoerp.go.schemaforge;
 
+import org.codehaus.jettison.json.JSONObject;
+
 /**
  * A generic, CDI-discovered contribution to every NEO REST list {@code GET}, for features that apply to
  * any spec (they are not one entity's customization, so they cannot be a {@link NeoHandler}).
@@ -80,5 +82,33 @@ public interface NeoListContributor {
    */
   default NeoListNarrowing listNarrowing(NeoContext context) {
     return NeoListNarrowing.none();
+  }
+
+  /**
+   * The key of the conditions this contributor serves inside the {@code criteria} tree (ETP-6828): a leaf
+   * {@code {"<key>": {...}}}, at any depth, so it can be ORed with native conditions
+   * ({@link NeoContributedCriteria}). A contributor that serves them must also take the list page over
+   * ({@link #listPage}), since core cannot fetch it.
+   *
+   * @return the key, or {@code null} when this contributor serves none
+   */
+  default String criteriaKey() {
+    return null;
+  }
+
+  /**
+   * The predicate of one leaf of {@link #criteriaKey()}. It runs before any hook of a {@code _distinct} fetch, so it
+   * must check by itself that the request may use the condition.
+   *
+   * @param context   the list read context
+   * @param condition the leaf's value
+   * @param index     zero-based position of the leaf among the contributed ones of this read
+   * @return the server-side constant predicate over alias {@code e} and its binds, whose names must be unique per
+   *     {@code index} and different from those of {@link #listPage} and {@link #listNarrowing}, unless they carry the
+   *     same value
+   * @throws NeoRefusalException when the condition is refused; the read answers it as is
+   */
+  default NeoListNarrowing criteriaPredicate(NeoContext context, JSONObject condition, int index) {
+    throw new UnsupportedOperationException("No criteria conditions served");
   }
 }

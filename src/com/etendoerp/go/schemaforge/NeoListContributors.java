@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.schemaforge;
 
+import org.codehaus.jettison.json.JSONObject;
 
 /** Runs the {@link NeoListContributor}s discovered by CDI; the only way shared NEO code reaches them. */
 public final class NeoListContributors {
@@ -84,5 +85,28 @@ public final class NeoListContributors {
       narrowing = narrowing.and(contributor.listNarrowing(context));
     }
     return narrowing;
+  }
+
+  /**
+   * The contributor that serves a criteria clause (ETP-6828): the clause is exactly
+   * {@code {"<its criteriaKey>": {...}}}.
+   *
+   * @param clause one clause of a {@code criteria} tree
+   * @return the contributor, or {@code null} for any other clause
+   */
+  static NeoListContributor criteriaOwner(JSONObject clause) {
+    if (clause.length() != 1) {
+      return null;
+    }
+    String key = String.valueOf(clause.keys().next());
+    if (!(clause.opt(key) instanceof JSONObject)) {
+      return null;
+    }
+    for (NeoListContributor contributor : NeoContributorDiscovery.instances(NeoListContributor.class)) {
+      if (key.equals(contributor.criteriaKey())) {
+        return contributor;
+      }
+    }
+    return null;
   }
 }

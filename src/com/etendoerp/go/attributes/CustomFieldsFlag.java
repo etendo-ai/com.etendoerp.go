@@ -158,6 +158,16 @@ public final class CustomFieldsFlag {
     if (context == null || !carriesListParameter(context.getQueryParams())) {
       return null;
     }
+    return refusalForListRead(context);
+  }
+
+  /**
+   * {@link #refusalForListParameters} for a caller that already knows the request carries an attribute list condition.
+   *
+   * @param context the NEO request
+   * @return the refusal, or {@code null} when the request may use attribute list parameters
+   */
+  static NeoResponse refusalForListRead(NeoContext context) {
     NeoResponse disabled = refusalIfDisabled();
     if (disabled != null) {
       return disabled;
@@ -174,7 +184,8 @@ public final class CustomFieldsFlag {
    * Whether the parameters name any attribute list parameter.
    *
    * @param params the request query parameters; may be {@code null}
-   * @return {@code true} when at least one of {@link #LIST_PARAMETERS} is present
+   * @return {@code true} when at least one of {@link #LIST_PARAMETERS} is present, or the {@code criteria} holds an
+   *     attribute condition (ETP-6828)
    */
   static boolean carriesListParameter(Map<String, String> params) {
     if (params == null || params.isEmpty()) {
@@ -185,7 +196,7 @@ public final class CustomFieldsFlag {
         return true;
       }
     }
-    return false;
+    return AttributeListRequest.carriesCriteriaFilter(params);
   }
 
   /**

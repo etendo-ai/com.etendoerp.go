@@ -247,6 +247,21 @@ included, plus the read predicate), see "NEO contract".
     | List (`L`) | `equals`, `notEqual`, `isNull`, `isNotNull`; `value` is one option key or an array of 1-100 keys (any of / none of) |
 
   - **Legacy form**: `min`, `max` (number or date, inclusive), `prefix` (text, case-sensitive) and `equals` (exact).
+- **An attribute condition can be ORed with native ones (ETP-6828).** `attrFilters` entries are always ANDed with the
+  rest of the filter. To combine one any other way, send it inside `criteria` as the leaf `{"attrFilter": {...}}`, at
+  any depth, with the content of an `attrFilters` entry (either form, same validation, refusals and semantics):
+
+  ```json
+  {"_constructor": "AdvancedCriteria", "operator": "or", "criteria": [
+    {"fieldName": "documentStatus", "operator": "equals", "value": "CO"},
+    {"attrFilter": {"definitionId": "<id>", "operator": "iContains", "value": "x"}}]}
+  ```
+
+  It applies to the list, its count and export, `_distinct`, `_summary` and the whole-set totals, under the same flag,
+  window and read-by-id checks as `attrFilters`. At most 20 such leaves per request (`…TooManyFilters`), besides the 20
+  of `attrFilters`. The leaf holds only its `attrFilter` key: next to any other key it is not an attribute condition,
+  and the request fails. How it reaches the query: `docs/neo-headless.md`, *List parameters core reads as query
+  text*. The app sends it only for an advanced filter joined with OR; the public API has no OR and never sends it.
 - Semantics shared by both forms:
   - Only an **active** value row counts. `isNull` = the record has no active value row for the definition
     (`not exists`); `isNotNull` = it has one.

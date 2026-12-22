@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -617,7 +618,7 @@ class NeoReadPredicatesTest {
   private static NeoListAggregateQuery summaryQuery(MockedStatic<NeoListAggregateQuery> aggregates,
       Map<String, String> params, String answer) throws Exception {
     NeoListAggregateQuery query = mock(NeoListAggregateQuery.class);
-    aggregates.when(() -> NeoListAggregateQuery.forParams(params)).thenReturn(query);
+    aggregates.when(() -> NeoListAggregateQuery.forParams(eq(params), any())).thenReturn(query);
     when(query.summaryResponse(any())).thenReturn(answer);
     return query;
   }
@@ -655,7 +656,7 @@ class NeoReadPredicatesTest {
 
       assertEquals("core", NeoReadPredicates.fetchRead(context(QUALIFIER), jsonService, params));
 
-      aggregates.verify(() -> NeoListAggregateQuery.forParams(any()), never());
+      aggregates.verify(() -> NeoListAggregateQuery.forParams(any(), any()), never());
     }
   }
 

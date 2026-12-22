@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -49,7 +50,11 @@ public final class AttributeListRequest {
   static final String FILTER_EQ = "attrFilterEq";
   static final String SORT_DEF = "attrSortDef";
   static final String SORT_DIR = "attrSortDir";
-  private static final int MAX_FILTERS = 20;
+  /** ETP-6828: the key of an attribute condition inside the list's {@code criteria} tree. */
+  static final String CRITERIA_FILTER = "attrFilter";
+  /** The key as a JSON member name: a string value that merely contains it is written with escaped quotes. */
+  private static final Pattern CRITERIA_FILTER_MEMBER = Pattern.compile("\"" + CRITERIA_FILTER + "\"\\s*+:");
+  static final int MAX_FILTERS = 20;
   private static final String OPERAND_MIN = "min";
   private static final String OPERAND_MAX = "max";
   private static final String OPERAND_PREFIX = "prefix";
@@ -197,7 +202,18 @@ public final class AttributeListRequest {
    */
   public static boolean applies(Map<String, String> params) {
     return params != null && (params.containsKey(FILTERS) || params.containsKey(FILTER_DEF)
-        || params.containsKey(SORT_DEF));
+        || params.containsKey(SORT_DEF) || carriesCriteriaFilter(params));
+  }
+
+  /**
+   * Whether the list's {@code criteria} holds an attribute condition ({@value #CRITERIA_FILTER}, ETP-6828).
+   *
+   * @param params the request query parameters
+   * @return true when one of its members is named {@value #CRITERIA_FILTER}
+   */
+  static boolean carriesCriteriaFilter(Map<String, String> params) {
+    String criteria = params.get("criteria");
+    return criteria != null && CRITERIA_FILTER_MEMBER.matcher(criteria).find();
   }
 
   /**
@@ -304,19 +320,32 @@ public final class AttributeListRequest {
       if (!(item instanceof JSONObject)) {
         throw invalid(MSG_FILTER_NOT_OBJECT, FILTERS);
       }
-      JSONObject json = (JSONObject) item;
-      String id = checkedId(json.optString("definitionId", null), FILTERS + "[" + index + "].definitionId");
-      Definition definition = definitions.apply(id);
-      FilterOperands legacy = FilterOperands.read(json::has, key -> optional(json, key),
-          OPERAND_MIN, OPERAND_MAX, OPERAND_PREFIX, OPERAND_EQUALS);
-      if (!json.has(KEY_OPERATOR)) {
-        parsedFilters.add(parseFilter(definition, legacy));
-      } else if (legacy.hasMin || legacy.hasMax || legacy.hasPrefix || legacy.hasEquals) {
-        throw invalid(MSG_MIXED_FILTER_FORMS, FILTERS + "[" + index + "]");
-      } else {
-        parsedFilters.add(parseOperatorFilter(definition, json));
-      }
+      parsedFilters.add(parseFilterObject((JSONObject) item, FILTERS + "[" + index + "]", definitions));
     }
+  }
+
+  /**
+   * Parses one filter object: an {@code attrFilters} entry, or the value of an {@value #CRITERIA_FILTER} condition of
+   * the list's {@code criteria} (ETP-6828).
+   *
+   * @param json        the filter object
+   * @param label       how a refusal names it
+   * @param definitions resolves a definition id to its checked definition; throws when it is not usable
+   * @return the filter
+   * @throws NeoRefusalException (400 {@value #CODE_INVALID_PARAMETER}) when it is malformed or does not fit the type
+   */
+  static Filter parseFilterObject(JSONObject json, String label, Function<String, Definition> definitions) {
+    Definition definition = definitions.apply(
+        checkedId(json.optString("definitionId", null), label + ".definitionId"));
+    FilterOperands legacy = FilterOperands.read(json::has, key -> optional(json, key),
+        OPERAND_MIN, OPERAND_MAX, OPERAND_PREFIX, OPERAND_EQUALS);
+    if (!json.has(KEY_OPERATOR)) {
+      return parseFilter(definition, legacy);
+    }
+    if (legacy.hasMin || legacy.hasMax || legacy.hasPrefix || legacy.hasEquals) {
+      throw invalid(MSG_MIXED_FILTER_FORMS, label);
+    }
+    return parseOperatorFilter(definition, json);
   }
 
   private static String optional(JSONObject json, String key) {

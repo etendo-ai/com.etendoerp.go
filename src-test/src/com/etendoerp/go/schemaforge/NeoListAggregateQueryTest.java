@@ -137,7 +137,7 @@ public class NeoListAggregateQueryTest {
   @Test
   public void forParamsCopiesTheMapDefensivelyAndKeepsItUnmodifiable() {
     Map<String, String> source = params();
-    NeoListAggregateQuery q = NeoListAggregateQuery.forParams(source);
+    NeoListAggregateQuery q = NeoListAggregateQuery.forParams(source, null);
 
     source.put("criteria", "changed");
     source.remove("_startRow");
@@ -158,7 +158,7 @@ public class NeoListAggregateQueryTest {
   public void forParamsLeavesStrippingToTheCaller() {
     // Unlike remember(), forParams trusts the caller: the distinct fetch strips _distinct, sort
     // and id itself before the query service is created.
-    NeoListAggregateQuery q = NeoListAggregateQuery.forParams(params());
+    NeoListAggregateQuery q = NeoListAggregateQuery.forParams(params(), null);
 
     assertEquals("x", q.filterParams().get("_distinct"));
     assertEquals("name", q.filterParams().get("_sortBy"));
@@ -277,7 +277,7 @@ public class NeoListAggregateQueryTest {
   }
 
   private static NeoListAggregateQuery filtered() {
-    return NeoListAggregateQuery.forParams(Map.of("criteria", "{}"));
+    return NeoListAggregateQuery.forParams(Map.of("criteria", "{}"), null);
   }
 
   private String hql() {

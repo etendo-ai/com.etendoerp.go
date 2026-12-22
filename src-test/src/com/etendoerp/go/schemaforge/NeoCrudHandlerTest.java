@@ -1413,7 +1413,7 @@ class NeoCrudHandlerTest {
             new Class<?>[] { Tab.class, Map.class, NeoContext.class }, adTab, params, context);
 
         assertRefusedWith400(response, JsonConstants.SORTBY_PARAMETER);
-        agg.verify(() -> NeoListAggregateQuery.forParams(any()), never());
+        agg.verify(() -> NeoListAggregateQuery.forParams(any(), any()), never());
       }
     }
 
@@ -3516,7 +3516,7 @@ class NeoCrudHandlerTest {
     private NeoListAggregateQuery stubQuery(MockedStatic<NeoListAggregateQuery> agg,
         ArgumentCaptor<Map<String, String>> paramsCaptor, List<Object> rows) {
       NeoListAggregateQuery query = mock(NeoListAggregateQuery.class);
-      agg.when(() -> NeoListAggregateQuery.forParams(paramsCaptor.capture())).thenReturn(query);
+      agg.when(() -> NeoListAggregateQuery.forParams(paramsCaptor.capture(), any())).thenReturn(query);
       when(query.distinctValues(anyString(), any(), any(), anyInt(), anyInt())).thenReturn(rows);
       return query;
     }
@@ -3585,7 +3585,7 @@ class NeoCrudHandlerTest {
 
         assertSame(refusal, result);
         assertEquals(403, result.getHttpStatus());
-        agg.verify(() -> NeoListAggregateQuery.forParams(any()), never());
+        agg.verify(() -> NeoListAggregateQuery.forParams(any(), any()), never());
       }
     }
 
@@ -4072,7 +4072,7 @@ class NeoCrudHandlerTest {
         mpMock.when(ModelProvider::getInstance).thenReturn(mp);
         stubProperty(mp, "C_Order", "status", true);
         NeoListAggregateQuery query = mock(NeoListAggregateQuery.class);
-        agg.when(() -> NeoListAggregateQuery.forParams(any())).thenReturn(query);
+        agg.when(() -> NeoListAggregateQuery.forParams(any(), any())).thenReturn(query);
         when(query.distinctValues(anyString(), any(), any(), anyInt(), anyInt()))
             .thenThrow(new RuntimeException("DB error"));
 
@@ -4180,7 +4180,7 @@ class NeoCrudHandlerTest {
         NeoResponse result = invokeDistinctFetch(adTab, params, context);
 
         assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, result.getHttpStatus());
-        agg.verify(() -> NeoListAggregateQuery.forParams(any()), never());
+        agg.verify(() -> NeoListAggregateQuery.forParams(any(), any()), never());
       }
     }
 

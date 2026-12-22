@@ -131,11 +131,28 @@ public final class NeoQueryParamGuard {
    * @return {@code false} when core would splice part of the value into the HQL text
    */
   public static boolean isAcceptable(String name, String value) {
+    return isAcceptable(name, value, false);
+  }
+
+  /**
+   * {@link #isAcceptable(String, String)} for a request as received: its {@code criteria} may also hold the leaves a
+   * {@link NeoListContributor} serves (ETP-6828). {@link NeoContributedCriteria#rewrite} takes them out before the
+   * strict check of the map handed to core, which refuses any that is left.
+   *
+   * @param name  the parameter name
+   * @param value its value as received
+   * @return {@code false} when core would splice part of the value into the HQL text
+   */
+  static boolean isAcceptableOnRequest(String name, String value) {
+    return isAcceptable(name, value, true);
+  }
+
+  private static boolean isAcceptable(String name, String value, boolean contributedAllowed) {
     if (StringUtils.isBlank(value)) {
       return true;
     }
     if (CRITERIA.equals(name)) {
-      return isSafeCriteria(value);
+      return isSafeCriteria(value, contributedAllowed);
     }
     if (JsonConstants.SORTBY_PARAMETER.equals(name) || JsonConstants.ORDERBY_PARAMETER.equals(name)) {
       return isPlainSortExpression(value);
@@ -218,17 +235,17 @@ public final class NeoQueryParamGuard {
    * a real one (core's write-back of an array, and NEO's own rewrites of the criteria before core
    * reads it, both produce that text).
    */
-  private static boolean isSafeCriteria(String raw) {
+  private static boolean isSafeCriteria(String raw, boolean contributedAllowed) {
     if (raw.contains(JsonConstants.IN_PARAMETER_SEPARATOR)) {
       return false;
     }
     try {
       if (raw.startsWith("[")) {
         JSONArray clauses = BoundedJsonParser.parseArray(raw);
-        return !writesBackSeparator(clauses) && areSafeClauses(clauses);
+        return !writesBackSeparator(clauses) && areSafeClauses(clauses, contributedAllowed);
       }
       JSONObject clause = BoundedJsonParser.parseObject(raw);
-      return !writesBackSeparator(clause) && isSafeClause(clause);
+      return !writesBackSeparator(clause) && isSafeClause(clause, contributedAllowed);
     } catch (JSONException e) {
       // MalformedJsonException included: what cannot be parsed here is not handed to core either
       return false;
@@ -240,10 +257,11 @@ public final class NeoQueryParamGuard {
     return String.valueOf(parsed).contains(JsonConstants.IN_PARAMETER_SEPARATOR);
   }
 
-  private static boolean areSafeClauses(JSONArray clauses) throws JSONException {
+  private static boolean areSafeClauses(JSONArray clauses, boolean contributedAllowed)
+      throws JSONException {
     for (int i = 0; i < clauses.length(); i++) {
       Object clause = clauses.get(i);
-      if (!(clause instanceof JSONObject) || !isSafeClause((JSONObject) clause)) {
+      if (!(clause instanceof JSONObject) || !isSafeClause((JSONObject) clause, contributedAllowed)) {
         return false;
       }
     }
@@ -253,30 +271,44 @@ public final class NeoQueryParamGuard {
   /**
    * One clause, at any depth: never {@code exists} nor a key named {@code existsQuery}; a
    * composite ({@code and}/{@code or}/{@code not}, or any clause with a nested {@code criteria}
-   * array) has every nested clause checked; any other clause is a leaf and names its field.
+   * array) has every nested clause checked; any other clause is a leaf and names its field, or,
+   * where allowed, is one a list contributor serves.
    */
-  private static boolean isSafeClause(JSONObject clause) throws JSONException {
-    Iterator<?> keys = clause.keys();
-    while (keys.hasNext()) {
-      if (KEY_EXISTS_QUERY.equals(String.valueOf(keys.next()).toLowerCase(Locale.ROOT))) {
-        return false;
-      }
-    }
-    Object operatorValue = clause.opt(KEY_OPERATOR);
-    String operator = operatorValue == null ? null
-        : operatorValue.toString().trim().toLowerCase(Locale.ROOT);
-    if (OPERATOR_EXISTS.equals(operator)) {
+  private static boolean isSafeClause(JSONObject clause, boolean contributedAllowed)
+      throws JSONException {
+    if (carriesExists(clause)) {
       return false;
     }
+    NeoListContributor owner = contributedAllowed ? NeoListContributors.criteriaOwner(clause) : null;
+    if (owner != null) {
+      return !carriesExists(clause.getJSONObject(owner.criteriaKey()));
+    }
+    String operator = operatorOf(clause);
     Object nested = clause.opt(KEY_CRITERIA);
     boolean composite = operator != null && COMPOSITE_OPERATORS.contains(operator);
     if (nested != null && !(nested instanceof JSONArray)) {
       return !composite && hasFieldName(clause);
     }
-    if (nested != null && !areSafeClauses((JSONArray) nested)) {
+    if (nested != null && !areSafeClauses((JSONArray) nested, contributedAllowed)) {
       return false;
     }
     return composite || nested != null || hasFieldName(clause);
+  }
+
+  /** Whether the object is an {@code exists} clause or has a key named {@code existsQuery}. */
+  private static boolean carriesExists(JSONObject clause) {
+    Iterator<?> keys = clause.keys();
+    while (keys.hasNext()) {
+      if (KEY_EXISTS_QUERY.equals(String.valueOf(keys.next()).toLowerCase(Locale.ROOT))) {
+        return true;
+      }
+    }
+    return OPERATOR_EXISTS.equals(operatorOf(clause));
+  }
+
+  private static String operatorOf(JSONObject clause) {
+    Object operator = clause.opt(KEY_OPERATOR);
+    return operator == null ? null : operator.toString().trim().toLowerCase(Locale.ROOT);
   }
 
   private static boolean hasFieldName(JSONObject clause) {

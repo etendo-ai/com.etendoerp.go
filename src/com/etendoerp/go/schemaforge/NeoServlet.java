@@ -394,7 +394,7 @@ public class NeoServlet extends HttpBaseServlet {
         continue;
       }
       for (String value : values) {
-        if (!NeoQueryParamGuard.isAcceptable(name, value)) {
+        if (!NeoQueryParamGuard.isAcceptableOnRequest(name, value)) {
           return name;
         }
       }
