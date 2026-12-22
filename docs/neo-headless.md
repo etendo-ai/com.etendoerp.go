@@ -1535,6 +1535,14 @@ context did not change is skipped, so legacy data does not start failing.
 **The context** is the merged record: the parent, overlaid by the stored row, overlaid by the
 incoming values, plus the tab's literal auxiliary inputs (ETP-6381).
 
+**The window's direction and the partner role (ETP-6510).** When the record does not say it, the
+window's `IsSOTrx` fills the direction flags. It also adds the partner role (`isCustomer=Y` /
+`isVendor=Y`), but only when the tab's table has an active `IsSOTrx` column
+(`DocumentDirection.isDeclaredBy`): orders, invoices, shipments and receipts. A journal, payment,
+asset, user or bank statement line takes any partner, as its own picker does. MCP
+(`McpSelectorContextHelper`) follows the same rule, for `etendo_selectors` and for names resolved on
+a write; a direction the caller or the parent record sends still adds the role on any table.
+
 **An update is judged under the STORED parent.** When the record exists and has a stored link to
 its parent, that parent decides the context, whatever `parentId` or the link value of the body say.
 On a create the order is: explicit `parentId`, then the link value of the body. A create whose explicit
@@ -1548,9 +1556,9 @@ skipped by the selector check on a create, and on an update that keeps the store
 channel. The app never offers it in a
 picker: it fills it with the record the user is standing on. Its selector belongs to the header
 field and filters for that use, so judging the link refused legitimate parents: the Business Partner
-window is a sales window, so the merged context gets `isCustomer=Y` from the window direction, and
-the default business-partner selector (`ContextParamSelectorPolicy`) then lists customers only.
-Creating an address (`C_BPartner_Location`) under a vendor-only partner from the SPA Contacts
+window is a sales window, so at the time the merged context got `isCustomer=Y` from the window
+direction (no longer, see ETP-6510 above), and the default business-partner selector
+(`ContextParamSelectorPolicy`) then listed customers only. Creating an address (`C_BPartner_Location`) under a vendor-only partner from the SPA Contacts
 window answered 422 `REFERENCE_NOT_ALLOWED`. The link still decides the parent of the merged context.
 Nothing about the parent goes unchecked: `NeoReferenceOwnership` refuses a link value or `parentId`
 of another tenant before this check (`NeoWritePreflight` for REST single and `/batch`, the MCP
