@@ -59,6 +59,8 @@ import org.openbravo.service.db.DalConnectionProvider;
 
 import com.etendoerp.go.schemaforge.data.IncomingDocument;
 import com.etendoerp.go.schemaforge.handlers.ContactTypeRules;
+import com.etendoerp.go.schemaforge.ocr.InboxDocument;
+import com.etendoerp.go.schemaforge.ocr.InboxTaxIdKey;
 import com.etendoerp.go.schemaforge.ocr.InvoiceInboxTotals;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups;
 
@@ -88,6 +90,8 @@ final class InvoiceInboxConfirmWork {
   private static final String SPEC_INVOICE = "purchase-invoice";
   private static final String KEY_FAILED_AT = "failedAt";
   private static final String KEY_DETAIL = "detail";
+  /** The kind of the creation lock of the address of an existing vendor (ETP-6843). */
+  private static final String KIND_VENDOR_ADDRESS = InvoiceInboxVendorAddressRefresh.LOCK_KIND;
   private static final String OP_VENDOR = "bp";
   private static final String OP_ADDRESS = "loc";
   private static final String OP_INVOICE = "inv";
@@ -144,20 +148,41 @@ final class InvoiceInboxConfirmWork {
      * producer did not read it, in which case {@link #matchingOrRead()} reads it.
      */
     final JSONArray matching;
+    /** The vendor this unit created, {@code null} when it created none (ETP-6843). */
+    final String vendorId;
+    /**
+     * ETP-6843: what the confirmation linked to records another document created meanwhile
+     * ({@code {vendor, products}}), {@code null} when it linked nothing.
+     */
+    JSONObject linkedAtConfirm;
+    /** ETP-6843 CP-01: the confirmation created the address of the EXISTING vendor it linked. */
+    boolean createdVendorAddress;
 
     Done(String invoiceId, boolean adjusted, boolean createdVendor, int createdProducts,
         boolean totalMismatch) {
-      this(invoiceId, adjusted, createdVendor, createdProducts, totalMismatch, null);
+      this(invoiceId, adjusted, createdVendor, createdProducts, totalMismatch, null, null);
     }
 
     Done(String invoiceId, boolean adjusted, boolean createdVendor, int createdProducts,
         boolean totalMismatch, JSONArray matching) {
+      this(invoiceId, adjusted, createdVendor, createdProducts, totalMismatch, matching, null);
+    }
+
+    Done(String invoiceId, boolean adjusted, boolean createdVendor, int createdProducts,
+        boolean totalMismatch, JSONArray matching, String vendorId) {
+      this.vendorId = vendorId;
       this.totalMismatch = totalMismatch;
       this.invoiceId = invoiceId;
       this.adjusted = adjusted;
       this.createdVendor = createdVendor;
       this.createdProducts = createdProducts;
       this.matching = matching;
+    }
+
+    /** Records what the confirmation linked to existing records (ETP-6843); returns this. */
+    Done withLinked(JSONObject linked) {
+      this.linkedAtConfirm = linked;
+      return this;
     }
 
     /** The per-line matching of the invoice: the one this unit read, else read now; never null. */
@@ -177,6 +202,7 @@ final class InvoiceInboxConfirmWork {
   private String vendorId;
   private String locationId;
   private boolean createdVendor;
+  private boolean createdAddress;
 
   private InvoiceInboxConfirmWork(IncomingDocument row, JSONObject document, OcrLookups lookups) {
     this.row = row;
@@ -216,8 +242,10 @@ final class InvoiceInboxConfirmWork {
       afterCommit();
       // Read-only, and never failing: it is information about a document already committed.
       JSONArray matching = PurchaseInvoiceMatchingReport.forInvoiceOrEmpty(invoiceId);
-      return new Done(invoiceId, adjusted, work.createdVendor, work.productIds.size(), mismatch,
-          matching);
+      Done done = new Done(invoiceId, adjusted, work.createdVendor, work.productIds.size(),
+          mismatch, matching, work.createdVendor ? work.vendorId : null);
+      done.createdVendorAddress = work.createdAddress;
+      return done;
     } catch (JSONException | IOException e) {
       log.warn("Inbox confirm: the unit failed: {}", e.getMessage());
       throw new Stop(InvoiceInboxFailureDetail.of(InvoiceInboxFailureDetail.COMPLETION_ERROR));
@@ -255,6 +283,8 @@ final class InvoiceInboxConfirmWork {
       BusinessPartner supplier = OBDal.getInstance().get(BusinessPartner.class, vendorId);
       supplier.setPOPaymentTerms(paymentTerm);
       OBDal.getInstance().save(supplier);
+    } else if (createdAddress) {
+      locationId = created.get(OP_ADDRESS);
     }
     for (int i = 0; i < lines.length(); i++) {
       String id = created.get(OP_PRODUCT + i);
@@ -273,19 +303,54 @@ final class InvoiceInboxConfirmWork {
       }
       locationId = lookups.vendorAddress(vendorId).locationId();
       if (StringUtils.isBlank(locationId)) {
-        throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
+        planLinkedAddress(ops);
       }
       return;
     }
     JSONObject extracted = vendor.optJSONObject(K_EXTRACTED);
     List<InvoiceInboxConfirmSeeds.CountryRow> countries = InvoiceInboxLiveChecks.countries();
-    String countryId = InvoiceInboxConfirmSeeds.countryId(
-        InvoiceInboxConfirmSeeds.printedCountry(extracted), countries);
     if (!S_NEW.equals(vendor.optString(K_STATE, ""))) {
       throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
     }
-    // The same rule the review told (ETP-6361): an identifier with the fields, never the raw
-    // "Missing required field(s): streetName" of the address handler.
+    String countryId = usableCountryId(extracted, countries);
+    boolean categoryType = ContactTypeRules.isEnabled();
+    String category = InvoiceInboxConfirmLookups.purchaseContactCategory(
+        row.getClient().getId());
+    if (category == null && categoryType) {
+      // The popup stops here too: never a customer-only contact by accident.
+      throw new Stop(InvoiceInboxFailureDetail.of(InvoiceInboxFailureDetail.NO_VENDOR_CATEGORY));
+    }
+    ops.put(op(OP_VENDOR, SPEC_CONTACTS, K_BUSINESS_PARTNER, null, withOrganization(
+        withTaxIdKey(InvoiceInboxConfirmSeeds.vendorBody(extracted, categoryType, category),
+            extracted))));
+    ops.put(op(OP_ADDRESS, SPEC_CONTACTS, "locationAddress", OP_VENDOR,
+        InvoiceInboxConfirmSeeds.addressBody(extracted, countryId,
+            checkedRegion(extracted, countryId))
+            .put(K_BUSINESS_PARTNER, BatchService.REF_PREFIX + OP_VENDOR)));
+    createdVendor = true;
+  }
+
+  /**
+   * A vendor block stored before the tax id key existed has none: the key is the suggestion of its
+   * country and tax id, so the handler never validates a foreign tax id as a Spanish NIF (ETP-6843).
+   */
+  private JSONObject withTaxIdKey(JSONObject body, JSONObject extracted) throws JSONException {
+    if (!body.has(InvoiceInboxConfirmSeeds.KEY_TAX_ID_KEY)) {
+      body.put(InvoiceInboxConfirmSeeds.KEY_TAX_ID_KEY, InboxTaxIdKey.effective(lookups, extracted));
+    }
+    return body;
+  }
+
+  /**
+   * The country of the address to create, after the gap rule of a new vendor's address: the same rule
+   * the review told (ETP-6361), an identifier with the fields, never the raw
+   * "Missing required field(s): streetName" of the address handler. Used for a new vendor and for the
+   * address of a linked vendor without any location (ETP-6843).
+   */
+  private static String usableCountryId(JSONObject extracted,
+      List<InvoiceInboxConfirmSeeds.CountryRow> countries) {
+    String countryId = InvoiceInboxConfirmSeeds.countryId(
+        InvoiceInboxConfirmSeeds.printedCountry(extracted), countries);
     InvoiceInboxAddressGap gap = InvoiceInboxAddressGap.of(extracted,
         InvoiceInboxApplyVendorAddress.structuredEnabled(), () -> countries);
     if (gap != null) {
@@ -298,20 +363,43 @@ final class InvoiceInboxConfirmWork {
     if (countryId == null) {
       throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
     }
-    boolean categoryType = ContactTypeRules.isEnabled();
-    String category = InvoiceInboxConfirmLookups.purchaseContactCategory(
-        row.getClient().getId());
-    if (category == null && categoryType) {
-      // The popup stops here too: never a customer-only contact by accident.
-      throw new Stop(InvoiceInboxFailureDetail.of(InvoiceInboxFailureDetail.NO_VENDOR_CATEGORY));
+    return countryId;
+  }
+
+  /**
+   * ETP-6843 CP-01: a linked vendor without a bill-to address. With active locations none of which is a
+   * bill-to one, the confirmation stops (nothing is marked or created); with none at all and the draft
+   * of the document's address (the one the person reviewed), the location is created for the EXISTING
+   * vendor in this same unit, with the pipeline of a new vendor's address, and becomes the invoice's
+   * bill-to. Serialized per vendor and asked again under the lock, so two confirmations of the same
+   * vendor create one address: the second finds the first one's.
+   */
+  private void planLinkedAddress(JSONArray ops) throws JSONException {
+    if (lookups.vendorHasActiveLocation(vendorId)) {
+      throw new Stop(InvoiceInboxConfirmChecks.vendorAddressNotBillTo());
     }
-    ops.put(op(OP_VENDOR, SPEC_CONTACTS, K_BUSINESS_PARTNER, null, withOrganization(
-        InvoiceInboxConfirmSeeds.vendorBody(extracted, categoryType, category))));
-    ops.put(op(OP_ADDRESS, SPEC_CONTACTS, "locationAddress", OP_VENDOR,
-        InvoiceInboxConfirmSeeds.addressBody(extracted, countryId,
-            checkedRegion(extracted, countryId))
-            .put(K_BUSINESS_PARTNER, BatchService.REF_PREFIX + OP_VENDOR)));
-    createdVendor = true;
+    JSONObject draft = vendor.optJSONObject(InboxDocument.K_ADDRESS_DRAFT);
+    if (draft == null) {
+      throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
+    }
+    if (!InvoiceInboxVendorAddressRefresh.vendorWritable(vendorId)) {
+      throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
+    }
+    InvoiceInboxCreationLock.take(KIND_VENDOR_ADDRESS, row.getClient().getId(), vendorId);
+    OcrLookups.Address again = lookups.vendorAddress(vendorId);
+    if (StringUtils.isNotBlank(again.locationId())) {
+      locationId = again.locationId();
+      return;
+    }
+    if (lookups.vendorHasActiveLocation(vendorId)) {
+      throw new Stop(InvoiceInboxConfirmChecks.vendorAddressNotBillTo());
+    }
+    List<InvoiceInboxConfirmSeeds.CountryRow> countries = InvoiceInboxLiveChecks.countries();
+    String countryId = usableCountryId(draft, countries);
+    ops.put(op(OP_ADDRESS, SPEC_CONTACTS, "locationAddress", null,
+        InvoiceInboxConfirmSeeds.addressBody(draft, countryId, checkedRegion(draft, countryId))
+            .put(K_BUSINESS_PARTNER, vendorId).put("parentId", vendorId)));
+    createdAddress = true;
   }
 
   /**

@@ -67,6 +67,8 @@ final class InvoiceInboxMessages {
   static final String UNKNOWN_UOM = "ETGO_InvoiceInboxUnknownUom";
   static final String UNKNOWN_TAX = "ETGO_InvoiceInboxUnknownTax";
   static final String UNKNOWN_REGION = "ETGO_InvoiceInboxUnknownRegion";
+  static final String ADDRESS_NOT_EDITABLE = "ETGO_InvoiceInboxAddressNotEditable";
+  static final String VENDOR_ADDRESS_NOT_BILL_TO = "ETGO_InvoiceInboxVendorAddressNotBillTo";
   static final String REGION_COUNTRY_MISMATCH = "ETGO_InvoiceInboxRegionCountryMismatch";
   static final String INVALID_CURRENCY = "ETGO_InvoiceInboxInvalidCurrency";
   static final String NOT_VALID = "ETGO_InvoiceInboxNotValid";
@@ -75,6 +77,8 @@ final class InvoiceInboxMessages {
   static final String MISSING_EXCHANGE_RATE = "ETGO_InvoiceInboxMissingExchangeRate";
   static final String VENDOR_ADDRESS_MISSING = "ETGO_InvoiceInboxVendorAddressMissing";
   static final String VENDOR_ADDRESS_INCOMPLETE = "ETGO_InvoiceInboxVendorAddressIncomplete";
+  static final String VENDOR_EXISTS = "ETGO_InvoiceInboxVendorExists";
+  static final String PRODUCT_EXISTS = "ETGO_InvoiceInboxProductExists";
   static final String CONFIRM_FAILED = "ETGO_InvoiceInboxConfirmFailed";
   static final String CONFIRM_ATTACH_FAILED = "ETGO_InvoiceInboxConfirmAttachFailed";
   static final String CONFIRM_TOTAL_MISMATCH = "ETGO_InvoiceInboxConfirmTotalMismatch";
@@ -137,6 +141,10 @@ final class InvoiceInboxMessages {
       Map.entry(UNKNOWN_UOM, "The unit of measure does not exist or cannot be used."),
       Map.entry(UNKNOWN_TAX, "The tax does not exist or cannot be used on this document."),
       Map.entry(UNKNOWN_REGION, "The region does not exist or cannot be used."),
+      Map.entry(ADDRESS_NOT_EDITABLE, "The address can only be completed for a linked vendor that "
+          + "has no address at all."),
+      Map.entry(VENDOR_ADDRESS_NOT_BILL_TO, "The vendor has addresses, but none is marked as an "
+          + "invoice address. Mark one as the invoice address in the vendor and confirm again."),
       Map.entry(REGION_COUNTRY_MISMATCH, "The region does not belong to the country of the vendor."),
       Map.entry(INVALID_CURRENCY, "The currency does not exist or cannot be used on this "
           + "document: choose one of the currencies registered for the organization."),
@@ -150,6 +158,11 @@ final class InvoiceInboxMessages {
           + "the invoice date. Add it and confirm again."),
       Map.entry(VENDOR_ADDRESS_MISSING, "The vendor has no usable address. Choose a vendor that "
           + "has one, or add the address to the vendor, and confirm again."),
+      Map.entry(VENDOR_EXISTS, "The vendor of this document already exists in the system. Review "
+          + "the vendor of the document and confirm again."),
+      Map.entry(PRODUCT_EXISTS, "A new product of the document matches several products that already "
+          + "exist in the system. Review the products, choose the right one in the line and "
+          + "confirm again."),
       Map.entry(VENDOR_ADDRESS_INCOMPLETE, "The address of the new vendor is incomplete. Fill in the "
           + "missing address fields of the vendor and confirm again."),
       Map.entry(CONFIRM_FAILED, "The invoice could not be created: @reason@"),

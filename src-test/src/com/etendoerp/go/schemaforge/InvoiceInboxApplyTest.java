@@ -2263,6 +2263,137 @@ class InvoiceInboxApplyTest {
     assertFalse(extracted.has("regionName"));
   }
 
+  // ------------------------------------------------------------------ newVendor tax id key
+
+  private static final String KEYED_VENDOR = "{state:'new',candidates:[],extracted:{name:'ACME SL',"
+      + "taxId:'B1',countryName:'Spain',taxIdKey:'1'},addressState:'UNKNOWN',locationId:null}";
+
+  private JSONObject extractedVendor() throws Exception {
+    return header().getJSONObject("vendor").getJSONObject("extracted");
+  }
+
+  @Test
+  void aPickedTaxIdKeyIsStoredAndMarksTheDocument() throws Exception {
+    useVendor(KEYED_VENDOR);
+
+    assertSaved(apply("{op:'newVendor',fields:{taxIdKey:'4'}}"));
+
+    assertEquals("4", extractedVendor().getString("taxIdKey"));
+    assertTrue(state.adjusted);
+  }
+
+  @Test
+  void aTaxIdKeyThatIsNotOneToSevenIsRefusedAndNothingIsStored() throws Exception {
+    useVendor(KEYED_VENDOR);
+    String before = commit();
+
+    for (String bad : new String[] { "''", "'  '", "null", "'8'", "'0'", "'x'", "'12'" }) {
+      NeoResponse response = apply("{op:'newVendor',fields:{taxIdKey:" + bad + "}}");
+
+      assertEquals(422, response.getHttpStatus(), bad);
+      assertEquals("invalid_value", response.getBody().getJSONObject("error").getString("code"), bad);
+      assertEquals("taxIdKey", response.getBody().getJSONObject("error").getString("field"), bad);
+    }
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void resendingTheStoredTaxIdKeyIsANoOp() throws Exception {
+    useVendor(KEYED_VENDOR);
+    String before = commit();
+
+    assertSaved(apply("{op:'newVendor',fields:{taxIdKey:'1'}}"));
+
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void changingTheCountryMovesAKeyThatIsStillTheSuggestion() throws Exception {
+    useVendor(KEYED_VENDOR);
+    when(lookups.countryFactsByPrinted("Spain")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("ES", true)));
+    when(lookups.countryFactsByPrinted("Argentina")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("AR", false)));
+
+    assertSaved(apply("{op:'newVendor',fields:{countryName:'Argentina'}}"));
+
+    assertEquals("Argentina", extractedVendor().getString("countryName"));
+    assertEquals("4", extractedVendor().getString("taxIdKey"));
+    assertTrue(state.adjusted);
+  }
+
+  @Test
+  void changingTheTaxIdMovesAKeyThatIsStillTheSuggestion() throws Exception {
+    useVendor(KEYED_VENDOR);
+    when(lookups.countryFactsByPrinted("Spain")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("ES", true)));
+
+    assertSaved(apply("{op:'newVendor',fields:{taxId:'DE811128135'}}"));
+
+    assertEquals("2", extractedVendor().getString("taxIdKey"), "an EU VAT prefix under Spain");
+  }
+
+  @Test
+  void aKeyThePersonSetIsNeverOverriddenByAChangedCountry() throws Exception {
+    useVendor("{state:'new',candidates:[],extracted:{name:'ACME SL',taxId:'B1',countryName:'Spain',"
+        + "taxIdKey:'3'},addressState:'UNKNOWN',locationId:null}");
+    when(lookups.countryFactsByPrinted("Argentina")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("AR", false)));
+
+    assertSaved(apply("{op:'newVendor',fields:{countryName:'Argentina'}}"));
+
+    assertEquals("3", extractedVendor().getString("taxIdKey"));
+    assertEquals("Argentina", extractedVendor().getString("countryName"));
+  }
+
+  @Test
+  void aKeySentWithTheCountryIsThePersonsOwn() throws Exception {
+    useVendor(KEYED_VENDOR);
+    when(lookups.countryFactsByPrinted("Argentina")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("AR", false)));
+
+    assertSaved(apply("{op:'newVendor',fields:{countryName:'Argentina',taxIdKey:'5'}}"));
+
+    assertEquals("5", extractedVendor().getString("taxIdKey"));
+  }
+
+  @Test
+  void aDocumentStoredWithoutTheKeyIsComparedAsTheSuggestion() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    when(lookups.countryFactsByPrinted("Spain")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("ES", true)));
+    String before = commit();
+
+    assertSaved(apply("{op:'newVendor',fields:{taxIdKey:'1'}}"));
+
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void aLegacyDocumentPickingAnotherKeyStoresItAndMarks() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    when(lookups.countryFactsByPrinted("Spain")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("ES", true)));
+
+    assertSaved(apply("{op:'newVendor',fields:{taxIdKey:'4'}}"));
+
+    assertEquals("4", extractedVendor().getString("taxIdKey"));
+    assertTrue(state.adjusted);
+  }
+
+  @Test
+  void aLegacyDocumentChangingTheCountryStoresTheNewSuggestion() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    when(lookups.countryFactsByPrinted("Spain")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("ES", true)));
+    when(lookups.countryFactsByPrinted("France")).thenReturn(
+        Optional.of(new OcrLookups.CountryFacts("FR", true)));
+
+    assertSaved(apply("{op:'newVendor',fields:{countryName:'France'}}"));
+
+    assertEquals("2", extractedVendor().getString("taxIdKey"));
+  }
+
   // ------------------------------------------------------------------ selectProduct
 
   private void useProduct(int position, String productJson) throws Exception {

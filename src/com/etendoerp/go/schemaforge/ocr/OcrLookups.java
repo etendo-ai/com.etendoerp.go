@@ -33,7 +33,7 @@ import java.util.Optional;
  * {@link AddressState#UNKNOWN} / unknown flags, never an exception, because the review must still
  * answer. Nothing here creates or changes anything.</p>
  */
-public interface OcrLookups extends OcrSupplierMemory {
+public interface OcrLookups extends OcrSupplierMemory, OcrVendorAddressLookups {
 
   /** A business partner as the selector lists it. */
   final class Party {
@@ -87,6 +87,15 @@ public interface OcrLookups extends OcrSupplierMemory {
    * @param countryId the id of the country it belongs to
    */
   record RegionRef(String id, String name, String countryId) {
+  }
+
+  /**
+   * What the tax id key suggestion needs of a country (ETP-6843).
+   *
+   * @param isoCode   the ISO code of the country
+   * @param euCountry whether it is flagged as an EU country ({@code C_Country.EM_Eucntry_IsEuCountry})
+   */
+  record CountryFacts(String isoCode, boolean euCountry) {
   }
 
   /** What the review panel shows of a vendor next to its name (ETP-6050). */

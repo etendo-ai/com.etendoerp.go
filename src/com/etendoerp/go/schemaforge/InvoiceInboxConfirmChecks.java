@@ -45,6 +45,7 @@ import org.openbravo.model.common.currency.Currency;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 
 import com.etendoerp.go.schemaforge.data.IncomingDocument;
+import com.etendoerp.go.schemaforge.ocr.InboxDocument;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups;
 
 /**
@@ -174,7 +175,32 @@ final class InvoiceInboxConfirmChecks {
       return missingRate(row, document);
     }
     JSONObject gap = verdict.getDetails().optJSONObject(InvoiceInboxLiveChecks.VENDOR_ADDRESS);
-    return gap == null ? vendorAddressMissing() : vendorAddressIncomplete(gap);
+    if (gap != null) {
+      return vendorAddressIncomplete(gap);
+    }
+    return linkedWithoutBillTo(document, row) ? vendorAddressNotBillTo() : vendorAddressMissing();
+  }
+
+  /**
+   * Whether the document's vendor is a linked one that has active locations, none of them a bill-to
+   * one (ETP-6843 CP-01): the refusal then says so (nothing is marked or created for it).
+   */
+  private static boolean linkedWithoutBillTo(JSONObject document, IncomingDocument row) {
+    JSONObject vendor = InvoiceInboxVendorAddressRefresh.linkedVendor(document);
+    if (vendor == null) {
+      return false;
+    }
+    Optional<OcrLookups> lookups = InvoiceInboxReview.lookupsFor(row.getTargetType());
+    String vendorId = vendor.optString(K_ID, "");
+    return InvoiceInboxVendorAddressRefresh.live(vendorId, lookups).state()
+        == OcrLookups.AddressState.MISSING
+        && InvoiceInboxVendorAddressRefresh.hasActiveLocation(vendorId, lookups);
+  }
+
+  /** 422 {@code vendor_address_not_bill_to}: the vendor has addresses, none an invoice one. */
+  static NeoResponse vendorAddressNotBillTo() {
+    return InvoiceInboxEditGate.refuse(422, InvoiceInboxConfirm.CODE_VENDOR_ADDRESS_NOT_BILL_TO,
+        InvoiceInboxMessages.VENDOR_ADDRESS_NOT_BILL_TO, null);
   }
 
   /**
@@ -237,6 +263,16 @@ final class InvoiceInboxConfirmChecks {
       return null;
     }
     OcrLookups.Address address = lookups.vendorAddress(vendor.optString(K_ID));
-    return address.state() == OcrLookups.AddressState.MISSING ? vendorAddressMissing() : null;
+    if (address.state() != OcrLookups.AddressState.MISSING) {
+      return null;
+    }
+    if (InvoiceInboxVendorAddressRefresh.hasActiveLocation(vendor.optString(K_ID),
+        Optional.of(lookups))) {
+      return vendorAddressNotBillTo();
+    }
+    // no location at all: with the address of the document to create it from, the confirmation does
+    // (its gap rules were judged with the verdict); without one it is the missing address
+    return vendor.optJSONObject(InboxDocument.K_ADDRESS_DRAFT) != null ? null
+        : vendorAddressMissing();
   }
 }

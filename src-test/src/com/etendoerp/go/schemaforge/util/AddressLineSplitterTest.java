@@ -113,4 +113,60 @@ class AddressLineSplitterTest {
     assertParts("s/n", "", "", AddressLineSplitter.split("s/n"));
     assertParts("Calle Mayor", "45", "", AddressLineSplitter.split("  Calle Mayor   45  "));
   }
+
+  @Test
+  @DisplayName("ETP-6843: ordinary addresses keep splitting as before")
+  void ordinaryAddressesRegression() {
+    assertParts("Calle Mayor", "12", "", AddressLineSplitter.split("Calle Mayor, 12"));
+    assertParts("Calle Mayor", "12", "", AddressLineSplitter.split("Calle Mayor 12"));
+    assertParts("Calle Industria", "12", "",
+        AddressLineSplitter.split("Calle Industria 12, 39600 Malia\u00f1o", "39600", "Malia\u00f1o"));
+    assertParts("Avda. de la Constituci\u00f3n", "", "",
+        AddressLineSplitter.split("Avda. de la Constituci\u00f3n s/n"));
+    assertParts("Calle Mayor", "10", "2\u00baB", AddressLineSplitter.split("Calle Mayor 10, 2\u00baB"));
+    assertParts("Paseo", "3", "1\u00baA", AddressLineSplitter.split("Paseo 3 1\u00baA"));
+    assertParts("Pol\u00edgono La Cerrada, parcela", "9", "",
+        AddressLineSplitter.split("Pol\u00edgono La Cerrada, parcela, 9"));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-19: a kilometre marker at the end of the line splits nothing: the whole line is the street")
+  void aKilometreMarkerSplitsNothing() {
+    for (String line : new String[] { "Ruta Provincial 15 km 29,5", "Ruta 8 km 50", "Ruta 8 - km 50",
+        "Ruta 8 KM. 50.5", "Ruta 8 km50", "Ruta 8 km. 50", "Ruta 8, Km 50", "Ruta 8 Km. 12,75" }) {
+      assertParts(line, "", "", AddressLineSplitter.split(line));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-19: the postal code and city are stripped before the kilometre marker is looked for")
+  void aKilometreLineWithPostalCodeAndCity() {
+    assertParts("Ruta Provincial 15 km 29,5", "", "", AddressLineSplitter.split(
+        "Ruta Provincial 15 km 29,5, 5507 Agrelo", "5507", "Agrelo"));
+    assertParts("Ruta 8 km 50", "", "", AddressLineSplitter.split("Ruta 8 km 50 5507 Agrelo", "5507", "Agrelo"));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-19: what looks like a km marker but is not one keeps its ordinary split")
+  void notAKilometreMarker() {
+    // "km" must be a whole word, and the number must come after it
+    assertParts("Pokm", "3", "", AddressLineSplitter.split("Pokm 3"));
+    AddressLineSplitter.Parts notMarker = AddressLineSplitter.split("Ruta 8 5 km");
+    assertEquals("", notMarker.number(), "no number is taken from a line that ends in km");
+  }
+
+  @Test
+  @DisplayName("a line that is only a kilometre marker is whole too: street \"km 5\", number empty")
+  void aLoneKilometreMarkerIsTheWholeStreet() {
+    assertParts("km 5", "", "", AddressLineSplitter.split("km 5"));
+    assertParts("Km. 12,5", "", "", AddressLineSplitter.split("Km. 12,5"));
+  }
+
+  @Test
+  @DisplayName("ETP-6843: a lone comma between two digits is a decimal mark, the line is not split")
+  void decimalCommaIsNotASeparator() {
+    assertParts("Calle Mayor 12,5", "", "", AddressLineSplitter.split("Calle Mayor 12,5"));
+    // a comma followed by a space is still a separator
+    assertParts("Calle Mayor", "12", "", AddressLineSplitter.split("Calle Mayor, 12"));
+  }
 }
