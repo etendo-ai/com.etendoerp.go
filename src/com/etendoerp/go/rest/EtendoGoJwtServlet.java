@@ -3091,6 +3091,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       // ETP-4798: the session token below still comes back, so the user keeps filling in the
       // onboarding form and their draft keeps saving. What the unconfirmed address blocks is the
       // one irreversible, costly step — creating the tenant in handleOnboarding.
+      // ETP-6778: that session (and the legacy token and any password) only lives until the
+      // address is confirmed; confirming revokes them all (endPreConfirmationAccess), so whoever
+      // typed somebody else's address does not keep access once its owner confirms.
       issueEmailVerification(account, normalizedLanguage, true);
 
       if (createCookieSession) {
@@ -3418,6 +3421,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       return new SsoAccount(created, true);
     }
     boolean confirming = EmailVerificationDalHelper.isEmailVerificationPending(account);
+    if (confirming) {
+      // ETP-6778: the provider vouched for the address; whatever was opened before that proof is
+      // closed. The session of this sign-in is created by the caller afterwards, so it survives.
+      endPreConfirmationAccess(account);
+    }
     EtendoGoJwtDalHelper.updateSsoSession(account, assertion.getEmail(), sessionToken, loginAt);
     if (confirming) {
       // ETP-6082: an account registered by the form and confirmed by signing in with its
@@ -3425,6 +3433,33 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       reportConfirmedAccount(account);
     }
     return new SsoAccount(account, false);
+  }
+
+  /**
+   * ETP-6778: ends every credential an account could hold before its address was proven: all its
+   * cookie sessions, and the legacy token, local password and reset token on the row. Called by the
+   * three confirming paths, only after the link token or the provider assertion has resolved to an
+   * account, so an invalid token never signs anybody out.
+   *
+   * <p>It commits nothing: the confirming call that follows commits it with the verification
+   * itself, and if that fails the handler's rollback leaves nothing revoked.
+   */
+  private void endPreConfirmationAccess(Account account) {
+    goSessionService.revokeAllForAccount(account.getId());
+    EmailVerificationDalHelper.dropUnprovenCredentials(account, new Date());
+  }
+
+  /**
+   * ETP-6778: true while the account's address is unproven. Environments are matched to an account
+   * by email only, so an {@code AD_User} invited before its person registered would otherwise be
+   * enterable by whoever typed that address, and the Etendo JWT, OAuth2 tokens and API keys minted
+   * from there outlive any session revocation. Entry is refused until the address is confirmed.
+   * Unlike the onboarding gate this fails closed: an error answers 500 inside each handler.
+   *
+   * <p>follow-up: Treat accepting a company invitation as proof of the address
+   */
+  private static boolean isAddressUnproven(Account account) {
+    return EmailVerificationDalHelper.isEmailVerificationPending(account);
   }
 
   /**
@@ -3674,6 +3709,12 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * {@link EtendoGoJwtDalHelper#consumeEmailVerification} leaves the token hash in place: once the
    * address is confirmed the token grants nothing, so replaying it within its TTL is a no-op rather
    * than something worth defending against.
+   *
+   * <p>ETP-6778: the first confirmation revokes every session of the account and drops the
+   * credentials it held before the proof ({@link #endPreConfirmationAccess}), because whoever
+   * typed the address at sign-up held them. Since this endpoint opens no session, that includes the
+   * browser that clicked the link, which signs in again from the login screen. A repeated click
+   * on an already confirmed account revokes nothing.
    */
   private void handleVerifyEmail(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
@@ -3711,6 +3752,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         return;
       }
       if (!EmailVerificationDalHelper.isEmailVerified(account)) {
+        // ETP-6778: the token is valid and the account resolved. This opens no session, so it
+        // signs out every browser of the account, the one that clicked included.
+        endPreConfirmationAccess(account);
         EmailVerificationDalHelper.consumeEmailVerification(account, new Date());
         reportConfirmedAccount(account);
       }
@@ -5405,8 +5449,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       List<User> environmentUsers = SupportAccessGuard.isSupportSession(
           authenticated.sessionRecord)
               ? supportEnvironmentUsers(authenticated.sessionRecord)
-              : new ArrayList<>(
-                  EtendoGoJwtDalHelper.findEnvironmentUsersByAccountEmail(account.getEmail()));
+              : environmentUsersOf(account);
       // One query for every tenant on the page, resolved before the sort rather than inside it.
       // Built per request and passed down as a parameter — never cached in a field or a
       // ThreadLocal, because Tomcat pools request threads and the next request on this thread
@@ -5460,6 +5503,18 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     } finally {
       OBContext.restorePreviousMode();
     }
+  }
+
+  /**
+   * ETP-6778: the environments of an ordinary account, matched by email. An account whose address
+   * is still unproven has none, however many {@code AD_User} rows carry that email.
+   */
+  private static List<User> environmentUsersOf(Account account) {
+    if (isAddressUnproven(account)) {
+      return new ArrayList<>();
+    }
+    return new ArrayList<>(
+        EtendoGoJwtDalHelper.findEnvironmentUsersByAccountEmail(account.getEmail()));
   }
 
   /**
@@ -5624,6 +5679,12 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         return;
       }
 
+      // ETP-6778: a raw Etendo JWT outlives every session, so it is not minted for an address
+      // nobody has proven. Fails closed: an error above answers 500, never a token.
+      if (isAddressUnproven(account)) {
+        writeEmailNotVerified(response);
+        return;
+      }
       if (!EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(accountEmail, userId)) {
         writeError(response, HttpServletResponse.SC_FORBIDDEN,
             "User does not belong to this account");
@@ -7657,10 +7718,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       OBContext.restorePreviousMode();
     }
     if (pending) {
-      writeError(response, HttpServletResponse.SC_FORBIDDEN, CODE_EMAIL_NOT_VERIFIED,
-          EMAIL_NOT_VERIFIED_MESSAGE, EMAIL_NOT_VERIFIED_MESSAGE);
+      writeEmailNotVerified(response);
     }
     return pending;
+  }
+
+  private void writeEmailNotVerified(HttpServletResponse response) throws IOException {
+    writeError(response, HttpServletResponse.SC_FORBIDDEN, CODE_EMAIL_NOT_VERIFIED,
+        EMAIL_NOT_VERIFIED_MESSAGE, EMAIL_NOT_VERIFIED_MESSAGE);
   }
 
   private void sendAuthEmailBestEffort(String contractName, Runnable sendAction) {
@@ -7766,6 +7831,10 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    *
    * <p>Only this POST spends the link. The page the mail links to asks for a click first, so a
    * mail scanner that opens the URL spends nothing.
+   *
+   * <p>ETP-6778: when the link confirms a pending address, every other session of the account is
+   * revoked first (the sign-up session of whoever typed the address), and the new session of this
+   * request is the only one left.
    */
   private void handleSessionLink(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
@@ -7794,6 +7863,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       }
       String accountId = account.getId();
       boolean confirming = EmailVerificationDalHelper.isEmailVerificationPending(account);
+      if (confirming) {
+        // ETP-6778: end every session and credential issued before the proof. The clicker's own
+        // session is created below, after this, so it survives.
+        endPreConfirmationAccess(account);
+      }
       SignupAccountDalHelper.consumeLoginLink(account, new Date());
       Account consumed = EtendoGoJwtDalHelper.findActiveAccountById(accountId);
       if (confirming) {
@@ -8012,6 +8086,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         return false;
       }
       writeSupportSessionForbidden(response);
+      return true;
+    }
+    // ETP-6778: no tenant before the address is proven (fails closed, see isAddressUnproven).
+    if (isAddressUnproven(account)) {
+      writeEmailNotVerified(response);
       return true;
     }
     if (EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(account.getEmail(), userId)) {
