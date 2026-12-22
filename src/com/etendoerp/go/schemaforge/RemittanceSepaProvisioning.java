@@ -25,7 +25,9 @@ import java.util.Locale;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.openbravo.base.exception.OBSecurityException;
 import org.openbravo.base.provider.OBProvider;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.ad.datamodel.Table;
@@ -89,7 +91,12 @@ import org.openbravo.module.remittance.RemittanceTypeParameter;
  * document type with the same name at the same instant) is answered 409 by
  * {@link FinancialAccountRemittanceSupport}, never 500.
  *
- * <p>Callers run in admin mode. Plain static utility; the DAL is the only collaborator.
+ * <p><b>Permissions.</b> Callers run in admin mode with the organization/client check on
+ * ({@code setAdminMode(true)}). The client setup lives in organization {@code 0}, which many roles
+ * cannot write, so its writes run in {@link #writeClientSetup}, the only place that lifts that
+ * check (ETP-6933). The account links live in the account's own organization and keep it.
+ *
+ * <p>Plain static utility; the DAL is the only collaborator.
  */
 public final class RemittanceSepaProvisioning {
 
@@ -162,6 +169,10 @@ public final class RemittanceSepaProvisioning {
    * @param client the tenant
    */
   public static void ensureClient(Client client) {
+    writeClientSetup(client, () -> createMissingClientSetup(client));
+  }
+
+  private static void createMissingClientSetup(Client client) {
     lockClient(client);
     Organization star = OBDal.getInstance().getProxy(Organization.class, ORG_STAR);
     boolean spanish = isSpanish(client);
@@ -170,8 +181,41 @@ public final class RemittanceSepaProvisioning {
     for (String scheme : SCHEMES) {
       ensureType(client, star, scheme, process, spanish);
     }
-    ensureReturnPaymentMethod(client);
+    if (findReturnPaymentMethod(client) == null) {
+      createReturnPaymentMethod(client, star);
+    }
+  }
+
+  /**
+   * ETP-6933 — runs {@code writes}, which create or complete the setup rows of {@code client} in
+   * organization {@code 0}, without the organization/client write check, and flushes them inside
+   * that scope. {@code setAdminMode(true)} keeps that check, so a role whose writable organizations
+   * do not include {@code 0} could not provision its own tenant.
+   *
+   * <p>Lifting it also drops the client check, hence two safeguards: the client must be the one of
+   * the context whenever the caller was subject to that check (a System context, as in the
+   * onboarding, is not), and whatever the caller left pending is flushed first, still under the
+   * caller's own checks.
+   *
+   * @param client the tenant every row in {@code writes} belongs to
+   * @param writes the writes, limited to the client's setup rows
+   * @throws OBSecurityException when {@code client} is not the current tenant
+   */
+  static void writeClientSetup(Client client, Runnable writes) {
+    OBContext context = OBContext.getOBContext();
+    if (context != null && context.doOrgClientAccessCheck()
+        && !StringUtils.equals(client.getId(), context.getCurrentClient().getId())) {
+      throw new OBSecurityException("The remittance setup of client " + client.getId()
+          + " cannot be written from client " + context.getCurrentClient().getId());
+    }
     OBDal.getInstance().flush();
+    OBContext.setAdminMode(false);
+    try {
+      writes.run();
+      OBDal.getInstance().flush();
+    } finally {
+      OBContext.restorePreviousMode();
+    }
   }
 
   /**
@@ -181,7 +225,8 @@ public final class RemittanceSepaProvisioning {
    * ships it only as reference data, which a GO tenant never loads, so without this row no return
    * could ever be registered. Idempotent and never overwriting; found by the flag, never by name.
    * Called by {@link #ensureClient} and, as a backfill for clients provisioned earlier, before every
-   * return ({@link RemittanceReturnAction}). The caller runs in admin mode.
+   * return ({@link RemittanceReturnAction}). A created method is flushed. The caller runs in admin
+   * mode.
    *
    * @param client the tenant
    * @return the client's return payment method (existing or created)
@@ -191,7 +236,13 @@ public final class RemittanceSepaProvisioning {
     if (existing != null) {
       return existing;
     }
-    Organization star = OBDal.getInstance().getProxy(Organization.class, ORG_STAR);
+    FIN_PaymentMethod[] created = new FIN_PaymentMethod[1];
+    writeClientSetup(client, () -> created[0] = createReturnPaymentMethod(client,
+        OBDal.getInstance().getProxy(Organization.class, ORG_STAR)));
+    return created[0];
+  }
+
+  private static FIN_PaymentMethod createReturnPaymentMethod(Client client, Organization star) {
     FIN_PaymentMethod method = OBProvider.getInstance().get(FIN_PaymentMethod.class);
     method.setNewOBObject(true);
     method.setClient(client);
@@ -418,7 +469,7 @@ public final class RemittanceSepaProvisioning {
     }
     // ETP-6247 — the Classic SEPA generator and its parameters; also backfills a type provisioned
     // before ETP-6247 the next time the client is provisioned.
-    RemittanceSepaFileSetup.ensure(type, scheme);
+    RemittanceSepaFileSetup.fill(type, scheme);
   }
 
   private static FIN_PaymentMethod createMethod(Client client, Organization star, String scheme,

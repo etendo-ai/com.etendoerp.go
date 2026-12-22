@@ -103,7 +103,9 @@ final class RemittanceSepaFileSetup {
   }
 
   /**
-   * Completes the file setup of {@code type}. The caller runs in admin mode and flushes.
+   * Completes the file setup of {@code type} and flushes it. The type belongs to organization
+   * {@code 0}, so the writes go through {@link RemittanceSepaProvisioning#writeClientSetup}; a
+   * complete type is left alone without entering it. The caller runs in admin mode.
    *
    * @param type   a provisioned remittance type
    * @param scheme its {@link RemittanceSepaProvisioning#PARAM_SCHEME} marker value; anything other
@@ -112,6 +114,28 @@ final class RemittanceSepaFileSetup {
    * @return whether anything was written
    */
   static boolean ensure(RemittanceType type, String scheme) {
+    if (type == null || generatorOf(scheme) == null || isComplete(type, scheme)) {
+      return false;
+    }
+    RemittanceSepaProvisioning.writeClientSetup(type.getClient(), () -> fill(type, scheme));
+    return true;
+  }
+
+  private static boolean isComplete(RemittanceType type, String scheme) {
+    return StringUtils.isNotBlank(type.getJavaClassName())
+        && expectedParameters(scheme).keySet().stream().allMatch(
+            name -> RemittanceSepaProvisioning.findTypeParameter(type, name) != null);
+  }
+
+  /**
+   * The writes of {@link #ensure}, for a caller already inside
+   * {@link RemittanceSepaProvisioning#writeClientSetup}, which flushes them.
+   *
+   * @param type   a provisioned remittance type
+   * @param scheme its {@link RemittanceSepaProvisioning#PARAM_SCHEME} marker value
+   * @return whether anything was written
+   */
+  static boolean fill(RemittanceType type, String scheme) {
     String generator = generatorOf(scheme);
     if (type == null || generator == null) {
       return false;
