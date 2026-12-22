@@ -58,8 +58,8 @@ import com.etendoerp.go.schemaforge.data.Subscription;
 /**
  * Unit tests for {@link EtendoGoJwtServlet} on {@code GET /environments}: the data-mapping loop
  * (one quota report and one batched renewal read for every entry, users with and without
- * organizations), its database error, and which unfinished paid environments are hidden from the
- * list (ETP-5548).
+ * organizations), its database error, which unfinished paid environments are hidden from the
+ * list (ETP-5548), and that a live extended access sorts an environment as paid (ETP-6878).
  *
  * @covers com.etendoerp.go.rest.EtendoGoJwtServlet
  */
@@ -240,6 +240,79 @@ public class EtendoGoJwtServletEnvironmentsTest extends EtendoGoJwtServletTestSu
     assertEquals(TenantPlanService.PLAN_PRODUCTIVE, legacyRow.getString("plan"));
     assertTrue(legacyRow.toString(), legacyRow.has("renewalAt"));
     assertTrue(legacyRow.toString(), legacyRow.isNull("renewalAt"));
+  }
+
+  /**
+   * ETP-6878 — a productive created with an access pass has a closed subscription and reads as
+   * free from its plan; its live grant still sorts it first, ahead of an older demo with the same
+   * company name, so the login does not land on the demo.
+   */
+  @Test
+  public void aProductiveWithALiveGrantIsListedBeforeAnOlderDemoOfTheSameName()
+      throws Exception {
+    ResponseCapture resp = mockResponse();
+    HttpServletRequest req = mockRequest("/environments");
+    when(req.getHeader("Authorization")).thenReturn("Bearer valid-token");
+    Account account = mock(Account.class);
+    when(account.getEmail()).thenReturn("user@test.com");
+    User demo = environmentUser("client-demo", "Distribuidora", "user-demo");
+    User productive = environmentUser("client-prod", "Distribuidora", "user-prod");
+    SubscriptionService subscriptionService = mock(SubscriptionService.class);
+    when(subscriptionService.findLatestForClients(any())).thenReturn(java.util.Map.of());
+    servlet.subscriptionService = subscriptionService;
+    com.etendoerp.go.payment.EnvironmentAccessGrants grants =
+        mock(com.etendoerp.go.payment.EnvironmentAccessGrants.class);
+    when(grants.findGrantedAmong(any(), any())).thenReturn(java.util.Set.of("client-prod"));
+    servlet.accessGrants = grants;
+
+    try (var ctxMock = mockStatic(OBContext.class);
+         var dalMock = mockStatic(EtendoGoJwtDalHelper.class)) {
+      dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByBearerToken("valid-token"))
+          .thenReturn(account);
+      dalMock.when(() -> EtendoGoJwtDalHelper.findEnvironmentUsersByAccountEmail("user@test.com"))
+          .thenReturn(new ArrayList<>(List.of(demo, productive)));
+      dalMock.when(() -> EtendoGoJwtDalHelper.findNonStarOrganizations(anyString()))
+          .thenReturn(Collections.emptyList());
+      dalMock.when(() -> EtendoGoJwtDalHelper.quotaReport(any()))
+          .thenReturn(com.etendoerp.go.usage.quota.EnvironmentQuotaReport.empty());
+      dalMock.when(() -> EtendoGoJwtDalHelper.buildEnvironmentJson(
+          any(Client.class), any(), any(User.class), any(EnvironmentPlanCache.class), any()))
+          .thenAnswer(invocation -> new JSONObject().put("clientId",
+              invocation.getArgument(0, Client.class).getId()));
+
+      servlet.doGet(req, resp.response);
+    }
+
+    assertEquals(200, resp.status);
+    verify(grants).findGrantedAmong(
+        eq(new java.util.LinkedHashSet<>(List.of("client-demo", "client-prod"))), any());
+    JSONArray environments = new JSONObject(resp.body()).getJSONArray("environments");
+    assertEquals(2, environments.length());
+    assertEquals("client-prod", environments.getJSONObject(0).getString("clientId"));
+    assertEquals("client-demo", environments.getJSONObject(1).getString("clientId"));
+  }
+
+  /**
+   * ETP-6878 — paid (a paying plan or a live grant) ranks first, a productive whose subscription
+   * was canceled next, and a tenant that never had a subscription (a demo) last.
+   */
+  @Test
+  public void paidThenCanceledProductiveThenDemo() {
+    Subscription canceled = mock(Subscription.class);
+    when(canceled.getSubscriptionStatus()).thenReturn(SubscriptionService.STATUS_CANCELED);
+    EnvironmentPlanCache plans = EnvironmentPlanCache.of(java.util.Map.of(
+        "client-paying", renewingSubscription("2027-01-01T00:00:00Z"),
+        "client-canceled", canceled, "client-granted", canceled));
+    java.util.Set<String> granted = java.util.Set.of("client-granted");
+
+    assertEquals(EtendoGoJwtServlet.RANK_PAID,
+        EtendoGoJwtServlet.environmentRank("client-paying", plans, granted));
+    assertEquals(EtendoGoJwtServlet.RANK_PAID,
+        EtendoGoJwtServlet.environmentRank("client-granted", plans, granted));
+    assertEquals(EtendoGoJwtServlet.RANK_CLOSED_PRODUCTIVE,
+        EtendoGoJwtServlet.environmentRank("client-canceled", plans, granted));
+    assertEquals(EtendoGoJwtServlet.RANK_DEMO,
+        EtendoGoJwtServlet.environmentRank("client-demo", plans, granted));
   }
 
   private static User environmentUser(String clientId, String clientName, String userId) {

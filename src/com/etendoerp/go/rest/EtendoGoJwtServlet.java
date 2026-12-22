@@ -76,6 +76,7 @@ import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.featureflags.FeatureFlagContext;
 import com.etendoerp.go.featureflags.GoFeatureFlags;
 import com.etendoerp.go.hubspot.HubSpotOutbox;
+import com.etendoerp.go.payment.EnvironmentAccessGrants;
 import com.etendoerp.go.payment.TenantEnvironmentLifecycleService;
 import com.etendoerp.go.payment.TenantPaywallService;
 import com.etendoerp.go.payment.TenantPlanService;
@@ -570,6 +571,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   HostedCheckoutService hostedCheckoutService = new HostedCheckoutService();
   /** ETP-6515 — access passes: a purchase without a card, and the environment it creates. */
   AccessPasses accessPasses = new AccessPasses();
+  /** ETP-6878 — extended access, so the environment list sorts a granted environment as paid. */
+  EnvironmentAccessGrants accessGrants = new EnvironmentAccessGrants();
   PlanCatalogService planCatalogService = new PlanCatalogService();
   /** ETP-5053 — plan upgrades and downgrades; package-visible for tests. */
   PlanChangeService planChangeService = new PlanChangeService();
@@ -5472,9 +5475,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       // The first environment is entered automatically after account login. Prefer the paid
       // productive tenant so a demo tenant never unexpectedly becomes the active workspace when
       // an account owns both plans. The client repeats this ordering for older backends.
+      // ETP-6878 — a productive created with an access pass has its subscription closed on
+      // purpose (ETP-6515): only its grant pays for it, so a live grant counts as paid here too.
+      // A canceled productive still comes before a demo: it holds the account's real data.
+      Set<String> grantedClientIds =
+          accessGrants.findGrantedAmong(environmentClientIds, Instant.now());
       environmentUsers.sort(Comparator
-          .comparing((User user) -> planCache.isProductive(user.getClient().getId()))
-          .reversed()
+          .comparingInt((User user) -> environmentRank(user.getClient().getId(), planCache,
+              grantedClientIds))
           .thenComparing(user -> StringUtils.defaultString(user.getClient().getName()),
               String.CASE_INSENSITIVE_ORDER));
       Map<String, Date> unfinishedPaidClients = findUnfinishedPaidClients(account);
@@ -5503,6 +5511,27 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     } finally {
       OBContext.restorePreviousMode();
     }
+  }
+
+  /** ETP-6878 — sort rank of a paid tenant: a paying subscription or live extended access. */
+  static final int RANK_PAID = 0;
+  /** ETP-6878 — sort rank of a productive whose subscription was closed, with no live grant. */
+  static final int RANK_CLOSED_PRODUCTIVE = 1;
+  /** ETP-6878 — sort rank of a tenant that never had a subscription: a demo. */
+  static final int RANK_DEMO = 2;
+
+  /**
+   * ETP-6878 — where the environment list places a tenant: paid ones first (a productive
+   * subscription, or extended access that still lasts), then productives whose subscription was
+   * canceled, then demos. Only a paid checkout opens a subscription row, so a tenant with any row,
+   * open or closed, is a productive.
+   */
+  static int environmentRank(String clientId, EnvironmentPlanCache planCache,
+      Set<String> grantedClientIds) {
+    if (planCache.isProductive(clientId) || grantedClientIds.contains(clientId)) {
+      return RANK_PAID;
+    }
+    return planCache.status(clientId) != null ? RANK_CLOSED_PRODUCTIVE : RANK_DEMO;
   }
 
   /**

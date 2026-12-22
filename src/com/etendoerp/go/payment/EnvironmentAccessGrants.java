@@ -20,8 +20,12 @@ package com.etendoerp.go.payment;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -55,6 +59,13 @@ public class EnvironmentAccessGrants {
       + " FROM etgo_env_access_grant g"
       + " WHERE g.environment_client_id = :clientId AND g.isactive = 'Y'";
 
+  /** The latest active grant of each environment of a set, in one read. */
+  private static final String GRANTED_UNTIL_AMONG_SQL = "SELECT g.environment_client_id,"
+      + " max(g.granted_until)"
+      + " FROM etgo_env_access_grant g"
+      + " WHERE g.environment_client_id IN (:clientIds) AND g.isactive = 'Y'"
+      + " GROUP BY g.environment_client_id";
+
   /**
    * The instant an environment's extended access ends.
    *
@@ -81,6 +92,40 @@ public class EnvironmentAccessGrants {
       log.warn("Could not read the extended access of client {}; its subscription decides",
           clientId, e);
       return null;
+    }
+  }
+
+  /**
+   * ETP-6878 — the environments of a set whose extended access still lasts at {@code now}.
+   *
+   * <p>One read for the whole set, so a list of environments can treat the ones with a grant as
+   * paid without asking per row. A read that fails is logged and reads as "no grant", as in
+   * {@link #findGrantedUntil(String)}.
+   *
+   * @param clientIds the environments' {@code AD_Client_ID}s; may be null or empty
+   * @param now the instant the access is checked at
+   * @return the ids with a grant that ends after {@code now}; never null
+   */
+  public Set<String> findGrantedAmong(Collection<String> clientIds, Instant now) {
+    if (clientIds == null || clientIds.isEmpty() || now == null) {
+      return Collections.emptySet();
+    }
+    try {
+      NativeQuery<Object[]> query = OBDal.getInstance().getSession()
+          .createNativeQuery(GRANTED_UNTIL_AMONG_SQL);
+      query.setParameterList("clientIds", clientIds);
+      Set<String> granted = new LinkedHashSet<>();
+      for (Object[] row : query.getResultList()) {
+        if (row != null && row.length > 1 && row[0] != null && row[1] instanceof Date
+            && accessEndOf(AccountDemoExpiry.dateOf((Date) row[1])).isAfter(now)) {
+          granted.add(row[0].toString());
+        }
+      }
+      return granted;
+    } catch (RuntimeException e) {
+      log.warn("Could not read the extended access of clients {}; their subscriptions decide",
+          clientIds, e);
+      return Collections.emptySet();
     }
   }
 

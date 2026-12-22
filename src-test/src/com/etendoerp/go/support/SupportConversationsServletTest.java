@@ -469,16 +469,51 @@ class SupportConversationsServletTest {
           flagsMock.when(() -> SupportFeatureFlags.supportStrongModel(any(), any())).thenReturn(on);
           flagsMock.when(() -> SupportFeatureFlags.supportCodeSearch(any(), any())).thenReturn(on);
           flagsMock.when(() -> SupportFeatureFlags.supportUserFeatures(any(), any())).thenReturn(on);
+          flagsMock.when(() -> SupportFeatureFlags.supportTicketFollowup(any(), any())).thenReturn(on);
 
           new SupportConversationsServlet().doGet(request, response);
         }
 
         org.codehaus.jettison.json.JSONObject out = new org.codehaus.jettison.json.JSONObject(capture.toString());
         for (String key : new String[] { "supportAnswerQuality", "supportTurnLogging", "supportStrongModel", "supportCodeSearch",
-            "supportUserFeatures" }) {
+            "supportUserFeatures", "supportTicketFollowup" }) {
           assertEquals(on, out.getBoolean(key), key);
         }
       }
+    }
+  }
+
+  @Nested
+  @DisplayName("Ticket follow-up routes")
+  class TicketRoutes {
+
+    private String route(boolean post, String path) throws Exception {
+      StringWriter capture = new StringWriter();
+      HttpServletResponse response = mockResponse(capture);
+      HttpServletRequest request = authenticatedRequest(path, "{}");
+      try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
+           MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+           MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
+        mockObDal(dalMock);
+        SupportConversationsServlet servlet = new SupportConversationsServlet(store);
+        if (post) {
+          servlet.doPost(request, response);
+        } else {
+          servlet.doGet(request, response);
+        }
+        // The gate ran, so the route reached the ticket endpoint.
+        flagsMock.verify(() -> SupportFeatureFlags.supportTicketFollowup(any(), any()));
+      }
+      verify(response).setStatus(404);
+      return capture.toString();
+    }
+
+    @Test
+    @DisplayName("GET /tickets and POST /tickets/{key}/comments reach the endpoint, which answers 404 with the flag off")
+    void routes() throws Exception {
+      assertTrue(route(false, "/tickets").contains("Unknown endpoint"));
+      assertTrue(route(true, "/tickets/EGS-1/comments").contains("Unknown endpoint"));
     }
   }
 

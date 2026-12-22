@@ -71,6 +71,11 @@ import com.etendoerp.go.schemaforge.data.SupportMessage;
  *                                                              of the org, for internal use (flag support-code-search)
  *   POST /sws/support/features                               — Copilot native support: the state of the product flags
  *                                                              for the caller's account (flag support-user-features)
+ *   GET  /sws/support/tickets[?key=]                          — Copilot native support: the caller's own support
+ *                                                              tickets, or one with the team's replies
+ *                                                              (flag support-ticket-followup)
+ *   POST /sws/support/tickets/:key/comments                   — Copilot native support: add to one of the caller's
+ *                                                              open tickets (flag support-ticket-followup)
  *
  * Conversations and messages are persisted through a {@link SupportConversationStore}
  * ({@link DalSupportConversationStore}: OBDal) against the AD-registered entities
@@ -217,6 +222,10 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       handleCapabilities(response, ctx);
       return;
     }
+    if ("/tickets".equals(pathInfo)) {
+      SupportTicketsEndpoint.handleList(store, request, response, ctx);
+      return;
+    }
 
     String[] parts = pathInfo.split("/");
     if (parts.length == 4 && FIELD_CONVERSATIONS.equals(parts[1]) && FIELD_MESSAGES.equals(parts[3])) {
@@ -263,6 +272,12 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
 
     if ("/features".equals(pathInfo)) {
       SupportFeaturesEndpoint.handle(store, request, response, ctx);
+      return;
+    }
+
+    String[] ticketParts = pathInfo.split("/");
+    if (ticketParts.length == 4 && "tickets".equals(ticketParts[1]) && "comments".equals(ticketParts[3])) {
+      SupportTicketsEndpoint.handleComment(store, request, response, ctx, ticketParts[2]);
       return;
     }
 
@@ -916,6 +931,8 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       putTrial(result, ctx.clientId);
       result.put(SupportFeatureFlags.CAPABILITY_ACCOUNT, ctx.userId);
       result.put(SupportFeatureFlags.CAPABILITY_TENANT, ctx.clientId);
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_TICKET_FOLLOWUP,
+          SupportFeatureFlags.supportTicketFollowup(accountEmail, ctx.clientId));
       writeJson(store, response, HttpServletResponse.SC_OK, result);
     } catch (Exception e) {
       log.error("Error resolving support capabilities", e);
