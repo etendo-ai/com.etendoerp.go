@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import java.util.Arrays;
 
+import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -26,6 +27,8 @@ import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.structure.BaseOBObject;
+import org.openbravo.base.structure.OrganizationEnabled;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 
 /**
@@ -97,15 +100,27 @@ final class NeoInvalidReferenceResponse {
     }
   }
 
-  /** The refused record's identifier, or {@code null} when it cannot be read or says nothing. */
+  /**
+   * The refused record's identifier, or {@code null} when the user cannot read it or it says
+   * nothing. The organization is checked here: NEO runs in admin mode, which skips it.
+   */
   private static String recordName(NeoReferenceSelectorValidation.RefusedReference refused) {
     try {
       BaseOBObject row = OBDal.getInstance().get(refused.targetEntityName(), refused.value());
-      String name = row == null ? null : StringUtils.trimToNull(row.getIdentifier());
+      if (row == null || !isInReadableOrganization(row)) {
+        return null;
+      }
+      String name = StringUtils.trimToNull(row.getIdentifier());
       return StringUtils.equals(name, refused.value()) ? null : name;
     } catch (RuntimeException e) {
       log.debug("Refused record left unnamed: {}", e.getMessage());
       return null;
     }
+  }
+
+  private static boolean isInReadableOrganization(BaseOBObject row) {
+    return !(row instanceof OrganizationEnabled) || ArrayUtils.contains(
+        OBContext.getOBContext().getReadableOrganizations(),
+        ((OrganizationEnabled) row).getOrganization().getId());
   }
 }

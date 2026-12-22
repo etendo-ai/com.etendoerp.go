@@ -34,7 +34,10 @@ import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.openbravo.base.exception.OBSecurityException;
 import org.openbravo.base.structure.BaseOBObject;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.common.businesspartner.BusinessPartner;
+import org.openbravo.model.common.enterprise.Organization;
 
 /**
  * Unit tests for {@link NeoInvalidReferenceResponse} (ETP-6510): a verified refusal carries the
@@ -97,6 +100,23 @@ public class NeoInvalidReferenceResponseTest {
     assertUnnamed();
   }
 
+  /** NEO runs in admin mode, which skips the organization check: the name must not leak through it. */
+  @Test
+  public void recordOfAnUnreadableOrganizationIsLeftUnnamed() throws Exception {
+    partnerOfOrganization("ORG2");
+    try (MockedStatic<OBContext> contexts = readableOrganizations("0", "ORG1")) {
+      assertUnnamed();
+    }
+  }
+
+  @Test
+  public void recordOfAReadableOrganizationIsNamed() throws Exception {
+    partnerOfOrganization("ORG1");
+    try (MockedStatic<OBContext> contexts = readableOrganizations("0", "ORG1")) {
+      assertEquals("{\"name\":\"Acme\"}", String.valueOf(build(refusal(true)).opt("messageParams")));
+    }
+  }
+
   @Test
   public void unverifiedRefusalHasNoMessageKeysAndDoesNotReadTheRecord() throws Exception {
     for (var refused : new NeoReferenceSelectorValidation.RefusedReference[] {
@@ -122,6 +142,23 @@ public class NeoInvalidReferenceResponseTest {
     BaseOBObject target = mock(BaseOBObject.class);
     when(target.getIdentifier()).thenReturn(identifier);
     when(dal.get(ENTITY, ID)).thenReturn(target);
+  }
+
+  private void partnerOfOrganization(String orgId) {
+    Organization organization = mock(Organization.class);
+    when(organization.getId()).thenReturn(orgId);
+    BusinessPartner partner = mock(BusinessPartner.class);
+    when(partner.getIdentifier()).thenReturn("Acme");
+    when(partner.getOrganization()).thenReturn(organization);
+    when(dal.get(ENTITY, ID)).thenReturn(partner);
+  }
+
+  private static MockedStatic<OBContext> readableOrganizations(String... ids) {
+    OBContext context = mock(OBContext.class);
+    when(context.getReadableOrganizations()).thenReturn(ids);
+    MockedStatic<OBContext> contexts = mockStatic(OBContext.class);
+    contexts.when(OBContext::getOBContext).thenReturn(context);
+    return contexts;
   }
 
   private static NeoReferenceSelectorValidation.RefusedReference refusal(boolean verified) {
