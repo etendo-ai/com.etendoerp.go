@@ -470,6 +470,43 @@ public class EtendoGoJwtServletPaidOnboardingTest extends EtendoGoJwtServletTest
         body.getString("updatedAt"));
   }
 
+  /**
+   * ETP-6783 (pentest PR291026.1 M5): another account's request id answers exactly like an unknown
+   * one, so the endpoint never confirms that the id exists nor leaks the owner's request.
+   */
+  @Test
+  public void checkoutStatusOfAnotherAccountIsIndistinguishableFromUnknown() throws Exception {
+    ResponseCapture response = mockResponse();
+    HttpServletRequest request = mockRequest("/checkout/sessions/purchase-1");
+    when(request.getHeader("Authorization")).thenReturn("Bearer valid-token");
+    CheckoutRequestStore store = mock(CheckoutRequestStore.class);
+    servlet.checkoutRequestStore = store;
+    CheckoutRequest owners = mock(CheckoutRequest.class);
+    when(owners.getClientName()).thenReturn("Acme");
+    // The store only gives the request to the account and email that created it.
+    when(store.find("purchase-1", "account-1", "owner@test.com")).thenReturn(owners);
+    when(store.find("purchase-1", "account-2", "other@test.com")).thenReturn(null);
+    when(store.deriveProvisioningStatus(any())).thenCallRealMethod();
+    when(store.isProvisioningRetryAllowed(any())).thenCallRealMethod();
+
+    try (var context = mockStatic(OBContext.class);
+         var dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      Account account = stubAuthenticatedAccount(dal);
+      when(account.getId()).thenReturn("account-2");
+      when(account.getEmail()).thenReturn("other@test.com");
+      servlet.doGet(request, response.response);
+    }
+
+    verify(store).find("purchase-1", "account-2", "other@test.com");
+    verify(store, never()).find("purchase-1", "account-1", "owner@test.com");
+    JSONObject body = new JSONObject(response.body());
+    assertEquals("pending", body.getString("status"));
+    assertEquals("purchase-1", body.getString("requestId"));
+    assertFalse(body.getBoolean("retryAllowed"));
+    assertEquals("Only requestId, status and retryAllowed are answered", 3, body.length());
+    assertFalse(body.has("clientName"));
+  }
+
   private static int countResultLines(String body) {
     int count = 0;
     for (String line : body.split("\n")) {
