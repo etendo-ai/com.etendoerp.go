@@ -180,7 +180,8 @@ public class NeoDefaultsService {
               appendSqlDefaultNote(notes, propertyName, fieldRequest.getSqlOutcome());
             }
           } catch (Exception e) {
-            logFieldFailure("Could not resolve default for column {}: {}", dbColumnName, e);
+            DefaultsProgress.logFieldFailure("Could not resolve default for column {}: {}",
+                dbColumnName, e);
             unresolvedFields.put(propertyName);
           }
         }
@@ -218,7 +219,7 @@ public class NeoDefaultsService {
               sequenceFields.put(propertyName);
             }
           } catch (Exception e) {
-            logFieldFailure(LOG_SEQUENCE_PREVIEW_FAILURE, dbColumnName, e);
+            DefaultsProgress.logFieldFailure(LOG_SEQUENCE_PREVIEW_FAILURE, dbColumnName, e);
             unresolvedFields.put(propertyName);
           }
         }
@@ -299,22 +300,6 @@ public class NeoDefaultsService {
     }
   }
 
-  /**
-   * Log a per-field failure that resolveDefaults swallows (ETP-6702). An SQL failure is a WARN
-   * with its SQLState: on PostgreSQL it aborts the request's transaction, and the 500 that
-   * follows (SQLState 25P02) names the stage where it surfaced, not this field, so this line is
-   * the only trace of the statement that actually failed. Anything else stays at DEBUG.
-   */
-  private static void logFieldFailure(String debugTemplate, String dbColumnName, Exception e) {
-    String state = NeoDefaultsSqlHelper.sqlStateOf(e);
-    if (state != null) {
-      log.warn("SQL failure resolving the default of column {}: {} (SQLState {})", dbColumnName,
-          e.getMessage(), state);
-    } else {
-      log.debug(debugTemplate, dbColumnName, e.getMessage());
-    }
-  }
-
   /** Where {@link #resolveDefaults} is, kept for the failure log (ETP-6702). Ids only. */
   private static final class DefaultsProgress {
     private final String entityId;
@@ -339,6 +324,22 @@ public class NeoDefaultsService {
 
     private void recordTable(Entity dalEntity) {
       this.tableName = dalEntity != null ? dalEntity.getTableName() : null;
+    }
+
+    /**
+     * Log a per-field failure that resolveDefaults swallows (ETP-6702). An SQL failure is a WARN
+     * with its SQLState: on PostgreSQL it aborts the request's transaction, and the 500 that
+     * follows (SQLState 25P02) names the stage where it surfaced, not this field, so this line is
+     * the only trace of the statement that actually failed. Anything else stays at DEBUG.
+     */
+    private static void logFieldFailure(String debugTemplate, String dbColumnName, Exception e) {
+      String state = NeoDefaultsSqlHelper.sqlStateOf(e);
+      if (state != null) {
+        log.warn("SQL failure resolving the default of column {}: {} (SQLState {})", dbColumnName,
+            e.getMessage(), state);
+      } else {
+        log.debug(debugTemplate, dbColumnName, e.getMessage());
+      }
     }
   }
 
