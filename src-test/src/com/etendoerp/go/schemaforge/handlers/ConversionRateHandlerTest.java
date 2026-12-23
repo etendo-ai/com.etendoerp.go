@@ -34,6 +34,8 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
@@ -52,6 +54,7 @@ import com.etendoerp.go.schemaforge.CurrencyConversionV2Flag;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.schemaforge.util.NeoActionContract;
 
 /**
  * Unit tests for {@link ConversionRateHandler#refusalForReadOnlyTarget}: the delete of a row the
@@ -189,11 +192,23 @@ public class ConversionRateHandlerTest {
     assertFalse(handler.actionContracts().containsKey(ConversionRateWriteActions.CREATE_RATE));
     assertFalse(handler.actionContracts().containsKey(ConversionRateWriteActions.UPDATE_RATE));
     assertFalse(handler.actionContracts().containsKey(ConversionRateActions.PREVIEW_MANUAL_RATE));
+    assertEquals(Set.of(), declaredCreateRoutes());
+  }
+
+  /** The actions etendo_schema names as the way to create a rate (the entity has POST off). */
+  private Set<String> declaredCreateRoutes() {
+    return handler.actionContracts().values().stream()
+        .filter(NeoActionContract::isCreateRoute)
+        .map(NeoActionContract::getName)
+        .collect(Collectors.toSet());
   }
 
   @Test
   public void flagOnDeclaresEveryAction() {
     assertEquals(ConversionRateActions.CONTRACTS, handler.actionContracts());
+    // updateManualRate changes an existing rate, so it is not one of them.
+    assertEquals(Set.of("createManualCurrency", "createManualRate", "previewManualRate"),
+        declaredCreateRoutes());
   }
 
   // ── overlap refusal: instants structured, zone named (QA CP-13) ────────────

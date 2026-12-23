@@ -21,8 +21,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -284,6 +287,11 @@ class McpSchemaCreateViewTest {
         throws JSONException {
       Map<String, NeoActionContract> declared = new LinkedHashMap<>();
       declared.put("listOptions", NeoActionContract.read("listOptions", "Lists options."));
+      // Marked, but MCP_CONFIG.actions redirects it: etendo_action refuses it, so it is never named.
+      declared.put("oldCreate", NeoActionContract.write("oldCreate", "Creates one.")
+          .asCreateRoute());
+      McpActionsSection.View config = mock(McpActionsSection.View.class);
+      when(config.redirectOf("oldCreate")).thenReturn("createIt");
       if (withCreateActions) {
         declared.put("createIt", NeoActionContract.write("createIt", "Creates one.")
             .asCreateRoute().withIdDescription("Not used."));
@@ -291,8 +299,9 @@ class McpSchemaCreateViewTest {
       JSONArray updatableFields = updatable ? sampleFields() : null;
 
       JSONObject response = McpSchemaCreateView.buildNotCreatableResponse("a-spec", "anEntity",
-          null, declared, null, updatableFields);
+          " Read me. ", declared, config, updatableFields);
 
+      assertEquals("Read me.", response.getString("agentPrompt"));
       assertFalse(response.getBoolean("creatable"));
       assertFalse(response.has("required"));
       assertFalse(response.has("optional"));
@@ -308,13 +317,22 @@ class McpSchemaCreateViewTest {
     }
 
     @Test
-    @DisplayName("handleSchema asks the POST policy before it builds a create contract")
+    @DisplayName("handleSchema answers a POST-off entity first, with fields only if it accepts PUT")
     void handleSchemaRoutesPostOffEntities() {
       String body = McpSourceScanner.stripComments(McpSourceScanner.methodBody(
           McpSourceScanner.read("com/etendoerp/go/mcp/McpToolRouter.java"), "handleSchema"));
 
       int notCreatable = body.indexOf("buildNotCreatableResponse(");
       assertTrue(notCreatable >= 0 && notCreatable < body.indexOf("serverDefaultedNames("));
+      assertTrue(body.replaceAll("\\s+", "").contains(
+          "if(!McpMethodPolicy.isMethodEnabled(sfEntity,HTTP_METHOD_POST)){"
+              + "returnwrapAsTextContent(McpSchemaCreateView.buildNotCreatableResponse("),
+          "only an entity whose POST is off may get the not-creatable answer");
+      // etendo_update requires PUT, so an entity with PATCH alone gets no update fields.
+      assertEquals(List.of("specName", "entityName", "entityAgentPrompt", "declaredActions",
+          "actionsConfig",
+          "McpMethodPolicy.isMethodEnabled(sfEntity,HTTP_METHOD_PUT)?fieldsArray:null"),
+          McpSourceScanner.callArguments(body, "McpSchemaCreateView.buildNotCreatableResponse", 0));
     }
   }
 
