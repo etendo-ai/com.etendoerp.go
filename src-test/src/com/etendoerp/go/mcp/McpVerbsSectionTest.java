@@ -349,10 +349,20 @@ class McpVerbsSectionTest {
     @DisplayName("etendo_schema derives its methods from the policy and gates view:create")
     void schemaUsesThePolicy() {
       String body = McpSourceScanner.methodBody(router(), "handleSchema");
-      assertFalse(Pattern.compile("sfEntity\\s*\\.\\s*is(Post|Put|Delete)\\s*\\(").matcher(body)
-          .find(), "handleSchema must not read the raw ETGO_SF_ENTITY write flags");
-      assertTrue(Pattern.compile("McpMethodPolicy\\s*\\.\\s*isMethodEnabled\\s*\\(").matcher(body)
-          .find(), "handleSchema must build 'methods' through McpMethodPolicy");
+      String methods = McpSourceScanner.methodBody(
+          McpSourceScanner.read("com/etendoerp/go/mcp/McpSchemaResponseHints.java"),
+          "schemaMethods");
+      assertFalse(Pattern.compile("sfEntity\\s*\\.\\s*is(Post|Put|Delete)\\s*\\(")
+          .matcher(body + methods).find(),
+          "etendo_schema must not read the raw ETGO_SF_ENTITY write flags");
+      assertTrue(Pattern.compile("put\\s*\\(\\s*\"methods\"\\s*,\\s*McpSchemaResponseHints"
+          + "\\s*\\.\\s*schemaMethods\\s*\\(").matcher(body).find(),
+          "handleSchema must publish the methods schemaMethods builds");
+      for (String verb : List.of("POST", "PUT", "DELETE")) {
+        assertTrue(Pattern.compile("McpMethodPolicy\\s*\\.\\s*isMethodEnabled\\s*\\(\\s*sfEntity"
+            + "\\s*,\\s*HTTP_METHOD_" + verb + "\\s*\\)").matcher(methods).find(),
+            "'methods' must ask McpMethodPolicy for " + verb);
+      }
       assertTrue(Pattern.compile("requireVerbNotHidden\\s*\\(").matcher(body).find(),
           "view:\"create\" must refuse a hidden create");
     }

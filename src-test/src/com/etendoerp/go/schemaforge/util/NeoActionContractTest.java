@@ -657,6 +657,24 @@ class NeoActionContractTest {
     }
 
     @Test
+    @DisplayName("the create-route marker survives every copy, changes nothing else, and stays out "
+        + "of toJson")
+    void createRouteMarkerIsCarriedAndInternal() throws Exception {
+      NeoActionAvailability drafts = NeoActionAvailability.whenIn("documentStatus", "DR");
+      assertTrue(NeoActionContract.write("a", "x").asCreateRoute().availableWhen(drafts)
+          .withIdDescription("id").withHttpMethod("GET").withFieldValuesBody().isCreateRoute());
+
+      NeoActionContract plain = NeoActionContract.write("a", "x").availableWhen(drafts)
+          .withIdDescription("id").withHttpMethod("GET").withFieldValuesBody();
+      NeoActionContract marked = plain.asCreateRoute();
+
+      assertFalse(plain.isCreateRoute(), "asCreateRoute returns a copy");
+      assertEquals("GET", marked.getHttpMethod());
+      assertTrue(marked.isFieldValuesBody());
+      assertEquals(plain.toJson().toString(), marked.toJson().toString());
+    }
+
+    @Test
     @DisplayName("availability is advisory: a call to an action that does not apply still validates")
     void availabilityNeverRefusesACall() {
       NeoActionContract onlyDrafts = NeoActionContract.write("completeThing", "x",

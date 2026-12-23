@@ -8048,6 +8048,28 @@ through the entity's own `isPost()`/`isPut()`/`isPatch()`/`isDelete()`. That inc
 the **MCP** advertises, so an unparented entity whose writes `verbs` hides stays publishable. REST
 keeps reading `NeoMethodPolicy` and is unchanged.
 
+**`view:"create"` on an entity with `ISPOST` off (ETP-6922).** `etendo_create` always answers 405
+there, so no create contract is published. The call is not refused either: it is also the documented
+step before `etendo_update`, and the entity's `agentPrompt` may be what says how its records come to
+exist. `McpSchemaCreateView.buildNotCreatableResponse` answers
+`{spec, entity, agentPrompt?, creatable:false, createActions?, updateFields?, hint}`:
+
+- `createActions` — the names of the offered declared actions marked
+  `NeoActionContract#asCreateRoute()` ("creates, or previews creating, a record of this entity"),
+  minus the hidden, excluded and redirected ones. The marker is on the contract, so the MCP names no
+  spec or action. With none (none marked, or all gated, as on `conversion-rates` with
+  `currency-conversion-v2` off) the key is absent. The hint then points at `view:"actions"` only
+  when that view offers an invokable action (`McpActionsView#offersRunnableAction`, the view's own
+  count); otherwise it says the entity has no actions of its own to run and, when there is an
+  `agentPrompt`, tells the agent to follow it. The marker is not part of
+  `toJson()`.
+- `updateFields` — the descriptors the agent may send, only when the MCP may `PUT` the entity
+  (`etendo_update` requires `PUT`, so a `PATCH`-only entity is not updatable through the MCP) and at
+  least one field is suppliable.
+
+No server defaults are resolved. A create hidden by `MCP_CONFIG.verbs` still answers 405, and an
+entity with `ISPOST` on is unchanged.
+
 The refusal:
 
 ```json
@@ -8119,7 +8141,7 @@ It is now emitted by **both** discovery tools, from the same trim/blank check:
 |---|---|
 | `etendo_discover` | `McpSupportInternals` — per-entity item, key `agentPrompt` |
 | `etendo_schema` (full) | `McpToolRouter.handleSchema` — alongside `spec`/`entity`/`table`, ahead of `fields` |
-| `etendo_schema` with `view:"create"` | `McpSchemaCreateView.buildResponse` — after `entity`, before `required` |
+| `etendo_schema` with `view:"create"` | `McpSchemaCreateView.buildResponse` — after `entity`, before `required`; `buildNotCreatableResponse` (entity with `ISPOST` off, ETP-6922) — after `entity`, before `creatable` |
 
 ETP-5184 added the last two. `etendo_discover` is a catalogue an agent reads once at the start of a
 session; `etendo_schema` is what it reads immediately before writing, so guidance that lived only in
