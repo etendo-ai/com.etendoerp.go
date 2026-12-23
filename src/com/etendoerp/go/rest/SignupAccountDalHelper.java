@@ -199,12 +199,21 @@ final class SignupAccountDalHelper {
   }
 
   /**
-   * Spends the link: it works once. Also confirms the address, which receiving the link proved.
-   * Unlike the email-verification token it is cleared, because this one opens a session.
+   * Spends the link: it works once, for every purpose (ETP-6791). Also confirms the address, which
+   * receiving the link proved. When the welcome/resend mail stored this same token as the
+   * email-verification token too ({@link EmailVerificationDalHelper#storeEmailVerifyToken}), that
+   * copy is cleared in the same write, so {@code /verify-email} refuses it afterwards. A
+   * verification token with a different hash is left alone.
    */
   static void consumeLoginLink(Account account, Date usedAt) {
+    Object linkHash = account.get(PROPERTY_LOGIN_LINK_HASH);
+    Object verifyHash = account.get(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH);
     account.set(PROPERTY_LOGIN_LINK_HASH, null);
     account.set(PROPERTY_LOGIN_LINK_EXPIRES, null);
+    if (linkHash != null && linkHash.equals(verifyHash)) {
+      account.set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH, null);
+      account.set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_EXPIRES, null);
+    }
     if (account.get(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED) == null) {
       account.set(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED, usedAt);
     }

@@ -124,6 +124,9 @@ final class InvoiceInboxLiveChecks {
     if (InvoiceInboxPaymentTerms.isMissing(header)) {
       live.missing.add(InvoiceInboxPaymentTerms.PAYMENT_TERMS);
     }
+    if (InvoiceInboxPaymentMethods.needsChoice(header, row)) {
+      live.missing.add(InvoiceInboxPaymentMethods.MISSING);
+    }
     try {
       addVendorAddress(header.optJSONObject(K_VENDOR), live, row);
       if (StringUtils.isNotBlank(header.optString(K_CURRENCY_UNAVAILABLE, ""))

@@ -27,6 +27,7 @@ import javax.servlet.http.HttpServletResponse;
 
 import org.apache.commons.lang3.StringUtils;
 import org.openbravo.service.json.DefaultJsonDataService;
+import org.openbravo.service.json.JsonConstants;
 
 /**
  * Resolves the {@link NeoHandler#readPredicates} an entity's customization declares, as one HQL
@@ -121,8 +122,10 @@ public final class NeoReadPredicates {
   }
 
   /**
-   * The body of a REST {@code GET}: core's fetch, or the page a list customization took over
-   * ({@link #resolveListPage}).
+   * The body of a REST {@code GET}: core's fetch, the page a list customization took over
+   * ({@link #resolveListPage}), or, for a {@code _summary} fetch a list contributor narrows (a custom-field filter,
+   * ETP-6833), the summary over the narrowed set ({@link NeoListAggregateQuery#summaryResponse}). Core's summary
+   * cannot see a contributor's parameters, and the contributor's page does not apply to an aggregate.
    *
    * @param context     the REST read context
    * @param jsonService core's data service
@@ -134,6 +137,10 @@ public final class NeoReadPredicates {
    */
   static String fetchRead(NeoContext context, DefaultJsonDataService jsonService, Map<String, String> params)
       throws Exception {
+    String summary = narrowedSummary(context, params);
+    if (summary != null) {
+      return summary;
+    }
     NeoListPage customPage;
     try {
       customPage = resolveListPage(context);
@@ -143,6 +150,21 @@ public final class NeoReadPredicates {
     }
     return customPage == null ? jsonService.fetch(params)
         : NeoCustomListPage.fetch(jsonService, params, customPage);
+  }
+
+  /**
+   * The {@code _summary} body over the set the list contributors narrow, or {@code null} when the read is not a
+   * summary or no contributor narrows it (core answers it then, unchanged).
+   *
+   * @throws NeoRefusalException when a contributor refuses a parameter it owns
+   */
+  private static String narrowedSummary(NeoContext context, Map<String, String> params) throws Exception {
+    if (context == null || StringUtils.isBlank(params.get(JsonConstants.SUMMARY_PARAMETER))) {
+      return null;
+    }
+    NeoListNarrowing narrowing = NeoListContributors.listNarrowing(context);
+    return narrowing.getPredicate() == null ? null
+        : NeoListAggregateQuery.forParams(params).summaryResponse(narrowing);
   }
 
   /**

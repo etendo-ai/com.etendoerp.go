@@ -219,10 +219,22 @@ class InvoiceInboxMessagesTest {
     }
     for (String key : new String[] { InvoiceInboxMessages.VENDOR_EXISTS,
         InvoiceInboxMessages.PRODUCT_EXISTS, InvoiceInboxMessages.VENDOR_ADDRESS_NOT_BILL_TO,
-        InvoiceInboxMessages.ADDRESS_NOT_EDITABLE }) {
+        InvoiceInboxMessages.ADDRESS_NOT_EDITABLE, InvoiceInboxMessages.VENDOR_ADDRESS_TOO_LONG }) {
       String text = hints.getProperty(key);
       assertTrue(text != null && !text.isBlank(), key + " has a Spanish hint");
       assertFalse(text.contains("@") || text.contains("{"), key + " has no placeholder: " + text);
+    }
+  }
+
+  @Test
+  void theAddressTooLongMessageNamesTheFieldsToShorten() {
+    try (MockedStatic<OBMessageUtils> utils = mockStatic(OBMessageUtils.class)) {
+      String text = InvoiceInboxMessages.text(InvoiceInboxMessages.VENDOR_ADDRESS_TOO_LONG);
+
+      assertEquals("ETGO_InvoiceInboxVendorAddressTooLong", InvoiceInboxMessages.VENDOR_ADDRESS_TOO_LONG);
+      assertTrue(text.contains("too long") && text.contains("street") && text.contains("building name")
+          && text.contains("confirm again"), text);
+      assertFalse(text.contains("@"), text);
     }
   }
 
@@ -254,8 +266,8 @@ class InvoiceInboxMessagesTest {
       }
     }
 
-    assertEquals(62, defaults.size());
-    assertEquals(62, keys.size());
+    assertEquals(64, defaults.size());
+    assertEquals(64, keys.size());
     assertEquals(keys, defaults.keySet());
   }
 

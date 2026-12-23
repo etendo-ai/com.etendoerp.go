@@ -33,7 +33,15 @@ notifications preserve the terminal result, even if someone later claims that ad
 
 Configure `ETGO_INBOUND_MAIL_DOMAIN` with the same dedicated subdomain as `InboundDomain` (Openbravo property `etendo.go.inbound.mail.domain`). An administrator of the organization can enable the alias and edit the exact sender allowlist in Invoice Inbox. The server scopes settings and history to the authenticated client, the active writable organization and the configured deployment.
 
-Platform must associate each enabled organization alias with its own active technical user in `ETGO_MAIL_ALIAS.INVOICE_USER_ID`. Use a technical role whose writable organization is the alias organization and whose readable organizations follow that organization’s natural hierarchy and the common reference data at organization `0`. This association is operational configuration and is unavailable to organization administrators through the settings endpoint. Until the association is installed, the UI reports that delivery is pending setup and the worker keeps accepted receipts staged.
+When an administrator saves with reception enabled, the server assigns a dedicated technical user to the organization's alias if `ETGO_MAIL_ALIAS.INVOICE_USER_ID` is empty. This also applies to previously configured aliases. The alias, sender list, user and role commit together. A failed setup rolls back the entire save. Viewing settings or saving with reception disabled creates no identity.
+
+The user is active for the worker, locked for sign-in and has no login credentials or invitation. Its manual, non-administrator role grants write access only to the recipient organization. It has read-only access to the product catalog for OCR matching and no window grants. The worker checks that readable organizations stay within its natural hierarchy plus shared reference data at organization `0`.
+
+To verify activation, save the suggested address and check that `deliveryReady` is true. Changing the address, editing senders or disabling and re-enabling reception keeps the same user. The server never takes a user or role ID from the request. If an existing identity was deactivated, saving preserves that decision. When `deliveryReady` remains false, ask Platform to inspect the existing association. Accepted receipts stay staged until an active identity is available.
+
+## Verify attachment delivery
+
+Send a synthetic PDF larger than 16 KiB as a Base64 attachment and compare the stored PDF byte for byte with the original. The reader decodes the full attachment up to the same 10 MiB limit as manual uploads. It reads at most one extra byte so the consumer can reject oversized files with `attachment_too_large` before storage. A `DELIVERED` receipt records the handoff to Invoice Inbox. Check the document separately for OCR results.
 
 ## Preview legacy address changes
 

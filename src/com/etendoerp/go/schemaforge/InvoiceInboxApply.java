@@ -187,7 +187,8 @@ final class InvoiceInboxApply {
 
   private static final Map<String, Set<String>> OP_KEYS = Map.of(
       OP_SET_HEADER, Set.of(KEY_OP, K_DOCUMENT_NO, K_INVOICE_DATE, K_DISCOUNT,
-          InvoiceInboxPaymentTerms.TERM_ID, InvoiceInboxPaymentTerms.DUE, InvoiceInboxPaymentTerms.NEW_DAYS),
+          InvoiceInboxPaymentTerms.TERM_ID, InvoiceInboxPaymentTerms.DUE, InvoiceInboxPaymentTerms.NEW_DAYS,
+          InvoiceInboxPaymentMethods.METHOD_ID),
       OP_SET_LINE, Set.of(KEY_OP, K_INDEX, K_DESCRIPTION, K_QUANTITY, K_UNIT_PRICE, K_TAX_RATE,
           K_DISCOUNT, KEY_TAX_ID),
       OP_ADD_LINE, Set.of(KEY_OP),
@@ -374,7 +375,8 @@ final class InvoiceInboxApply {
 
   /** The ids an operation may carry as {@code null} or as a well-formed id: tax, category, unit. */
   private static void validateOptionalIds(JSONObject op) {
-    for (String key : new String[] { KEY_TAX_ID, K_CATEGORY_ID, K_UOM_ID }) {
+    for (String key : new String[] { KEY_TAX_ID, K_CATEGORY_ID, K_UOM_ID,
+        InvoiceInboxPaymentMethods.METHOD_ID }) {
       Object value = op.opt(key);
       if (value != null && !JSONObject.NULL.equals(value) && !isId(value)) {
         throw invalidRequest();
@@ -589,6 +591,7 @@ final class InvoiceInboxApply {
         setHeader(edit, op);
         InvoiceInboxPaymentTerms.edit(edit, op,
             !previousDate.equals(text(edit.header(), K_INVOICE_DATE)), false);
+        InvoiceInboxPaymentMethods.edit(edit, op);
         break;
       case OP_SET_LINE:
         setLine(edit, op);
@@ -629,6 +632,7 @@ final class InvoiceInboxApply {
     JSONObject after = edit.vendor();
     String current = after.optString(K_STATE) + ":" + after.optString(K_ID, "");
     InvoiceInboxPaymentTerms.edit(edit, op, false, !previous.equals(current));
+    InvoiceInboxPaymentMethods.onVendorChange(edit, !previous.equals(current));
   }
 
   // ── Header and lines ─────────────────────────────────────────────────────────────────────────

@@ -77,6 +77,7 @@ final class InvoiceInboxMessages {
   static final String MISSING_EXCHANGE_RATE = "ETGO_InvoiceInboxMissingExchangeRate";
   static final String VENDOR_ADDRESS_MISSING = "ETGO_InvoiceInboxVendorAddressMissing";
   static final String VENDOR_ADDRESS_INCOMPLETE = "ETGO_InvoiceInboxVendorAddressIncomplete";
+  static final String VENDOR_ADDRESS_TOO_LONG = "ETGO_InvoiceInboxVendorAddressTooLong";
   static final String VENDOR_EXISTS = "ETGO_InvoiceInboxVendorExists";
   static final String PRODUCT_EXISTS = "ETGO_InvoiceInboxProductExists";
   static final String CONFIRM_FAILED = "ETGO_InvoiceInboxConfirmFailed";
@@ -89,6 +90,7 @@ final class InvoiceInboxMessages {
   static final String CONFIRM_COMPLETION_ERROR = "ETGO_InvoiceInboxConfirmCompletionError";
   static final String CONFIRM_SEARCH_KEY_EXISTS = "ETGO_InvoiceInboxConfirmSearchKeyExists";
   static final String CONFIRM_PAYMENT_TERM_MISMATCH = "ETGO_InvoiceInboxConfirmPaymentTermMismatch";
+  static final String CONFIRM_PAYMENT_METHOD_UNUSABLE = "ETGO_InvoiceInboxConfirmPaymentMethodUnusable";
   static final String DUE_DATE_UNREACHABLE = "ETGO_InvoiceInboxDueDateUnreachable";
   static final String PAYMENT_TERM_INSTALLMENTS = "ETGO_InvoiceInboxPaymentTermInstallments";
   static final String PAYMENT_TERM_OUT_OF_ORG = "ETGO_InvoiceInboxPaymentTermOutOfOrg";
@@ -165,6 +167,9 @@ final class InvoiceInboxMessages {
           + "confirm again."),
       Map.entry(VENDOR_ADDRESS_INCOMPLETE, "The address of the new vendor is incomplete. Fill in the "
           + "missing address fields of the vendor and confirm again."),
+      Map.entry(VENDOR_ADDRESS_TOO_LONG, "The address of the new vendor is too long for the "
+          + "address fields. Shorten the street, number or building name of the vendor and confirm "
+          + "again."),
       Map.entry(CONFIRM_FAILED, "The invoice could not be created: @reason@"),
       Map.entry(CONFIRM_ATTACH_FAILED, "The original file could not be attached to the invoice."),
       Map.entry(CONFIRM_TOTAL_MISMATCH, "Internal totals divergence: the invoice total (@invoice@) "
@@ -183,6 +188,8 @@ final class InvoiceInboxMessages {
       Map.entry(CONFIRM_SEARCH_KEY_EXISTS, "the search key already exists"),
       Map.entry(CONFIRM_PAYMENT_TERM_MISMATCH,
           "The payment term does not generate the selected due date."),
+      Map.entry(CONFIRM_PAYMENT_METHOD_UNUSABLE, "The payment method is not available any more "
+          + "(it was deactivated or cannot be used for purchases). Choose another payment method."),
       Map.entry(DUE_DATE_UNREACHABLE, "The vendor has fixed payment days, so the due date "
           + "@requested@ cannot be reached: the invoice would fall due on @applied@."),
       Map.entry(PAYMENT_TERM_INSTALLMENTS, "The payment term has installments, which the invoice "

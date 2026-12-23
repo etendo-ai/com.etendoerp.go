@@ -23,10 +23,11 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.sql.PreparedStatement;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.UUID;
 
-import org.hibernate.criterion.Restrictions;
 import org.junit.After;
 import org.junit.Test;
 import org.openbravo.dal.core.OBContext;
@@ -169,36 +170,29 @@ public class JdbcGoSessionStoreIntegrationTest extends OBBaseTest {
     }
   }
 
-  /** ETP-6789 — the account-wide revoke UPDATEs against the real table. */
   @Test
-  public void revokeAllActiveForAccountRevokesOnlyThatAccountsActiveSessions() {
+  public void revokeAllActiveForAccountRevokesOnlyThatAccountsActiveRows() {
+    // ETP-6778. Both accounts are created here and rolled back with the sessions, so the test needs
+    // no row that exists only in a local database.
     setTestUserContext();
     OBContext.setAdminMode(true);
     try {
-      String accountId = existingAccountId();
-      IssuedGoSession first = service.create(accountId, "password", null, null);
-      IssuedGoSession second = service.create(accountId, "sso", null, null);
+      String accountId = newAccountId("etp6778-a@example.test");
+      String otherId = newAccountId("etp6778-b@example.test");
+      IssuedGoSession active1 = service.create(accountId, "password", null, null);
+      IssuedGoSession active2 = service.create(accountId, "link", null, null);
+      IssuedGoSession alreadyRevoked = service.create(accountId, "password", null, null);
+      service.revoke(alreadyRevoked.getRecord());
+      IssuedGoSession otherAccount = service.create(otherId, "password", null, null);
 
-      assertEquals("another account's id matches no row", 0,
-          store.revokeAllActiveForAccount("NO_SUCH_ACCOUNT_ID"));
-      assertNotNull(service.resolve(first.getSessionToken()));
-      // When the fixture has a second account, its session must survive the revoke.
-      String otherAccountId = anotherAccountId(accountId);
-      IssuedGoSession otherAccountSession = otherAccountId == null ? null
-          : service.create(otherAccountId, "password", null, null);
+      int revoked = store.revokeAllActiveForAccount(accountId);
 
-      // The database may already hold active sessions of this account: assert on ours.
-      assertTrue(store.revokeAllActiveForAccount(accountId) >= 2);
-      assertNull(service.resolve(first.getSessionToken()));
-      assertNull(service.resolve(second.getSessionToken()));
-      assertNull("a revoked session's refresh token mints nothing",
-          service.refresh(first.getRefreshToken()));
-      assertEquals("already revoked rows are not counted again", 0,
-          store.revokeAllActiveForAccount(accountId));
-      if (otherAccountSession != null) {
-        assertNotNull("another account's session is untouched",
-            service.resolve(otherAccountSession.getSessionToken()));
-      }
+      assertEquals("only the two rows still active are counted", 2, revoked);
+      assertTrue(reload(active1).isRevoked());
+      assertTrue(reload(active2).isRevoked());
+      assertTrue(reload(alreadyRevoked).isRevoked());
+      assertFalse("another account's row is untouched", reload(otherAccount).isRevoked());
+      assertEquals(0, store.revokeAllActiveForAccount(accountId));
     } finally {
       OBContext.restorePreviousMode();
     }
@@ -206,29 +200,47 @@ public class JdbcGoSessionStoreIntegrationTest extends OBBaseTest {
 
   @Test
   public void revokeAllActiveForAccountExceptLeavesTheKeptSessionActive() {
+    // ETP-6789.
     setTestUserContext();
     OBContext.setAdminMode(true);
     try {
-      String accountId = existingAccountId();
+      String accountId = newAccountId("etp6789-a@example.test");
+      String otherId = newAccountId("etp6789-b@example.test");
       IssuedGoSession kept = service.create(accountId, "password", null, null);
-      IssuedGoSession other = service.create(accountId, "password", null, null);
+      IssuedGoSession revoked = service.create(accountId, "password", null, null);
+      IssuedGoSession otherAccount = service.create(otherId, "password", null, null);
 
-      assertTrue(store.revokeAllActiveForAccountExcept(accountId, kept.getRecord().getId()) >= 1);
+      assertEquals(1,
+          store.revokeAllActiveForAccountExcept(accountId, kept.getRecord().getId()));
 
-      assertNotNull(service.resolve(kept.getSessionToken()));
-      assertNull(service.resolve(other.getSessionToken()));
+      assertFalse(reload(kept).isRevoked());
+      assertTrue(reload(revoked).isRevoked());
+      assertFalse("another account's row is untouched", reload(otherAccount).isRevoked());
     } finally {
       OBContext.restorePreviousMode();
     }
   }
 
-  /** An account other than {@code accountId}, or null when the fixture has only one. */
-  private static String anotherAccountId(String accountId) {
-    Account other = (Account) OBDal.getInstance().createCriteria(Account.class)
-        .add(Restrictions.ne(Account.PROPERTY_ID, accountId))
-        .setMaxResults(1)
-        .uniqueResult();
-    return other == null ? null : other.getId();
+  /**
+   * Inserts a minimal {@code ETGO_ACCOUNT} row with plain SQL in the test's own transaction (rolled
+   * back by {@link #rollbackChanges}), so it needs neither client 0 write access through the DAL nor
+   * a replaced {@code OBContext}.
+   */
+  private static String newAccountId(String email) {
+    String id = UUID.randomUUID().toString().replace("-", "").toUpperCase();
+    OBDal.getInstance().getSession().doWork(connection -> {
+      try (PreparedStatement ps = connection.prepareStatement(
+          "INSERT INTO etgo_account (etgo_account_id, ad_client_id, ad_org_id, isactive, created, "
+              + "createdby, updated, updatedby, email, name, status, signup_send_emails, "
+              + "is_support_account, marketing_consent) "
+              + "VALUES (?, '0', '0', 'Y', now(), '0', now(), '0', ?, ?, 'active', 'N', 'N', 'N')")) {
+        ps.setString(1, id);
+        ps.setString(2, email);
+        ps.setString(3, "Session store integration fixture");
+        ps.executeUpdate();
+      }
+    });
+    return id;
   }
 
   private static String existingAccountId() {

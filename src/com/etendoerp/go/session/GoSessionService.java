@@ -292,12 +292,13 @@ public class GoSessionService {
   }
 
   /**
-   * Revoke every active session of an account (ETP-6789), e.g. on a password reset, so a session
-   * opened before it cannot outlive it. Its refresh token dies with the row.
+   * Revoke every active session of an account, so a session opened before the change that triggered
+   * it cannot outlive it: the first proof of the account's address (ETP-6778) or a password reset
+   * (ETP-6789).
    *
-   * <p>Runs in the caller's transaction and does not commit: the caller commits it together with
-   * the change that triggered it. One set-based UPDATE, so the whole revoke is a single statement
-   * that commits or rolls back with the password write.
+   * <p>It runs in the caller's transaction and does not commit: the caller commits it together
+   * with that change. Once revoked, {@link #resolve} treats the session as absent and
+   * {@link #refresh} answers null and revokes the rotation family.
    *
    * @param accountId the {@code ETGO_ACCOUNT} id; blank revokes nothing
    * @return how many sessions were revoked

@@ -54,6 +54,7 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.Utility;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.invoice.Invoice;
+import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
 import org.openbravo.model.financialmgmt.payment.PaymentTerm;
 import org.openbravo.service.db.DalConnectionProvider;
 
@@ -195,6 +196,7 @@ final class InvoiceInboxConfirmWork {
   private final String rowId;
   private final JSONObject header;
   private PaymentTerm paymentTerm;
+  private FIN_PaymentMethod paymentMethod;
   private final JSONObject vendor;
   private final JSONArray lines;
   private final OcrLookups lookups;
@@ -233,6 +235,7 @@ final class InvoiceInboxConfirmWork {
     NeoBatchScope previous = NeoBatchScope.open(false, false);
     try {
       work.paymentTerm = InvoiceInboxPaymentTerms.resolveForConfirmation(work.header, row);
+      work.paymentMethod = InvoiceInboxPaymentMethods.resolveForConfirmation(work.header, row);
       work.createMasterData();
       String invoiceId = work.createInvoice();
       boolean adjusted = Boolean.TRUE.equals(row.isAdjusted());
@@ -282,6 +285,11 @@ final class InvoiceInboxConfirmWork {
       locationId = created.get(OP_ADDRESS);
       BusinessPartner supplier = OBDal.getInstance().get(BusinessPartner.class, vendorId);
       supplier.setPOPaymentTerms(paymentTerm);
+      if (InvoiceInboxPaymentMethods.savesOnNewVendor(header)) {
+        // ETP-6890: the new vendor keeps, as its card, the method the document printed or the person
+        // chose. An existing vendor's card is never touched, and a default is not stored.
+        supplier.setPOPaymentMethod(paymentMethod);
+      }
       OBDal.getInstance().save(supplier);
     } else if (createdAddress) {
       locationId = created.get(OP_ADDRESS);
@@ -489,7 +497,8 @@ final class InvoiceInboxConfirmWork {
 
   private JSONObject headerBody() throws JSONException {
     JSONObject body = new JSONObject().put(K_BUSINESS_PARTNER, vendorId)
-        .put("partnerAddress", locationId).put("paymentTerms", paymentTerm.getId());
+        .put("partnerAddress", locationId).put("paymentTerms", paymentTerm.getId())
+        .put("paymentMethod", paymentMethod.getId());
     String documentNo = header.optString(K_DOCUMENT_NO, "").trim();
     if (!documentNo.isEmpty()) {
       body.put("orderReference", documentNo);
@@ -532,6 +541,7 @@ final class InvoiceInboxConfirmWork {
     Invoice invoice = OBDal.getInstance().get(Invoice.class, invoiceId);
     OBDal.getInstance().getSession().refresh(invoice);
     invoice.setPaymentTerms(paymentTerm);
+    invoice.setPaymentMethod(paymentMethod);
     String paymentNote = InvoiceInboxPaymentTerms.mixedScheduleNote(header);
     if (!paymentNote.isEmpty()) {
       String prior = StringUtils.defaultString(invoice.getDescription());

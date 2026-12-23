@@ -152,9 +152,6 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
   private static final Logger log = LogManager.getLogger(BusinessPartnerHandler.class);
   private static final String RESPONSE_KEY = "response";
 
-  private static final Set<String> PRECREATE_BILLING_FIELDS = Set.of("priceList", "paymentMethod", "paymentTerms",
-      "account", "customerBlocking", "purchasePricelist", "pOPaymentMethod", "pOPaymentTerms", "pOFinancialAccount",
-      "vendorBlocking");
   private static final String FIELD_FIRSTNAME = "etgoFirstname";
   private static final String FIELD_LASTNAME = "etgoLastname";
   private static final String FIELD_EMAIL = "etgoEmail";
@@ -309,11 +306,11 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
 
   /**
    * ETP-5852 (M-106): the billing preferences a new contact is saved without (see
-   * {@link #stripPreCreateBillingDefaults}), so the MCP does not call them server-defaulted.
+   * {@link ContactCreateBillingDefaults#strip}), so the MCP does not call them server-defaulted.
    */
   @Override
   public Set<String> createUnsetFields() {
-    return PRECREATE_BILLING_FIELDS;
+    return ContactCreateBillingDefaults.BILLING_FIELDS;
   }
 
   /**
@@ -450,7 +447,7 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
       ContactSepaMandateDefaults.apply(ctx, body);
 
       if ("POST".equals(method)) {
-        stripPreCreateBillingDefaults(ctx, body);
+        ContactCreateBillingDefaults.strip(ctx, body);
         ContactSearchKey.putPlaceholder(body);
         injectOrgCurrency(ctx, body);
       }
@@ -757,23 +754,12 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
   }
 
   /**
-   * Clears the billing preferences from a create body: the app fills them in after the contact
-   * exists, and its form clears the prefilled ones before saving. ETP-5852 (M-106): over MCP, a
-   * value the agent itself sent ({@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS}) is kept — it was
-   * dropped without a word — while a value the defaults pass put in is still cleared, as in the
-   * app.
+   * ETP-6822: second half of the contact's pre-create billing strip on the REST create path (single
+   * and batch), see {@link ContactCreateBillingDefaults#clearDefaulted}. An update is never touched.
    */
-  private static void stripPreCreateBillingDefaults(NeoContext ctx, JSONObject body) {
-    Object provided = ctx.isMcpOrigin()
-        ? ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS) : null;
-    for (String key : PRECREATE_BILLING_FIELDS) {
-      if (provided instanceof java.util.Collection
-          && ((java.util.Collection<?>) provided).contains(key)) {
-        continue;
-      }
-      body.remove(key);
-      body.remove(key + "$_identifier");
-    }
+  @Override
+  public void completeFilteredWrite(NeoContext context, JSONObject body) {
+    ContactCreateBillingDefaults.clearDefaulted(context, body);
   }
 
   @Override
