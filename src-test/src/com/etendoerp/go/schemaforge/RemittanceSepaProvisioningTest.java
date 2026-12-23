@@ -21,19 +21,24 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,7 +52,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.openbravo.base.exception.OBSecurityException;
 import org.openbravo.base.provider.OBProvider;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.ad.datamodel.Table;
@@ -82,6 +89,7 @@ import org.openbravo.module.remittance.RemittanceTypeParameter;
  * execution type {@code A}; the link tests pin exactly those setters.
  *
  * @covers com.etendoerp.go.schemaforge.RemittanceSepaProvisioning
+ * @covers com.etendoerp.go.schemaforge.RemittanceClientSetupWrites
  * @covers com.etendoerp.go.schemaforge.RemittanceLazyProvisioning
  * @covers com.etendoerp.go.schemaforge.RemittanceSepaFileSetup
  */
@@ -109,6 +117,9 @@ class RemittanceSepaProvisioningTest {
 
   private MockedStatic<OBDal> dalStatic;
   private MockedStatic<OBProvider> providerStatic;
+  private MockedStatic<OBContext> contextStatic;
+  /** The {@code doOrgClientAccessCheck} argument of every open admin mode, innermost first. */
+  private final Deque<Boolean> adminModes = new ArrayDeque<>();
   private OBDal dal;
   private Session session;
   private Organization star;
@@ -150,6 +161,24 @@ class RemittanceSepaProvisioningTest {
       return instance;
     });
 
+    OBContext context = mock(OBContext.class);
+    when(context.getCurrentClient()).thenReturn(client);
+    when(context.doOrgClientAccessCheck()).thenAnswer(
+        inv -> adminModes.isEmpty() || adminModes.peek());
+    contextStatic = mockStatic(OBContext.class, inv -> {
+      switch (inv.getMethod().getName()) {
+        case "getOBContext":
+          return context;
+        case "setAdminMode":
+          adminModes.push(inv.getArguments().length > 0 && (boolean) inv.getArgument(0));
+          return null;
+        case "restorePreviousMode":
+          adminModes.pop();
+          return null;
+        default:
+          return null;
+      }
+    });
     dalStatic = mockStatic(OBDal.class);
     dalStatic.when(OBDal::getInstance).thenReturn(dal);
     providerStatic = mockStatic(OBProvider.class);
@@ -158,6 +187,7 @@ class RemittanceSepaProvisioningTest {
 
   @AfterEach
   void tearDown() {
+    contextStatic.close();
     dalStatic.close();
     providerStatic.close();
     Mockito.framework().clearInlineMocks();
@@ -262,7 +292,64 @@ class RemittanceSepaProvisioningTest {
         sct, "ETP-6247: the SCT type also gets the SEPA file parameters");
     verify(types.get(0)).setJavaClassName(RemittanceSepaFileSetup.CLASS_CORE);
     verify(types.get(1)).setJavaClassName(RemittanceSepaFileSetup.CLASS_SCT);
-    verify(dal).flush();
+    verify(dal, atLeastOnce()).flush();
+  }
+
+  // ---------------------------------------------------------------- organization 0 permissions
+
+  @Test
+  void aRoleThatCannotWriteOrganizationZeroProvisionsItsClient() {
+    refuseWritesUnderTheOrganizationCheck();
+
+    RemittanceSepaProvisioning.ensureClient(client);
+
+    assertEquals(1, all(PaymentExecutionProcess.class).size());
+    assertEquals(3, all(FIN_PaymentMethod.class).size());
+    assertEquals(List.of(true), new ArrayList<>(adminModes), "the caller's mode is restored");
+  }
+
+  @Test
+  void aRoleThatCannotWriteOrganizationZeroGetsItsReturnMethod() {
+    refuseWritesUnderTheOrganizationCheck();
+
+    RemittanceSepaProvisioning.ensureReturnPaymentMethod(client);
+
+    assertEquals(1, all(FIN_PaymentMethod.class).size());
+    assertEquals(List.of(true), new ArrayList<>(adminModes), "the caller's mode is restored");
+  }
+
+  @Test
+  void aRoleThatCannotWriteOrganizationZeroCompletesTheFileSetupOfItsType() {
+    refuseWritesUnderTheOrganizationCheck();
+    RemittanceType type = mock(RemittanceType.class);
+    when(type.getClient()).thenReturn(client);
+
+    assertTrue(RemittanceSepaFileSetup.ensure(type, RemittanceSepaProvisioning.SCHEME_CORE));
+  }
+
+  @Test
+  void theSetupOfAnotherClientIsRefusedBeforeAnyWrite() {
+    refuseWritesUnderTheOrganizationCheck();
+    Client other = mock(Client.class);
+    when(other.getId()).thenReturn("OTHER");
+
+    assertThrows(OBSecurityException.class, () -> RemittanceSepaProvisioning.ensureClient(other));
+
+    verify(dal, never()).save(any());
+  }
+
+  /**
+   * What core does for a role without organization {@code 0}: a save is refused while the
+   * innermost admin mode keeps the organization/client check, which the callers' does.
+   */
+  private void refuseWritesUnderTheOrganizationCheck() {
+    adminModes.push(true);
+    doAnswer(invocation -> {
+      if (Boolean.TRUE.equals(adminModes.peek())) {
+        throw new OBSecurityException("Organization 0 is not present in OrganizationList");
+      }
+      return null;
+    }).when(dal).save(any());
   }
 
   // ---------------------------------------------------------------- ETP-6247 return method
@@ -371,7 +458,7 @@ class RemittanceSepaProvisioningTest {
     assertTrue(all(DocumentType.class).isEmpty());
     assertTrue(all(Sequence.class).isEmpty());
     assertEquals(2, all(RemittanceType.class).size());
-    verify(dal).flush();
+    verify(dal, atLeastOnce()).flush();
   }
 
   // ---------------------------------------------------------------- ensureClient: idempotency
@@ -408,7 +495,7 @@ class RemittanceSepaProvisioningTest {
 
     assertTrue(created.isEmpty(), "nothing created on a second run: " + created.keySet());
     verify(dal, never()).save(any());
-    verify(dal).flush();
+    verify(dal, atLeastOnce()).flush();
   }
 
   /**

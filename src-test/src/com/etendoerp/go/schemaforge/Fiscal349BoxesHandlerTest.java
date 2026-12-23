@@ -25,7 +25,9 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
@@ -94,9 +96,10 @@ import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
 /**
  * Unit tests for {@link Fiscal349BoxesHandler}.
  *
- * Covers HTTP routing validation and the pure helpers. computeOperators is exercised here only
- * for its contact/phone fallbacks, over an empty period with the DAO construction-mocked; its
- * aggregation over real invoices and handleGenerate are integration-tested separately.
+ * Covers HTTP routing validation, the pure helpers and the 422 of a period without fiscal periods.
+ * Otherwise computeOperators is exercised here only for its contact/phone fallbacks, over an empty
+ * period with the DAO construction-mocked; its aggregation over real invoices and the file
+ * handleGenerate writes are integration-tested separately.
  *
  * @covers com.etendoerp.go.schemaforge.Fiscal349GenerateSupport
  * @covers com.etendoerp.go.schemaforge.Fiscal349BoxesHandler
@@ -211,6 +214,48 @@ public class Fiscal349BoxesHandlerTest {
     handler.handle("operators", "GET", req, resp);
 
     verify(servlet).sendError(eq(resp), eq(HttpServletResponse.SC_BAD_REQUEST), anyString());
+  }
+
+  // ── period without fiscal periods → 422 ───────────────────────────
+
+  /** Requests {@code entity} for 2026/T1 when the fiscal calendar has no periods for it. */
+  private void assertNoFiscalPeriodsIs422(String entity, String method) throws Exception {
+    HttpServletRequest  req  = mock(HttpServletRequest.class);
+    HttpServletResponse resp = mock(HttpServletResponse.class);
+    when(req.getParameter("year")).thenReturn("2026");
+    when(req.getParameter("period")).thenReturn("T1");
+    Fiscal349BoxesHandler h = spy(handler);
+    doReturn("ORG349").when(h).resolveEffectiveOrg();
+    doReturn(null).when(h).findSubmittedSnapshot(2026, "T1");
+    doNothing().when(h).guardNotAlreadySubmitted("ORG349", 2026, "T1");
+    doNothing().when(h).guardCorrectiveConsistency("ORG349", 2026, "T1", "349", false);
+    doReturn(mock(TaxReport.class)).when(h).resolveTaxReport349("ORG349", "T1");
+    doReturn(mock(AcctSchema.class)).when(h).resolveAcctSchema();
+    doReturn(Collections.emptyList()).when(h).resolvePeriods("ORG349", 2026, "T1");
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class)) {
+      OBDal dal = mock(OBDal.class);
+      when(dal.get(Organization.class, "ORG349")).thenReturn(mock(Organization.class));
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      h.handle(entity, method, req, resp);
+    }
+
+    verify(servlet).sendError(eq(resp), eq(422), argThat(text -> text.contains("2026")
+        && text.contains("T1") && !text.contains("ORG349")));
+  }
+
+  /** The operators name the year and the period, never the organization id. */
+  @Test
+  public void testOperatorsWithoutFiscalPeriodsIs422() throws Exception {
+    assertNoFiscalPeriodsIs422("operators", "GET");
+  }
+
+  /** The file generation answers the same as the operators. */
+  @Test
+  public void testGenerateWithoutFiscalPeriodsIs422() throws Exception {
+    assertNoFiscalPeriodsIs422("generate", "POST");
   }
 
   // ── POST generate is allowed ──────────────────────────────────────

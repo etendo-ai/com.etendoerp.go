@@ -16,6 +16,7 @@
  */
 package com.etendoerp.go.common;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -24,8 +25,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
+import org.openbravo.base.exception.OBSecurityException;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.domain.Preference;
@@ -34,10 +39,61 @@ import org.openbravo.model.ad.system.Client;
 /**
  * Unit tests for {@link FiscalTestModeResolver} — the effective {@code ETSG_ForceTestMode}
  * lookup backing {@code GET /sws/neo/fiscal-test-mode}.
+ *
+ * @covers com.etendoerp.go.common.FiscalTestModeResolver
  */
 public class FiscalTestModeResolverTest {
 
   private static final String CLIENT_ID = "9F8E7D6C5B4A39281706E5D4C3B2A190";
+
+  /** Open {@code setAdminMode} calls of the code under test. */
+  private int adminDepth;
+  private MockedStatic<OBContext> contextMock;
+
+  @Before
+  public void setUp() {
+    contextMock = mockStatic(OBContext.class, invocation -> {
+      if ("setAdminMode".equals(invocation.getMethod().getName())) {
+        adminDepth++;
+      } else if ("restorePreviousMode".equals(invocation.getMethod().getName())) {
+        adminDepth--;
+      }
+      return null;
+    });
+  }
+
+  @After
+  public void tearDown() {
+    contextMock.close();
+  }
+
+  /**
+   * A role that cannot read Preference still resolves the value: the criteria refuses to run
+   * outside admin mode, as {@code OBCriteria} does for such a role, and the mode is restored.
+   */
+  @Test
+  public void resolvesForARoleThatCannotReadPreference() {
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn(CLIENT_ID);
+    Preference ownRow = mock(Preference.class);
+    when(ownRow.getSearchKey()).thenReturn("Y");
+    OBCriteria<Preference> crit = mockCriteria();
+    when(crit.uniqueResult()).thenAnswer(invocation -> {
+      if (adminDepth == 0) {
+        throw new OBSecurityException("Entity ADPreference is not readable by the user");
+      }
+      return ownRow;
+    });
+    OBDal obDal = mock(OBDal.class);
+    doReturn(crit).when(obDal).createCriteria(Preference.class);
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+
+      assertTrue(FiscalTestModeResolver.isForceTestModeActive(client));
+    }
+    assertEquals("admin mode must be restored", 0, adminDepth);
+  }
 
   @SuppressWarnings("unchecked")
   private OBCriteria<Preference> mockCriteria() {

@@ -20,6 +20,7 @@ package com.etendoerp.go.common;
 import org.apache.commons.lang3.StringUtils;
 import org.hibernate.criterion.Order;
 import org.hibernate.criterion.Restrictions;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.domain.Preference;
@@ -40,10 +41,14 @@ import com.etendoerp.go.onboarding.OnboardingForceTestModeService;
  * intent: a plain, unfiltered {@link OBCriteria} query on the row's own
  * {@code AD_Client_ID}, deliberately NOT {@code Preferences.getPreferenceValue()} — that
  * standard precedence engine previously corrupted Hibernate's shared session state when
- * invoked (with an admin-mode bypass) across many different Clients in one request. No
- * admin mode is needed here either: {@code AD_Preference} has access level "All", and
- * {@code setFilterOnReadableClients(false)}/{@code setFilterOnReadableOrganization(false)}
- * already let this read cross into the System row without it.
+ * invoked (with an admin-mode bypass) across many different Clients in one request.
+ *
+ * <p><b>Admin mode.</b> The query runs in admin mode, opened and restored here so every caller is
+ * covered. The readable-client/organization filters are off, but {@link OBCriteria} also checks
+ * that the role can read the entity, and a role without a window over {@code AD_Preference} cannot:
+ * without admin mode it gets an {@code OBSecurityException} (ETP-6933). It widens nothing: the
+ * query is always restricted to this one Property and to the given Client's row or the System one,
+ * and only the resulting boolean leaves this class.
  *
  * <p>The lookup logic is intentionally duplicated here rather than extracted into a shared
  * class in {@code com.etendoerp.verifactu}/{@code org.openbravo.module.sii}/
@@ -70,13 +75,18 @@ public final class FiscalTestModeResolver {
    * @return {@code true} when fiscal test mode is effectively forced for this Client.
    */
   public static boolean isForceTestModeActive(Client client) {
-    Preference preference = findPreference(client);
+    OBContext.setAdminMode(true);
+    try {
+      Preference preference = findPreference(client);
 
-    if (preference == null && client != null && !SYSTEM_ID.equals(client.getId())) {
-      preference = findPreference(null);
+      if (preference == null && client != null && !SYSTEM_ID.equals(client.getId())) {
+        preference = findPreference(null);
+      }
+
+      return preference != null && StringUtils.equals(preference.getSearchKey(), YES);
+    } finally {
+      OBContext.restorePreviousMode();
     }
-
-    return preference != null && StringUtils.equals(preference.getSearchKey(), YES);
   }
 
   /**

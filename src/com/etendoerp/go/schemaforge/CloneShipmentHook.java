@@ -31,18 +31,27 @@ import javax.enterprise.context.ApplicationScoped;
 import java.math.BigDecimal;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.List;
 
 /**
  * CloneRecordHook for Goods Shipments (M_InOut).
  *
  * DalUtil.copy handles line copying (shouldCopyChildren = true).
  * postCopy only resets the header state to Draft so the clone
- * can be processed independently.
+ * can be processed independently, and drops the copied line children that the database
+ * creates itself (see {@link #dropIntrastatDetails}).
  * documentNo is left null so NeoCloneRecordHandler assigns the next sequence.
  */
 @ApplicationScoped
 @Qualifier(ShipmentInOut.ENTITY_NAME)
 public class CloneShipmentHook extends CloneRecordHook {
+
+  /**
+   * DAL property of the line's Intrastat details ({@code INTR_M_InOutLine}), added by
+   * {@code org.openbravo.module.intrastat}. By name, not through the generated getter: this module
+   * does not depend on that one, so the property may not exist.
+   */
+  static final String PROPERTY_INTRASTAT_DETAILS = "iNTRMINOUTLINEList";
 
   @Override
   public boolean shouldCopyChildren(boolean uiCopyChildren) {
@@ -77,6 +86,7 @@ public class CloneShipmentHook extends CloneRecordHook {
     clone.setUpdatedBy(currentUser);
 
     for (ShipmentInOutLine clonedLine : clone.getMaterialMgmtShipmentInOutLineList()) {
+      dropIntrastatDetails(clonedLine);
       clonedLine.setCanceledInoutLine(null);
       // m_inoutline_trg enforces MovementQtyCheck: total delivered for an order line cannot
       // exceed QtyOrdered. Preserving C_OrderLine_ID on a new line would double-count the
@@ -96,5 +106,16 @@ public class CloneShipmentHook extends CloneRecordHook {
     }
 
     return clone;
+  }
+
+  /**
+   * Empties the Intrastat details DalUtil.copy copied into the line. The insert trigger of
+   * M_InOutLine creates the detail of a new line when Intrastat applies to it, and only one per
+   * line is allowed (INTR_M_IOL_SINGLE): saving the copied one too fails the whole clone.
+   */
+  private static void dropIntrastatDetails(ShipmentInOutLine clonedLine) {
+    if (clonedLine.getEntity().hasProperty(PROPERTY_INTRASTAT_DETAILS)) {
+      ((List<?>) clonedLine.get(PROPERTY_INTRASTAT_DETAILS)).clear();
+    }
   }
 }
