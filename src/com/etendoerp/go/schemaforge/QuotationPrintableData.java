@@ -46,7 +46,7 @@ import org.codehaus.jettison.json.JSONObject;
  * fixture shared with {@code printableSources.vitest.js} pins it ({@code PrintableDataTest}).</p>
  */
 @Dependent
-public class QuotationPrintableData implements NeoPrintableDataBuilder {
+public class QuotationPrintableData implements NeoPrintableDataBuilder.WithExchangeRate {
 
   static final String DOCUMENT = "sales-quotation";
   /** The line's per-product discount percentage ({@code buildQuotationData} reads the same key). */
@@ -73,8 +73,13 @@ public class QuotationPrintableData implements NeoPrintableDataBuilder {
   }
 
   @Override
-  public JSONObject build(String recordId) throws PrintableDataException {
-    JSONObject header = NeoPrintableReads.readRecord(DOCUMENT, "quotation", recordId);
+  public String headerEntity() {
+    return "quotation";
+  }
+
+  @Override
+  public JSONObject build(String recordId, boolean showExchangeRate) throws PrintableDataException {
+    JSONObject header = NeoPrintableReads.readRecord(DOCUMENT, headerEntity(), recordId);
     if (header == null) {
       throw new PrintableDataException("The quotation could not be read");
     }
@@ -82,7 +87,11 @@ public class QuotationPrintableData implements NeoPrintableDataBuilder {
     NeoResponse sessionResponse = NeoSessionService.resolveSession();
     JSONObject session = sessionResponse.getHttpStatus() < 400 ? sessionResponse.getBody() : null;
     try {
-      return build(header, linesRaw, session);
+      JSONObject data = build(header, linesRaw, session);
+      if (showExchangeRate) {
+        NeoPrintableCommons.applyExchangeRate(data, header, session);
+      }
+      return data;
     } catch (Exception e) {
       throw new PrintableDataException("The quotation data could not be built", e);
     }
