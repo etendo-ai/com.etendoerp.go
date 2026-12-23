@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
@@ -33,13 +34,19 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.Session;
+import org.hibernate.query.NativeQuery;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -83,17 +90,19 @@ import org.openbravo.scheduling.ProcessBundle;
  *       requires the sentinel to be absent from the whole serialized response.</li>
  * </ol>
  *
- * <h2>How the criteria are mocked</h2>
+ * <h2>How the queries are mocked</h2>
  *
- * <p>Four different {@code OBCriteria} are built against only two entity classes
- * ({@link ProcessRun} twice, {@link ProcessRequest} twice), so a plain
+ * <p>Run ids and the in-progress probe are native queries; the stub records their parameters by
+ * name. Two different {@code OBCriteria} are built against {@link ProcessRequest}, so a plain
  * {@code when(createCriteria(X)).thenReturn(mock)} cannot tell them apart. Each call therefore
  * mints a FRESH criteria mock that records the {@code toString()} of every {@link
  * org.hibernate.criterion.Criterion} added to it and resolves {@code list()} lazily from those
- * recordings — {@code status=PRC} identifies the in-progress probe, {@code active=true} identifies
- * the recurring-request lookup. Recording the criterions also lets the tenant-scope tests assert
+ * recordings — {@code active=true} identifies the recurring-request lookup. Recording the
+ * criterions and parameters also lets the tenant-scope tests assert
  * the actual restriction, which is where the scoping really lives (the DAL is mocked, so a test
  * that "filtered" a fixture list would be asserting its own fixture).</p>
+ *
+ * @covers com.etendoerp.go.schemaforge.webhooks.SFAcctProcessMonitor
  */
 @MockitoSettings(strictness = Strictness.LENIENT)
 class SFAcctProcessMonitorTest extends BaseWebhookTest {
@@ -137,7 +146,13 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
   private static final String EVENT_HISTORY_READ = "query:runHistory";
   private static final String EVENT_IN_PROGRESS_PROBE = "query:runInProgress";
 
-  /** Rows each of the four queries answers with. Reassigned per test. */
+  /** Named parameters of each native query, keyed by its SQL. */
+  private final Map<String, Map<String, Object>> nativeParams = new HashMap<>();
+
+  /** Every {@code ProcessRun} criteria built (the load-by-id of the recent runs). */
+  private final List<OBCriteria<?>> runCriteriaMocks = new ArrayList<>();
+
+  /** Rows each of the queries answers with. Reassigned per test. */
   private List<Process> processRows = new ArrayList<>();
   private List<ProcessRun> historyRows = new ArrayList<>();
   private List<ProcessRun> inProgressRows = new ArrayList<>();
@@ -165,8 +180,9 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
     givenCallerSession(CALLER_CLIENT_ID);
 
     stubCriteria(Process.class, criterions -> processRows);
-    stubCriteria(ProcessRun.class,
-        criterions -> criterions.contains("status=PRC") ? inProgressRows : historyRows);
+    stubCriteria(ProcessRun.class, criterions -> historyRows);
+    nativeParams.clear();
+    stubNativeQueries();
     stubCriteria(ProcessRequest.class,
         criterions -> criterions.contains("active=true") ? recurringRows : pendingManualRows);
 
@@ -232,6 +248,9 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
       OBCriteria<T> criteria = mock(OBCriteria.class);
       List<String> criterions = new ArrayList<>();
       recordingsFor(entityClass).add(criterions);
+      if (entityClass == ProcessRun.class) {
+        runCriteriaMocks.add(criteria);
+      }
       when(criteria.add(any())).thenAnswer(added -> {
         // Typed explicitly: `String.valueOf(added.getArgument(0))` would infer the char[] overload
         // from the generic return type and blow up at runtime.
@@ -247,7 +266,7 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
       });
       when(criteria.setMaxResults(anyInt())).thenReturn(criteria);
       when(criteria.list()).thenAnswer(listed -> {
-        logQuery(entityClass, criterions);
+        logQuery(entityClass);
         return resolver.apply(criterions);
       });
       return criteria;
@@ -265,31 +284,52 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
   }
 
   /**
-   * Records a query on {@link #callLog} at the moment it is executed. Only the two {@link
-   * ProcessRun} queries are distinguished, since they are the ones whose ordering relative to the
-   * schedule call is an invariant; anything else is logged by entity name.
+   * Stubs the two native queries. Every {@code set*} call is recorded by parameter name and chains,
+   * whatever the overload; {@code list()} logs the query on {@link #callLog}.
    */
-  private void logQuery(Class<?> entityClass, List<String> criterions) {
+  @SuppressWarnings({ "unchecked", "rawtypes" })
+  private void stubNativeQueries() {
+    Session session = mock(Session.class);
+    when(obDal.getSession()).thenReturn(session);
+    when(session.createNativeQuery(anyString())).thenAnswer(creation -> {
+      String sql = creation.getArgument(0);
+      boolean history = SFAcctProcessMonitor.RECENT_RUN_IDS_SQL.equals(sql);
+      assertTrue(history || SFAcctProcessMonitor.RUN_IN_PROGRESS_SQL.equals(sql),
+          "Unexpected native query: " + sql);
+      Map<String, Object> params = new HashMap<>();
+      nativeParams.put(sql, params);
+      return mock(NativeQuery.class, call -> {
+        if ("list".equals(call.getMethod().getName())) {
+          callLog.add(history ? EVENT_HISTORY_READ : EVENT_IN_PROGRESS_PROBE);
+          if (history) {
+            return historyRows.stream().map(ProcessRun::getId).collect(Collectors.toList());
+          }
+          return inProgressRows.isEmpty() ? new ArrayList<>() : Collections.singletonList(1);
+        }
+        if (call.getArguments().length >= 2) {
+          params.put(call.getArgument(0), call.getArgument(1));
+        }
+        return call.getMethod().getReturnType().isInstance(call.getMock()) ? call.getMock() : null;
+      });
+    });
+  }
+
+  private Map<String, Object> paramsOf(String sql) {
+    Map<String, Object> params = nativeParams.get(sql);
+    assertNotNull(params, "Native query never built: " + sql);
+    return params;
+  }
+
+  /** {@code ProcessRun} queries are logged by their native query, not by the load-by-id. */
+  private void logQuery(Class<?> entityClass) {
     if (entityClass != ProcessRun.class) {
       callLog.add("query:" + entityClass.getSimpleName());
-      return;
     }
-    callLog.add(criterions.contains("status=PRC") ? EVENT_IN_PROGRESS_PROBE : EVENT_HISTORY_READ);
   }
 
-  /** The criterions of the history query (the ProcessRun criteria that is NOT the PRC probe). */
   private List<String> historyQueryCriterions() {
-    return runCriteria.stream()
-        .filter(c -> !c.contains("status=PRC"))
-        .findFirst()
-        .orElseThrow(() -> new IllegalStateException("No history criteria was built"));
-  }
-
-  private List<String> inProgressQueryCriterions() {
-    return runCriteria.stream()
-        .filter(c -> c.contains("status=PRC"))
-        .findFirst()
-        .orElseThrow(() -> new IllegalStateException("No in-progress criteria was built"));
+    assertEquals(1, runCriteria.size(), "Exactly one ProcessRun criteria: " + runCriteria);
+    return runCriteria.get(0);
   }
 
   private List<String> pendingManualQueryCriterions() {
@@ -345,6 +385,7 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
     assertTrue(result.getBoolean("error"));
     assertEquals("notAuthorized", result.getString("reason"));
     verify(obDal, never()).createCriteria(any(Class.class));
+    verify(obDal, never()).getSession();
     obSchedulerMock.verifyNoInteractions();
   }
 
@@ -559,14 +600,36 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
   }
 
   @Test
-  @DisplayName("History is ordered recent-first")
-  void historyIsOrderedRecentFirst() throws Exception {
+  @DisplayName("Only the recent run ids are loaded, ordered by start time descending")
+  void historyReadsOnlyTheRecentRunIds() throws Exception {
     givenClientAdminCaller();
+    historyRows.add(run("run-2", "SUC", "Process Scheduler"));
+    historyRows.add(run("run-1", "ERR", "Background"));
 
     invoke();
 
-    assertTrue(historyQueryCriterions().contains("order:startTime desc"),
-        "Got: " + historyQueryCriterions());
+    // Nothing else restricts the load: no alias, no client, no process criterion.
+    assertEquals(Arrays.asList("id in (run-2, run-1)", "order:startTime desc"),
+        historyQueryCriterions());
+    OBCriteria<?> load = runCriteriaMocks.get(0);
+    verify(load).setFilterOnReadableClients(false);
+    verify(load).setFilterOnReadableOrganization(false);
+    verify(load, never()).setMaxResults(anyInt());
+    verify(load, never()).createAlias(anyString(), anyString());
+  }
+
+  @Test
+  @DisplayName("No run ids means an empty history and no ProcessRun criteria at all")
+  void emptyHistorySkipsTheSecondQuery() throws Exception {
+    givenClientAdminCaller();
+
+    JSONObject result = invoke();
+
+    assertEquals(1, callLog.stream().filter(EVENT_HISTORY_READ::equals).count(),
+        "Call log: " + callLog);
+    assertEquals(0, result.getJSONArray("history").length());
+    assertTrue(result.isNull("lastRun"));
+    assertTrue(runCriteria.isEmpty(), "Got: " + runCriteria);
   }
 
   // ── history contents and scope ────────────────────────────────────────────
@@ -598,12 +661,10 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
 
     invoke();
 
-    String scope = "client.id in (" + CALLER_CLIENT_ID + ", " + SYSTEM_CLIENT_ID + ")";
-    assertTrue(historyQueryCriterions().contains(scope),
-        "Expected " + scope + ", got: " + historyQueryCriterions());
-    assertFalse(historyQueryCriterions().toString().contains(OTHER_CLIENT_ID),
+    Map<String, Object> params = paramsOf(SFAcctProcessMonitor.RECENT_RUN_IDS_SQL);
+    assertEquals(Arrays.asList(CALLER_CLIENT_ID, SYSTEM_CLIENT_ID), params.get("clientIds"),
         "Another tenant's runs must never be in scope");
-    assertTrue(historyQueryCriterions().contains("request.process.id=" + PROCESS_ID),
+    assertEquals(PROCESS_ID, params.get("processId"),
         "History is resolved at the PROCESS level, across every request of that process");
   }
 
@@ -614,9 +675,36 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
 
     invoke();
 
-    assertTrue(inProgressQueryCriterions()
-            .contains("client.id in (" + CALLER_CLIENT_ID + ", " + SYSTEM_CLIENT_ID + ")"),
-        "Got: " + inProgressQueryCriterions());
+    Map<String, Object> params = paramsOf(SFAcctProcessMonitor.RUN_IN_PROGRESS_SQL);
+    assertEquals(Arrays.asList(CALLER_CLIENT_ID, SYSTEM_CLIENT_ID), params.get("clientIds"));
+    assertEquals(PROCESS_ID, params.get("processId"));
+  }
+
+  @Test
+  @DisplayName("The in-progress probe looks for PRC runs started within the last hour")
+  void inProgressProbeIgnoresRunsOlderThanAnHour() throws Exception {
+    givenClientAdminCaller();
+    long oneHour = 60L * 60L * 1000L;
+    long before = System.currentTimeMillis();
+
+    invoke();
+
+    Map<String, Object> params = paramsOf(SFAcctProcessMonitor.RUN_IN_PROGRESS_SQL);
+    assertEquals("PRC", params.get("status"));
+    long cutoff = ((Date) params.get("cutoff")).getTime();
+    assertTrue(cutoff >= before - oneHour && cutoff <= System.currentTimeMillis() - oneHour,
+        "Cutoff must be one hour ago, got " + params.get("cutoff"));
+  }
+
+  @Test
+  @DisplayName("The status filter stays outside the OFFSET 0 fence, away from the status index")
+  void inProgressProbeKeepsStatusOutsideTheFence() {
+    String sql = SFAcctProcessMonitor.RUN_IN_PROGRESS_SQL;
+    int fence = sql.indexOf("OFFSET 0");
+
+    assertTrue(fence > 0, sql);
+    assertFalse(sql.substring(0, fence).contains("status = :status"), sql);
+    assertTrue(sql.substring(fence).contains("status = :status"), sql);
   }
 
   @Test
@@ -810,16 +898,17 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
   @DisplayName("An unparseable or out-of-range Limit falls back instead of failing")
   void historyLimitIsClampedRatherThanRejected() throws Exception {
     givenClientAdminCaller();
-    parameters.put("Limit", "not-a-number");
 
-    assertFalse(invoke().getBoolean("error"));
+    assertEquals(20, maxRowsFor("not-a-number"));
+    assertEquals(20, maxRowsFor("-5"));
+    assertEquals(100, maxRowsFor("10000"));
+  }
 
+  private Object maxRowsFor(String limit) throws Exception {
     responseVars.clear();
-    parameters.put("Limit", "-5");
+    nativeParams.clear();
+    parameters.put("Limit", limit);
     assertFalse(invoke().getBoolean("error"));
-
-    responseVars.clear();
-    parameters.put("Limit", "10000");
-    assertFalse(invoke().getBoolean("error"));
+    return paramsOf(SFAcctProcessMonitor.RECENT_RUN_IDS_SQL).get("maxRows");
   }
 }

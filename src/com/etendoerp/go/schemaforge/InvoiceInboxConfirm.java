@@ -69,7 +69,9 @@ import com.etendoerp.go.schemaforge.util.NeoDateFormat;
  * {@code QUOTA_EXCEEDED}, 404 {@code not_found}, 409 {@code not_confirmable} / {@code stale_document},
  * 422 {@code not_valid} / {@code duplicate_invoice} / {@code missing_exchange_rate} /
  * {@code price_list_tax_included} / {@code vendor_address_missing} /
- * {@code vendor_address_incomplete} / {@code confirm_failed}; 409 {@code vendor_exists} /
+ * {@code vendor_address_incomplete} / {@code vendor_address_too_long} (ETP-6843: the street, number or
+ * building name of the address to create overflow their columns; {@code error.fields} is a list of
+ * {@code {field, max}}) / {@code confirm_failed}; 409 {@code vendor_exists} /
  * {@code product_exists} (ETP-6843: see {@link InvoiceInboxConfirmRematch}).</p>
  */
 final class InvoiceInboxConfirm {
@@ -82,6 +84,14 @@ final class InvoiceInboxConfirm {
   static final String CODE_VENDOR_ADDRESS_MISSING = "vendor_address_missing";
   /** 422: a NEW vendor's address lacks fields the confirm requires; {@code error.fields} names them. */
   static final String CODE_VENDOR_ADDRESS_INCOMPLETE = "vendor_address_incomplete";
+  /**
+   * 422 (ETP-6843): the address a NEW vendor (or a linked vendor without any location) would be created
+   * with does not fit the columns while {@code structured-address-for-sepa} is on; refused before
+   * anything is written and without touching the row. {@code error.fields} is a list of
+   * {@code {field, max}} with the review keys {@code address}, {@code buildingNumber},
+   * {@code buildingName}.
+   */
+  static final String CODE_VENDOR_ADDRESS_TOO_LONG = "vendor_address_too_long";
   /**
    * 409: the vendor of the document exists already (ETP-6843: another document of the same supplier
    * created it, or several vendors share the tax id); the document was corrected and stored, or the

@@ -27,6 +27,7 @@ import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.base.model.Entity;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.ad.ui.Tab;
 
@@ -216,6 +217,48 @@ final class McpSchemaResponseHints {
       }
     }
     return all;
+  }
+
+  /**
+   * ETP-6105: publishes the {@code created} and {@code updated} dates the generic read of a
+   * traceable entity returns. They have no {@code ETGO_SF_FIELD} row, so the schema never named
+   * them. Rows a customization serves itself ({@link McpProvidedReadShaper}) may lack them, and
+   * nothing declares which ones do, so the description says so.
+   *
+   * @param fields    the schema's fields; not modified
+   * @param dalEntity the DAL entity; {@code null} or not traceable answers {@code fields}
+   * @return the fields plus the audit dates that were not already there
+   */
+  static JSONArray withAuditDates(JSONArray fields, Entity dalEntity) throws JSONException {
+    if (dalEntity == null || !dalEntity.isTraceable()) {
+      return fields;
+    }
+    Set<String> present = new java.util.HashSet<>();
+    for (int i = 0; i < fields.length(); i++) {
+      present.add(fields.getJSONObject(i).optString("name", ""));
+    }
+    JSONArray all = new JSONArray(fields.toString());
+    addAuditDate(all, present, McpFieldProjection.KEY_CREATED,
+        "When the record was created. Also accepted as creationDate. ");
+    addAuditDate(all, present, McpConstants.PARAM_UPDATED, "When the record was last changed. ");
+    return all;
+  }
+
+  private static void addAuditDate(JSONArray all, Set<String> present, String name,
+      String meaning) throws JSONException {
+    if (present.contains(name)) {
+      return;
+    }
+    JSONObject f = new JSONObject();
+    f.put("name", name);
+    f.put("type", "datetime");
+    f.put(McpSchemaFieldBuilder.KEY_READ_ONLY, true);
+    f.put(McpSchemaFieldBuilder.KEY_VISIBILITY, McpSchemaFieldBuilder.VISIBILITY_READ_ONLY);
+    f.put(McpConstants.KEY_DESCRIPTION, meaning + "Set by the server. Works in fields, filters and "
+        + "orderBy, except on the few entities whose rows do not carry it: the answer says so. In a "
+        + "filter, a date without time means 00:00: to include a whole day, use lt with the next "
+        + "day.");
+    all.put(f);
   }
 
   /**

@@ -181,6 +181,30 @@ public class TransactionalEmailService {
   }
 
   /**
+   * Executes a command posted to {@code /sws/neo/email-contracts/{contract}/send}.
+   *
+   * <p>ETP-6784: the caller of that endpoint controls the whole command, so it accepts only the
+   * document-send contracts and refuses every other registered one. Server code sends the rest
+   * through {@link #send}.</p>
+   *
+   * @param contractName stable contract name from the route
+   * @param commandBody contract-specific command body
+   * @return the {@link #send} response, or 403 for a contract the endpoint does not accept
+   */
+  public NeoResponse sendFromEndpoint(String contractName, JSONObject commandBody) {
+    String normalizedContract = StringUtils.trimToNull(contractName);
+    Optional<EmailContract> contract = normalizedContract == null
+        ? Optional.empty()
+        : contractRegistry.find(normalizedContract);
+    if (contract.isPresent() && !(contract.get() instanceof DefaultDocumentSendEmailContract)) {
+      return observedResponse(System.nanoTime(), null, null,
+          ResponseOutcome.of(HttpServletResponse.SC_FORBIDDEN, STATUS_UNAUTHORIZED,
+              normalizedContract, "Email contract cannot be sent from this endpoint", null));
+    }
+    return send(contractName, commandBody);
+  }
+
+  /**
    * Executes a named email contract command.
    *
    * @param contractName stable contract name from the route
@@ -291,7 +315,7 @@ public class TransactionalEmailService {
           : HttpServletResponse.SC_BAD_REQUEST;
       return observedResponse(startedAtNanos, command, null,
           ResponseOutcome.of(status, STATUS_VALIDATION_FAILED, normalizedContract, recipientError,
-              null));
+              recipient == null ? null : recipient.getExtra()));
     }
     return null;
   }
@@ -456,7 +480,10 @@ public class TransactionalEmailService {
 
     Optional<EmailAuditRecord> duplicate = safetyStore.findSentByIdempotencyKey(context,
         idempotencyKey);
-    if (duplicate.isPresent() && isWithinDuplicateWindow(duplicate.get())) {
+    // Only a recent SENT audit suppresses a repeat (double click, network retry). After the window
+    // an operator may intentionally resend the same document to the same recipients (ETP-5484).
+    if (duplicate.isPresent()
+        && clock.getAsLong() - duplicate.get().getCreatedAtMillis() < duplicateWindowMillis) {
       EmailAuditRecord prior = duplicate.get();
       recordAudit(context, idempotencyKey, HttpServletResponse.SC_OK, STATUS_DUPLICATE,
           MESSAGE_DUPLICATE, prior.getProviderStatus(), true);
@@ -477,14 +504,6 @@ public class TransactionalEmailService {
               ObservationFields.throttle(throttle.getScope())));
     }
     return null;
-  }
-
-  /**
-   * Only a recent SENT audit suppresses a repeat (double click, network retry). After the window an
-   * operator may intentionally resend the same document to the same recipients (ETP-5484).
-   */
-  private boolean isWithinDuplicateWindow(EmailAuditRecord prior) {
-    return clock.getAsLong() - prior.getCreatedAtMillis() < duplicateWindowMillis;
   }
 
   private NeoResponse submitProviderRequest(long startedAtNanos, EmailSendContext context,

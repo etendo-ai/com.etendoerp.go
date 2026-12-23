@@ -514,6 +514,8 @@ public class Fiscal390BoxesHandlerTest {
   @Test
   public void testHandleGenerateServesTxtAndCleansUp() throws Exception {
     Fiscal390BoxesHandler owner = mock(Fiscal390BoxesHandler.class);
+    when(owner.computePayload(eq("org1"), eq(2026), anyMap())).thenReturn(
+        new JSONObject("{\"warnings\":[{\"code\":\"NO_BOX\",\"parameter\":\"V\"}]}"));
     TaxReport report = mock(TaxReport.class);
     when(report.getId()).thenReturn("TR");
     when(report.getJavaClassName()).thenReturn("some.Report2025");
@@ -563,6 +565,31 @@ public class Fiscal390BoxesHandlerTest {
     verify(resp).setHeader(Fiscal390GenerateSupport.HEADER_LAYOUT_YEAR, "2025");
     assertFalse("txt must be deleted", txt.exists());
     assertFalse("csv must be deleted", csv.exists());
+  }
+
+  /**
+   * ETP-6933: a tax with amounts and no box is a 422 naming it, and the classic report, which
+   * would abort, is never called.
+   */
+  @Test
+  public void testGenerateWithTaxWithoutBoxIs422() throws Exception {
+    Fiscal390IncidentsSupport incidents = mock(Fiscal390IncidentsSupport.class);
+    doReturn(incidents).when(handler).incidentsSupport();
+    Fiscal390GenerateSupport support = spy(new Fiscal390GenerateSupport(handler));
+    doReturn(support).when(handler).generateSupport();
+    doNothing().when(handler).guardNotAlreadySubmitted("org1", 2026, "0A", "390");
+    doReturn(Collections.emptyMap()).when(handler).effectiveInputs(eq("org1"), eq(2026), eq("0A"),
+        any());
+    doReturn(new JSONObject("{\"warnings\":[{\"code\":\"NO_BOX\",\"parameter\":\"P\","
+        + "\"rate\":\"0.00\",\"taxes\":\"Tax at 0%\"}]}"))
+        .when(handler).computePayload(eq("org1"), eq(2026), anyMap());
+    HttpServletResponse resp = response(new StringWriter());
+
+    handler.handle(Fiscal390BoxesHandler.GENERATE, "GET", request("0A"), resp);
+
+    verify(servlet).sendError(eq(resp), eq(422),
+        org.mockito.ArgumentMatchers.contains("Tax at 0%"));
+    verify(support, never()).newReport(any());
   }
 
   /** No TXT in the result: an explicit error, and the other temp files are still deleted. */

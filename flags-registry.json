@@ -176,7 +176,7 @@
     },
     {
       "id": "batch-redundant-callout-skip",
-      "flagKey": "batch-callout-skip-disabled",
+      "contribution": true,
       "symbols": [
         "FLAG_BATCH_CALLOUT_SKIP_DISABLED",
         "ETGO_FLAG_BATCH_CALLOUT_SKIP_DISABLED",
