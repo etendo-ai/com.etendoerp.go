@@ -1392,6 +1392,13 @@ written (neither the override nor `c_tax`). It applies on every channel (UI, RES
 VERI*FACTU config, or if that lookup fails, the save is allowed; a `POST` is not checked (taxes
 are System rows), and the send-time validation still rejects E7/E8 outside IGIC.
 
+**Only the regime of the configured tax type (ETP-6727).** By the same config and with the same
+scope, `TaxSifOverrideHandler` refuses a `PUT`/`PATCH` that sets a non-blank VERI*FACTU regime of
+another tax type: `01` (IVA) takes only `etvfacVatRegime`, `02` (IPSI) only `etvfacIPSIRegime` and
+`03` (IGIC) only `etvfacIGICRegime`. The answer is `400` with `ETGO_TaxRegimeOtherTaxType`, before
+anything is written. Clearing any regime (blank or `null`) is always allowed, so a leftover of
+another type can be removed. An unknown tax type is not judged.
+
 The rules below concern references supplied by the caller, separately from the target record.
 
 **References do not write secondary records.** Scalar FK values and direct `reference.id` keys
@@ -8989,7 +8996,7 @@ not: `etendo_create` does not run it in shared code, so it is in the table below
 | who supervises the scanned invoice (ETP-5715) | a person drives the review modals, so every decision is taken before anything is sent | the **agent** must ask the user every `pendingDecisions` entry and create only after the whole summary is confirmed. The server cannot enforce that: `status`, the `supervision` block, the tool descriptions and the agent prompt say it; nothing blocks `etendo_batch` | an agent is not a modal. Same class of known risk as the free recipients of `etendo_send_document_email` (§4.12.39): a prompt, not a control |
 | reading the PDF (ETP-5715) | the browser uploads it to `/sws/copilot/file` and runs `/sws/copilot/executeTool`; since ETP-6554 the copilot module waits at most `copilot.executeTool.timeout.seconds` (**55 s** by default, under a 60 s proxy idle timeout) and then answers **`504` "Copilot tool timed out"**, which the SPA shows as an OCR timeout; nothing is cached, so a retry pays again | the MCP uses its **own client** to the same service (same properties, same two calls, same question and schema from the same configuration) with a **90 s** budget in total: a service that does not answer is `503 ocr_unavailable`, and a successful reading is **cached per staged document** so a retry does not pay again (§4.12.40) | both paths are bounded; neither stops the work already running in the Copilot service (ETP-6605) |
 | the supplier's PDF as the invoice's main attachment (ETP-5715) | the panel attaches it to the new record right after the batch commits (`uploadAndMarkMainAttachment`, `?markAsMain=true`); a failure is non-fatal | the agent attaches the **staged** file with `etendo_request_attachment_upload {staged_document_id, main:true}` after creating the invoice (the same store, no second upload); if it never does, the invoice has no PDF — the same non-fatal outcome | the creation is the agent's `etendo_batch`, not a server flow, so the attach is a separate step |
-| clearing a required field on update (ETP-5726) | `PUT`/`PATCH` of a field AD declares mandatory but the table leaves nullable (e.g. an order's `scheduledDeliveryDate`) with `null` is **accepted** by REST single, `/batch` and the SPA's save path | **refused 422 `validation_error`** with `missingFields[{name,column,type,label}]` (label in the user's language), only for keys the caller actually sent as `null` or `""`; a key left out is never refused. Server-resolved fields, the primary key and the system columns are excluded | MCP-only; REST parity is a follow-up, not done. See §4.12.41 |
+| clearing a required field on update (ETP-5726, REST since ETP-6929) | `PUT`/`PATCH` that clears a mandatory field **holding a value** is refused 400 `MISSING_REQUIRED_FIELDS` with every field in `error.fields`, after the entity's pre-hook, the callouts and the concurrency check. `null`, `""` and only spaces count as empty. An empty value sent over an **already empty** field is accepted | **refused 422 `validation_error`** with `missingFields[{name,column,type,label}]` (label in the user's language) for every mandatory key sent as `null` or `""`, before the entity's pre-hook, **whatever the record holds**: an old `null` sent back is refused, and so is an empty value the pre-hook would have filled (a cost line's `endingDate`) | REST must keep whole-row saves of old records working; MCP answers only its own 422, it never reaches the REST check. `/batch` has no updates. See §4.12.41 |
 
 This is a **declared** list, not an unknown one: the point is that the next person to touch either
 path can see what is deliberately unequal. Closing a row means adding the step to
@@ -9525,7 +9532,7 @@ Not declared in `responseEnrichedFields()`, like the other detail-only keys (§4
 
 A single-record `GET` of `purchase-invoice/header` carries `hasManualTaxLines` (boolean): whether the invoice has at least one active `C_InvoiceTax` row with `Recalculate = 'N'` — Classic's way of declaring an import with DUA (`PurchaseInvoiceManualTaxLines`, called explicitly by the `@NeoExtension(spec="purchase-invoice", entity="header")` customization; declared in its `responseEnrichedFields`). Fail-safe `false` on a DB error. Lists do not carry it.
 
-Why: a customs / forwarder import invoice (an import with DUA: header check `etgoImportDua`, SII `F5` when the organization files SII) usually has **no invoice lines**, only manual tax lines, and the core completes it — `C_Invoice_Post`'s `@InvoicesNeedLines@` check passes with an invoice line **or** a tax line. Nothing in NEO refuses that completion on any channel (REST single, batch, MCP all reach the same core process; `InvoiceCompletionLineGuard` only inspects existing lines). The only block was the SPA's Confirm button (`draftMode.disableWhenEmpty`); behind the `sii-import-dua` flag the purchase-invoice window lets it through when the import check (`etgoImportDua`, below) is on and this field is true. No backend flag: the field is read-only and the completion rule is the core's.
+Why: a customs / forwarder import invoice (an import with DUA: header check `etgoImportDua`, SII `F5` when the organization files SII) usually has **no invoice lines**, only manual tax lines, and the core completes it — `C_Invoice_Post`'s `@InvoicesNeedLines@` check passes with an invoice line **or** a tax line. With at least one manual tax line nothing in NEO refuses that completion on any channel (REST single, batch, MCP all reach the same core process; `InvoiceCompletionLineGuard` only inspects existing lines); an import without any is refused by `checkCompletion` (below). The only block was the SPA's Confirm button (`draftMode.disableWhenEmpty`); behind the `sii-import-dua` flag the purchase-invoice window lets it through when the import check (`etgoImportDua`, below) is on and this field is true. The field itself is read-only and not behind the flag.
 
 ##### Deferred VAT of an import — `siiDeferredVat` (ETP-6284)
 
@@ -9587,6 +9594,11 @@ The parent of a create, per channel: REST single takes body `parentId` (the SPA)
 |---|---|---|
 | POST/PUT/PATCH sending `etgoImportDua = true` | the `sii-import-dua` flag is off for the account | 403 `feature_disabled` (`ETGO_SiiImportDuaDisabled`) |
 | POST/PUT/PATCH | after the write the invoice is an import (`etgoImportDua = Y`, or `aeatsiiClaveTipoFc` F5 / LC — body value when sent, else stored), `aeatsiiMultiDua` not `Y`, `aeatsiiDua` or `aeatsiiFechaDua` empty (body value when sent, else the stored one), **and the organization files SII for the invoice** (`orgFilesSii`, below) | 400 `ETGO_PurchaseInvoiceImportDuaRequired` |
+| Completion (`checkCompletion`): PUT/PATCH with `documentAction` = CO, or the DocAction button under either name (`documentAction` / `DocAction`) when the action that will run is CO or AP | the **stored** invoice is an import (check on, or F5 / LC), is not processed, has no active manual `C_InvoiceTax` row (`Recalculate = 'N'`) and the `sii-import-dua` flag is on | 422 `purchaseInvoiceImportWithoutTaxes` (hints catalog, no `AD_MESSAGE`) with a `hint` |
+
+**Completing needs an import tax line (`checkCompletion`).** Independent of SII and of Múltiple DUA. It runs before any pre-completion write (total discount, F5 alignment). It judges the stored invoice, not the request: a completion answers from the pre-hook, so header fields sent in the same PATCH as `documentAction = CO` are never saved. An import tax line is any active manual row, whatever its tax's name — the rows the SPA counts under "Impuestos de importación (N)" and `hasManualTaxLines` reports; rows derived from the invoice lines do not count, because SII does not register them in the F5 either. A button call without `docAction` runs the stored `DocAction`, so that value decides (`DocActionRequestSupport.effectiveDocAction`); when it cannot be resolved the call is not refused, as in the exchange-rate guard. Neither does a failed read of the tax lines refuse (`PurchaseInvoiceManualTaxLines.lacksManualTaxLines`). AP (Approve) counts like CO because `C_Invoice_Post` completes a draft with either; a PUT/PATCH with `documentAction = AP` only saves the value, so it is not refused. Drafts, reactivation and invoices that are not imports are unaffected.
+
+**One-step creation refuses an import (`checkOneStepCreation`).** `createPurchaseInvoice` (purchase order, goods receipt) and the vendor return's `createReturnInvoice` create and complete the invoice in one call, so `checkCompletion` never sees it and it would have neither DUA nor import taxes. `sifFields.aeatsiiClaveTipoFc` = F5 / LC answers 422 `purchaseInvoiceImportNotInOneStep` before anything is created, on every channel and whatever the `sii-import-dua` flag; `sifDefaults` lists only F6 and F1 and previews F1. An import is created as a draft in the purchase invoice. The invoice inbox also completes what it creates, but takes no `sifFields` and always writes the previewed F1.
 
 **SII condition (`PurchaseInvoiceImportDua.orgFilesSii`):** the organization has an `AEATSIIConfig` "Acogida al SII" (`SalesRectificativeFiscalDefaults.siiConfigActive`) whose `fechaAcogidaSII` (read through `SIIUtils.getSiiConfigFromOrg`) is on or before the invoice's accounting date, else its invoice date — the rule Classic's `FacturasEventHandler.checkSIIValidations` applies to a purchase invoice before `checkDUAFields`. Organization and dates are the resulting ones (body over stored; a create without organization uses the session's; an unknown date reads as adopted). Read in admin mode, never throws (a failed lookup reads as not in SII). For any other organization an import with no DUA and no Fecha DUA is accepted. The SPA marks the fields required with the same criterion (`getInvoiceFiscalTargets(...).showSii` plus `isSifEligibleByDate(accountingDate, earliestSiiCutoverDate)`, the SIF tab's `siiEligible`). The lookup runs only when the DUA is actually missing.
 
@@ -12664,14 +12676,22 @@ Term) — a role that may edit invoices but holds 141 read-only gets the standar
 
 A pre-hook that must tell an explicit value from a default cannot always use key presence in the
 body. REST single, REST `/batch` and `etendo_batch` run the pre-hook **before** the create-defaults
-pass, so there the body holds exactly what the caller sent. MCP `etendo_create` runs
-`injectMandatoryDefaults` **first**, so its body also carries every defaulted field.
+pass, so no defaulted field is in the body yet. On REST it holds exactly what the caller sent; on
+`etendo_batch` the MCP preprocessor has already added its own injections (the line `uOM`, the
+bill-to address, the line prices). MCP `etendo_create` runs `injectMandatoryDefaults` **first**, so
+its body also carries every defaulted field.
 
 `McpToolRouter#handleCreate` therefore sets `NeoContext.ATTR_CLIENT_PROVIDED_FIELDS`
 (`"neo.clientProvidedFields"`): a `Set<String>` of the DAL property names the agent itself sent,
-snapshotted before defaults. It is the only setter. A customization reads "explicit" as: attribute
-present → the set contains the key; attribute absent → `body.has(key)`. Readers:
-`ContactTypeRules#isExplicit` (contact types, below) and `PaymentTermHandler#isCallerValue`
+snapshotted before defaults. Since ETP-6177 `etendo_batch` sets it too
+(`McpToolRouter#preprocessBatchOperation`, snapshotted before the preprocessor's injections), but on
+a context that is **not** `NeoContext#isMcpOrigin()`, so a reader that also gates on MCP origin
+(`OrderLineCreateDiscount#agentSentKeys`) ignores it there. REST single and REST `/batch` never set
+it. A customization reads "explicit" as: attribute
+present → the set contains the key; attribute absent → `body.has(key)`. Readers include
+`ContactTypeRules#isExplicit` (contact types, below), `VerifactuInvTypeGuard` (ETP-6419: only a
+VERI\*FACTU type the caller sent is judged on a create, not the defaulted `F1`) and
+`PaymentTermCreateDefaults#isCallerValue`
 (ETP-5978, §5.3.5 — which also treats a key listed in `NeoContext#getFallbackDefaults()` as not
 sent, and drops the days-derived fields the MCP defaults pass filled). Updates never need it (no defaults pass runs on PATCH/PUT or on
 MCP `etendo_update`, so the body handed to the pre-hook is exactly what the caller sent).
@@ -13753,7 +13773,7 @@ exclusion, a proxy) goes into `RoleAccessMatrix`, never into one webhook.
 
 **UI-excluded windows (ETP-5068).** `RoleAccessMatrix.resolveActiveEtendoGoWindowsById()` subtracts
 `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS` from the active-`SPEC_TYPE='W'` spec set: windows Etendo GO
-serves read-only over NEO/MCP but deliberately shows nowhere in its own UI. Because that one method is
+serves over NEO but deliberately shows nowhere in its own UI. Because that one method is
 the single source every matrix derives from — plus this endpoint's per-role `windows` array and
 `windowCount` — a single entry in that set removes the window from **both** admin screens at once:
 
@@ -13767,7 +13787,7 @@ are deliberately kept so administrators can still reach the window in Etendo cla
 deliberately NOT applied in `SFListMenu`, whose tree must keep reporting the native AD menu as-is for
 its other consumers (`useRoleMenu`'s allowed-id filter, the Explorer's spec picker).
 
-Current contents (11 ids — `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS` and its javadoc are the source
+Current contents (12 ids — `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS` and its javadoc are the source
 of truth; keep this table in sync when the set changes):
 
 | Window id | Window | Why it is excluded |
@@ -13783,6 +13803,7 @@ of truth; keep this table in sync when the set changes):
 | `82922976BB524D1BAA3CF8462B9219FE` | Transaction Type | ETP-5116 — classic embedded reference window |
 | `C50A8AEE6F044825B5EF54FAAE76826F` | Return to Vendor | ETP-5116 — dead window, replaced by Return to Vendor Shipment (`273673D2ED914C399A6C51DB758BE0F9`) |
 | `FF808081330213E60133021822E40007` | Return from Customer | ETP-5116 — dead window, replaced by Return Receipt (`123271B9AD60469BAE8A924841456B63`) |
+| `E11131F8352E47E9826C396673C9C337` | Attribute Definition | ETP-6950 — internal window behind the `attribute-definition` spec; managed in Settings > Custom fields. It keeps its access, which authorizes that spec |
 
 > **Doc correction (ETP-4907):** this section previously described a `SFRolesOverview.GOCLIENT_ROLE_IDS` hardcoded to GOClient's own 5 per-client role ids. That was already stale — the webhook was fixed on 2026-07-27 (live RolesPresa bug) to resolve roles by name (`Finance`/`Sales`/`Purchasing`/`Inventory`) plus `is_client_admin='Y'`, scoped to `currentRole.getClient()`, with no hardcoded id list at all. This section now documents the actual current behavior, including the ETP-4907 system-template fallback below.
 
@@ -16390,8 +16411,8 @@ steps below in this order — both customizations call the single entry point
    `discount` is not a key the agent sent, so the cascade may write it, and step 1's
    `applyClientListPrice` then applied the list price at 100 %. Before step 1 prices the line,
    `OrderLineCreateDiscount.resetCascadeDiscount` puts the discount back to 0. It reads the agent's
-   own keys (`NeoContext.ATTR_CLIENT_PROVIDED_FIELDS`, set only by `etendo_create`), so it never
-   fires on REST, REST batch, `etendo_batch` or the form, and abstains when the agent sent
+   own keys (`NeoContext.ATTR_CLIENT_PROVIDED_FIELDS`) on an MCP-origin context only, which among
+   the channels that set them is `etendo_create` alone (§5.3.6), so it never fires on REST, REST batch, `etendo_batch` or the form, and abstains when the agent sent
    `discount` (an explicit 100 % stays 100), a price (ETP-5852 still derives its discount), a zero
    list price, or when the body already holds a non-zero `unitPrice`
    (`qualifiesForCascadeDiscountReset`). Over MCP it also covers `purchase-order/lines`.
@@ -16745,7 +16766,8 @@ The three QA-reopen rules were checked against the same payloads (`useLineGrossA
   `listPrice` also carries the `unitPrice` computed from it (`computeUnitPriceForPost`), and the
   inline edit carries `discount` too; the rule needs neither key in the patch.
 - **The create-side lone list price reset never fires on the form.** It needs
-  `ATTR_CLIENT_PROVIDED_FIELDS`, which only `etendo_create` sets; the form creates through REST, and
+  `ATTR_CLIENT_PROVIDED_FIELDS` on an MCP-origin context, which only `etendo_create` provides
+  (§5.3.6); the form creates through REST, and
   its add-line POST carries `unitPrice` with `listPrice` anyway.
 - **The `listPrice` fill never fires on the form.** The form's add-line POST always carries a
   non-zero `listPrice` for such a product (the standard price, above), and a line the user priced
@@ -19109,7 +19131,11 @@ neither set. A code outside the set answers 422 and nothing is stored:
 messageParams:{field, value, allowed:[...]}}`, where `allowed` (and the English `message`) list the
 set for that invoice's document type. The sent value is trimmed, a `{id}` reference object is
 accepted, and the comparison is case-sensitive; a blank or `null` value is left alone. `POST` is
-always checked; `PUT`/`PATCH` are refused only when the value **differs** from the stored one, so a
+checked whenever the caller sent the field: MCP `etendo_create` fills the AD default `F1` before the
+pre-hook, so there `NeoContext.ATTR_CLIENT_PROVIDED_FIELDS` (§5.3.6) decides, and a rectificative
+created without `etvfacInvType` is accepted as on REST (QA CP-12) while an `F1`/`F3` the agent sent
+is still refused. `etendo_batch` provides that list too, with the same result as body presence: its
+preprocessor never adds `etvfacInvType`. `PUT`/`PATCH` are refused only when the value **differs** from the stored one, so a
 Classic draft that already holds `F3` stays editable and echoing it back passes — unless the same
 body also moves the invoice to another `transactionDocument`: then the echoed value is checked
 against the new type's set (echoing `R1` while switching a rectificative to an ordinary type is
@@ -19146,7 +19172,8 @@ for a document type configured `F2`), with no SII motive and no TicketBAI code. 
   Only the editable fields of the systems active for the invoice's organization are accepted — SII
   (`siiConfigActive`, both directions): `etsgDateOperation`, `aeatsiiClaveTipo` (sales, `F1`/`F2`/`F4`)
   or `aeatsiiMotivoRectif` (sales rectificative, `R1`–`R5`) or `aeatsiiClaveTipoFc` (purchase,
-  `F6`/`LC`/`F5`/`F1`), `aeatsiiDescripcionSii`, `aeatsiiIsauthorization`, `aeatsiiFechaRegCont`
+  `F6`/`F1`; an import with DUA, `F5`/`LC`, is refused before anything is created, see
+  "One-step creation refuses an import" under `etgoImportDua`), `aeatsiiDescripcionSii`, `aeatsiiIsauthorization`, `aeatsiiFechaRegCont`
   (purchase); VERI\*FACTU (sales only): `etvfacInvType` (`F1`/`F2`, or `R1`–`R5` on a rectificative),
   `etvfacVerifacDesc`, `etvfacSimpinvart7273`, `etvfacInvNoIDArt61d`; TicketBAI (sales rectificative
   only): `tbaiReverseinvoicecode`. Anything else is a 422 `ETGO_InvoiceSifFieldInvalid`
@@ -20181,9 +20208,10 @@ failure, against a stub server on loopback — never the real service), `NeoStag
 
 #### 4.12.41 Header validations on `etendo_update`: required fields (every spec) and the order currency (ETP-5726)
 
-One refusal, **MCP `etendo_update` only** — the MCP has to work like the screen, and an agent
-cannot see what a person would notice: a required field cannot be cleared (rule 1, every spec). It
-does not change REST single, `/batch` or the SPA. A second refusal, a currency change that left the
+One refusal: a required field cannot be cleared (rule 1, every spec). The MCP has to work like the
+screen, and an agent cannot see what a person would notice. This section describes the MCP
+`etendo_update` check; REST single `PUT`/`PATCH` has its own since ETP-6929 (end of rule 1), and
+`/batch` only creates and deletes, so the rule does not apply to it. A second refusal, a currency change that left the
 price list in another currency, existed for a while and was **removed** (rule 2 below): the screen
 accepts that change, and the MCP must behave exactly like the screen.
 
@@ -20216,10 +20244,30 @@ the database) could be saved as `null` through the MCP, which the form never all
   shared write preflight) are still English-only; this change localizes only this rule.
 - **What this newly refuses on every spec:** a GET-then-PUT echo of a mandatory field that is already
   `null` in legacy data, and an AD-mandatory field the form hides that an agent clears on purpose.
-  Both match the screen, which cannot save either. Refusing only when the stored value is non-null
-  is a possible follow-up.
-- **REST parity (follow-up, not done):** `NeoCrudHandler`/`/batch` still accept the clear. Closing
-  it there changes what the SPA and every integration may send, so it needs its own decision.
+  Both match the screen, which cannot save either.
+- **REST single (ETP-6929):** `NeoCrudHandler.executeUpdate` refuses the clear with the
+  400 `MISSING_REQUIRED_FIELDS` a create answers, naming every field, and rolls back what the
+  pre-hook changed. `NeoMandatoryFieldValidator.findClearedMandatoryFields` reports a field when
+  all of these hold:
+  1. the client sent it empty (`null`, `""` or only spaces). `rememberFieldsSentEmpty` records those
+     keys when the request is parsed, before any customization edits the body, so a field a hook
+     blanks is not blamed on the client;
+  2. it is still empty after `completeFilteredWrite`, so a value a hook or callout fills in is
+     accepted (`endingDate: null` on a cost line still means "in force indefinitely");
+  3. its AD column is mandatory. Numbers and booleans count: the 0/`false` fallback is create-only.
+     Key, audit and computed columns are excluded;
+  4. the record holds a value for it, read from the database without flushing the session, and only
+     when 1 to 3 match. Fields that AD hides (the depreciation settings of an asset that is not
+     depreciated) or old records may hold `null` in a mandatory column, and the SPA's line grid
+     sends the whole row back: refusing the echo would make those records impossible to edit.
+
+  The concurrency check runs before this one, so a stale `updated` still answers 409. Two refusals run
+  before both and answer their own 400 even with a stale `updated`: the declared `required`
+  (`VALIDATION_FAILED`, `neo-declarative-validation.md`), which refuses an empty value whatever the record
+  holds, and the entity's pre-hook (a company contact without a name), which names only its own fields.
+  A customization that saves
+  by itself (`ContactsLocationAddressHandler`) never reaches this check and keeps its own rules.
+  The differences with the MCP are declared in §4.12.9.
 
 **2. A currency change is saved like the window does (the rejection was removed).** ETP-5726
 first made the MCP refuse (422) the currency change of a draft order whose price list was in another

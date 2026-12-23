@@ -20,6 +20,7 @@ package com.etendoerp.go.schemaforge;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -67,19 +68,38 @@ final class PurchaseInvoiceManualTaxLines {
     rec.put(FIELD, !StringUtils.isBlank(invoiceId) && hasManualTaxLines(invoiceId));
   }
 
-  @SuppressWarnings("java:S2077")
   static boolean hasManualTaxLines(String invoiceId) {
     try {
-      Connection conn = OBDal.getReadOnlyInstance().getConnection();
-      try (PreparedStatement ps = conn.prepareStatement(SQL)) {
-        ps.setString(1, invoiceId);
-        try (ResultSet rs = ps.executeQuery()) {
-          return rs.next();
-        }
-      }
+      return exists(OBDal.getReadOnlyInstance().getConnection(), invoiceId);
     } catch (Exception e) {
       log.warn("Could not check manual tax lines for invoice {}: {}", invoiceId, e.getMessage());
       return false;
+    }
+  }
+
+  /**
+   * Whether the invoice is known to have no manual tax line, for the completion rule
+   * ({@link PurchaseInvoiceImportDua#checkCompletion}). Read on the request's own transaction, not
+   * on the read-only instance, so a line written just before is seen. A failed read answers
+   * {@code false}: it never refuses a completion.
+   */
+  static boolean lacksManualTaxLines(String invoiceId) {
+    try {
+      return !exists(OBDal.getInstance().getConnection(), invoiceId);
+    } catch (Exception e) {
+      log.warn("Could not check manual tax lines for invoice {} before completing: {}", invoiceId,
+          e.getMessage());
+      return false;
+    }
+  }
+
+  @SuppressWarnings("java:S2077")
+  private static boolean exists(Connection conn, String invoiceId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(SQL)) {
+      ps.setString(1, invoiceId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
     }
   }
 }

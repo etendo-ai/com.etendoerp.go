@@ -50,6 +50,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -339,6 +341,88 @@ class TaxSifOverrideHandlerTest {
     handler.handle(patchContext(new JSONObject().put("etvfacExemptionCause", "E8")).build());
 
     verify((NativeQuery) upsertQuery).setParameter("em_etvfac_exemption_cause", "E8");
+  }
+
+  // ── handle() — only the regime of the VERI*FACTU tax type (ETP-6727) ────────
+
+  /**
+   * ETP-6727 repro (CP-3b): an agent saved an IVA regime under an IPSI configuration, and an IPSI
+   * regime under an IVA one. The Tax window shows only the regime of the configured type, so the
+   * value stayed stored unseen. The write is refused and nothing is stored, neither the override
+   * nor the plain c_tax field, even when the regime of the configured type travels along.
+   */
+  @ParameterizedTest(name = "tax type {0} refuses {1}")
+  @CsvSource({
+      "02, etvfacVatRegime, 14, etvfacIPSIRegime",
+      "01, etvfacIPSIRegime, 01, etvfacVatRegime",
+      "01, etvfacIGICRegime, 01, etvfacVatRegime",
+      "03, etvfacVatRegime, 01, etvfacIGICRegime" })
+  void handleRefusesARegimeOfAnotherVerifactuTaxType(String taxType, String field, String value,
+      String ownField) throws Exception {
+    stubUpsertQuery();
+    stubVerifactuTaxType(taxType);
+
+    for (JSONObject body : List.of(
+        new JSONObject().put(field, value),
+        new JSONObject().put("name", "Tax").put(ownField, "01").put(field, value))) {
+      NeoResponse result = handler.handle(patchContext(body).build());
+
+      assertEquals(400, result.getHttpStatus());
+      assertEquals("ETGO_TaxRegimeOtherTaxType", result.getBody().getJSONObject("error")
+          .getJSONArray("messageKeys").getString(0));
+    }
+    verify(mockSession, never()).createNativeQuery(
+        argThat(sql -> sql != null && sql.startsWith("INSERT INTO etsg_tax_sif_config")));
+  }
+
+  /**
+   * ETP-6727: the regime of the configured tax type is saved; so is any regime when there is no
+   * VERI*FACTU configuration (empty tax type) or its tax type is unknown.
+   */
+  @ParameterizedTest(name = "tax type {0} saves {1}")
+  @CsvSource({
+      "01, etvfacVatRegime, em_etvfac_vat_regime",
+      "02, etvfacIPSIRegime, em_etvfac_ipsi_regime",
+      "03, etvfacIGICRegime, em_etvfac_igic_regime",
+      ", etvfacVatRegime, em_etvfac_vat_regime",
+      "99, etvfacIPSIRegime, em_etvfac_ipsi_regime" })
+  void handleSavesARegimeTheVerifactuTaxTypeAdmits(String taxType, String field, String column)
+      throws Exception {
+    NativeQuery<?> upsertQuery = stubUpsertQuery();
+    stubVerifactuTaxType(taxType);
+
+    NeoResponse result = handler.handle(
+        patchContext(new JSONObject().put(field, "01")).build());
+
+    assertEquals(200, result.getHttpStatus());
+    verify((NativeQuery) upsertQuery).setParameter(column, "01");
+  }
+
+  /** ETP-6727: a leftover regime of another tax type can always be cleared. */
+  @Test
+  void handleClearsARegimeOfAnotherVerifactuTaxType() throws Exception {
+    NativeQuery<?> upsertQuery = stubUpsertQuery();
+    stubVerifactuTaxType("02");
+    JSONObject body = new JSONObject().put("etvfacVatRegime", " ")
+        .put("etvfacIGICRegime", JSONObject.NULL).put("etvfacIPSIRegime", "01");
+
+    NeoResponse result = handler.handle(patchContext(body).build());
+
+    assertEquals(200, result.getHttpStatus());
+    verify((NativeQuery) upsertQuery).setParameter(eq("em_etvfac_vat_regime"), isNull());
+    verify((NativeQuery) upsertQuery).setParameter(eq("em_etvfac_igic_regime"), isNull());
+    verify((NativeQuery) upsertQuery).setParameter("em_etvfac_ipsi_regime", "01");
+  }
+
+  /** ETP-6727: a failed tax type lookup never blocks the save. */
+  @Test
+  void handleSavesARegimeWhenTheVerifactuLookupFails() throws Exception {
+    NativeQuery<?> upsertQuery = stubUpsertQuery();
+    obDalStatic.when(OBDal::getReadOnlyInstance).thenThrow(new IllegalStateException("no pool"));
+
+    handler.handle(patchContext(new JSONObject().put("etvfacVatRegime", "14")).build());
+
+    verify((NativeQuery) upsertQuery).setParameter("em_etvfac_vat_regime", "14");
   }
 
   // ── consumesTargetWrite() — ETP-6062 ─────────────────────────────────────────
