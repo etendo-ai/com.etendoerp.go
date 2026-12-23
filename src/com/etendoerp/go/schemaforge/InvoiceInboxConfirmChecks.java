@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_DOCUMENT_NO;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_CATEGORY_ID;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_EXTRACTED;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_HEADER;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_ID;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_INDEX;
@@ -31,6 +32,7 @@ import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TAX;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_UOM_ID;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_VENDOR;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.S_LINKED;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.S_NEW;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -45,6 +47,7 @@ import org.openbravo.model.common.currency.Currency;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 
 import com.etendoerp.go.schemaforge.data.IncomingDocument;
+import com.etendoerp.go.schemaforge.ocr.InboxDocument;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups;
 
 /**
@@ -59,10 +62,17 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups;
  *   <li>a purchase invoice of the same vendor with the same number, not voided, which blocks with
  *   422 {@code duplicate_invoice} and the invoice it clashes with;</li>
  *   <li>the address of a linked vendor, asked again: it may have changed since the document was
- *   read.</li>
+ *   read;</li>
+ *   <li>the address a vendor is about to be created with (a new vendor's, or the draft of a linked
+ *   vendor without any location), while {@code structured-address-for-sepa} is on: when its street,
+ *   number or building name do not fit their columns, 422 {@code vendor_address_too_long} with the
+ *   fields (ETP-6843), before anything is created and without touching the row.</li>
  * </ol>
  */
 final class InvoiceInboxConfirmChecks {
+
+  /** The {@code error.fields} key of the address refusals. */
+  private static final String KEY_FIELDS = "fields";
 
   private InvoiceInboxConfirmChecks() {
   }
@@ -96,7 +106,11 @@ final class InvoiceInboxConfirmChecks {
           InvoiceInboxMessages.PRICE_LIST_TAX_INCLUDED, null);
     }
     NeoResponse duplicate = duplicate(header, vendor, lookups.get());
-    return duplicate != null ? duplicate : linkedAddress(vendor, lookups.get());
+    if (duplicate != null) {
+      return duplicate;
+    }
+    NeoResponse tooLong = newVendorAddressTooLong(vendor);
+    return tooLong != null ? tooLong : linkedAddress(vendor, lookups.get());
   }
 
   /**
@@ -174,7 +188,32 @@ final class InvoiceInboxConfirmChecks {
       return missingRate(row, document);
     }
     JSONObject gap = verdict.getDetails().optJSONObject(InvoiceInboxLiveChecks.VENDOR_ADDRESS);
-    return gap == null ? vendorAddressMissing() : vendorAddressIncomplete(gap);
+    if (gap != null) {
+      return vendorAddressIncomplete(gap);
+    }
+    return linkedWithoutBillTo(document, row) ? vendorAddressNotBillTo() : vendorAddressMissing();
+  }
+
+  /**
+   * Whether the document's vendor is a linked one that has active locations, none of them a bill-to
+   * one (ETP-6843 CP-01): the refusal then says so (nothing is marked or created for it).
+   */
+  private static boolean linkedWithoutBillTo(JSONObject document, IncomingDocument row) {
+    JSONObject vendor = InvoiceInboxVendorAddressRefresh.linkedVendor(document);
+    if (vendor == null) {
+      return false;
+    }
+    Optional<OcrLookups> lookups = InvoiceInboxReview.lookupsFor(row.getTargetType());
+    String vendorId = vendor.optString(K_ID, "");
+    return InvoiceInboxVendorAddressRefresh.live(vendorId, lookups).state()
+        == OcrLookups.AddressState.MISSING
+        && InvoiceInboxVendorAddressRefresh.hasActiveLocation(vendorId, lookups);
+  }
+
+  /** 422 {@code vendor_address_not_bill_to}: the vendor has addresses, none an invoice one. */
+  static NeoResponse vendorAddressNotBillTo() {
+    return InvoiceInboxEditGate.refuse(422, InvoiceInboxConfirm.CODE_VENDOR_ADDRESS_NOT_BILL_TO,
+        InvoiceInboxMessages.VENDOR_ADDRESS_NOT_BILL_TO, null);
   }
 
   /**
@@ -183,7 +222,7 @@ final class InvoiceInboxConfirmChecks {
    * {@code any}); no internal field name reaches the text.
    */
   private static NeoResponse vendorAddressIncomplete(JSONObject gap) {
-    JSONObject details = InvoiceInboxEditGate.details("fields", gap.optJSONArray("fields"));
+    JSONObject details = InvoiceInboxEditGate.details(KEY_FIELDS, gap.optJSONArray(KEY_FIELDS));
     try {
       details.put("require", gap.optString("require", InvoiceInboxAddressGap.REQUIRE_ALL));
     } catch (JSONException e) {
@@ -191,6 +230,42 @@ final class InvoiceInboxConfirmChecks {
     }
     return InvoiceInboxEditGate.refuse(422, InvoiceInboxConfirm.CODE_VENDOR_ADDRESS_INCOMPLETE,
         InvoiceInboxMessages.VENDOR_ADDRESS_INCOMPLETE, details);
+  }
+
+  /**
+   * ETP-6843: 422 {@code vendor_address_too_long} when the address a NEW vendor is about to be created
+   * with overflows the street (60), number (16) or building name (35) columns while the structured
+   * flag is on; {@code null} when it fits, the vendor is not new, or the flag is off (the flat layout
+   * is not checked: nothing changes there). The judgement is {@link
+   * InvoiceInboxConfirmSeeds#overflowingAddressFields}, the same values the creation would send.
+   */
+  private static NeoResponse newVendorAddressTooLong(JSONObject vendor) {
+    if (vendor == null || !S_NEW.equals(vendor.optString(K_STATE, ""))) {
+      return null;
+    }
+    return addressTooLong(vendor.optJSONObject(K_EXTRACTED));
+  }
+
+  /** As {@link #newVendorAddressTooLong} for the address (extracted block or draft) to create. */
+  private static NeoResponse addressTooLong(JSONObject address) {
+    if (address == null || !InvoiceInboxApplyVendorAddress.structuredEnabled()) {
+      return null;
+    }
+    List<String> overflowing = InvoiceInboxConfirmSeeds.overflowingAddressFields(address);
+    if (overflowing.isEmpty()) {
+      return null;
+    }
+    JSONArray fields = new JSONArray();
+    try {
+      for (String field : overflowing) {
+        fields.put(new JSONObject().put("field", field).put("max",
+            InvoiceInboxConfirmSeeds.addressFieldMaxLength(field)));
+      }
+    } catch (JSONException e) {
+      throw new IllegalStateException("Could not build the address details", e);
+    }
+    return InvoiceInboxEditGate.refuse(422, InvoiceInboxConfirm.CODE_VENDOR_ADDRESS_TOO_LONG,
+        InvoiceInboxMessages.VENDOR_ADDRESS_TOO_LONG, InvoiceInboxEditGate.details(KEY_FIELDS, fields));
   }
 
   static NeoResponse vendorAddressMissing() {
@@ -237,6 +312,16 @@ final class InvoiceInboxConfirmChecks {
       return null;
     }
     OcrLookups.Address address = lookups.vendorAddress(vendor.optString(K_ID));
-    return address.state() == OcrLookups.AddressState.MISSING ? vendorAddressMissing() : null;
+    if (address.state() != OcrLookups.AddressState.MISSING) {
+      return null;
+    }
+    if (InvoiceInboxVendorAddressRefresh.hasActiveLocation(vendor.optString(K_ID),
+        Optional.of(lookups))) {
+      return vendorAddressNotBillTo();
+    }
+    // no location at all: with the address of the document to create it from, the confirmation does
+    // (its gap rules were judged with the verdict); without one it is the missing address
+    JSONObject draft = vendor.optJSONObject(InboxDocument.K_ADDRESS_DRAFT);
+    return draft != null ? addressTooLong(draft) : vendorAddressMissing();
   }
 }

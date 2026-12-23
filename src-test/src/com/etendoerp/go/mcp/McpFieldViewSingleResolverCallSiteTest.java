@@ -79,7 +79,8 @@ class McpFieldViewSingleResolverCallSiteTest {
    */
   private static final List<String[]> READERS = List.of(
       new String[] { "com/etendoerp/go/mcp/McpSchemaFieldBuilder.java", "loadFieldMetadata" },
-      new String[] { "com/etendoerp/go/mcp/McpQuerySupport.java", "editablePropertyNames" },
+      // ETP-6110: the editable and the caller-required names, by predicate.
+      new String[] { "com/etendoerp/go/mcp/McpQuerySupport.java", "propertyNames" },
       new String[] { "com/etendoerp/go/mcp/McpQuerySupport.java", "summaryFields" },
       new String[] { "com/etendoerp/go/mcp/McpResourceProvider.java", "buildFieldsArray" },
       // IMP-39 added two more, and they are the ones that decide whether a write lands and

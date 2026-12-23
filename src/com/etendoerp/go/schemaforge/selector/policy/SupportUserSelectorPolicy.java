@@ -29,6 +29,9 @@ import com.etendoerp.go.supportaccess.SupportUserExclusion;
  * reference or validation rule the column uses: the filter is keyed by the target entity, not by
  * column, so a selector added later is covered too.
  *
+ * <p>ETP-6787 (pentest M9): it also hides the platform (client 0) users from a tenant session,
+ * which the DAL readable-clients filter {@code {tenant, '0'}} would otherwise list.</p>
+ *
  * <p>The filter only names the bind parameter {@link SupportUserExclusion#HQL_PARAM};
  * {@code NeoSelectorService} binds it to the current client's support user id. The SQL-rule combo
  * route never reaches this policy and is covered by {@link ComboRowSelectorPolicy}.</p>
@@ -42,10 +45,13 @@ public final class SupportUserSelectorPolicy implements SelectorContextPolicy {
 
   @Override
   public String resolveFilter(String entityName, Map<String, String> contextParams, String alias) {
-    if (SupportUserExclusion.currentClientId() == null) {
+    String clientId = SupportUserExclusion.currentClientId();
+    if (clientId == null) {
       return null;
     }
     String effectiveAlias = StringUtils.isNotBlank(alias) ? alias : "e";
-    return effectiveAlias + ".id <> :" + SupportUserExclusion.HQL_PARAM;
+    String filter = effectiveAlias + ".id <> :" + SupportUserExclusion.HQL_PARAM;
+    String platformUsers = SupportUserExclusion.hqlNotSystemClientUser(effectiveAlias, clientId);
+    return platformUsers == null ? filter : "(" + filter + " and " + platformUsers + ")";
   }
 }

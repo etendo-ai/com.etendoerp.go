@@ -65,6 +65,10 @@ final class McpFieldProjection {
   private static final String KEY_DATA = "data";
   private static final String KEY_ID = "id";
   static final String KEY_UNKNOWN_FIELDS = "unknownFields";
+  /** The creation date's DAL name: filters and orderBy take it, so {@code fields} does too (ETP-6105). */
+  private static final String PROP_CREATION_DATE = "creationDate";
+  /** The key NEO reads carry the creation date under. */
+  static final String KEY_CREATED = "created";
 
   /** @return {@code true} if {@code view} requests the curated summary projection. */
   static boolean isSummaryView(String view) {
@@ -168,7 +172,8 @@ final class McpFieldProjection {
     Set<String> emittableNames = emittable.get();
     java.util.List<String> unknown = new java.util.ArrayList<>();
     for (String name : requestedBase) {
-      if (!emittableNames.contains(name)) {
+      if (!emittableNames.contains(name)
+          && !(PROP_CREATION_DATE.equals(name) && emittableNames.contains(KEY_CREATED))) {
         unknown.add(name);
       }
     }
@@ -218,6 +223,10 @@ final class McpFieldProjection {
       if (KEY_ID.equals(key) || requested.contains(McpDefaultsView.baseProperty(key))) {
         projected.put(key, row.get(key));
       }
+    }
+    if (requested.contains(PROP_CREATION_DATE) && !row.has(PROP_CREATION_DATE)
+        && row.has(KEY_CREATED)) {
+      projected.put(PROP_CREATION_DATE, row.get(KEY_CREATED));
     }
     return projected;
   }

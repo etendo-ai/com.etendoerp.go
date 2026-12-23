@@ -75,6 +75,7 @@ final class EtendoGoJwtDalHelper {
   private static final String PARAM_ACCOUNT_EMAIL = "accountEmail";
   private static final String PARAM_ACCOUNT_PREFIX = "accountPrefix";
   private static final String PARAM_CLIENT_ID = "clientId";
+  private static final String PARAM_USER_ID = "userId";
   private static final String PARAM_CURRENCY_ISO = "currencyIso";
   private static final String PARAM_STAR_VALUE = "starValue";
   private static final String PARAM_SYSTEM_USER_ID = "systemUserId";
@@ -456,6 +457,8 @@ final class EtendoGoJwtDalHelper {
     // ownership — stronger proof than clicking a link we mailed. It closes any confirmation still
     // pending from a prior /register on the same address, so the user is not asked to confirm an
     // address they just authenticated with.
+    // ETP-6778: the sessions and credentials issued before this proof are ended by the caller
+    // (EtendoGoJwtServlet#endPreConfirmationAccess), before this method opens the new one.
     if (account.get(PROPERTY_EMAIL_VERIFIED) == null) {
       account.set(PROPERTY_EMAIL_VERIFIED, loginAt);
       account.set(PROPERTY_VERIFY_TOKEN_HASH, null);
@@ -626,12 +629,43 @@ final class EtendoGoJwtDalHelper {
     return query;
   }
 
+  /**
+   * ETP-6733 — HQL predicate on the {@code user} alias: true unless that {@code AD_User} was invited
+   * into its tenant and never accepted. Inviting someone creates their user active right away, so
+   * without it a pending (or expired, revoked, declined) invitee already counts as a member: the
+   * company shows in the account's environments, login enters it first, and the backend lets the
+   * account into it before the invitation is answered. Users with no invitation row (the owner,
+   * admin-created logins, legacy users) and users with an {@code ACCEPTED} one are members. Every
+   * way of joining by invitation (the email link, the sign-up from it, the in-app accept) writes
+   * {@code ACCEPTED}.
+   */
+  static final String HQL_USER_IS_MEMBER =
+      "(not exists (select inv.id from ETGO_Invitation inv"
+          + " where inv.user.id = user.id and inv.active = true)"
+          + " or exists (select acc.id from ETGO_Invitation acc"
+          + " where acc.user.id = user.id and acc.active = true and acc.status = 'ACCEPTED'))";
+
+  /**
+   * Whether {@code userId} was invited into its tenant and has not accepted (ETP-6733): the
+   * negation of {@link #HQL_USER_IS_MEMBER} for one user.
+   */
+  static boolean isUnacceptedInvitee(String userId) {
+    OBQuery<User> query = OBDal.getInstance().createQuery(User.class,
+        "as user where user.id = :" + PARAM_USER_ID + " and not " + HQL_USER_IS_MEMBER);
+    query.setNamedParameter(PARAM_USER_ID, userId);
+    query.setFilterOnReadableClients(false);
+    query.setFilterOnReadableOrganization(false);
+    query.setMaxResult(1);
+    return !query.list().isEmpty();
+  }
+
   static List<User> findEnvironmentUsersByAccountEmail(String accountEmail) {
     OBQuery<User> query = OBDal.getInstance().createQuery(User.class,
         "as user where (user.email = :" + PARAM_ACCOUNT_EMAIL
             + " or user.username = :" + PARAM_ACCOUNT_EMAIL
             + " or user.username like :" + PARAM_ACCOUNT_PREFIX + " escape '\\') "
             + "and user.active = true and user.client.active = true and user.client.id <> '0' "
+            + "and " + HQL_USER_IS_MEMBER + " "
             + "order by user.client.creationDate, user.creationDate");
     query.setNamedParameter(PARAM_ACCOUNT_EMAIL, accountEmail);
     query.setNamedParameter(PARAM_ACCOUNT_PREFIX, AccountTextUtils.escapeLikeWildcards(accountEmail) + "+%");

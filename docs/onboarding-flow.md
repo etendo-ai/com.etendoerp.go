@@ -911,18 +911,95 @@ The register form asks for name, email and, optionally, a phone. No password.
     (`isEmailVerificationPending`, ETP-4798);
   - following the link (`POST /sws/go/session/link`) spends it, confirms the address and opens a
     session in any browser;
-  - an old `?verifyToken=` link keeps working, because the confirmation columns are unchanged.
+  - an old confirmation-only `?verifyToken=` link (from before ETP-6081) keeps working: its hash
+    differs from the login link, so spending the link leaves it alone.
+  - the token is single-use for **both** purposes (ETP-6791): whichever of `/session/link` and
+    `/verify-email` takes it first clears the login link and the confirmation token together, so
+    the other one then answers `LOGIN_LINK_INVALID` / `EMAIL_VERIFY_INVALID`. Only an old
+    confirmation-only `?verifyToken=` link (a token that is not also a login link) can still be
+    re-clicked and answer 200.
 - **Resend.** "Send the link again" (`/verify-email/resend`) mails a fresh login link in the
   `verify-email` message; a send that fails puts back the previous token and link, so the one
   already in the inbox keeps working. Limited to **3 per 15 min per account** and **10 per 15 min
   per IP**: beyond that, `429 RATE_LIMITED` with `Retry-After` and no new token (ETP-6780).
+- **Confirming ends the sign-up sessions (ETP-6778).** The session `register` opens carries no
+  proof of who typed the address, so the first confirmation ends it, along with everything else
+  issued before the proof. Whoever registered somebody else's address therefore does not keep
+  access when the owner confirms. Confirming revokes **every cookie session** of the account
+  (`GoSessionService.revokeAllForAccount`) and clears the **legacy token**, any **password** set
+  before the confirmation (at register, or enrolled from the sign-up session) and any pending
+  **reset token** (`EmailVerificationDalHelper.dropUnprovenCredentials`). It happens on the three
+  paths that set `EMAIL_VERIFIED`, only after the link token or the provider assertion has been
+  validated, so a wrong token signs nobody out, and in one transaction with the confirmation:
+  - `POST /session/link` (the welcome mail's button) and an SSO sign-in on a pending address open
+    their own session *after* the revocation, so the browser that confirmed stays signed in and
+    every other one is signed out;
+  - `POST /verify-email` (the older link) opens no session, so it signs out **every** browser,
+    including the one that clicked, which signs in again from the login screen;
+  - following the link again, or a login link of an account already confirmed, revokes nothing.
+
+  A browser left waiting on another device (registered on a desktop, confirmed on a phone) lands on
+  the login screen, from where "Forgot password?" is the way back. follow-up: Tell the waiting
+  browser the address was confirmed elsewhere. Password reset does not yet end sessions (ETP-6789);
+  it reuses `revokeAllForAccount`.
+- **No tenant before the address is proven (ETP-6778).** Environments are matched to an account by
+  email only, and an `AD_User` can exist before its person registers (an employee a company admin
+  invited). Without a gate, a pending sign-up session could enter that tenant and mint credentials
+  that outlive any session revocation: a raw Etendo JWT (`GET /login`), OAuth2 tokens, API-key
+  clients and the MCP access they give. So while the address is pending, `GET /environments`
+  returns an empty list and `POST /session/environment` and `GET /login` answer 403
+  `EMAIL_NOT_VERIFIED`. An account that is not pending (confirmed, created by
+  `register-and-accept`, or older than ETP-4798) is unaffected. A pending account that accepts a
+  company invitation must confirm its address first; follow-up: Treat accepting a company
+  invitation as proof of the address. Credentials a pending account minted before this change
+  shipped are not revoked retroactively; ops can review the OAuth2 tokens and clients of accounts
+  still pending at deploy time.
 - **Coming back later.** The link works once. Afterwards the account signs in through "Forgot
   password?", which for an account with no password mails `set-password` and lets it create one.
+  A password set before confirming is dropped at confirmation (above), so this is also the way
+  back for an account that registered with one.
   The login screen says so under that action ("Created your account without a password?"). A
   password sign-in of a passwordless account still answers `INVALID_CREDENTIALS`, the same as a
   wrong password, so the screen does not reveal which addresses have an account.
 - **Company invitations are unchanged.** The invitation's register screen still asks for a password
   (`RegisterStep askPassword`), because `register-and-accept` requires one.
+
+## Sign-in throttling (ETP-6781)
+
+`POST /sws/go/session` and the legacy `POST /sws/go/login` share one limiter
+(`LoginAttemptLimiter`, called from `handleCredentialLogin`) against online password guessing and
+credential stuffing (pentest PR291026.1, M3).
+
+- **Per account** (the email, trimmed and lower-cased as the account lookup does): the first 4 wrong
+  passwords answer the usual `401 INVALID_CREDENTIALS`; the 5th also starts a lock of 30 s. Each
+  failure after a lock has expired doubles it (30 s, 1 min, 2 min ... capped at 15 min). An account
+  with no failure for 1 h is forgotten; a correct password outside a lock resets the counter.
+- **Per client IP** (`getRemoteAddr()`): 20 failed or refused attempts across any accounts within
+  15 min block that IP for the rest of the window. A successful sign-in gives its slot back, so many
+  users signing in correctly behind one NAT are never blocked.
+- **Answer while locked or blocked:** `429` with code `LOGIN_RATE_LIMITED` and a `Retry-After`
+  header (seconds). The check runs before the account lookup and the password check, so the correct
+  password is refused too and no session is created. The lock ends by itself; no admin action.
+  Completing a password reset also clears the account lock (not the per-IP block).
+- **Parallel requests:** each attempt is reserved atomically before the password is checked, and
+  attempts still being verified count. A burst gets at most 5 password checks per account per lock
+  cycle and at most 20 per IP. A request refused during a lock never extends it.
+- **No account enumeration:** unknown emails and accounts without a password are counted and locked
+  exactly like real ones, so the `401`/`429` sequence does not reveal which addresses exist.
+- **Memory:** accounts are tracked under a fixed-size digest of the email, and expired entries are
+  purged during sign-ins, at most once per minute.
+- **Single node:** counters live in the JVM (same basis as the portal limiter): production runs one
+  `etendo-core` task, a restart clears them, and scaling out would make each task count on its own.
+- **Trusted proxies:** the IP limit relies on production's Tomcat `RemoteIpValve` trusting **only**
+  the known proxy addresses (CloudFront/ALB). A valve that trusted any proxy would let an attacker
+  send a new `X-Forwarded-For` on each request and dodge the IP limit; without the valve every client
+  shares the proxy address.
+- **Log:** one `WARN` line `Login throttled: scope=<account|ip> ...` each time a lock or block
+  starts (see [backend-observability.md](backend-observability.md)). Refused requests inside a lock
+  do not log.
+- **Not covered:** the sign-in screen has no message for `LOGIN_RATE_LIMITED` yet and shows its
+  generic connection error (it must ship with this change's deploy); no multi-factor authentication
+  is offered. follow-up: Offer multi-factor authentication for GO accounts
 
 ## Onboarding Draft (resume support)
 

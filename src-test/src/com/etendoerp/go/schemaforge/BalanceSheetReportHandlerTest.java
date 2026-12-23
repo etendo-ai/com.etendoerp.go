@@ -16,22 +16,40 @@
  */
 package com.etendoerp.go.schemaforge;
 
+import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.amountOf;
+import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.rawNode;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.util.Collections;
 import java.util.List;
+import java.util.function.Function;
 
 import javax.inject.Named;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.hibernate.Session;
+import org.hibernate.query.NativeQuery;
 import org.mockito.MockedStatic;
+import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.service.OBDal;
 
+import com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandler.Period;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.NeoReportParam;
 
@@ -100,6 +118,124 @@ class BalanceSheetReportHandlerTest {
 
     assertTrue(dateFrom.getDescription().contains("NO EFFECT"));
     assertTrue(fromReferenceDate.getDescription().contains("NO EFFECT"));
+  }
+
+  @Test
+  @DisplayName("declares breakdown as a closed none/month/quarter set (ETP-6292)")
+  void reportParametersDeclaresBreakdown() {
+    NeoReportParam breakdown = handler.reportParameters().orElseThrow().stream()
+        .filter(p -> "breakdown".equals(p.getName())).findFirst().orElseThrow();
+
+    assertEquals(List.of("none", "month", "quarter"), breakdown.getAllowedValues());
+    assertFalse(breakdown.isRequired());
+  }
+
+  // -------------------------------------------------------------------------
+  // breakdown (ETP-6292)
+  // -------------------------------------------------------------------------
+
+  private static Object[] year(String id, String start, String end) {
+    return new Object[] { id, start, end };
+  }
+
+  /** Runs {@code slicePeriods} for {@code slice} against a calendar holding {@code years}. */
+  private Period slicePeriodOf(List<Object[]> years, LocalDate... slice) {
+    try (MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      Session session = mock(Session.class);
+      @SuppressWarnings("unchecked")
+      NativeQuery<Object[]> query = mock(NativeQuery.class);
+      when(session.createNativeQuery(contains("c_year"))).thenReturn(query);
+      when(query.setParameter(anyString(), any())).thenReturn(query);
+      when(query.list()).thenReturn((List) years);
+      OBDal dal = mock(OBDal.class);
+      when(dal.getSession()).thenReturn(session);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      Function<LocalDate[], Period> fn = handler.slicePeriods(new AbstractAccountTreeReportHandler
+          .TreeQuery("c", "o", "s", new Period("yearId", "dateFrom", "dateTo", "yearA", null, null),
+              false, null));
+      Period result = fn.apply(slice);
+
+      verify(query).setParameter("yearId", "yearA");
+      return result;
+    }
+  }
+
+  private static final List<Object[]> TWO_YEARS = List.of(
+      year("yearA", "2025-01-01", "2025-12-31"), year("yearB", "2026-01-01", "2026-12-31"));
+
+  @Test
+  @DisplayName("slicePeriods picks the year holding the slice end, across a year end")
+  void slicePeriodsPicksYearHoldingSliceEnd() {
+    Period dec = slicePeriodOf(TWO_YEARS, LocalDate.of(2025, 12, 1), LocalDate.of(2025, 12, 31));
+    Period jan = slicePeriodOf(TWO_YEARS, LocalDate.of(2026, 1, 1), LocalDate.of(2026, 1, 31));
+
+    assertEquals("yearA", dec.yearId);
+    assertEquals("yearB", jan.yearId);
+    assertEquals("yearId", jan.yearParam);
+    assertNull(jan.from);
+    assertEquals(LocalDate.of(2026, 1, 31), jan.to);
+    assertEquals(LocalDate.of(2025, 12, 31), dec.to);
+  }
+
+  @Test
+  @DisplayName("slicePeriods returns null when no year of the calendar holds the slice end")
+  void slicePeriodsIsNullWithoutAFiscalYear() {
+    assertNull(slicePeriodOf(TWO_YEARS, LocalDate.of(2027, 1, 1), LocalDate.of(2027, 1, 31)));
+    assertNull(slicePeriodOf(Collections.emptyList(), LocalDate.of(2026, 1, 1),
+        LocalDate.of(2026, 1, 31)));
+  }
+
+  /** POSTs {@code body} on the happy-path wiring and returns the response. */
+  private NeoResponse postWithBreakdownWiring(JSONObject body) throws Exception {
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
+      AbstractAccountTreeReportHandlerTest.stubHappyPathObContextAndDal(contextMock, obDalMock,
+          Collections.emptyList());
+      return handler.handle(context("POST", body));
+    }
+  }
+
+  private void assertRefused(JSONObject body, String error) throws Exception {
+    NeoResponse response = postWithBreakdownWiring(body);
+    assertEquals(400, response.getHttpStatus());
+    assertEquals(error, response.getBody().getString("error"));
+  }
+
+  @Test
+  @DisplayName("breakdown with compareTo is refused with 400")
+  void breakdownWithCompareIsRefused() throws Exception {
+    assertRefused(new JSONObject().put("yearId", "year1").put("breakdown", "month")
+        .put("compareTo", true).put("referenceYearId", "year2"), "breakdown_with_compare");
+  }
+
+  @Test
+  @DisplayName("an unknown breakdown is refused with 400")
+  void unknownBreakdownIsRefused() throws Exception {
+    assertRefused(new JSONObject().put("yearId", "year1").put("breakdown", "week"),
+        "breakdown_invalid");
+  }
+
+  @Test
+  @DisplayName("an invalid dateFrom is refused with a breakdown and ignored without one")
+  void invalidDateFromOnlyMattersWithBreakdown() throws Exception {
+    assertRefused(new JSONObject().put("yearId", "year1").put("breakdown", "month")
+        .put("dateFrom", "nope"), "dateFrom_invalid");
+
+    NeoResponse response = postWithBreakdownWiring(
+        new JSONObject().put("yearId", "year1").put("dateFrom", "nope"));
+    assertEquals(200, response.getHttpStatus(),
+        () -> AbstractAccountTreeReportHandlerTest.describeFailure(response));
+  }
+
+  @Test
+  @DisplayName("a breakdown slice with no fiscal year is refused with 400")
+  void breakdownSliceWithoutFiscalYearIsRefused() throws Exception {
+    // the mocked session returns no rows for the calendar years query, so no year holds any slice
+    assertRefused(new JSONObject().put("yearId", "year1").put("breakdown", "month")
+        .put("dateFrom", "2026-01-01").put("dateTo", "2026-03-31"), "breakdown_no_fiscal_year");
   }
 
   // -------------------------------------------------------------------------
@@ -247,5 +383,51 @@ class BalanceSheetReportHandlerTest {
     assertFalse(handler.factsCtes("1", "0", "").contains("::"));
     assertFalse(handler.factsCtes("MAIN", "REF", "").contains("::"));
     assertFalse(handler.amountCase("yearId", false, null, true, "dateTo").contains("::"));
+  }
+
+  private static Object[] account(String id, String amount) {
+    return rawNode(id, "R", "0." + id, "S", amount, null, 'N');
+  }
+
+  private static Object[] root() {
+    return rawNode("R", null, "0", "E", "0", null, 'Y');
+  }
+
+  @Test
+  @DisplayName("a row zero at the range end but not at a month end is listed; all-zero is dropped")
+  void breakdownListsRowsWithAValueInSomeColumnOnly() throws Exception {
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
+      NativeQuery<Object[]> nodes = AbstractAccountTreeReportHandlerTest
+          .stubHappyPathObContextAndDal(contextMock, obDalMock, Collections.emptyList(),
+              Collections.emptyList());
+      // the range, then January and February
+      when(nodes.list()).thenReturn(
+          List.of(root(), account("1", "0"), account("2", "0")),
+          List.of(root(), account("1", "100"), account("2", "0")),
+          List.of(root(), account("1", "0"), account("2", "0")));
+      @SuppressWarnings("unchecked")
+      NativeQuery<Object[]> calendar = mock(NativeQuery.class);
+      when(OBDal.getInstance().getSession().createNativeQuery(contains("y.c_calendar_id")))
+          .thenReturn(calendar);
+      when(calendar.setParameter(anyString(), any())).thenReturn(calendar);
+      when(calendar.list()).thenReturn((List) Collections.singletonList(
+          year("year1", "2026-01-01", "2026-12-31")));
+
+      NeoResponse response = handler.handle(context("POST", new JSONObject().put("yearId", "year1")
+          .put("dateFrom", "2026-01-01").put("dateTo", "2026-02-28").put("breakdown", "month").put("accountLevel", "S")));
+
+      assertEquals(200, response.getHttpStatus(),
+          () -> AbstractAccountTreeReportHandlerTest.describeFailure(response));
+      JSONArray data = response.getBody().getJSONObject("response").getJSONArray("data");
+      assertEquals(1, data.length(), data.toString());
+      assertEquals(0, BigDecimal.ZERO.compareTo(amountOf(data, "1")));
+      JSONObject byPeriod = data.getJSONObject(0).getJSONObject("byPeriod");
+      assertEquals(0, new BigDecimal("100").compareTo(new BigDecimal(
+          byPeriod.getString("2026-01"))));
+      assertEquals(0, BigDecimal.ZERO.compareTo(new BigDecimal(byPeriod.getString("2026-02"))));
+    }
   }
 }

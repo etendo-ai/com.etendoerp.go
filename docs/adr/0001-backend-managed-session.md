@@ -165,7 +165,7 @@ re-read the live proof and revoked the other account's session.
 
 | Method + path | Replaces | Request | Response to JS | Effect |
 |---|---|---|---|---|
-| `POST /sws/go/session` | `/login` | `{email,password}` | `{account, csrfToken}` + `Set-Cookie` ×2 | create session (password); **no token in body** |
+| `POST /sws/go/session` | `/login` | `{email,password}` | `{account, csrfToken}` + `Set-Cookie` ×2 | create session (password); **no token in body**; throttled: `429 LOGIN_RATE_LIMITED` + `Retry-After` after repeated failures (ETP-6781, see onboarding-flow.md) |
 | `POST /sws/go/session/register` | `/register` | `{email,password,name,language?}` | `{account, csrfToken}` + `Set-Cookie` ×2 | register + create session; **no token in body**; `429 RATE_LIMITED` over the per-IP / per-mailbox budget (ETP-6780) |
 | `POST /sws/go/session/sso/{provider}` | `/sso/{provider}` | provider raw body (e.g. `{credential}`) | `{account, csrfToken}` + `Set-Cookie` ×2 | create session (SSO); **no token in body** |
 | `GET /sws/go/session` | client-side restore from `sf_auth_*` | — (cookie) | `{account, environment, roleList, csrfToken}` | restore context after reload |
@@ -444,3 +444,13 @@ A blocked environment's data is fully inaccessible. It is not deleted (TL, 2026-
 - **G-03.** In `EtendoGoJwtServlet`, the Bearer header is read only by `resolveAccount`,
   `hasAnyCredential` (presence check), `resolveTenantSession` (claims of an already-resolved JWT)
   and the legacy `GET /login?userId=`.
+
+## Amendment (ETP-6778) — Proving the address revokes every session
+
+Confirming an account's address for the first time is a privilege change: the sign-up session was
+opened before anyone proved who typed the address (pentest finding H2, pre-account takeover), so it
+must not outlive the proof. `GoSessionService.revokeAllForAccount(accountId)` revokes every active
+session of the account in the caller's transaction (it commits nothing, so it is atomic with the
+confirmation); `resolve` then treats them as absent and `refresh` answers 401. It runs on the three
+paths that set `EMAIL_VERIFIED`, after the token or assertion is validated and before the session of
+that request is opened. This is the primitive ETP-6789 (password reset must end sessions) reuses.

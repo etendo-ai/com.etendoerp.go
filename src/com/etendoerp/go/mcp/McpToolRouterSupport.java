@@ -585,7 +585,7 @@ final class McpToolRouterSupport {
     boolean isFK = selectorRefs.contains(refId);
     fieldInfo.put("name", propName);
     fieldInfo.put("column", col.getDBColumnName());
-    fieldInfo.put("type", isFK ? "foreignKey" : "other");
+    fieldInfo.put("type", isFK ? "foreignKey" : McpSchemaFieldBuilder.mapColumnType(refId));
     if (isFK) {
       fieldInfo.put("hasSelector", true);
     }

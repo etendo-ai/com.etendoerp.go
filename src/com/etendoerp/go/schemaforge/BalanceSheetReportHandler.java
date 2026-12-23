@@ -17,10 +17,15 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Function;
 
 import javax.inject.Named;
+
+import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.schemaforge.util.GoFeature;
 import com.etendoerp.go.schemaforge.util.GoFeatureAccess;
@@ -117,14 +122,14 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
 
   @Override
   public Optional<List<NeoReportParam>> reportParameters() {
-    return accountTreeParameters(
+    List<NeoReportParam> params = new ArrayList<>(accountTreeParameters(
         "C_Year id whose fiscal period end bounds the report — the balance is a cumulative "
             + "snapshot as of that year's last period end date (further narrowed by dateTo, "
             + "if given), not a period-activity total.",
-        "Accepted for symmetry with the report's other date parameters, but has NO EFFECT: "
-            + "Balance Sheet is a cumulative snapshot, not a period-activity report, so there "
-            + "is no lower date bound to apply. See yearId/dateTo for what actually bounds "
-            + "the query.",
+        "NO EFFECT on the balance itself: Balance Sheet is a cumulative snapshot, not a "
+            + "period-activity report, so there is no lower date bound to apply (see "
+            + "yearId/dateTo). With breakdown, the first column's start (default: yearId's "
+            + "first period start).",
         "Upper bound (inclusive) on the snapshot date, narrowing yearId's own fiscal "
             + "year-end bound. Default: no narrowing (the full fiscal year through yearId's "
             + "last period end).",
@@ -136,7 +141,18 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
         "Accepted for symmetry, but has NO EFFECT — same reason as dateFrom above.",
         "Upper bound (inclusive) on the comparison snapshot date, narrowing "
             + "referenceYearId's own fiscal year-end bound. Only meaningful when compareTo "
-            + "is true.");
+            + "is true.").orElseThrow());
+    params.add(NeoReportParam.options(PARAM_BREAKDOWN,
+        "Balance per period, as the app's Month / Quarter views: 'month' or "
+            + "'quarter' adds byPeriod to every row (period key -> the balance as of that "
+            + "period's last day) and lists the columns in meta.periods (key, dateFrom, dateTo). "
+            + "The range runs from dateFrom (default: yearId's first period start) to dateTo "
+            + "(default: yearId's last period end) and may cross fiscal years: each column is "
+            + "the snapshot in the fiscal year of yearId's calendar that holds its end date. "
+            + "At most " + MAX_BREAKDOWN_PERIODS + " periods; not with compareTo. Default: none "
+            + "(the snapshot only).",
+        BREAKDOWNS));
+    return Optional.of(params);
   }
 
   @Override
@@ -148,7 +164,7 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
   String reportDescription() {
     return "Balance de Situación — Assets vs Liabilities + Equity, as an "
         + "indented account tree with roll-up and formula (computed total) rows, as of a "
-        + "fiscal year end.";
+        + "fiscal year end, optionally one column per month or quarter (breakdown).";
   }
 
   @Override
@@ -179,6 +195,47 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
   @Override
   boolean hasLowerDateBounds() {
     return false;
+  }
+
+  /** A breakdown column is a snapshot as of its last day (ETP-6292), see {@link #slicePeriods}. */
+  @Override
+  boolean supportsBreakdown() {
+    return true;
+  }
+
+  /**
+   * Each column is this report as of the slice's last day, in the fiscal year that holds it: the
+   * SQL is bound to a year (its end caps the amounts, its start splits the result 129/120), so a
+   * range crossing a year end takes each column's year from {@code yearId}'s own calendar — a
+   * tenant may keep several calendars with years of the same dates. The years are read once.
+   */
+  @Override
+  Function<LocalDate[], Period> slicePeriods(TreeQuery q) {
+    List<Object[]> years = calendarYears(q.period.yearId);
+    return slice -> {
+      for (Object[] year : years) {
+        LocalDate start = toLocalDate(year[1]);
+        LocalDate end = toLocalDate(year[2]);
+        if (start != null && end != null && !slice[1].isBefore(start) && !slice[1].isAfter(end)) {
+          return new Period(PARAM_YEAR_ID, PARAM_DATE_FROM, PARAM_DATE_TO, (String) year[0], null,
+              slice[1]);
+        }
+      }
+      return null;
+    };
+  }
+
+  /** Every active year of {@code yearId}'s calendar with its period bounds: id, start, end. */
+  @SuppressWarnings("unchecked")
+  private static List<Object[]> calendarYears(String yearId) {
+    return OBDal.getInstance().getSession()
+        .createNativeQuery("SELECT y.c_year_id, MIN(p.startdate), MAX(p.enddate) FROM c_year y "
+            + "JOIN c_period p ON p.c_year_id = y.c_year_id "
+            + "WHERE y.isactive = 'Y' AND y.c_calendar_id = "
+            + "(SELECT c_calendar_id FROM c_year WHERE c_year_id = :yearId) "
+            + "GROUP BY y.c_year_id")
+        .setParameter(PARAM_YEAR_ID, yearId)
+        .list();
   }
 
   /**

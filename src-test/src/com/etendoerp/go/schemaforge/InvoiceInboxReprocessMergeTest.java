@@ -705,4 +705,235 @@ class InvoiceInboxReprocessMergeTest {
     assertFalse(InvoiceInboxReprocessMerge.merge(untouched, base,
         docWith(newVendorWith(splitAddress())), fresh).vendorCarried());
   }
+
+  // ---------------------------------------------------------------- the address draft of a linked vendor
+
+  private static JSONObject printedAddress(String line) throws JSONException {
+    return new JSONObject().put("name", "Acme").put("taxId", "B1").put("address", line);
+  }
+
+  /** A vendor linked by tax id to {@code id}, with the address state and the draft the matcher stores. */
+  private static JSONObject linkedWithDraft(String id, String addressState, JSONObject extracted,
+      JSONObject draft) throws JSONException {
+    JSONObject vendor = new JSONObject().put("state", "linked").put("id", id)
+        .put("matchedBy", "taxId").put("extracted", extracted).put("addressState", addressState);
+    if (draft != null) {
+      vendor.put("addressDraft", draft);
+    }
+    return vendor;
+  }
+
+  private static JSONObject draftOf(String line) throws JSONException {
+    return new JSONObject().put("address", line);
+  }
+
+  private static JSONObject vendorOf(InvoiceInboxReprocessMerge.Result result) throws JSONException {
+    return header(result).getJSONObject("vendor");
+  }
+
+  @Test
+  @DisplayName("an address draft the person edited is laid over the new reading's vendor: same vendor, still no address")
+  void anEditedAddressDraftIsKeptOnTheSameVendor() throws Exception {
+    JSONObject stored = docWith(linkedWithDraft("V1", "MISSING", printedAddress("Calle Mayor 10"),
+        draftOf("Edited 99")));
+    JSONObject baseline = docWith(linkedWithDraft("V1", "MISSING", printedAddress("Calle Mayor 10"),
+        draftOf("Calle Mayor 10")));
+    JSONObject fresh = docWith(linkedWithDraft("V1", "MISSING", printedAddress("Calle Mayor 10"),
+        draftOf("Calle Mayor 10")));
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(stored, baseline, fresh);
+
+    assertEquals("Edited 99", vendorOf(result).getJSONObject("addressDraft").getString("address"));
+    assertTrue(result.anyEdit());
+    assertFalse(result.vendorCarried(), "the vendor itself is the new reading's");
+  }
+
+  @Test
+  @DisplayName("an untouched address draft is re-derived from the new reading, a changed printed address included")
+  void anUntouchedAddressDraftIsReDerived() throws Exception {
+    JSONObject stored = docWith(linkedWithDraft("V1", "MISSING", printedAddress("Calle Mayor 10"),
+        draftOf("Calle Mayor 10")));
+    JSONObject baseline = docWith(linkedWithDraft("V1", "MISSING", printedAddress("Calle Mayor 10"),
+        draftOf("Calle Mayor 10")));
+    JSONObject fresh = docWith(linkedWithDraft("V1", "MISSING", printedAddress("Avenida del Sol 3"),
+        draftOf("Avenida del Sol 3")));
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(stored, baseline, fresh);
+
+    assertEquals("Avenida del Sol 3", vendorOf(result).getJSONObject("addressDraft").getString("address"));
+    assertFalse(result.anyEdit());
+  }
+
+  @Test
+  @DisplayName("an untouched draft is also recognised in the other structured-address layout")
+  void aDraftDerivedWithTheOtherLayoutIsNotAnEdit() throws Exception {
+    JSONObject extracted = printedAddress("Calle Mayor 10");
+    JSONObject structuredDraft = draftOf("Calle Mayor").put("buildingNumber", "10");
+
+    assertFalse(InvoiceInboxReprocessMerge.draftEdited(
+        linkedWithDraft("V1", "MISSING", extracted, structuredDraft)));
+    assertFalse(InvoiceInboxReprocessMerge.draftEdited(
+        linkedWithDraft("V1", "MISSING", extracted, draftOf("Calle Mayor 10"))));
+    assertTrue(InvoiceInboxReprocessMerge.draftEdited(
+        linkedWithDraft("V1", "MISSING", extracted, draftOf("Other 1"))));
+    assertFalse(InvoiceInboxReprocessMerge.draftEdited(
+        linkedWithDraft("V1", "MISSING", extracted, null)), "no draft is no edit");
+    JSONObject noExtraction = new JSONObject().put("state", "linked").put("addressDraft", draftOf("x"));
+    assertTrue(InvoiceInboxReprocessMerge.draftEdited(noExtraction),
+        "a draft with nothing to derive it from is kept");
+  }
+
+  @Test
+  @DisplayName("an edited draft is dropped when the new reading links another vendor, one with an address, or none")
+  void anEditedDraftIsDroppedWhenItNoLongerApplies() throws Exception {
+    JSONObject stored = docWith(linkedWithDraft("V1", "MISSING", printedAddress("Calle Mayor 10"),
+        draftOf("Edited 99")));
+    JSONObject baseline = docWith(linkedWithDraft("V1", "MISSING", printedAddress("Calle Mayor 10"),
+        draftOf("Calle Mayor 10")));
+
+    JSONObject otherVendor = docWith(linkedWithDraft("V2", "MISSING", printedAddress("Calle Mayor 10"), null));
+    JSONObject nowPresent = docWith(linkedWithDraft("V1", "PRESENT", printedAddress("Calle Mayor 10"), null));
+    JSONObject nowNew = docWith(newVendorWith(printedAddress("Calle Mayor 10")));
+
+    for (JSONObject fresh : new JSONObject[] { otherVendor, nowPresent, nowNew }) {
+      InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(stored, baseline, fresh);
+
+      assertFalse(vendorOf(result).has("addressDraft"), fresh.toString());
+      assertFalse(result.anyEdit(), fresh.toString());
+    }
+  }
+
+  @Test
+  @DisplayName("a manual vendor choice drops an untouched stale draft and keeps an edited one")
+  void aManualVendorDropsAnUntouchedDraft() throws Exception {
+    JSONObject chosenUntouched = linkedWithDraft("V7", "MISSING", printedAddress("Calle Mayor 10"),
+        draftOf("Calle Mayor 10")).put("matchedBy", "manual");
+    JSONObject chosenEdited = linkedWithDraft("V7", "MISSING", printedAddress("Calle Mayor 10"),
+        draftOf("Edited 99")).put("matchedBy", "manual");
+    JSONObject baseline = docWith(linkedWithDraft("V1", "MISSING", printedAddress("Calle Mayor 10"), null));
+    JSONObject fresh = docWith(linkedWithDraft("V1", "MISSING", printedAddress("Avenida del Sol 3"), null));
+
+    InvoiceInboxReprocessMerge.Result untouched = InvoiceInboxReprocessMerge.merge(
+        docWith(chosenUntouched), baseline, fresh);
+    InvoiceInboxReprocessMerge.Result edited = InvoiceInboxReprocessMerge.merge(
+        docWith(chosenEdited), baseline, fresh);
+
+    assertEquals("V7", vendorOf(untouched).getString("id"));
+    assertFalse(vendorOf(untouched).has("addressDraft"));
+    assertTrue(untouched.vendorCarried());
+    assertEquals("Edited 99", vendorOf(edited).getJSONObject("addressDraft").getString("address"));
+  }
+
+  @Test
+  @DisplayName("a vendor the person created drops an untouched stale draft too")
+  void aCreatedVendorDropsAnUntouchedDraft() throws Exception {
+    JSONObject created = newVendorWith(printedAddress("Mine 1"))
+        .put(InvoiceInboxApplyResolution.USER_CREATED, true).put("addressDraft", draftOf("Mine 1"));
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(docWith(created),
+        docWith(newVendorWith(printedAddress("Calle Mayor 10"))),
+        docWith(newVendorWith(printedAddress("Calle Mayor 10"))));
+
+    assertEquals("new", vendorOf(result).getString("state"));
+    assertFalse(vendorOf(result).has("addressDraft"));
+    assertTrue(result.vendorCarried());
+  }
+
+  // ---------------------------------------------------------------- the tax id key of a legacy new vendor
+
+  @Test
+  @DisplayName("a new vendor stored before the tax id key existed is not an edit: the baseline carries the seeded key")
+  void aLegacyNewVendorWithoutTheKeyIsNotAnEdit() throws Exception {
+    JSONObject legacy = newVendorWith(printedAddress("Calle Mayor 10"));
+    JSONObject seeded = printedAddress("Calle Mayor 10").put("taxIdKey", "1");
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(docWith(legacy),
+        docWith(newVendorWith(seeded)), docWith(newVendorWith(printedAddress("Avenida del Sol 3")
+            .put("taxIdKey", "1"))));
+
+    assertFalse(result.vendorCarried());
+    assertFalse(result.anyEdit());
+    assertEquals("Avenida del Sol 3", vendorOf(result).getJSONObject("extracted").getString("address"));
+  }
+
+  @Test
+  @DisplayName("a legacy new vendor whose data was really edited, and a stored key that differs, are still edits")
+  void aLegacyVendorWithRealEditsOrADifferentKeyIsAnEdit() throws Exception {
+    JSONObject seeded = printedAddress("Calle Mayor 10").put("taxIdKey", "1");
+    JSONObject fresh = docWith(newVendorWith(printedAddress("Avenida del Sol 3").put("taxIdKey", "1")));
+
+    InvoiceInboxReprocessMerge.Result editedAddress = InvoiceInboxReprocessMerge.merge(
+        docWith(newVendorWith(printedAddress("Edited 99"))), docWith(newVendorWith(seeded)), fresh);
+    InvoiceInboxReprocessMerge.Result otherKey = InvoiceInboxReprocessMerge.merge(
+        docWith(newVendorWith(printedAddress("Calle Mayor 10").put("taxIdKey", "4"))),
+        docWith(newVendorWith(seeded)), fresh);
+
+    assertTrue(editedAddress.vendorCarried());
+    assertEquals("Edited 99", vendorOf(editedAddress).getJSONObject("extracted").getString("address"));
+    assertTrue(otherKey.vendorCarried());
+    assertEquals("4", vendorOf(otherKey).getJSONObject("extracted").getString("taxIdKey"));
+  }
+
+  // ---------------------------------------------------------------- payment method
+
+  private static JSONObject methodOf(String id, String name) throws JSONException {
+    return new JSONObject().put("id", id).put("name", name);
+  }
+
+  @Test
+  @DisplayName("a payment method the person chose is carried over a reprocess, without the old printed text")
+  void aManualPaymentMethodIsCarried() throws Exception {
+    JSONObject current = baseline();
+    current.getJSONObject("header").put("paymentMethod", methodOf("M2", "Tarjeta"))
+        .put("paymentMethodSource", "manual").put("paymentMethodRaw", "OLD TEXT")
+        .put("paymentMethodCandidates", new JSONArray());
+    JSONObject fresh = fresh();
+    fresh.getJSONObject("header").put("paymentMethod", methodOf("M1", "Efectivo"))
+        .put("paymentMethodSource", "printed");
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(current,
+        baseline(), fresh);
+
+    assertEquals("M2", header(result).getJSONObject("paymentMethod").getString("id"));
+    assertEquals("manual", header(result).getString("paymentMethodSource"));
+    assertFalse(header(result).has("paymentMethodRaw"), "the printed text belongs to the new reading");
+    assertTrue(result.anyEdit());
+  }
+
+  @Test
+  @DisplayName("a payment method the person cleared stays cleared and keeps the marker")
+  void aManualClearIsCarried() throws Exception {
+    JSONObject current = baseline();
+    current.getJSONObject("header").put("paymentMethod", JSONObject.NULL)
+        .put("paymentMethodSource", JSONObject.NULL).put("paymentMethodCleared", true)
+        .put("paymentMethodCandidates", new JSONArray());
+    JSONObject fresh = fresh();
+    fresh.getJSONObject("header").put("paymentMethod", methodOf("M1", "Efectivo"))
+        .put("paymentMethodSource", "printed");
+
+    InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(current,
+        baseline(), fresh);
+
+    assertTrue(header(result).isNull("paymentMethod"));
+    assertTrue(header(result).getBoolean("paymentMethodCleared"));
+  }
+
+  @Test
+  @DisplayName("a method that came from the reading (printed, similar, history, default) is recomputed by the new reading")
+  void aReadMethodIsNotCarried() throws Exception {
+    for (String source : new String[] { "printed", "similar", "history", "vendor", "default" }) {
+      JSONObject current = baseline();
+      current.getJSONObject("header").put("paymentMethod", methodOf("M2", "Tarjeta"))
+          .put("paymentMethodSource", source);
+      JSONObject fresh = fresh();
+      fresh.getJSONObject("header").put("paymentMethod", methodOf("M1", "Efectivo"))
+          .put("paymentMethodSource", "printed");
+
+      InvoiceInboxReprocessMerge.Result result = InvoiceInboxReprocessMerge.merge(current,
+          baseline(), fresh);
+
+      assertEquals("M1", header(result).getJSONObject("paymentMethod").getString("id"), source);
+      assertFalse(result.anyEdit(), source);
+    }
+  }
 }

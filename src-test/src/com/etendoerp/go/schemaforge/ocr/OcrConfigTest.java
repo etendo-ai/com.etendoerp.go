@@ -135,6 +135,22 @@ class OcrConfigTest {
     assertFalse(type.getDataKeys().contains("mixed_payment_schedule"));
   }
 
+  @Test
+  @DisplayName("the purchase OCR reads the printed payment METHOD as an optional string, keeps negations")
+  void paymentMethodRawIsAnOptionalStringThatKeepsNegations() throws JSONException {
+    OcrDocType type = purchaseInvoice();
+    JSONObject properties = type.getSchema().getJSONObject("properties");
+
+    assertEquals(List.of("string", "null"), types(properties, "payment_method_raw"));
+    String description = properties.getJSONObject("payment_method_raw").getString("description");
+    assertTrue(description.contains("No se admite efectivo"), "negations are kept verbatim");
+    assertTrue(description.contains("Never the payment condition"));
+    assertTrue(type.getSchema().getJSONArray("required").toString().contains("payment_method_raw"),
+        "a strict schema lists every property as required");
+    assertFalse(type.getDataKeys().contains("payment_method_raw"),
+        "the method text is evidence for the review, not an invoice data key");
+  }
+
   private static List<String> types(JSONObject properties, String key) throws JSONException {
     JSONArray types = properties.getJSONObject(key).getJSONArray("type");
     return List.of(types.getString(0), types.getString(1));

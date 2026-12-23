@@ -39,6 +39,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
@@ -72,6 +73,8 @@ class InvoiceInboxConfirmChecksTest {
   private MockedStatic<InvoiceInboxLiveChecks> live;
   private MockedStatic<InvoiceInboxMarkReviewed> markReviewed;
   private MockedStatic<OBCurrencyUtils> currencyUtils;
+  private MockedStatic<OBContext> context;
+  private MockedStatic<InvoiceInboxApplyVendorAddress> address;
   private OBDal dal;
   private IncomingDocument row;
   private OcrLookups lookups;
@@ -86,6 +89,11 @@ class InvoiceInboxConfirmChecksTest {
     live = mockStatic(InvoiceInboxLiveChecks.class, org.mockito.Mockito.CALLS_REAL_METHODS);
     markReviewed = mockStatic(InvoiceInboxMarkReviewed.class);
     currencyUtils = mockStatic(OBCurrencyUtils.class);
+    // the address asks run in admin mode; the context itself is not under test
+    context = mockStatic(OBContext.class);
+    // the structured-address flag is off unless a test turns it on
+    address = mockStatic(InvoiceInboxApplyVendorAddress.class);
+    structured(false);
     notValid = NeoResponse.error(422, "not valid");
     markReviewed.when(() -> InvoiceInboxMarkReviewed.notValid(any(), any())).thenReturn(notValid);
     row = mock(IncomingDocument.class);
@@ -107,6 +115,8 @@ class InvoiceInboxConfirmChecksTest {
 
   @AfterEach
   void tearDown() {
+    address.close();
+    context.close();
     currencyUtils.close();
     markReviewed.close();
     live.close();
@@ -116,6 +126,10 @@ class InvoiceInboxConfirmChecksTest {
 
   private void verdict(InvoiceInboxValidator.Result result) {
     live.when(() -> InvoiceInboxLiveChecks.verdict(any(), any())).thenReturn(result);
+  }
+
+  private void structured(boolean on) {
+    address.when(InvoiceInboxApplyVendorAddress::structuredEnabled).thenReturn(on);
   }
 
   private void valid() {
@@ -454,15 +468,48 @@ class InvoiceInboxConfirmChecksTest {
   }
 
   @Test
-  @DisplayName("a linked vendor whose address disappeared since the review is vendor_address_missing")
+  @DisplayName("a linked vendor with no location at all and no address printed on the document is vendor_address_missing")
   void theAddressOfALinkedVendorIsAskedAgain() throws Exception {
     vendorPriceList(false);
     when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.MISSING, null));
+    when(lookups.vendorHasActiveLocation("V1")).thenReturn(false);
 
     assertRefusal(preflight(document(LINKED, PLAIN_LINE)), 422, "vendor_address_missing");
 
     when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.UNKNOWN, null));
     assertNull(preflight(document(LINKED, PLAIN_LINE)));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-01: a linked vendor with no location at all but an address draft goes on: the confirmation creates it")
+  void aDraftLetsALocationlessVendorThrough() throws Exception {
+    vendorPriceList(false);
+    when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.MISSING, null));
+    when(lookups.vendorHasActiveLocation("V1")).thenReturn(false);
+
+    assertNull(preflight(document("{state:'linked',id:'V1',addressDraft:{address:'Calle 1'}}",
+        PLAIN_LINE)));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-01: a linked vendor with locations but none bill-to is vendor_address_not_bill_to, draft or not")
+  void aVendorWithLocationsButNoBillToIsRefused() throws Exception {
+    vendorPriceList(false);
+    when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.MISSING, null));
+    when(lookups.vendorHasActiveLocation("V1")).thenReturn(true);
+
+    assertRefusal(preflight(document(LINKED, PLAIN_LINE)), 422, "vendor_address_not_bill_to");
+    assertRefusal(preflight(document("{state:'linked',id:'V1',addressDraft:{address:'Calle 1'}}",
+        PLAIN_LINE)), 422, "vendor_address_not_bill_to");
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-01: a vendor whose bill-to address exists passes whatever its stored stamp says")
+  void aPresentAddressPasses() throws Exception {
+    vendorPriceList(false);
+    when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.PRESENT, "LOC1"));
+
+    assertNull(preflight(document("{state:'linked',id:'V1',addressState:'MISSING'}", PLAIN_LINE)));
   }
 
   @Test
@@ -474,5 +521,205 @@ class InvoiceInboxConfirmChecksTest {
         List.of(new Duplicate("INV-9", "F-1"))));
 
     assertRefusal(preflight(document(LINKED, PLAIN_LINE)), 422, "duplicate_invoice");
+  }
+
+  // ------------------------------------------------------------------ ETP-6843 CP-30b: address too long
+
+  private static String newVendorWith(String extracted) {
+    return "{state:'new',extracted:" + extracted + "}";
+  }
+
+  private static JSONObject refusalFields(NeoResponse response) throws Exception {
+    return response.getBody().getJSONObject("error");
+  }
+
+  private static void assertFields(NeoResponse response, String... fieldAndMax) throws Exception {
+    org.codehaus.jettison.json.JSONArray fields = refusalFields(response).getJSONArray("fields");
+    assertEquals(fieldAndMax.length / 2, fields.length(), fields.toString());
+    for (int i = 0; i < fields.length(); i++) {
+      assertEquals(fieldAndMax[2 * i], fields.getJSONObject(i).getString("field"), fields.toString());
+      assertEquals(Integer.parseInt(fieldAndMax[2 * i + 1]), fields.getJSONObject(i).getInt("max"),
+          fields.toString());
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: a new vendor whose street is 68 characters is 422 vendor_address_too_long, before anything is created")
+  void aNewVendorStreetTooLong() throws Exception {
+    structured(true);
+
+    NeoResponse response = preflight(document(
+        newVendorWith("{name:'Acme',address:'" + "A".repeat(68) + "'}"), "[]"));
+
+    assertRefusal(response, 422, "vendor_address_too_long");
+    assertFields(response, "address", "60");
+    JSONObject error = refusalFields(response);
+    assertEquals("[\"ETGO_InvoiceInboxVendorAddressTooLong\"]", error.getJSONArray("messageKeys").toString());
+    assertTrue(error.getString("message").toLowerCase().contains("too long"), error.toString());
+    markReviewed.verifyNoInteractions();
+    verify(dal, never()).save(any());
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: the building number over 16 or the building name over 35 are told with their own cap")
+  void numberAndNameTooLong() throws Exception {
+    structured(true);
+
+    NeoResponse number = preflight(document(newVendorWith(
+        "{address:'Calle Mayor',buildingNumber:'" + "1".repeat(17) + "'}"), "[]"));
+    NeoResponse name = preflight(document(newVendorWith(
+        "{address:'Calle Mayor',buildingNumber:'5',buildingName:'" + "B".repeat(36) + "'}"), "[]"));
+
+    assertRefusal(number, 422, "vendor_address_too_long");
+    assertFields(number, "buildingNumber", "16");
+    assertRefusal(name, 422, "vendor_address_too_long");
+    assertFields(name, "buildingName", "35");
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: several overflowing fields are listed in the order address, buildingNumber, buildingName; the fitting ones are not")
+  void severalFieldsTooLongInOrder() throws Exception {
+    structured(true);
+
+    NeoResponse all = preflight(document(newVendorWith("{address:'" + "A".repeat(68)
+        + "',buildingNumber:'" + "1".repeat(17) + "',buildingName:'" + "B".repeat(36) + "'}"), "[]"));
+    NeoResponse numberAndName = preflight(document(newVendorWith("{address:'Calle Mayor',"
+        + "buildingNumber:'" + "1".repeat(17) + "',buildingName:'" + "B".repeat(36) + "'}"), "[]"));
+
+    assertFields(all, "address", "60", "buildingNumber", "16", "buildingName", "35");
+    assertFields(numberAndName, "buildingNumber", "16", "buildingName", "35");
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: fields exactly at their caps are accepted")
+  void fieldsAtTheirCapsPass() throws Exception {
+    structured(true);
+
+    assertNull(preflight(document(newVendorWith("{address:'" + "A".repeat(60) + "',buildingNumber:'"
+        + "1".repeat(16) + "',buildingName:'" + "B".repeat(35) + "'}"), "[]")));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: the QA address now fits (street, number 41, building name of 35) and is not refused")
+  void theQaAddressFits() throws Exception {
+    structured(true);
+
+    assertNull(preflight(document(newVendorWith("{name:'Acme',address:'Avenida de los Castros, "
+        + "número 41, Edificio Interfacultativo, planta 3',postalCode:'39005',city:'Santander'}"), "[]")));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: a long line the overflow rule can cut fits, one that cannot is refused")
+  void theOverflowRuleDecidesWhatFits() throws Exception {
+    structured(true);
+    String cuttable = "Calle " + "x".repeat(47) + " Interfacultativo planta tres uno";
+    String uncuttable = "x".repeat(70);
+
+    assertNull(preflight(document(newVendorWith("{address:'" + cuttable + "'}"), "[]")));
+    assertFields(preflight(document(newVendorWith("{address:'" + uncuttable + "'}"), "[]")),
+        "address", "60");
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: with the structured flag off the address is never refused for its length")
+  void flagOffNeverRefuses() throws Exception {
+    structured(false);
+
+    assertNull(preflight(document(newVendorWith("{address:'" + "A".repeat(200)
+        + "',buildingNumber:'" + "1".repeat(40) + "',buildingName:'" + "B".repeat(90) + "'}"), "[]")));
+    org.mockito.Mockito.clearInvocations(lookups);
+    vendorPriceList(false);
+    when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.MISSING, null));
+    when(lookups.vendorHasActiveLocation("V1")).thenReturn(false);
+    assertNull(preflight(document("{state:'linked',id:'V1',addressDraft:{address:'" + "A".repeat(200)
+        + "'}}", PLAIN_LINE)));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: a new vendor without an extracted block, or a linked vendor, is not judged on its extracted address")
+  void onlyANewVendorsExtractedBlockIsJudged() throws Exception {
+    structured(true);
+    vendorPriceList(false);
+
+    assertNull(preflight(document("{state:'new'}", "[]")));
+    assertNull(preflight(document("{state:'linked',id:'V1',extracted:{address:'" + "A".repeat(80)
+        + "'}}", PLAIN_LINE)));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: a linked vendor with no location and an overflowing draft is refused the same way")
+  void aLinkedVendorDraftTooLong() throws Exception {
+    structured(true);
+    vendorPriceList(false);
+    when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.MISSING, null));
+    when(lookups.vendorHasActiveLocation("V1")).thenReturn(false);
+
+    NeoResponse response = preflight(document("{state:'linked',id:'V1',addressDraft:{address:'"
+        + "A".repeat(68) + "',buildingNumber:'" + "1".repeat(17) + "'}}", PLAIN_LINE));
+
+    assertRefusal(response, 422, "vendor_address_too_long");
+    assertFields(response, "address", "60", "buildingNumber", "16");
+    markReviewed.verifyNoInteractions();
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: a linked vendor draft that fits goes on; one that already has a location is not judged")
+  void aLinkedVendorDraftThatFitsOrIsNotUsed() throws Exception {
+    structured(true);
+    vendorPriceList(false);
+    String tooLong = "{state:'linked',id:'V1',addressDraft:{address:'" + "A".repeat(68) + "'}}";
+
+    when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.MISSING, null));
+    when(lookups.vendorHasActiveLocation("V1")).thenReturn(false);
+    assertNull(preflight(document("{state:'linked',id:'V1',addressDraft:{address:'Calle 1'}}",
+        PLAIN_LINE)));
+
+    when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.PRESENT, "LOC1"));
+    assertNull(preflight(document(tooLong, PLAIN_LINE)));
+    when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.UNKNOWN, null));
+    assertNull(preflight(document(tooLong, PLAIN_LINE)));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: a vendor with locations but none bill-to keeps its own refusal over an overflowing draft")
+  void notBillToBeatsTooLong() throws Exception {
+    structured(true);
+    vendorPriceList(false);
+    when(lookups.vendorAddress("V1")).thenReturn(new Address(AddressState.MISSING, null));
+    when(lookups.vendorHasActiveLocation("V1")).thenReturn(true);
+
+    assertRefusal(preflight(document("{state:'linked',id:'V1',addressDraft:{address:'"
+        + "A".repeat(68) + "'}}", PLAIN_LINE)), 422, "vendor_address_not_bill_to");
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: an earlier refusal (tax-included list, duplicate, not valid) comes before the address length")
+  void earlierRefusalsComeFirst() throws Exception {
+    structured(true);
+    String tooLong = newVendorWith("{address:'" + "A".repeat(68) + "'}");
+    PriceList taxIncluded = mock(PriceList.class);
+    when(taxIncluded.isPriceIncludesTax()).thenReturn(true);
+    stubDefaultCriteria(taxIncluded);
+
+    assertRefusal(preflight(document(tooLong, "[]")), 422, "price_list_tax_included");
+
+    stubDefaultCriteria();
+    verdict(invalid("MISSING_FIELDS", "header.documentNo"));
+    assertSame(notValid, preflight(document(tooLong, "[]")));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: the refusal message is in the default table and the Spanish hint file")
+  void theMessageKeyAndHint() throws Exception {
+    assertEquals("ETGO_InvoiceInboxVendorAddressTooLong", InvoiceInboxMessages.VENDOR_ADDRESS_TOO_LONG);
+    assertEquals("vendor_address_too_long", InvoiceInboxConfirm.CODE_VENDOR_ADDRESS_TOO_LONG);
+    structured(true);
+
+    NeoResponse response = preflight(document(
+        newVendorWith("{address:'" + "A".repeat(68) + "'}"), "[]"));
+
+    String message = refusalFields(response).getString("message");
+    assertTrue(message.contains("too long for the address fields"), message);
+    assertTrue(!message.contains("@"), message);
   }
 }

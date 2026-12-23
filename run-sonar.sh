@@ -258,6 +258,18 @@ if [[ -z "${SONAR_HOST_URL:-}" || -z "${SONAR_TOKEN:-}" ]]; then
 fi
 
 SONAR_HOST_URL="${SONAR_HOST_URL%/}"
+
+# The old server stopped receiving CI analyses when Sonar moved to sonar1 (2026-12-14), so a check
+# done there compares against stale data (ETP-6877).
+if [[ "$SONAR_HOST_URL" =~ ^https?://sonar\.etendo\.cloud(:[0-9]+)?$ ]]; then
+  echo "ERROR: SONAR_HOST_URL points to the old Sonar server ($SONAR_HOST_URL)."
+  echo "Set this line in $SCRIPT_DIR/.env (or wherever you define it: $CLASSIC_ROOT/.env,"
+  echo "$CLASSIC_ROOT/gradle.properties as sonarHostUrl or SONAR_HOST_URL, or your shell profile):"
+  echo "  SONAR_HOST_URL=https://sonar1.etendo.cloud"
+  echo "If your token is rejected there, create a new one in sonar1 (My Account > Security)."
+  exit 1
+fi
+
 export SONAR_HOST_URL SONAR_TOKEN REPORT_DIR BASE_REF CHANGED_ONLY PROJECT_KEY
 
 prompt_for_base_ref

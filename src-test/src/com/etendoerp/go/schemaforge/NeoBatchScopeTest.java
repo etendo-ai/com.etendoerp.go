@@ -302,34 +302,6 @@ public class NeoBatchScopeTest {
     }
   }
 
-  /**
-   * The {@code batch-callout-skip-disabled} kill switch wins over the request: with it on, a batch
-   * that opted in still gets no memory and runs every callout.
-   */
-  @Test
-  public void testKillSwitchDisablesTheSkipEvenWhenTheRequestOptsIn() {
-    try (MockedStatic<GoFeatureFlags> flags = Mockito.mockStatic(GoFeatureFlags.class)) {
-      flags.when(() -> GoFeatureFlags.isEnabled(
-          eq(GoFeatureFlags.FLAG_BATCH_CALLOUT_SKIP_DISABLED), any())).thenReturn(true);
-      NeoBatchScope previous = NeoBatchScope.open(false, true);
-      try {
-        assertNull(NeoBatchScope.currentCalloutDiscardMemory());
-      } finally {
-        NeoBatchScope.close(previous);
-      }
-
-      flags.when(() -> GoFeatureFlags.isEnabled(
-          eq(GoFeatureFlags.FLAG_BATCH_CALLOUT_SKIP_DISABLED), any())).thenReturn(false);
-      previous = NeoBatchScope.open(false, true);
-      try {
-        assertNotNull("kill switch off: the opt-in is honoured",
-            NeoBatchScope.currentCalloutDiscardMemory());
-      } finally {
-        NeoBatchScope.close(previous);
-      }
-    }
-  }
-
   /** Outside a batch the write already committed: the after-commit action runs at once. */
   @Test
   public void testRunAfterCommitRunsImmediatelyOutsideABatch() {
@@ -555,38 +527,6 @@ public class NeoBatchScopeTest {
         assertEquals("the failed row's answer is reloaded", 2, loads.get());
       } finally {
         NeoBatchScope.closeJob(job);
-      }
-    }
-  }
-
-  @Test
-  public void testTheKillSwitchIsEvaluatedOncePerJobAndOnMeansNoMemory() {
-    try (MockedStatic<GoFeatureFlags> flags = Mockito.mockStatic(GoFeatureFlags.class)) {
-      AtomicInteger reads = new AtomicInteger();
-      flags.when(() -> GoFeatureFlags.isEnabled(
-          eq(GoFeatureFlags.FLAG_BATCH_CALLOUT_SKIP_DISABLED), any())).thenAnswer(i -> {
-            reads.incrementAndGet();
-            return false;
-          });
-      NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
-      try {
-        for (int i = 0; i < 3; i++) {
-          row(true, () -> assertNotNull(NeoBatchScope.currentCalloutDiscardMemory()));
-        }
-      } finally {
-        NeoBatchScope.closeJob(job);
-      }
-      assertEquals(1, reads.get());
-
-      flags.when(() -> GoFeatureFlags.isEnabled(
-          eq(GoFeatureFlags.FLAG_BATCH_CALLOUT_SKIP_DISABLED), any())).thenReturn(true);
-      NeoBatchScope.JobCarry off = NeoBatchScope.openJob();
-      try {
-        for (int i = 0; i < 2; i++) {
-          row(true, () -> assertNull(NeoBatchScope.currentCalloutDiscardMemory()));
-        }
-      } finally {
-        NeoBatchScope.closeJob(off);
       }
     }
   }

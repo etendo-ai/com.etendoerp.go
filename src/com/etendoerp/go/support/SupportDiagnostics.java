@@ -158,27 +158,35 @@ final class SupportDiagnostics {
    * Datadog quota, so a script or a loop must not be able to burn it.
    */
   static boolean allowCall(String userId) {
+    return allowCall(CALLS, RATE_LIMIT, userId);
+  }
+
+  /**
+   * The same sliding window over a budget of its own: at most {@code limit} calls of the user per
+   * {@link #RATE_WINDOW}, counted in {@code bucket} (a concurrent map the caller owns and clears).
+   */
+  static boolean allowCall(Map<String, Calls> bucket, int limit, String userId) {
     long now = clockMs.getAsLong();
     long from = now - RATE_WINDOW.toMillis();
-    if (CALLS.size() > 10_000) {
-      CALLS.values().removeIf(c -> c.idleSince(from));
+    if (bucket.size() > 10_000) {
+      bucket.values().removeIf(c -> c.idleSince(from));
     }
-    return CALLS.computeIfAbsent(userId == null ? "" : userId, k -> new Calls()).tryAdd(now, from);
+    return bucket.computeIfAbsent(userId == null ? "" : userId, k -> new Calls()).tryAdd(now, from, limit);
   }
 
   /** The instants of one user's recent calls; every access is under the lock of the instance. */
-  private static final class Calls {
+  static final class Calls {
     private final Deque<Long> times = new ArrayDeque<>();
 
     synchronized boolean idleSince(long from) {
       return times.isEmpty() || times.peekLast() <= from;
     }
 
-    synchronized boolean tryAdd(long now, long from) {
+    synchronized boolean tryAdd(long now, long from, int limit) {
       while (!times.isEmpty() && times.peekFirst() <= from) {
         times.pollFirst();
       }
-      if (times.size() >= RATE_LIMIT) {
+      if (times.size() >= limit) {
         return false;
       }
       times.addLast(now);

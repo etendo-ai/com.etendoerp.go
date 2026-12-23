@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge.email.contracts;
 
 import java.time.Instant;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 
 import org.apache.commons.lang3.StringUtils;
 import org.codehaus.jettison.json.JSONException;
@@ -27,6 +28,7 @@ import org.openbravo.base.exception.OBException;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 
+import com.etendoerp.go.rest.ServerEmailScope;
 import com.etendoerp.go.schemaforge.data.Invitation;
 import com.etendoerp.go.schemaforge.email.EmailAuthorizationResult;
 import com.etendoerp.go.schemaforge.email.EmailContract;
@@ -53,9 +55,24 @@ public final class CompanyInvitationEmailContract implements EmailContract {
 
   private static final String CONTRACT_NAME = "company-invitation";
   private static final String INVITATION_RECORD_NOT_FOUND = "Invitation record was not found";
+  private static final String SERVER_ONLY = "This email is sent by the server only";
   private static final String PROVIDER_TEMPLATE = "custom";
   private static final String FIELD_SUBJECT = "subject";
   private static final String FIELD_BODY = "body";
+
+  private final BooleanSupplier serverCaller;
+
+  /**
+   * Creates the contract accepting commands only from server code running in
+   * {@link ServerEmailScope}.
+   */
+  public CompanyInvitationEmailContract() {
+    this(ServerEmailScope::isActive);
+  }
+
+  CompanyInvitationEmailContract(BooleanSupplier serverCaller) {
+    this.serverCaller = serverCaller;
+  }
 
   @Override
   public String getName() {
@@ -73,6 +90,10 @@ public final class CompanyInvitationEmailContract implements EmailContract {
         EmailContractCommandSupport.rejectMessageEditsIfPresent(command);
     if (!messageRejection.isAllowed()) {
       return messageRejection;
+    }
+    // ETP-6784: the link comes from the command, so only the server's own sender may state it.
+    if (!serverCaller.getAsBoolean()) {
+      return EmailAuthorizationResult.rejected(403, SERVER_ONLY);
     }
     EmailAuthorizationResult validation = EmailContractCommandSupport.validateCommand(command,
         EmailContractCommandSupport.FIELD_RECORD_ID,
@@ -157,8 +178,8 @@ public final class CompanyInvitationEmailContract implements EmailContract {
     if (StringUtils.isBlank(recordId)) {
       return Optional.empty();
     }
-    // ETP-5819: through the NEO email endpoint recordId comes from the request, so another
-    // tenant's invitation reads as not found. The server's own send (TransactionalAuthEmailSender)
+    // ETP-5819: recordId comes from the command, so another tenant's invitation reads as not
+    // found (a second line behind the server-only rule of authorize). The server's own send (TransactionalAuthEmailSender)
     // runs in the System context with an id it created, and must still find it.
     return Optional.ofNullable(OBDal.getInstance().get(Invitation.class, recordId))
         .filter(invitation -> isSystemContext() || invitation.getClient() != null
