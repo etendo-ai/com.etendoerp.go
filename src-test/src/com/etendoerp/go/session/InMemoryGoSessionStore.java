@@ -101,10 +101,20 @@ public final class InMemoryGoSessionStore implements GoSessionStore {
 
   @Override
   public synchronized int revokeAllActiveForAccount(String accountId) {
+    return revokeActive(accountId, null);
+  }
+
+  @Override
+  public synchronized int revokeAllActiveForAccountExcept(String accountId,
+      String keepSessionId) {
+    return revokeActive(accountId, keepSessionId);
+  }
+
+  private int revokeActive(String accountId, String keepSessionId) {
     int revoked = 0;
     for (GoSessionRecord candidate : records) {
       if (accountId != null && accountId.equals(candidate.getAccountId())
-          && !candidate.isRevoked()) {
+          && !candidate.isRevoked() && !candidate.getId().equals(keepSessionId)) {
         candidate.setRevoked(true);
         revoked++;
       }
