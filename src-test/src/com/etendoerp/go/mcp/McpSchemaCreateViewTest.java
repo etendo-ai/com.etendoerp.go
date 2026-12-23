@@ -281,10 +281,10 @@ class McpSchemaCreateViewTest {
   @DisplayName("buildNotCreatableResponse (ETP-6922)")
   class NotCreatable {
 
-    @ParameterizedTest(name = "create actions={0}, updatable={1}")
-    @CsvSource({ "true,false", "false,false", "false,true" })
-    void offersNoCreateContract(boolean withCreateActions, boolean updatable)
-        throws JSONException {
+    @ParameterizedTest(name = "create actions={0}, updatable={1}, runnable actions={2}")
+    @CsvSource({ "true,false,false", "false,false,true", "false,true,false" })
+    void offersNoCreateContract(boolean withCreateActions, boolean updatable,
+        boolean hasRunnableActions) throws JSONException {
       Map<String, NeoActionContract> declared = new LinkedHashMap<>();
       declared.put("listOptions", NeoActionContract.read("listOptions", "Lists options."));
       // Marked, but MCP_CONFIG.actions redirects it: etendo_action refuses it, so it is never named.
@@ -299,7 +299,7 @@ class McpSchemaCreateViewTest {
       JSONArray updatableFields = updatable ? sampleFields() : null;
 
       JSONObject response = McpSchemaCreateView.buildNotCreatableResponse("a-spec", "anEntity",
-          " Read me. ", declared, config, updatableFields);
+          " Read me. ", declared, config, updatableFields, hasRunnableActions);
 
       assertEquals("Read me.", response.getString("agentPrompt"));
       assertFalse(response.getBoolean("creatable"));
@@ -309,7 +309,13 @@ class McpSchemaCreateViewTest {
       assertEquals(withCreateActions, response.has("createActions"));
       if (withCreateActions) {
         assertEquals("[\"createIt\"]", response.getJSONArray("createActions").toString());
+        assertEquals(response.toString(), McpSchemaCreateView.buildNotCreatableResponse("a-spec",
+            "anEntity", " Read me. ", declared, config, updatableFields, !hasRunnableActions)
+            .toString(), "the runnable flag only matters without create actions");
       }
+      // Never send the agent to an actions view that has nothing to run.
+      assertEquals(withCreateActions || hasRunnableActions,
+          response.getString("hint").contains("view:\"actions\""));
       assertEquals(updatable, response.has("updateFields"));
       if (updatable) {
         assertEquals(2, response.getJSONArray("updateFields").length());
@@ -331,7 +337,9 @@ class McpSchemaCreateViewTest {
       // etendo_update requires PUT, so an entity with PATCH alone gets no update fields.
       assertEquals(List.of("specName", "entityName", "entityAgentPrompt", "declaredActions",
           "actionsConfig",
-          "McpMethodPolicy.isMethodEnabled(sfEntity,HTTP_METHOD_PUT)?fieldsArray:null"),
+          "McpMethodPolicy.isMethodEnabled(sfEntity,HTTP_METHOD_PUT)?fieldsArray:null",
+          "McpActionsView.offersRunnableAction(specName,entityName,fieldsArray,declaredActions,"
+              + "actionsConfig,excludedActions)"),
           McpSourceScanner.callArguments(body, "McpSchemaCreateView.buildNotCreatableResponse", 0));
     }
   }
