@@ -157,8 +157,6 @@ final class McpSchemaCreateView {
   private static final String KEY_CREATABLE = "creatable";
   private static final String KEY_CREATE_ACTIONS = "createActions";
   private static final String KEY_UPDATE_FIELDS = "updateFields";
-  private static final String KEY_SPEC = "spec";
-  private static final String KEY_ENTITY = "entity";
 
   static final String NOT_CREATABLE_HINT =
       "Records of this entity cannot be created with etendo_create.";
@@ -349,8 +347,8 @@ final class McpSchemaCreateView {
   private static JSONObject head(String specName, String entityName, String agentPrompt)
       throws JSONException {
     JSONObject response = new JSONObject();
-    response.put(KEY_SPEC, specName);
-    response.put(KEY_ENTITY, entityName);
+    response.put(McpConstants.PARAM_SPEC, specName);
+    response.put(McpConstants.PARAM_ENTITY, entityName);
     if (agentPrompt != null && !agentPrompt.trim().isEmpty()) {
       response.put(KEY_AGENT_PROMPT, agentPrompt.trim());
     }

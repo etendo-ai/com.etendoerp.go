@@ -8138,7 +8138,7 @@ It is now emitted by **both** discovery tools, from the same trim/blank check:
 |---|---|
 | `etendo_discover` | `McpSupportInternals` — per-entity item, key `agentPrompt` |
 | `etendo_schema` (full) | `McpToolRouter.handleSchema` — alongside `spec`/`entity`/`table`, ahead of `fields` |
-| `etendo_schema` with `view:"create"` | `McpSchemaCreateView.buildResponse` — after `entity`, before `required` |
+| `etendo_schema` with `view:"create"` | `McpSchemaCreateView.buildResponse` — after `entity`, before `required`; `buildNotCreatableResponse` (entity with `ISPOST` off, ETP-6922) — after `entity`, before `creatable` |
 
 ETP-5184 added the last two. `etendo_discover` is a catalogue an agent reads once at the start of a
 session; `etendo_schema` is what it reads immediately before writing, so guidance that lived only in

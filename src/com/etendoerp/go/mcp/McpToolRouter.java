@@ -1763,7 +1763,7 @@ public class McpToolRouter {
 
     // IMP-28 clause 4: computed off the full field array, before any view/fields narrowing
     // below, so a caller passing fields:[...] does not skew what the entity as a whole
-    // supports. See the "methods" section for why this gates POST/PUT.
+    // supports. See #schemaMethods for why this gates POST/PUT.
     boolean entityHasWritableField = McpSchemaResponseHints.hasAnyAgentSuppliableField(fieldsArray);
 
     // One dispatch point for every projection, so the views cannot drift apart. All of them are
@@ -1861,31 +1861,7 @@ public class McpToolRouter {
       entitySchema.put("agentPrompt", entityAgentPrompt);
     }
 
-    // Methods from SFEntity config
-    JSONArray methods = new JSONArray();
-    if (Boolean.TRUE.equals(sfEntity.isGet()) || Boolean.TRUE.equals(sfEntity.isGetByID())) {
-      methods.put(HTTP_METHOD_GET);
-    }
-    // IMP-28 clause 4: ETGO_SF_ENTITY can enable POST/PUT while every individual field is
-    // configured read-only (live evidence: product/stock — M_Storage_Detail is a computed
-    // ledger, not a user-editable record — advertised methods:["GET","POST","PUT","DELETE"]
-    // alongside view:"create" returning zero required/optional fields). Advertising a write
-    // method an agent cannot actually use is worse than silence: it spends the write attempt
-    // (and, post clause 2, gets rejected) before the agent learns anything. Gate POST/PUT on
-    // "at least one field the agent may actually set", in addition to the raw entity flag.
-    // DELETE is untouched — deleting a record never requires any field to be writable.
-    // ETP-5558: through McpMethodPolicy, so a verb MCP_CONFIG.verbs hides is not advertised here
-    // while the write verbs refuse it.
-    if (McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_POST) && entityHasWritableField) {
-      methods.put(HTTP_METHOD_POST);
-    }
-    if (McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_PUT) && entityHasWritableField) {
-      methods.put(HTTP_METHOD_PUT);
-    }
-    if (McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_DELETE)) {
-      methods.put(HTTP_METHOD_DELETE);
-    }
-    entitySchema.put("methods", methods);
+    entitySchema.put("methods", schemaMethods(sfEntity, entityHasWritableField));
 
     // ETP-5184: how this entity is addressed, in the same keys etendo_discover uses — isChild,
     // parentEntity, parentField, parentRequiredFor. etendo_schema is where an agent goes to learn how
@@ -1936,6 +1912,34 @@ public class McpToolRouter {
         + McpConstants.RECORD_REF_NOTE);
 
     return wrapAsTextContent(entitySchema);
+  }
+
+  /** The {@code methods} of the full schema view, from the entity configuration. */
+  private static JSONArray schemaMethods(SFEntity sfEntity, boolean entityHasWritableField) {
+    JSONArray methods = new JSONArray();
+    if (Boolean.TRUE.equals(sfEntity.isGet()) || Boolean.TRUE.equals(sfEntity.isGetByID())) {
+      methods.put(HTTP_METHOD_GET);
+    }
+    // IMP-28 clause 4: ETGO_SF_ENTITY can enable POST/PUT while every individual field is
+    // configured read-only (live evidence: product/stock — M_Storage_Detail is a computed
+    // ledger, not a user-editable record — advertised methods:["GET","POST","PUT","DELETE"]
+    // alongside view:"create" returning zero required/optional fields). Advertising a write
+    // method an agent cannot actually use is worse than silence: it spends the write attempt
+    // (and, post clause 2, gets rejected) before the agent learns anything. Gate POST/PUT on
+    // "at least one field the agent may actually set", in addition to the raw entity flag.
+    // DELETE is untouched — deleting a record never requires any field to be writable.
+    // ETP-5558: through McpMethodPolicy, so a verb MCP_CONFIG.verbs hides is not advertised here
+    // while the write verbs refuse it.
+    if (McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_POST) && entityHasWritableField) {
+      methods.put(HTTP_METHOD_POST);
+    }
+    if (McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_PUT) && entityHasWritableField) {
+      methods.put(HTTP_METHOD_PUT);
+    }
+    if (McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_DELETE)) {
+      methods.put(HTTP_METHOD_DELETE);
+    }
+    return methods;
   }
 
   // ── etendo_batch ─────────────────────────────────────────────────────────
