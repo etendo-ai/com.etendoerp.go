@@ -113,8 +113,8 @@ public final class RoleAccessMatrix {
 
   /**
    * AD windows Etendo GO deliberately does NOT surface anywhere in its own UI, even though they
-   * still have an active {@code SPEC_TYPE = 'W'} {@code ETGO_SF_SPEC} because NEO/MCP keeps
-   * serving them read-only.
+   * still have an active {@code SPEC_TYPE = 'W'} {@code ETGO_SF_SPEC} because NEO keeps
+   * serving them.
    *
    * <p>Filtered out in {@link #resolveActiveEtendoGoWindowsById()}, the single source every
    * matrix row derives from — so ONE entry here removes the window from "Configuración &gt;

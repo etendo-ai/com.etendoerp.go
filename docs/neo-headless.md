@@ -13725,7 +13725,7 @@ exclusion, a proxy) goes into `RoleAccessMatrix`, never into one webhook.
 
 **UI-excluded windows (ETP-5068).** `RoleAccessMatrix.resolveActiveEtendoGoWindowsById()` subtracts
 `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS` from the active-`SPEC_TYPE='W'` spec set: windows Etendo GO
-serves read-only over NEO/MCP but deliberately shows nowhere in its own UI. Because that one method is
+serves over NEO but deliberately shows nowhere in its own UI. Because that one method is
 the single source every matrix derives from — plus this endpoint's per-role `windows` array and
 `windowCount` — a single entry in that set removes the window from **both** admin screens at once:
 
