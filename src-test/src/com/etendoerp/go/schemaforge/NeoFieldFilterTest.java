@@ -68,6 +68,7 @@ import com.etendoerp.go.schemaforge.data.SFField;
  * the property-path fields (ETP-6148) through {@code forEntity}.
  *
  * @covers com.etendoerp.go.schemaforge.NeoFieldFilter
+ * @covers com.etendoerp.go.schemaforge.NeoOrphanFieldReporter
  */
 class NeoFieldFilterTest {
 
@@ -1467,7 +1468,7 @@ class NeoFieldFilterTest {
     }
 
     private List<String> errorMessagesWhile(Runnable action) {
-      try (LogCapture capture = new LogCapture(NeoFieldFilter.class)) {
+      try (LogCapture capture = new LogCapture(NeoOrphanFieldReporter.class)) {
         action.run();
         return capture.events().stream()
             .filter(e -> e.getLevel() == Level.ERROR)
@@ -1479,7 +1480,7 @@ class NeoFieldFilterTest {
     @Test
     @DisplayName("the orphan is reported at ERROR with its identifiers and the active field count")
     void reportsTheOrphanAtErrorWithIdentifiers() {
-      NeoFieldFilter.resetOrphanLogState(() -> 1_000L);
+      NeoOrphanFieldReporter.resetLogState(() -> 1_000L);
 
       List<String> errors = errorMessagesWhile(
           () -> build(List.of(validField(), orphanField(missingRow()))));
@@ -1498,11 +1499,11 @@ class NeoFieldFilterTest {
     @DisplayName("the same orphan is reported once per period, and again after it")
     void reportsTheSameOrphanOncePerPeriod() {
       long[] now = {1_000L};
-      NeoFieldFilter.resetOrphanLogState(() -> now[0]);
+      NeoOrphanFieldReporter.resetLogState(() -> now[0]);
       List<SFField> rows = List.of(validField(), orphanField(missingRow()));
 
       List<String> first = errorMessagesWhile(() -> build(rows));
-      now[0] += NeoFieldFilter.ORPHAN_LOG_INTERVAL_MILLIS - 1;
+      now[0] += NeoOrphanFieldReporter.LOG_INTERVAL_MILLIS - 1;
       List<String> withinPeriod = errorMessagesWhile(() -> build(rows));
       now[0] += 1;
       List<String> afterPeriod = errorMessagesWhile(() -> build(rows));
@@ -1515,7 +1516,7 @@ class NeoFieldFilterTest {
     @Test
     @DisplayName("a clock failure while reporting never disables the filter")
     void reportingFailureDoesNotBreakTheFilter() throws Exception {
-      NeoFieldFilter.resetOrphanLogState(() -> {
+      NeoOrphanFieldReporter.resetLogState(() -> {
         throw new IllegalStateException("clock");
       });
 
@@ -1530,7 +1531,7 @@ class NeoFieldFilterTest {
 
     @AfterEach
     void restoreClock() {
-      NeoFieldFilter.resetOrphanLogState(System::currentTimeMillis);
+      NeoOrphanFieldReporter.resetLogState(System::currentTimeMillis);
     }
 
     @Test
