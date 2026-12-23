@@ -34,8 +34,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -97,7 +97,8 @@ import org.openbravo.scheduling.ProcessBundle;
  * {@code when(createCriteria(X)).thenReturn(mock)} cannot tell them apart. Each call therefore
  * mints a FRESH criteria mock that records the {@code toString()} of every {@link
  * org.hibernate.criterion.Criterion} added to it and resolves {@code list()} lazily from those
- * recordings — {@code active=true} identifies the recurring-request lookup. Recording the criterions also lets the tenant-scope tests assert
+ * recordings — {@code active=true} identifies the recurring-request lookup. Recording the
+ * criterions and parameters also lets the tenant-scope tests assert
  * the actual restriction, which is where the scoping really lives (the DAL is mocked, so a test
  * that "filtered" a fixture list would be asserting its own fixture).</p>
  *

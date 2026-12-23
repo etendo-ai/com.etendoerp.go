@@ -15580,7 +15580,7 @@ write check, unlike the no-arg form its ten siblings in this package use. Admin 
 because the recurring request is a System (`AD_Client_ID = '0'`) row a tenant admin's own context
 cannot read; `true` is affordable because this class performs no OBDal writes at all (its only
 mutation goes through raw XSQL in `ProcessRequestData.insert`, which never reaches
-`SecurityChecker`). Every criteria then states its client restriction explicitly and sets
+`SecurityChecker`). Every query then states its client restriction explicitly, and every criteria sets
 `setFilterOnReadableClients(false)`/`setFilterOnReadableOrganization(false)`, so the scope never
 depends on ambient context.
 
