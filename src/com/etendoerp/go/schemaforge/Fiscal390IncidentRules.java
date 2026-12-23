@@ -211,7 +211,7 @@ final class Fiscal390IncidentRules {
     boolean substituteFlag;
     /** {@code manualData.identification.formerStatement}. */
     String formerStatement;
-    /** {@code warnings} of the boxes payload ({@code code, parameter, rate}). */
+    /** {@code warnings} of the boxes payload ({@code code, parameter, rate} and any {@code taxes}). */
     List<Map<String, String>> calculatorWarnings = Collections.emptyList();
     /** Set when the boxes could not be computed. */
     String computeError;
@@ -338,9 +338,15 @@ final class Fiscal390IncidentRules {
     }
     for (Map<String, String> w : f.calculatorWarnings) {
       if (NO_BOX.equals(w.get("code"))) {
-        out.add(warn(NO_BOX, "A figure of " + w.get(PARAM_PARAMETER) + " has no box in the form")
+        Incident noBox = warn(NO_BOX,
+            "A figure of " + w.get(PARAM_PARAMETER) + " has no box in the form")
             .param(PARAM_PARAMETER, StringUtils.defaultString(w.get(PARAM_PARAMETER)))
-            .param("rate", StringUtils.defaultString(w.get("rate"))));
+            .param("rate", StringUtils.defaultString(w.get("rate")));
+        String taxes = w.get(Fiscal390BoxesCalculator.WARNING_TAXES);
+        if (StringUtils.isNotBlank(taxes)) {
+          noBox.param(Fiscal390BoxesCalculator.WARNING_TAXES, taxes);
+        }
+        out.add(noBox);
       }
     }
     return out;

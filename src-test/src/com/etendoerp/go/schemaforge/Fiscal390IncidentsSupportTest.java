@@ -276,6 +276,25 @@ public class Fiscal390IncidentsSupportTest {
     assertEquals(null, f.missing303Periods);
   }
 
+  /** ETP-6933: the taxes of a NO_BOX warning reach the incident, and only when it names them. */
+  @Test
+  public void testNoBoxIncidentNamesItsTaxes() throws Exception {
+    doReturn(new JSONObject("{\"warnings\":["
+        + "{\"code\":\"NO_BOX\",\"parameter\":\"P\",\"rate\":\"0.00\",\"taxes\":\"Tax at 0%\"},"
+        + "{\"code\":\"NO_BOX\",\"parameter\":\"V\"}]}"))
+        .when(handler).computePayload(eq("org1"), eq(2026), anyMap());
+    when(obDal.get(Organization.class, "org1")).thenReturn(null);
+
+    List<Fiscal390IncidentRules.Incident> noBox = Fiscal390IncidentRules.warnings(
+        support.loadFacts("org1", 2026, null, Map.of(), false)).stream()
+        .filter(i -> Fiscal390IncidentRules.NO_BOX.equals(i.code)).toList();
+
+    assertEquals(2, noBox.size());
+    assertEquals("Tax at 0%", noBox.get(0).params.get("taxes"));
+    assertEquals(Fiscal390IncidentRules.SEVERITY_WARN, noBox.get(0).severity);
+    assertFalse(noBox.get(1).params.containsKey("taxes"));
+  }
+
   /** Box [112] of the boxes payload reaches the facts (the PAR016 hint); absent stays null. */
   @Test
   public void testLoadFactsReadsTheFuelAdvancePaymentBox() throws Exception {

@@ -694,7 +694,7 @@ file, or the AEAT rejects it; otherwise it is a **warning**.
 | `INACTIVE_TAX_WITH_OPERATIONS` `{tax, invoices}` | warn | an inactive `C_Tax` linked to this report by `OBTL_Tax_Parameter` with posted invoices in the exercise: classic `get390TaxesOrderByRate` reads active taxes only, so they are silently left out | — |
 | `NAME_TRUNCATED` `{field, limit, label?}` | warn | `AEAT390String` cuts: razón social 37, first name / each surname 15, natural-person representative 37 (only with a NIF), legal representative 36 (first 3 by line, `label` = NIF). Measured on what the file keeps (upper case, accents folded, `[^A-Z0-9. ]` dropped) | organization `identity` / `modelo390` |
 | `BOX98_WITH_96_97` | warn | AEAT instructions: [98] empty when [96] or [97] has an amount | box [98] |
-| `NO_BOX` `{parameter, rate}` | warn | calculator warning: a figure the form has no box for (kept in the totals). With a `rate` the file is refused too (422, see "Errors"); without one classic still generates it | — |
+| `NO_BOX` `{parameter, rate, taxes?}` | warn | calculator warning: a figure the form has no box for (kept in the totals). `taxes` = the names of the taxes, only with a `rate`. With a `rate` the file is refused too (422, see "Errors"); without one classic still generates it | — |
 
 The SII-active warning stays on the catalog activation (not repeated as an incident).
 
