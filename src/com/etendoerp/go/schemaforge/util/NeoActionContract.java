@@ -100,19 +100,20 @@ public final class NeoActionContract {
   private final String httpMethod;
   private final boolean fieldValuesBody;
   private final NeoActionAvailability availability;
+  private final boolean createRoute;
 
   /** The method an action is called with unless it declares another — what the MCP always used. */
   public static final String DEFAULT_HTTP_METHOD = "POST";
 
   private NeoActionContract(String name, String description, boolean mutating,
       List<Param> params) {
-    this(name, description, mutating, params, null, DEFAULT_HTTP_METHOD, false, null);
+    this(name, description, mutating, params, null, DEFAULT_HTTP_METHOD, false, null, false);
   }
 
-  @SuppressWarnings("java:S107") // one value object: the eight fields are the contract itself
+  @SuppressWarnings("java:S107") // one value object: the nine fields are the contract itself
   private NeoActionContract(String name, String description, boolean mutating,
       List<Param> params, String idDescription, String httpMethod, boolean fieldValuesBody,
-      NeoActionAvailability availability) {
+      NeoActionAvailability availability, boolean createRoute) {
     this.name = name;
     this.description = description;
     this.mutating = mutating;
@@ -121,6 +122,7 @@ public final class NeoActionContract {
     this.httpMethod = httpMethod;
     this.fieldValuesBody = fieldValuesBody;
     this.availability = availability;
+    this.createRoute = createRoute;
   }
 
   /**
@@ -134,7 +136,7 @@ public final class NeoActionContract {
    */
   public NeoActionContract availableWhen(NeoActionAvailability declared) {
     return new NeoActionContract(name, description, mutating, params, idDescription, httpMethod,
-        fieldValuesBody, declared);
+        fieldValuesBody, declared, createRoute);
   }
 
   /**
@@ -159,7 +161,7 @@ public final class NeoActionContract {
    */
   public NeoActionContract withHttpMethod(String method) {
     return new NeoActionContract(name, description, mutating, params, idDescription, method,
-        fieldValuesBody, availability);
+        fieldValuesBody, availability, createRoute);
   }
 
   /** @return the HTTP method the action is called with; {@link #DEFAULT_HTTP_METHOD} unless declared */
@@ -177,7 +179,7 @@ public final class NeoActionContract {
    */
   public NeoActionContract withIdDescription(String idDescription) {
     return new NeoActionContract(name, description, mutating, params, idDescription, httpMethod,
-        fieldValuesBody, availability);
+        fieldValuesBody, availability, createRoute);
   }
 
   /** @return what the {@code id} argument identifies, or {@code null} when not declared */
@@ -199,12 +201,32 @@ public final class NeoActionContract {
    */
   public NeoActionContract withFieldValuesBody() {
     return new NeoActionContract(name, description, mutating, params, idDescription, httpMethod,
-        true, availability);
+        true, availability, createRoute);
   }
 
   /** @return {@code true} when the parameters travel under {@code fieldValues} in the body */
   public boolean isFieldValuesBody() {
     return fieldValuesBody;
+  }
+
+  /**
+   * The same contract, declaring that this action creates, or previews the creation of, a record of
+   * the entity that declares it (ETP-6922).
+   *
+   * <p>{@code etendo_schema(view:"create")} names these actions on an entity that
+   * {@code etendo_create} cannot write, so the agent is not left without a way to create the
+   * record. It is not part of {@link #toJson()}.</p>
+   *
+   * @return a copy marked as a create route
+   */
+  public NeoActionContract asCreateRoute() {
+    return new NeoActionContract(name, description, mutating, params, idDescription, httpMethod,
+        fieldValuesBody, availability, true);
+  }
+
+  /** @return {@code true} when the action creates, or previews creating, a record of the entity */
+  public boolean isCreateRoute() {
+    return createRoute;
   }
 
   /**

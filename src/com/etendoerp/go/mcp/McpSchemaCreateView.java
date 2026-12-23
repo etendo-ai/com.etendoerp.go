@@ -19,11 +19,14 @@ package com.etendoerp.go.mcp;
 
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.Map;
 import java.util.Set;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
+
+import com.etendoerp.go.schemaforge.util.NeoActionContract;
 
 /**
  * Pure (DAL-free) create-shaped projection for {@code etendo_schema} (IMP-12).
@@ -53,6 +56,9 @@ import org.codehaus.jettison.json.JSONObject;
  * provide". {@code businessCritical} answers a different question — "must I confirm this value with
  * the user before writing?" — and is orthogonal to "may I send it". It is kept as a flag on the
  * emitted fields, and gates nothing.
+ *
+ * <p>An entity {@code etendo_create} cannot write has no create contract: {@code view:"create"}
+ * answers it with {@link #buildNotCreatableResponse} instead (ETP-6922).
  *
  * <p>This class only reshapes an already-built field array (the one
  * {@link McpSchemaFieldBuilder#buildSchemaFieldsArray} produced, after labels and preconditions are
@@ -147,6 +153,28 @@ final class McpSchemaCreateView {
       + "foreign key instead (salesOrder on sales-order/lines, physInventory on inventoryLine): "
       + "the server loads the parent record only from parentId, so that form silently persists a "
       + "record with parent-derived fields left null. Send parentId, not the parent FK.";
+
+  private static final String KEY_CREATABLE = "creatable";
+  private static final String KEY_CREATE_ACTIONS = "createActions";
+  private static final String KEY_UPDATE_FIELDS = "updateFields";
+  private static final String KEY_SPEC = "spec";
+  private static final String KEY_ENTITY = "entity";
+
+  static final String NOT_CREATABLE_HINT =
+      "Records of this entity cannot be created with etendo_create.";
+
+  static final String CREATE_ACTIONS_HINT =
+      " The actions in 'createActions' create a record of this entity, or preview creating one: run "
+      + "them with etendo_action. etendo_schema with view:\"actions\" and action:\"<name>\" gives "
+      + "the parameters of each.";
+
+  static final String NO_CREATE_ACTIONS_HINT =
+      " etendo_schema with view:\"actions\" lists what can be run on this entity.";
+
+  static final String UPDATE_FIELDS_HINT =
+      " Existing records can still be updated: the fields under 'updateFields' are valid only in "
+      + "etendo_update. Fields with hasSelector=true take a record id (etendo_selectors), and "
+      + "values of fields with businessCritical=true MUST be confirmed with the user.";
 
   /** @return {@code true} when {@code view} requests the create-shaped projection. */
   static boolean isCreateView(String view) {
@@ -269,18 +297,98 @@ final class McpSchemaCreateView {
     JSONArray required = new JSONArray();
     JSONArray optional = new JSONArray();
     partitionFields(fields, serverResolved, required, optional);
-    JSONObject response = new JSONObject();
-    response.put("spec", specName);
-    response.put("entity", entityName);
-    if (agentPrompt != null && !agentPrompt.trim().isEmpty()) {
-      response.put(KEY_AGENT_PROMPT, agentPrompt.trim());
-    }
+    JSONObject response = head(specName, entityName, agentPrompt);
     response.put(KEY_REQUIRED, required);
     response.put(KEY_OPTIONAL, optional);
     response.put("requiredCount", required.length());
     response.put("optionalCount", optional.length());
-    response.put("hint", isChildEntity ? CREATE_HINT + CHILD_ENTITY_HINT_SUFFIX : CREATE_HINT);
+    response.put(McpConstants.KEY_HINT, isChildEntity ? CREATE_HINT + CHILD_ENTITY_HINT_SUFFIX : CREATE_HINT);
     return response;
+  }
+
+  /**
+   * The {@code view:"create"} answer for an entity {@code etendo_create} cannot write (ETP-6922):
+   * {@code {spec, entity, agentPrompt?, creatable:false, createActions?, updateFields?, hint}}.
+   *
+   * <p>Informative rather than a refusal, because the same view is the documented step before
+   * {@code etendo_update} and the place an entity's prompt says how its records come to exist.</p>
+   *
+   * @param specName    the spec
+   * @param entityName  the entity
+   * @param agentPrompt the entity's curated guidance, or {@code null}/blank to omit the key
+   * @param declared    the actions the MCP offers on the entity; only those marked
+   *                    {@link NeoActionContract#isCreateRoute()} and not redirected are named
+   * @param config      the entity's {@code MCP_CONFIG.actions}, or {@code null} for none
+   * @param updatable   the full field array when {@code etendo_update} accepts the entity, else
+   *                    {@code null}: then no field list is published
+   * @return the response
+   * @throws JSONException if the JSON cannot be built
+   */
+  static JSONObject buildNotCreatableResponse(String specName, String entityName,
+      String agentPrompt, Map<String, NeoActionContract> declared, McpActionsSection.View config,
+      JSONArray updatable) throws JSONException {
+    JSONObject response = head(specName, entityName, agentPrompt);
+    response.put(KEY_CREATABLE, false);
+    StringBuilder hint = new StringBuilder(NOT_CREATABLE_HINT);
+    JSONArray createActions = createRouteNames(declared, config);
+    if (createActions.length() > 0) {
+      response.put(KEY_CREATE_ACTIONS, createActions);
+      hint.append(CREATE_ACTIONS_HINT);
+    } else {
+      hint.append(NO_CREATE_ACTIONS_HINT);
+    }
+    JSONArray updateFields = suppliableFields(updatable);
+    if (updateFields.length() > 0) {
+      response.put(KEY_UPDATE_FIELDS, updateFields);
+      hint.append(UPDATE_FIELDS_HINT);
+    }
+    response.put(McpConstants.KEY_HINT, hint.toString());
+    return response;
+  }
+
+  private static JSONObject head(String specName, String entityName, String agentPrompt)
+      throws JSONException {
+    JSONObject response = new JSONObject();
+    response.put(KEY_SPEC, specName);
+    response.put(KEY_ENTITY, entityName);
+    if (agentPrompt != null && !agentPrompt.trim().isEmpty()) {
+      response.put(KEY_AGENT_PROMPT, agentPrompt.trim());
+    }
+    return response;
+  }
+
+  /** A redirected action is left out: {@code etendo_action} refuses it. */
+  private static JSONArray createRouteNames(Map<String, NeoActionContract> declared,
+      McpActionsSection.View config) {
+    JSONArray names = new JSONArray();
+    if (declared == null) {
+      return names;
+    }
+    for (NeoActionContract contract : declared.values()) {
+      boolean redirected = config != null && config.redirectOf(contract.getName()) != null;
+      if (contract.isCreateRoute() && !redirected) {
+        names.put(contract.getName());
+      }
+    }
+    return names;
+  }
+
+  /** The descriptors the agent may send, slimmed, in schema order; empty for {@code null}. */
+  private static JSONArray suppliableFields(JSONArray fields) throws JSONException {
+    JSONArray suppliable = new JSONArray();
+    for (int i = 0; fields != null && i < fields.length(); i++) {
+      JSONObject field = fields.optJSONObject(i);
+      if (isSendable(field)) {
+        suppliable.put(slim(field));
+      }
+    }
+    return suppliable;
+  }
+
+  /** A field the agent may put in a write payload: not a button, not read-only or server-owned. */
+  private static boolean isSendable(JSONObject field) {
+    return field != null && !McpActionsView.TYPE_BUTTON.equals(field.optString("type", null))
+        && McpSchemaFieldBuilder.isAgentSuppliable(field);
   }
 
   /**
@@ -307,8 +415,7 @@ final class McpSchemaCreateView {
     for (int i = 0; i < fields.length(); i++) {
       JSONObject field = fields.optJSONObject(i);
       // Buttons are actions, not payload — they belong to view:"actions" (IMP-6).
-      if (field == null || McpActionsView.TYPE_BUTTON.equals(field.optString("type", null))
-          || !McpSchemaFieldBuilder.isAgentSuppliable(field)) {
+      if (!isSendable(field)) {
         continue;
       }
       JSONObject emitted = slim(field);

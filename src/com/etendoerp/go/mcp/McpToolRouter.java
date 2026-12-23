@@ -1785,6 +1785,15 @@ public class McpToolRouter {
       // ETP-5558: a create the MCP hides has no create contract to publish — answering with one
       // would draw the agent into the write it is about to be refused.
       McpToolRouterSupport.requireVerbNotHidden(spec, sfEntity, HTTP_METHOD_POST);
+      // ETP-6922: with the POST flag off etendo_create always answers 405, so there is no create
+      // contract either. Say so, name the actions that create the record, and keep the fields only
+      // while etendo_update (which requires PUT) accepts them. Ahead of the default resolution,
+      // which only a create needs.
+      if (!McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_POST)) {
+        return wrapAsTextContent(McpSchemaCreateView.buildNotCreatableResponse(specName,
+            entityName, entityAgentPrompt, declaredActions, actionsConfig,
+            McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_PUT) ? fieldsArray : null));
+      }
       // ETP-5184: ask the scope, not the tab level. tabLevel > 0 also catches the entities that
       // share their parent's record (contacts/customer and friends are all C_BPartner, 1:1), where
       // telling the agent to pass a parentId would send it looking for an argument that does not
