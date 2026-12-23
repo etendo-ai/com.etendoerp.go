@@ -15602,6 +15602,16 @@ Excluding them would make the page look as though the process had never run. Ano
 *manual* runs are excluded. The pending-one-shot guard is the exception: it looks at the caller's
 client only, because another tenant's queued run must not disable this caller's button.
 
+**Read queries go request by request (ETP-6484).** `AD_PROCESS_RUN` holds the runs of every
+scheduled process of the instance (millions of rows), so both reads are native SQL with a `LATERAL`
+over this process's requests: `RECENT_RUN_IDS_SQL` takes the newest ids and the rows are then loaded
+through the DAL, and `RUN_IN_PROGRESS_SQL` looks for a `PRC` run of the last hour. In the second one
+`status` is filtered **outside** the `OFFSET 0` fence on purpose: every run is born `PRC`, the status
+index is full of dead entries, and PostgreSQL always picks it when it can see the filter.
+`EM_ETGO_PREQ_PROCESS_IDX` (`AD_PROCESS_REQUEST.AD_PROCESS_ID`) keeps the outer side cheap even when
+that heavily updated table is bloated. How long history is kept is not decided here: it is configured
+in *Log Clean Up Configuration* and applied by the *Log Clean Up Process*.
+
 **Mechanism — a one-shot sibling request, never the recurring row.** Triggering calls
 `OBScheduler.schedule(ProcessBundle)` (the no-requestId overload), which mints a fresh id, INSERTs
 its own `AD_PROCESS_REQUEST` with status `SCH` and NULL timing, and schedules it;
