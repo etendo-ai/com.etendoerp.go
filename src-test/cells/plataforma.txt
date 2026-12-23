@@ -804,6 +804,7 @@ com.etendoerp.go.schemaforge.DocTemplateConfigStoreIntegrationTest
 com.etendoerp.go.schemaforge.NativeWriteIsolationIntegrationTest
 com.etendoerp.go.schemaforge.NeoAttachmentAuthorizationIntegrationTest
 com.etendoerp.go.schemaforge.NeoBatchScopeSessionIntegrationTest
+com.etendoerp.go.schemaforge.NeoClearedMandatoryFieldsIntegrationTest
 com.etendoerp.go.schemaforge.NeoDeclarativeValidationIntegrationTest
 com.etendoerp.go.schemaforge.NeoPropertyPathsQueryIntegrationTest
 com.etendoerp.go.schemaforge.NeoQuotaWriteGateIntegrationTest
