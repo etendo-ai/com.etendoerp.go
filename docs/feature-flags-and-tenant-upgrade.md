@@ -1055,9 +1055,14 @@ MCP):
   and its import block — DUA data and import tax lines —, the deferred-VAT check, the SIF tab's F5 auto-switch, Confirm
   of an import invoice without lines). The SPA never evaluates the flag and has no key for it.
 
+It also gates, the other way round, the rule that completing an import needs an import tax line (422
+`purchaseInvoiceImportWithoutTaxes`, `PurchaseInvoiceImportDua.checkCompletion`): off, nothing is
+refused, because the user could not add the line.
+
 **Not gated:** the reads of the tax entity, the header DUA fields (Classic columns), the DUA rule
 of an invoice whose check is already on, `hasManualTaxLines` and `aeatsiiFacturaIds` (the SII attachments of every record, for every
-invoice).
+invoice), and the refusal of F5 / LC when a purchase invoice is created and completed in one step (422
+`purchaseInvoiceImportNotInOneStep`).
 
 ### `currency-conversion-v2` (ETP-6365) — backend-only, per account, off by default
 
