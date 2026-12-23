@@ -2681,6 +2681,41 @@ public class Fiscal303SubmitHandlerTest {
         3, params.size());
   }
 
+  /**
+   * ETP-6933: a quarter without fiscal periods is a 422 on {@code generate} and on {@code submit},
+   * naming the year and the period but never the organization id.
+   */
+  @SuppressWarnings("unchecked")
+  @Test
+  public void testQuarterWithoutFiscalPeriodsIs422() throws Exception {
+    StringWriter body = new StringWriter();
+    HttpServletResponse res = responseCapturing(body);
+    HttpServletRequest req = requestFor("2024", "T4", "decl-1", TEST_MODE_BODY);
+    NeoServlet servlet = mock(NeoServlet.class);
+    FiscalDecl decl = matchingDecl("client1", "org1");
+
+    try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
+        MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
+      when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
+      when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
+      stubFileGeneration(obDal);
+      Query<Period> noPeriods = obDal.getSession().createQuery("", Period.class);
+      when(noPeriods.list()).thenReturn(Collections.emptyList());
+
+      new Fiscal303BoxesHandler(servlet).handle("generate", "GET", req, res);
+      new Fiscal303BoxesHandler(servlet).handle("submit", "POST", req, res);
+    }
+
+    verify(servlet).sendError(eq(res), eq(422), argThat(text ->
+        text.contains("2024") && text.contains("T4") && !text.contains("org1")));
+    verify(res).setStatus(422);
+    String error = new JSONObject(body.toString()).getJSONArray("errors").getString(0);
+    assertTrue(error, error.contains("2024") && error.contains("T4") && !error.contains("org1"));
+  }
+
   // ── test helpers ──────────────────────────────────────────────────────────
 
   /**

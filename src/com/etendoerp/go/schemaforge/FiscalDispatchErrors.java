@@ -20,9 +20,10 @@ import java.util.regex.Pattern;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.openbravo.base.exception.OBException;
 import org.openbravo.module.taxreportlauncher.Exception.OBTL_Exception;
 
-/** Reads the exceptions a fiscal dispatch raised, for {@link AbstractFiscalHandler}. */
+/** Builds and reads the exceptions of a fiscal dispatch, for {@link AbstractFiscalHandler}. */
 final class FiscalDispatchErrors {
 
   /** HTTP status of a business validation: the request is well-formed, the data is not valid. */
@@ -31,6 +32,26 @@ final class FiscalDispatchErrors {
   private static final Pattern MESSAGE_KEY = Pattern.compile("@\\w+@");
 
   private FiscalDispatchErrors() {
+  }
+
+  /**
+   * The validation of a quarter or month without periods in the fiscal calendar. The organization
+   * id goes only in its cause, which {@link #describe} logs in the same line and is never sent.
+   * An incomplete year of an annual declaration is {@link IncompleteFiscalYearException}.
+   *
+   * @param orgId  the organization, for the log
+   * @param year   the fiscal year
+   * @param period the period code
+   * @return the exception to throw
+   */
+  static OBTL_Exception noPeriods(String orgId, int year, String period) {
+    // An explicit array: with loose strings the call would be text(key, language, args).
+    Object[] args = { String.valueOf(year), period };
+    OBTL_Exception validation = new OBTL_Exception("Fiscal calendar",
+        NeoMessageText.text("ETGO_FiscalPeriodsMissing", args));
+    validation.initCause(new OBException(
+        "No fiscal periods found for org=" + orgId + " year=" + year + " period=" + period));
+    return validation;
   }
 
   /**

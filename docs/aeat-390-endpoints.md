@@ -62,7 +62,8 @@ is the blocking incident `INCOMPLETE_FISCAL_YEAR` (see "Incidents") — which is
 `submit` report first, through their `BLOCKING_INCIDENTS` guard — and, should `submit` reach the
 file generation anyway, its failure JSON carries `errorCode = INCOMPLETE_FISCAL_YEAR`, `year`
 and `missingPeriods` (status `422`). `preload` does not read the 390 calendar. The 303 / 349
-paths keep their own plain "No periods found …" `500` for a quarter or month without periods.
+paths answer a plain `422` with a translated text for a quarter or month without periods
+(`FiscalDispatchErrors.noPeriods`); `modified` answers `modified: false`.
 
 ## Tax report resolution (year fallback)
 
