@@ -35,6 +35,8 @@ import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.module.sii.data.AEATSIIConfig;
 import org.openbravo.module.sii.utils.SIIUtils;
 
+import com.etendoerp.go.schemaforge.util.NeoActionContract;
+
 /**
  * ETP-6284 — the "Importación con DUA" check of a purchase invoice ({@code C_Invoice.EM_Etgo_Import_Dua},
  * owned by com.etendoerp.go) and the header rule it brings.
@@ -76,6 +78,16 @@ final class PurchaseInvoiceImportDua {
   static final String FIELD_INVOICE_DATE = Invoice.PROPERTY_INVOICEDATE;
 
   static final String MSG_DUA_REQUIRED = "ETGO_PurchaseInvoiceImportDuaRequired";
+
+  /** Hints-catalog keys (neo_hints_{es,en}.properties, no AD_MESSAGE). */
+  static final String MSG_NO_IMPORT_TAX = "purchaseInvoiceImportWithoutTaxes";
+  static final String MSG_NO_IMPORT_TAX_HINT = "purchaseInvoiceImportWithoutTaxesHint";
+  static final String MSG_NOT_IN_ONE_STEP = "purchaseInvoiceImportNotInOneStep";
+
+  private static final int HTTP_UNPROCESSABLE = 422;
+
+  /** The DocAction values {@code C_Invoice_Post} completes a draft with: Complete and Approve. */
+  private static final Set<String> COMPLETING_ACTIONS = Set.of("CO", "AP");
 
   /** The SII invoice type an import with DUA gets when it has another one (the SIF tab's). */
   static final String DEFAULT_IMPORT_TYPE = "F5";
@@ -145,6 +157,84 @@ final class PurchaseInvoiceImportDua {
     return state.missesDua() && orgFilesSii(orgIdOf(body, stored), accountingDateOf(body, stored))
         ? NeoMessageText.error(HttpServletResponse.SC_BAD_REQUEST, MSG_DUA_REQUIRED)
         : null;
+  }
+
+  /**
+   * Refuses to complete ({@code documentAction} CO) an import with DUA that has no import tax line,
+   * i.e. no active manual {@code C_InvoiceTax} row ({@link PurchaseInvoiceManualTaxLines}) — the
+   * rows the SPA lists and counts under "Impuestos de importación". Neither SII nor Múltiple DUA
+   * matters. With the feature flag off nothing is refused: the user could not add the line.
+   *
+   * <p>Judged on the <b>stored</b> invoice, not on the request body: a completion answers from the
+   * pre-hook, so header fields sent next to {@code documentAction} are never saved. Call it before
+   * any pre-completion write.
+   *
+   * @param context the header request
+   * @return the 422 refusal, or {@code null}
+   */
+  static NeoResponse checkCompletion(NeoContext context) {
+    if (context == null || !completes(context)) {
+      return null;
+    }
+    Invoice stored = readInvoice(context.getRecordId());
+    // An invoice already completed keeps the core's own answer to a second completion.
+    if (!isImportDua(stored) || Boolean.TRUE.equals(stored.isProcessed())
+        || !SiiImportDuaFlag.isEnabled()
+        || !PurchaseInvoiceManualTaxLines.lacksManualTaxLines(context.getRecordId())) {
+      return null;
+    }
+    NeoResponse refusal = NeoMessageText.error(HTTP_UNPROCESSABLE, MSG_NO_IMPORT_TAX);
+    try {
+      refusal.getBody().getJSONObject("error").put(NeoCrudHandler.KEY_HINT,
+          NeoMessageText.text(MSG_NO_IMPORT_TAX_HINT));
+    } catch (JSONException e) {
+      log.debug("[ETP-6284] Could not attach the hint: {}", e.getMessage());
+    }
+    return refusal;
+  }
+
+  /**
+   * Refuses an import with DUA (SII type F5 / LC in {@code sifFields}) in the actions that create
+   * AND complete a purchase invoice in one call: such an invoice has no DUA nor import tax lines
+   * yet, and {@link #checkCompletion} never sees it. Called before anything is created, by the
+   * purchase order / goods receipt and by the vendor return.
+   *
+   * @param body the action's request body, may be {@code null}
+   * @return the 422, or {@code null} when the creation may go on
+   */
+  static NeoResponse checkOneStepCreation(JSONObject body) {
+    JSONObject sifFields = body == null ? null
+        : NeoActionContract.asObject(body.opt(InvoiceSifPreset.PARAM_SIF_FIELDS));
+    if (sifFields == null || !isImportKey(sifFields.optString(FIELD_SII_TYPE))) {
+      return null;
+    }
+    return NeoMessageText.error(HTTP_UNPROCESSABLE, MSG_NOT_IN_ONE_STEP);
+  }
+
+  /**
+   * Whether the request ends up completing the invoice: the forms the header completes itself
+   * ({@link InvoiceCalloutHelper#isInvoiceCompleteAction}), or the DocAction button, under its
+   * field or its column name, when the action that will really run
+   * ({@link DocActionRequestSupport#effectiveDocAction}: a call without {@code docAction} runs the
+   * stored one) is one of {@link #COMPLETING_ACTIONS}. An action that cannot be resolved reads as
+   * not completing, as in {@link DocumentRateGuards}. A PUT/PATCH with {@code AP} only saves the
+   * value, so it is not a completion.
+   */
+  private static boolean completes(NeoContext context) {
+    if (InvoiceCalloutHelper.isInvoiceCompleteAction(context)) {
+      return true;
+    }
+    if (!DocActionRequestSupport.isDocActionButtonPost(context)) {
+      return false;
+    }
+    try {
+      String action = DocActionRequestSupport.effectiveDocAction(context);
+      return action != null && COMPLETING_ACTIONS.contains(action);
+    } catch (RuntimeException e) {
+      log.debug("[ETP-6284] Could not resolve the DocAction of {}: {}", context.getRecordId(),
+          e.getMessage());
+      return false;
+    }
   }
 
   /**

@@ -244,6 +244,10 @@ jobs:
       - name: Delete build.gradle
         run: rm -f etendo_core/modules/com.etendoerp.go/build.gradle
 
+      - name: Sonar project version
+        id: sonar-version
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
       - name: Sonar analysis
         uses: sonarsource/sonarqube-scan-action@d209202bc7d53ff1cc128f7f907dac145c9d6ae9 # v8.3.0
         env:
@@ -253,7 +257,7 @@ jobs:
         with:
           projectBaseDir: etendo_core/modules/com.etendoerp.go
           # Timeouts from the organization variables, as in the full pipeline (ETP-6390).
-          args: -Dsonar.coverage.jacoco.xmlReportPaths=../../build/reports/jacoco/jacocoRootReport/jacocoRootReport.xml -Dsonar.scanner.socketTimeout=${{ vars.SONAR_SOCKET_TIMEOUT || '60' }} -Dsonar.scanner.responseTimeout=${{ vars.SONAR_RESPONSE_TIMEOUT || '60' }}
+          args: -Dsonar.projectVersion=${{ steps.sonar-version.outputs.week }} -Dsonar.coverage.jacoco.xmlReportPaths=../../build/reports/jacoco/jacocoRootReport/jacocoRootReport.xml -Dsonar.scanner.socketTimeout=${{ vars.SONAR_SOCKET_TIMEOUT || '60' }} -Dsonar.scanner.responseTimeout=${{ vars.SONAR_RESPONSE_TIMEOUT || '60' }}
 
       # Same rule as Jenkins' Compare Coverage Results; fails the job on a drop, or when the
       # coverage cannot be evaluated (--context ci), and when this analysis's quality gate failed

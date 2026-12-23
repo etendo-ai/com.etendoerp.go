@@ -48,6 +48,17 @@ public final class SupportFeatureFlags {
   /** JSON key of the user-features capability (Epic ETP-3504, 12-15). */
   public static final String CAPABILITY_SUPPORT_USER_FEATURES = "supportUserFeatures";
 
+  /** JSON key: the tenant runs in a trial (demo) environment. The AI BFF applies stricter usage limits (ETP-6785). */
+  public static final String CAPABILITY_TRIAL = "trial";
+
+  /** JSON key: the AD user id of the caller, the key of the AI BFF's per-account usage limits. */
+  public static final String CAPABILITY_ACCOUNT = "account";
+
+  /** JSON key: the client id of the caller, the key of the AI BFF's per-tenant usage limits. */
+  public static final String CAPABILITY_TENANT = "tenant";
+  /** JSON key of the ticket follow-up capability (Epic ETP-3504). */
+  public static final String CAPABILITY_SUPPORT_TICKET_FOLLOWUP = "supportTicketFollowup";
+
   private SupportFeatureFlags() {
   }
 
@@ -167,6 +178,19 @@ public final class SupportFeatureFlags {
   public static boolean supportUserFeatures(String accountEmail, String clientId) {
     return copilotNativeSupport(accountEmail, clientId)
         && isEnabled(GoFeatureFlags.FLAG_SUPPORT_USER_FEATURES, accountEmail, clientId);
+  }
+
+  /**
+   * Following up on the user's own support tickets ({@code /sws/support/tickets}, {@code previousTicket} on the
+   * escalation); needs native support and the roadmap tool on as well.
+   *
+   * @param accountEmail the {@code ETGO_ACCOUNT} email; blank matches no per-account rule
+   * @param clientId the tenant; blank is omitted
+   * @return {@code true} only when native support, the roadmap tool and this flag are all on
+   */
+  public static boolean supportTicketFollowup(String accountEmail, String clientId) {
+    return supportRoadmapTool(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_TICKET_FOLLOWUP, accountEmail, clientId);
   }
 
   /**

@@ -17,9 +17,11 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.util.ArrayList;
 import java.util.Map;
 
@@ -99,34 +101,130 @@ final class NeoDefaultsSqlHelper {
     try {
       ArrayList<String> params = new ArrayList<>();
       String sql = parseSQLExpression(defaultExpr, params);
-      String missingParentToken;
+      // ETP-6702: the JDBC statement runs under a savepoint, so a failing @SQL= (e.g. a column
+      // missing from this environment's schema) does not abort the request's transaction.
+      return withSavepoint(OBDal.getInstance().getConnection(false), c -> {
+        String missingParentToken;
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+          missingParentToken = bindSqlDefaultParams(ps, params, vars, conn, windowId,
+              parentValues, parentIdProvided);
 
-      try (PreparedStatement ps = OBDal.getInstance().getConnection(false).prepareStatement(sql)) {
-        missingParentToken = bindSqlDefaultParams(ps, params, vars, conn, windowId, parentValues,
-            parentIdProvided);
-
-        // ETP-5682: an FK default must not resolve to another tenant's row. When the guard
-        // applies, read the candidate rows and keep the first one of this client (or of
-        // client 0); when every row is foreign, report it as zero rows.
-        NeoDefaultTenantGuard guard = NeoDefaultTenantGuard.forColumn(adColumn,
-            vars != null ? vars.getClient() : null);
-        try (ResultSet rs = ps.executeQuery()) {
-          SqlDefaultOutcome fromRows = outcomeFromRows(rs, guard);
-          if (fromRows != null) {
-            return fromRows;
+          // ETP-5682: an FK default must not resolve to another tenant's row. When the guard
+          // applies, read the candidate rows and keep the first one of this client (or of
+          // client 0); when every row is foreign, report it as zero rows.
+          NeoDefaultTenantGuard guard = NeoDefaultTenantGuard.forColumn(adColumn,
+              vars != null ? vars.getClient() : null);
+          try (ResultSet rs = ps.executeQuery()) {
+            SqlDefaultOutcome fromRows = outcomeFromRows(rs, guard);
+            if (fromRows != null) {
+              return fromRows;
+            }
           }
         }
-      }
-      return missingParentToken != null
-          ? SqlDefaultOutcome.missingParentToken(missingParentToken)
-          : SqlDefaultOutcome.zeroRows();
+        return missingParentToken != null
+            ? SqlDefaultOutcome.missingParentToken(missingParentToken)
+            : SqlDefaultOutcome.zeroRows();
+      });
+    } catch (SQLException e) {
+      // Never the bound values or the SQL text: they can carry client data.
+      log.warn("Could not resolve SQL default for column {} (table {}): {} (SQLState {})",
+          columnLabel(adColumn), tableLabel(adColumn), e.getMessage(), e.getSQLState());
+      return SqlDefaultOutcome.unresolved();
     } catch (Exception e) {
       // adColumn is null when resolving a tab auxiliary input's @SQL= code (which is
       // column-independent), so guard the dereference before logging.
-      log.debug("Could not resolve SQL default for column {}: {}",
-          adColumn != null ? adColumn.getDBColumnName() : "<auxiliary-input>", e.getMessage());
+      String state = sqlStateOf(e);
+      if (state != null) {
+        log.warn("Could not resolve SQL default for column {} (table {}): {} (SQLState {})",
+            columnLabel(adColumn), tableLabel(adColumn), e.getMessage(), state);
+      } else {
+        log.debug("Could not resolve SQL default for column {}: {}", columnLabel(adColumn),
+            e.getMessage());
+      }
       return SqlDefaultOutcome.unresolved();
     }
+  }
+
+  /** Column name for a log line; {@code <auxiliary-input>} when there is no column. Never throws. */
+  private static String columnLabel(Column adColumn) {
+    try {
+      return adColumn != null ? adColumn.getDBColumnName() : "<auxiliary-input>";
+    } catch (RuntimeException e) {
+      return "?";
+    }
+  }
+
+  /** Table name for a log line, {@code ?} when unknown. Never throws. */
+  private static String tableLabel(Column adColumn) {
+    try {
+      return adColumn != null && adColumn.getTable() != null
+          ? adColumn.getTable().getDBTableName() : "?";
+    } catch (RuntimeException e) {
+      return "?";
+    }
+  }
+
+  /** A JDBC unit of work run under a savepoint by {@link #withSavepoint}. */
+  @FunctionalInterface
+  private interface SqlWork<T> {
+    T run(Connection conn) throws SQLException;
+  }
+
+  /**
+   * Run {@code work} under a savepoint (ETP-6702). A failing statement is rolled back to it, so
+   * PostgreSQL does not abort the request's transaction and later Hibernate queries keep working;
+   * the original exception is always the one rethrown. When no savepoint can be created the work
+   * runs as it always did.
+   */
+  private static <T> T withSavepoint(Connection conn, SqlWork<T> work) throws SQLException {
+    Savepoint sp = null;
+    try {
+      sp = conn.setSavepoint();
+    } catch (SQLException | RuntimeException e) {
+      log.debug("Could not create a savepoint, running without one", e);
+    }
+    if (sp == null) {
+      return work.run(conn);
+    }
+    T result;
+    try {
+      result = work.run(conn);
+    } catch (SQLException | RuntimeException e) {
+      rollbackTo(conn, sp);
+      throw e;
+    }
+    try {
+      conn.releaseSavepoint(sp);
+    } catch (SQLException | RuntimeException e) {
+      // The work swallowed a failed statement inside (e.g. the tenant guard lookup): the
+      // transaction is aborted, restore it.
+      log.debug("Could not release the defaults savepoint, rolling back to it", e);
+      rollbackTo(conn, sp);
+    }
+    return result;
+  }
+
+  private static void rollbackTo(Connection conn, Savepoint sp) {
+    try {
+      conn.rollback(sp);
+    } catch (SQLException | RuntimeException e) {
+      log.warn("Could not roll back to the defaults savepoint", e);
+    }
+  }
+
+  /** SQLState of the first {@link SQLException} in the cause chain of {@code t}, or null. */
+  static String sqlStateOf(Throwable t) {
+    Throwable cur = t;
+    for (int depth = 0; cur != null && depth < 20; depth++) {
+      if (cur instanceof SQLException) {
+        return ((SQLException) cur).getSQLState();
+      }
+      if (cur.getCause() == cur) {
+        break;
+      }
+      cur = cur.getCause();
+    }
+    return null;
   }
 
   /**
@@ -329,34 +427,34 @@ final class NeoDefaultsSqlHelper {
           + "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
           + "WHERE a.attrelid = to_regclass(lower(?)) AND a.attname = lower(?) "
           + "AND NOT a.attisdropped";
-      try (PreparedStatement ps =
-          OBDal.getInstance().getConnection(false).prepareStatement(sql)) {
-        ps.setString(1, tableName);
-        ps.setString(2, columnName);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next()) {
-            String colDefault = rs.getString(1);
-            if (colDefault == null || colDefault.isEmpty()) {
-              return null;
-            }
-            if (colDefault.startsWith("'")) {
-              int endQuote = colDefault.indexOf("'", 1);
-              if (endQuote > 0) {
-                return colDefault.substring(1, endQuote);
-              }
-            }
-            String stripped = colDefault.split("::")[0].trim();
-            if (!stripped.isEmpty()) {
-              return stripped;
-            }
+      return withSavepoint(OBDal.getInstance().getConnection(false), c -> {
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+          ps.setString(1, tableName);
+          ps.setString(2, columnName);
+          try (ResultSet rs = ps.executeQuery()) {
+            return rs.next() ? parseDbDefault(rs.getString(1)) : null;
           }
         }
-      }
+      });
     } catch (SQLException e) {
-      log.debug("Could not read DB-level column default for {}.{}: {}",
-          tableName, columnName, e.getMessage());
+      log.warn("Could not read DB-level column default for {}.{}: {} (SQLState {})",
+          tableName, columnName, e.getMessage(), e.getSQLState());
     }
     return null;
+  }
+
+  private static String parseDbDefault(String colDefault) {
+    if (colDefault == null || colDefault.isEmpty()) {
+      return null;
+    }
+    if (colDefault.startsWith("'")) {
+      int endQuote = colDefault.indexOf("'", 1);
+      if (endQuote > 0) {
+        return colDefault.substring(1, endQuote);
+      }
+    }
+    String stripped = colDefault.split("::")[0].trim();
+    return stripped.isEmpty() ? null : stripped;
   }
 
   /**
@@ -376,16 +474,17 @@ final class NeoDefaultsSqlHelper {
       String sql = "SELECT AD_Org_ID FROM AD_Org"
           + " WHERE AD_Client_ID = ? AND IsActive = 'Y' AND AD_Org_ID != '0'"
           + " ORDER BY Name LIMIT 1";
-      try (PreparedStatement ps = OBDal.getInstance().getConnection(false).prepareStatement(sql)) {
-        ps.setString(1, clientId);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next()) {
-            return rs.getString(1);
+      return withSavepoint(OBDal.getInstance().getConnection(false), c -> {
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+          ps.setString(1, clientId);
+          try (ResultSet rs = ps.executeQuery()) {
+            return rs.next() ? rs.getString(1) : null;
           }
         }
-      }
+      });
     } catch (Exception e) {
-      log.debug("Could not resolve first org for client {}: {}", clientId, e.getMessage());
+      log.warn("Could not resolve first org for client {}: {} (SQLState {})", clientId,
+          e.getMessage(), sqlStateOf(e));
     }
     return null;
   }

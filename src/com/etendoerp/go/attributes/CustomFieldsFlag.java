@@ -146,9 +146,9 @@ public final class CustomFieldsFlag {
    * <p>With the flag on, the parameters are accepted only on the header list of a window that
    * accepts custom fields ({@link CustomFieldTargets#refusalUnlessHeaderRequest}), never on a read by
    * id ({@link AttributeListRequest#refusalWithRecordId}: {@code ?id=} or the path id), and only when
-   * they are consistent ({@link AttributeListRequest#refusal}): an orphan parameter, or an attribute
-   * parameter on a {@code _summary} fetch, is refused rather than ignored. A {@code _distinct} value fetch runs this
-   * check from {@code CustomFieldsListContributor#distinctNarrowing} and then applies the filter (ETP-6832).</p>
+   * they are consistent ({@link AttributeListRequest#refusal}): an orphan parameter is refused rather than ignored.
+   * A {@code _distinct} value fetch (ETP-6832), a {@code _summary} fetch and the whole-set aggregates of a list
+   * (ETP-6833) run this check from {@code CustomFieldsListContributor#listNarrowing} and then apply the filter.</p>
    *
    * @return {@link #featureDisabled()} when the request carries an attribute list parameter and the
    *     flag is off, the window refusal when the list is not an allowed window's header, otherwise
@@ -158,23 +158,42 @@ public final class CustomFieldsFlag {
     if (context == null || !carriesListParameter(context.getQueryParams())) {
       return null;
     }
-    NeoResponse disabled = refusalIfDisabled();
-    if (disabled != null) {
-      return disabled;
-    }
-    NeoResponse window = CustomFieldTargets.refusalUnlessHeaderRequest(context);
-    if (window != null) {
-      return window;
+    NeoResponse refusal = windowRefusal(context);
+    if (refusal != null) {
+      return refusal;
     }
     NeoResponse withRecordId = AttributeListRequest.refusalWithRecordId(context);
     return withRecordId != null ? withRecordId : AttributeListRequest.refusal(context.getQueryParams());
   }
 
   /**
+   * The same toggle point for an attribute condition of the list's {@code criteria} (ETP-6828), run by the contributor
+   * that is about to serve it: it depends on no detection of the condition in the request.
+   *
+   * @param context the NEO request
+   * @return the refusal, or {@code null} when the request may use the condition; a read by id never may
+   */
+  static NeoResponse refusalForCriteriaCondition(NeoContext context) {
+    NeoResponse refusal = windowRefusal(context);
+    if (refusal != null) {
+      return refusal;
+    }
+    return context.isReadById() ? AttributeListRequest.recordIdRefusal()
+        : AttributeListRequest.refusal(context.getQueryParams());
+  }
+
+  /** The refusal of the flag being off, else of a request that is not an allowed window's header. */
+  private static NeoResponse windowRefusal(NeoContext context) {
+    NeoResponse disabled = refusalIfDisabled();
+    return disabled != null ? disabled : CustomFieldTargets.refusalUnlessHeaderRequest(context);
+  }
+
+  /**
    * Whether the parameters name any attribute list parameter.
    *
    * @param params the request query parameters; may be {@code null}
-   * @return {@code true} when at least one of {@link #LIST_PARAMETERS} is present
+   * @return {@code true} when at least one of {@link #LIST_PARAMETERS} is present, or the {@code criteria} holds an
+   *     attribute condition (ETP-6828)
    */
   static boolean carriesListParameter(Map<String, String> params) {
     if (params == null || params.isEmpty()) {
@@ -185,7 +204,7 @@ public final class CustomFieldsFlag {
         return true;
       }
     }
-    return false;
+    return AttributeListRequest.carriesCriteriaFilter(params);
   }
 
   /**

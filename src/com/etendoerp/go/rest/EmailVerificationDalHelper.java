@@ -56,6 +56,8 @@ final class EmailVerificationDalHelper {
    * from another browser, and following it confirms the address too
    * ({@link SignupAccountDalHelper#consumeLoginLink}). The verification columns are still written
    * because they are what gates creating an environment ({@link #isEmailVerificationPending}).
+   * ETP-6791: spent through either endpoint, the token is spent for both
+   * ({@link #consumeEmailVerification}).
    */
   static void storeEmailVerifyToken(Account account, String verifyTokenHash, Date expiresAt) {
     account.set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH, verifyTokenHash);
@@ -121,20 +123,74 @@ final class EmailVerificationDalHelper {
   }
 
   /**
-   * Marks the address as proven.
+   * Marks the address as proven and spends a shared token.
    *
-   * <p>Two deliberate differences from the password-reset equivalent. It does not clear the token
-   * hash, so following the link again inside its TTL still resolves to this account and the
-   * endpoint can answer 200 instead of "invalid token" — people re-click confirmation links, and
-   * some mail clients fetch them unprompted. Once the verified timestamp is set the token grants
-   * nothing, so there is nothing left to replay. And it does not touch the session token: the
-   * account holder is usually signed in already (they registered, then clicked), and signing them
-   * out here would dump them out of the onboarding they are in the middle of.
+   * <p>Two deliberate differences from the password-reset equivalent. For a confirmation-only
+   * token it does not clear the hash, so following the link again inside its TTL still resolves to
+   * this account and the endpoint can answer 200 instead of "invalid token" — people re-click
+   * confirmation links, and some mail clients fetch them unprompted. Once the verified timestamp is
+   * set that token grants nothing, so there is nothing left to replay. And it does not touch the
+   * session token itself: ETP-6778 moved ending the credentials issued before the proof to the
+   * caller, which runs {@link #dropUnprovenCredentials} and revokes the cookie sessions first.
+   * Doing it there keeps the clicker of a login link signed in, because their new session is opened
+   * afterwards.
+   *
+   * <p>ETP-6791: when the presented token is also the account's login link (the welcome and resend
+   * mails store one token as both, see {@link #storeEmailVerifyToken}), it is single-use for every
+   * purpose: both column pairs are cleared in the same save as the confirmation, so neither
+   * endpoint accepts it again. The comparison is on the hash only. Nothing is written when the
+   * address was already confirmed and the token is confirmation-only.
+   *
+   * <p>follow-up: Give the welcome login link and the email verification gate separate storage
+   *
+   * @param tokenHash the hash of the token presented, or null
    */
-  static void consumeEmailVerification(Account account, Date verifiedAt) {
-    account.set(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED, verifiedAt);
+  static void consumeEmailVerification(Account account, Date verifiedAt, String tokenHash) {
+    boolean confirming = account.get(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED) == null;
+    boolean sharedToken = tokenHash != null
+        && tokenHash.equals(account.get(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH));
+    if (!confirming && !sharedToken) {
+      return;
+    }
+    if (confirming) {
+      account.set(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED, verifiedAt);
+    }
+    if (sharedToken) {
+      account.set(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH, null);
+      account.set(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_EXPIRES, null);
+      account.set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH, null);
+      account.set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_EXPIRES, null);
+    }
     OBDal.getInstance().save(account);
     flushAndCommit();
+  }
+
+  /**
+   * ETP-6778: drops the credentials an account could hold before its address was proven, so
+   * whoever typed the address at sign-up cannot keep a way in after the real owner confirms it.
+   *
+   * <p>Clears the local password (set at registration, or enrolled from the sign-up session), the
+   * legacy bearer token and any pending reset token. {@code PASSWORD_CHANGED} is stamped only when
+   * a password was actually removed. The owner sets a password again through "Forgot password?".
+   * The cookie sessions live in {@code ETGO_GO_SESSION} and are revoked by the caller.
+   *
+   * <p>Saves without committing: the confirming call that follows
+   * ({@link #consumeEmailVerification}, {@code consumeLoginLink}, {@code updateSsoSession})
+   * commits everything in one transaction, so a failure there leaves nothing dropped.
+   *
+   * @param account the account whose address is being proven
+   * @param provenAt the moment of the proof
+   */
+  static void dropUnprovenCredentials(Account account, Date provenAt) {
+    boolean hadPassword = account.getPasswordHash() != null;
+    account.setPasswordHash(null);
+    account.setSessionToken(null);
+    account.set(Account.PROPERTY_RESETTOKENHASH, null);
+    account.set(Account.PROPERTY_RESETTOKENEXPIRES, null);
+    if (hadPassword) {
+      account.set(Account.PROPERTY_PASSWORDCHANGED, provenAt);
+    }
+    OBDal.getInstance().save(account);
   }
 
   static boolean isEmailVerified(Account account) {

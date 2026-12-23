@@ -24,6 +24,7 @@
 #   0 — no blocking issues in changed lines (or the check could not run at all —
 #       tooling failures NEVER hard-block the push, only confirmed issues do).
 #   1 — one or more open issues fall inside this push's added/modified lines.
+#       Also when SONAR_HOST_URL is the old Sonar server: that needs a one-line fix.
 
 set -uo pipefail
 
@@ -99,6 +100,17 @@ fi
 # Strip a trailing slash (mirrors run-sonar.sh — a trailing slash doubles up
 # when concatenated into API paths below).
 SONAR_HOST_URL="${SONAR_HOST_URL%/}"
+
+# The old server stopped receiving CI analyses when Sonar moved to sonar1 (2026-12-14), so a check
+# done there compares against stale data (ETP-6877).
+if [[ "$SONAR_HOST_URL" =~ ^https?://sonar\.etendo\.cloud(:[0-9]+)?$ ]]; then
+  echo "ERROR: SONAR_HOST_URL points to the old Sonar server ($SONAR_HOST_URL)."
+  echo "Set this line in $SCRIPT_DIR/.env (or wherever you define it: $CLASSIC_ROOT/.env,"
+  echo "$CLASSIC_ROOT/gradle.properties as sonarHostUrl or SONAR_HOST_URL, or your shell profile):"
+  echo "  SONAR_HOST_URL=https://sonar1.etendo.cloud"
+  echo "If your token is rejected there, create a new one in sonar1 (My Account > Security)."
+  exit 1
+fi
 
 BRANCH_NAME="local-issues-$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'unknown')"
 

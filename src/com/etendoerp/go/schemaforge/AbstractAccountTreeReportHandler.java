@@ -21,9 +21,7 @@ import java.math.BigDecimal;
 import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
 
@@ -261,17 +259,23 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
     List<AccountReportTree.NodeRow> nodeRows = queryNodeRows(query);
     List<AccountReportTree.OperandRow> operandRows = queryOperandRows(clientId, acctSchemaId);
 
+    AccountTreeBreakdown.Columns columns = new AccountTreeBreakdown.Columns();
+    if (!BREAKDOWN_NONE.equals(breakdown)) {
+      NeoResponse breakdownRangeError = readColumns(query, body, breakdown, accountLevel,
+          operandRows, columns);
+      if (breakdownRangeError != null) {
+        return breakdownRangeError;
+      }
+    }
+
     List<AccountReportTree.OutputRow> tree = AccountReportTree.build(nodeRows, operandRows,
-        accountLevel, showOnlyWithValue);
+        accountLevel, showOnlyWithValue, columns.nodesWithValue);
 
     JSONArray data = buildDataArray(tree, compareTo);
     JSONObject meta = buildMeta(query, accountLevel, showOnlyWithValue);
     if (!BREAKDOWN_NONE.equals(breakdown)) {
-      NeoResponse breakdownRangeError = addBreakdown(query, body, breakdown, accountLevel,
-          operandRows, new AccountTreeBreakdown.Output(tree, data, meta));
-      if (breakdownRangeError != null) {
-        return breakdownRangeError;
-      }
+      AccountTreeBreakdown.write(new AccountTreeBreakdown.Output(tree, data, meta), breakdown,
+          columns.slices, columns.amounts);
     }
     return reportResponse(data, data.length(), meta);
   }
@@ -343,10 +347,9 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
    * first column of a breakdown (ETP-6292), so only then is it validated.
    */
   private NeoResponse validateBreakdown(JSONObject body, String breakdown, boolean compareTo) {
-    if (!BREAKDOWNS.contains(breakdown)) {
-      return actionableError(400, "breakdown_invalid",
-          "breakdown '" + breakdown + "' is not one of none, month, quarter.",
-          "Use none (one total column), month or quarter.");
+    NeoResponse invalid = AccountTreeBreakdown.invalidError(breakdown);
+    if (invalid != null) {
+      return invalid;
     }
     if (compareTo && !BREAKDOWN_NONE.equals(breakdown)) {
       return actionableError(400, "breakdown_with_compare",
@@ -689,58 +692,44 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
   // -------------------------------------------------------------------------
 
   /**
-   * Adds one amount per month or quarter to every row: {@code byPeriod} maps each column's key to
-   * the row's amount over that slice of the range, and {@code meta.periods} lists the columns in
-   * order ({@code key}, {@code dateFrom}, {@code dateTo}). The range is the request's dates, a
-   * missing one taken from the year's own period bounds. Each slice is the same report run over
-   * {@link #slicePeriods}, with every row kept, so a row of the total has a value in every column.
+   * Reads one amount per month or quarter for every row into {@code out}. The range is the
+   * request's dates, a missing one taken from the year's own period bounds. Each slice is the same
+   * report run over {@link #slicePeriods}, with every row kept, so a row of the total has a value
+   * in every column and a row with a value in any column is listed even if its total is zero, as
+   * in the SPA.
    *
    * @return a 400 when the range is empty, inverted, longer than {@link #MAX_BREAKDOWN_PERIODS}
    *     slices or has a column with no fiscal year; {@code null} once {@code out} carries it
    */
-  private NeoResponse addBreakdown(TreeQuery q, JSONObject body, String breakdown,
+  private NeoResponse readColumns(TreeQuery q, JSONObject body, String breakdown,
       String accountLevel, List<AccountReportTree.OperandRow> operandRows,
-      AccountTreeBreakdown.Output out) throws JSONException {
+      AccountTreeBreakdown.Columns out) {
     LocalDate[] range = AccountTreeBreakdown.range(q,
         hasLowerDateBounds() ? q.period.from : parseOptionalDate(body, PARAM_DATE_FROM));
     NeoResponse rangeError = AccountTreeBreakdown.rangeError(range[0], range[1]);
     if (rangeError != null) {
       return rangeError;
     }
-    List<LocalDate[]> slices = AccountTreeBreakdown.slices(range[0], range[1],
-        BREAKDOWN_MONTH.equals(breakdown) ? 1 : 3);
-    NeoResponse countError = AccountTreeBreakdown.countError(range, breakdown, slices.size(),
+    out.slices.addAll(AccountTreeBreakdown.slicesFor(breakdown, range[0], range[1]));
+    NeoResponse countError = AccountTreeBreakdown.countError(range, breakdown, out.slices.size(),
         MAX_BREAKDOWN_PERIODS);
     if (countError != null) {
       return countError;
     }
     Function<LocalDate[], Period> slicePeriod = slicePeriods(q);
     List<Period> periods = new ArrayList<>();
-    for (LocalDate[] slice : slices) {
+    for (LocalDate[] slice : out.slices) {
       Period p = slicePeriod.apply(slice);
       if (p == null) {
         return AccountTreeBreakdown.noFiscalYearError(slice);
       }
       periods.add(p);
     }
-    List<Map<String, BigDecimal>> amounts = new ArrayList<>();
     for (Period p : periods) {
-      amounts.add(sliceAmounts(new TreeQuery(q.clientId, q.orgId, q.acctSchemaId, p, false,
-          q.reference), accountLevel, operandRows));
+      out.add(AccountReportTree.build(queryNodeRows(new TreeQuery(q.clientId, q.orgId,
+          q.acctSchemaId, p, false, q.reference)), operandRows, accountLevel, false));
     }
-    AccountTreeBreakdown.write(out, breakdown, slices, amounts);
     return null;
-  }
-
-  /** Every row's amount over one slice, by {@link AccountTreeBreakdown#rowKey}. */
-  private Map<String, BigDecimal> sliceAmounts(TreeQuery sliceQuery, String accountLevel,
-      List<AccountReportTree.OperandRow> operandRows) {
-    Map<String, BigDecimal> byRow = new HashMap<>();
-    for (AccountReportTree.OutputRow row : AccountReportTree.build(queryNodeRows(sliceQuery),
-        operandRows, accountLevel, false)) {
-      byRow.put(AccountTreeBreakdown.rowKey(row), row.amount);
-    }
-    return byRow;
   }
 
   static LocalDate toLocalDate(Object value) {

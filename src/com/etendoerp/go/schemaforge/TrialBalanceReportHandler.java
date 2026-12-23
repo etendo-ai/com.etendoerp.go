@@ -17,13 +17,16 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.math.BigDecimal;
 import java.sql.Date;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 import javax.inject.Named;
 
@@ -196,7 +199,16 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
                 + "count as period movements (R and C only when dated before dateTo). Default: "
                 + "false, as in Classic: they are left out of the debit/credit columns (an O "
                 + "entry on dateFrom still follows openingEntryAmount) and the closing balance "
-                + "is opening + debit - credit).")));
+                + "is opening + debit - credit)."),
+        NeoReportParam.options(AbstractAccountTreeReportHandler.PARAM_BREAKDOWN,
+            "Closing balance per period, as the app's Month / Quarter views: 'month' "
+                + "or 'quarter' adds byPeriod to every row (period key -> the row's closing "
+                + "balance at that period's end, with that period as the range: opening before its "
+                + "first day, the options above applied to it) and lists the columns in "
+                + "meta.periods (key, dateFrom, dateTo). Periods are counted from dateFrom's month; "
+                + "at most " + AbstractAccountTreeReportHandler.MAX_BREAKDOWN_PERIODS
+                + ". Default: none (the range's columns only).",
+            AbstractAccountTreeReportHandler.BREAKDOWNS)));
   }
 
   @Override
@@ -208,7 +220,7 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
   String reportDescription() {
     return "Balance de Sumas y Saldos — opening balance, period activity "
         + "(debit/credit) and closing balance per account, optionally broken down by an "
-        + "accounting dimension";
+        + "accounting dimension, or the closing balance per month or quarter (breakdown)";
   }
 
   @Override
@@ -246,6 +258,19 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
     }
     boolean grouped = !groupBy.isEmpty();
 
+    String breakdown = body.optString(AbstractAccountTreeReportHandler.PARAM_BREAKDOWN,
+        AbstractAccountTreeReportHandler.BREAKDOWN_NONE);
+    NeoResponse breakdownError = AccountTreeBreakdown.invalidError(breakdown);
+    if (breakdownError != null) {
+      return breakdownError;
+    }
+    List<LocalDate[]> slices = AccountTreeBreakdown.slicesFor(breakdown, dateFrom, dateTo);
+    NeoResponse countError = AccountTreeBreakdown.countError(new LocalDate[] { dateFrom, dateTo },
+        breakdown, slices.size(), AbstractAccountTreeReportHandler.MAX_BREAKDOWN_PERIODS);
+    if (countError != null) {
+      return countError;
+    }
+
     String orgId = resolveOrgId(body);
     NeoResponse orgIdError = validateOrgId(orgId);
     if (orgIdError != null) {
@@ -272,9 +297,33 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
     List<TrialBalanceFolding.Row> foldingRows = toFoldingRows(rawRows, groupBy);
     List<TrialBalanceFolding.FoldedRow> folded = TrialBalanceFolding.fold(foldingRows, grouped);
 
+    // One query per period, as the P&L breakdown (ETP-5850): each is the report over that period.
+    List<List<TrialBalanceFolding.FoldedRow>> periods = new ArrayList<>();
+    for (LocalDate[] slice : slices) {
+      LedgerFilters sliceFilters = LedgerFilters.fromRequest(body, clientId, orgId, acctSchemaId,
+          slice[0], slice[1]);
+      periods.add(TrialBalanceFolding.fold(toFoldingRows(queryFineGrainRows(sliceFilters,
+          openingEntryAmount, includeClosingEntries, accountLevel), groupBy), grouped));
+    }
+    folded = TrialBalanceFolding.withPeriodRows(folded, periods, grouped);
+
     JSONArray data = buildDataArray(folded, grouped);
-    return reportResponse(data, data.length(),
-        buildMeta(filters, accountLevel, groupBy, openingEntryAmount, includeClosingEntries));
+    JSONObject meta = buildMeta(filters, accountLevel, groupBy, openingEntryAmount,
+        includeClosingEntries);
+    if (!slices.isEmpty()) {
+      AccountTreeBreakdown.write(
+          folded.stream().map(TrialBalanceFolding::rowKey).collect(Collectors.toList()), data, meta,
+          breakdown, slices,
+          periods.stream().map(TrialBalanceReportHandler::closingsByRow).collect(Collectors.toList()));
+    }
+    return reportResponse(data, data.length(), meta);
+  }
+
+  /** One period's closing balances, by {@link TrialBalanceFolding#rowKey}. */
+  private static Map<String, BigDecimal> closingsByRow(List<TrialBalanceFolding.FoldedRow> period) {
+    Map<String, BigDecimal> byRow = new HashMap<>();
+    period.forEach(r -> byRow.put(TrialBalanceFolding.rowKey(r), r.closingBalance));
+    return byRow;
   }
 
   // -------------------------------------------------------------------------

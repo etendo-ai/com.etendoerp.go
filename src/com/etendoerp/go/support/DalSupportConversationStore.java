@@ -120,6 +120,16 @@ class DalSupportConversationStore implements SupportConversationStore {
     return (SupportConversation) crit.uniqueResult();
   }
 
+  /** Across every client: whether a Jira reporter account belongs to one person cannot be told from one tenant. */
+  @Override
+  public List<SupportConversation> listConversationsByJiraReporter(String reporterAccountId) {
+    OBCriteria<SupportConversation> crit = OBDal.getInstance().createCriteria(SupportConversation.class);
+    crit.setFilterOnReadableClients(false);
+    crit.setFilterOnReadableOrganization(false);
+    crit.add(Restrictions.eq(SupportConversation.PROPERTY_JIRAREPORTERACCOUNTID, reporterAccountId));
+    return crit.list();
+  }
+
   @Override
   public List<SupportMessage> listMessages(String conversationId) {
     OBCriteria<SupportMessage> crit = OBDal.getInstance().createCriteria(SupportMessage.class);

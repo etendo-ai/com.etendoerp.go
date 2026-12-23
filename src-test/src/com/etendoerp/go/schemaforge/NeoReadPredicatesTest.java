@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -29,6 +30,7 @@ import static org.mockito.Mockito.when;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -609,6 +611,169 @@ class NeoReadPredicatesTest {
       contributors.when(() -> NeoListContributors.listPage(any(), any())).thenReturn(null);
 
       assertEquals("{\"response\":{}}", NeoReadPredicates.fetchRead(context, jsonService, params));
+    }
+  }
+
+  // ---- fetchRead: the _summary branch (ETP-6833) ----
+
+  private static NeoListAggregateQuery summaryQuery(MockedStatic<NeoListAggregateQuery> aggregates,
+      Map<String, String> params, String answer) throws Exception {
+    NeoListAggregateQuery query = mock(NeoListAggregateQuery.class);
+    aggregates.when(() -> NeoListAggregateQuery.forParams(eq(params), any())).thenReturn(query);
+    when(query.summaryResponse(any())).thenReturn(answer);
+    return query;
+  }
+
+  @Test
+  @DisplayName("fetchRead — A blank _summary goes to core without asking the contributors")
+  void fetchReadBlankSummaryGoesToCore() throws Exception {
+    DefaultJsonDataService jsonService = jsonService();
+    Map<String, String> params = Map.of("_summary", "  ");
+    when(jsonService.fetch(params)).thenReturn("core");
+    try (MockedStatic<NeoExtensionDispatcher> dispatcher = mockStatic(NeoExtensionDispatcher.class);
+        MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+      dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(null);
+      contributors.when(() -> NeoListContributors.listPage(any(), any())).thenReturn(null);
+
+      assertEquals("core", NeoReadPredicates.fetchRead(context(QUALIFIER), jsonService, params));
+
+      contributors.verify(() -> NeoListContributors.listNarrowing(any(NeoContext.class)), never());
+    }
+  }
+
+  @Test
+  @DisplayName("fetchRead — A _summary no contributor narrows is core's, unchanged")
+  void fetchReadSummaryWithoutNarrowingGoesToCore() throws Exception {
+    DefaultJsonDataService jsonService = jsonService();
+    Map<String, String> params = Map.of("_summary", "{\"name\":\"count\"}");
+    when(jsonService.fetch(params)).thenReturn("core");
+    try (MockedStatic<NeoExtensionDispatcher> dispatcher = mockStatic(NeoExtensionDispatcher.class);
+        MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class);
+        MockedStatic<NeoListAggregateQuery> aggregates = mockStatic(NeoListAggregateQuery.class)) {
+      dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(null);
+      contributors.when(() -> NeoListContributors.listPage(any(), any())).thenReturn(null);
+      contributors.when(() -> NeoListContributors.listNarrowing(any(NeoContext.class)))
+          .thenReturn(NeoListNarrowing.none());
+
+      assertEquals("core", NeoReadPredicates.fetchRead(context(QUALIFIER), jsonService, params));
+
+      aggregates.verify(() -> NeoListAggregateQuery.forParams(any(), any()), never());
+    }
+  }
+
+  @Test
+  @DisplayName("fetchRead — A _summary a contributor narrows is answered by summaryResponse, not by core")
+  void fetchReadSummaryWithNarrowingIsTheNarrowedSummary() throws Exception {
+    DefaultJsonDataService jsonService = jsonService();
+    Map<String, String> params = Map.of("_summary", "{\"name\":\"count\"}");
+    NeoListNarrowing narrowing = NeoListNarrowing.of("exists (x :attrV0)", Map.of("attrV0", "v"));
+    try (MockedStatic<NeoExtensionDispatcher> dispatcher = mockStatic(NeoExtensionDispatcher.class);
+        MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class);
+        MockedStatic<NeoListAggregateQuery> aggregates = mockStatic(NeoListAggregateQuery.class)) {
+      contributors.when(() -> NeoListContributors.listNarrowing(any(NeoContext.class))).thenReturn(narrowing);
+      NeoListAggregateQuery query = summaryQuery(aggregates, params, "narrowed");
+
+      assertEquals("narrowed", NeoReadPredicates.fetchRead(context(QUALIFIER), jsonService, params));
+
+      org.mockito.Mockito.verify(query).summaryResponse(narrowing);
+      org.mockito.Mockito.verifyNoInteractions(jsonService);
+      dispatcher.verifyNoInteractions();
+      contributors.verify(() -> NeoListContributors.listPage(any(), any()), never());
+    }
+  }
+
+  @Test
+  @DisplayName("fetchRead — A contributor's refusal of a _summary propagates and nothing is fetched")
+  void fetchReadSummaryRefusalPropagates() {
+    DefaultJsonDataService jsonService = jsonService();
+    NeoRefusalException refusal = new NeoRefusalException(NeoResponse.error(400, "no"), "KEY");
+    try (MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+      contributors.when(() -> NeoListContributors.listNarrowing(any(NeoContext.class))).thenThrow(refusal);
+
+      NeoRefusalException thrown = assertThrows(NeoRefusalException.class,
+          () -> NeoReadPredicates.fetchRead(context(QUALIFIER), jsonService,
+              Map.of("_summary", "{\"name\":\"count\"}")));
+
+      assertSame(refusal, thrown);
+      org.mockito.Mockito.verifyNoInteractions(jsonService);
+    }
+  }
+
+  // ---- fetchRead: contributed criteria conditions (ETP-6828) ----
+
+  private static final String LEAF_CRITERIA = "{\"attrFilter\":{\"definitionId\":\"d\"}}";
+
+  /** A list read whose criteria is one served leaf, already rewritten as buildDalParams does. */
+  private static Map<String, String> rewrittenParams(NeoContext context) {
+    NeoListContributor contributor = mock(NeoListContributor.class);
+    when(contributor.criteriaKey()).thenReturn("attrFilter");
+    when(contributor.criteriaPredicate(any(), any(), org.mockito.ArgumentMatchers.anyInt()))
+        .thenReturn(NeoListNarrowing.of("exists (x)", Map.of()));
+    Map<String, String> params = new HashMap<>(Map.of("criteria", LEAF_CRITERIA, "_startRow", "0"));
+    try (MockedStatic<NeoContributorDiscovery> discovery = mockStatic(NeoContributorDiscovery.class)) {
+      discovery.when(() -> NeoContributorDiscovery.instances(NeoListContributor.class))
+          .thenReturn(List.of(contributor));
+      NeoContributedCriteria.rewrite(context, params);
+    }
+    return params;
+  }
+
+  @Test
+  @DisplayName("fetchRead — The rows of a contributed page are re-read by id without the criteria")
+  @SuppressWarnings("unchecked")
+  void fetchReadRowsOfAContributedPageAreReadWithoutCriteria() throws Exception {
+    NeoContext context = context(QUALIFIER);
+    Map<String, String> params = rewrittenParams(context);
+    String marked = params.get("criteria");
+    DefaultJsonDataService jsonService = jsonService();
+    when(jsonService.fetch(any())).thenReturn("{\"response\":{\"data\":[{\"id\":\"A\"}]}}");
+    try (MockedStatic<NeoExtensionDispatcher> dispatcher = mockStatic(NeoExtensionDispatcher.class);
+        MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+      contributors.when(() -> NeoListContributors.listPage(any(), any()))
+          .thenReturn(new NeoListPage(List.of("A"), 1));
+
+      NeoReadPredicates.fetchRead(context, jsonService, params);
+    }
+    ArgumentCaptor<Map<String, String>> rows = ArgumentCaptor.forClass(Map.class);
+    org.mockito.Mockito.verify(jsonService).fetch(rows.capture());
+    org.junit.jupiter.api.Assertions.assertFalse(rows.getValue().containsKey("criteria"));
+    assertEquals("e.id in ('A')", rows.getValue().get("whereAndFilterClause"));
+    assertEquals(marked, params.get("criteria"), "the caller's params are not modified");
+  }
+
+  @Test
+  @DisplayName("fetchRead — A contributed condition no page serves is a 400, never core's fetch")
+  void fetchReadContributedConditionWithoutAPageIsRefused() {
+    NeoContext context = context(QUALIFIER);
+    Map<String, String> params = rewrittenParams(context);
+    DefaultJsonDataService jsonService = jsonService();
+    try (MockedStatic<NeoExtensionDispatcher> dispatcher = mockStatic(NeoExtensionDispatcher.class);
+        MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class);
+        MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
+      NeoRefusalException thrown = assertThrows(NeoRefusalException.class,
+          () -> NeoReadPredicates.fetchRead(context, jsonService, params));
+
+      assertEquals(400, thrown.getResponse().getHttpStatus());
+      assertEquals(NeoQueryParamGuard.MSG_REFUSED, thrown.getMessageKey());
+      org.mockito.Mockito.verifyNoInteractions(jsonService);
+    }
+  }
+
+  @Test
+  @DisplayName("fetchRead — A _summary with only a contributed condition is answered by summaryResponse")
+  void fetchReadSummaryWithOnlyAContributedConditionIsNotCores() throws Exception {
+    NeoContext context = context(QUALIFIER);
+    Map<String, String> params = rewrittenParams(context);
+    params.put("_summary", "{\"name\":\"count\"}");
+    DefaultJsonDataService jsonService = jsonService();
+    try (MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class);
+        MockedStatic<NeoListAggregateQuery> aggregates = mockStatic(NeoListAggregateQuery.class)) {
+      contributors.when(() -> NeoListContributors.listNarrowing(any(NeoContext.class)))
+          .thenReturn(NeoListNarrowing.none());
+      summaryQuery(aggregates, params, "contributed");
+
+      assertEquals("contributed", NeoReadPredicates.fetchRead(context, jsonService, params));
+      org.mockito.Mockito.verifyNoInteractions(jsonService);
     }
   }
 }

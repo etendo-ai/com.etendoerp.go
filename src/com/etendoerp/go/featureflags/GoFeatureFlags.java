@@ -529,6 +529,20 @@ public final class GoFeatureFlags {
    */
   public static final String FLAG_SUPPORT_USER_FEATURES = "support-user-features";
   /**
+   * Epic ETP-3504 — <b>follow-up of the user's own support tickets</b>, for the Copilot's native support. The agent
+   * could open tickets but not read them: asked about one, it answered without checking, and an addition to it became
+   * a second ticket. On: {@code GET /sws/support/tickets} (the user's own tickets, their state and the team's last
+   * public replies) and {@code POST /sws/support/tickets/{key}/comments} (add to an open one), both AI BFF only, and
+   * {@code /escalate} accepts {@code previousTicket} to follow up on a closed one. Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT} and {@link #FLAG_SUPPORT_ROADMAP_TOOL}; off, the endpoints answer 404 and
+   * {@code previousTicket} is ignored.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportTicketFollowup} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-ticket-followup} / {@code ETGO_FLAG_SUPPORT_TICKET_FOLLOWUP}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_TICKET_FOLLOWUP = "support-ticket-followup";
+  /**
    * Epic ETP-3504 (12-15) — <b>verified ticket creation</b> of the support escalation. Jira sometimes creates
    * the ticket but the answer does not arrive in time (the 8 s create timeout), and the user was told the
    * escalation failed. On: the create call waits longer, carries a unique reference in the ticket description
@@ -748,6 +762,26 @@ public final class GoFeatureFlags {
    * flag. TTL 2027-03-31 (placeholder).
    */
   public static final String FLAG_DYNAMIC_TAX_REPORT = "dynamic-tax-report";
+
+  /**
+   * ETP-6733 — answering invitations and acting on a company from the app. Positive polarity,
+   * <b>off by default</b>: unset, unreachable or not a boolean reads {@code false}, which is the
+   * product before ETP-6733 (an invitation is accepted from its email link only).
+   *
+   * <p><b>What it gates.</b> {@code POST /sws/go/company-invitations/mine/accept|decline},
+   * {@code POST /sws/go/companies/rename|leave}, the NEO {@code revokeinvitation} webhook and the
+   * resend of a {@code REVOKED} invitation; off, each answers {@code 403 feature_disabled} (the
+   * resend its usual {@code INVITATION_NOT_RESENDABLE}). Not gated, because they are fixes: an
+   * unaccepted invitee is not a member of the company, the user count follows the seat rule and an
+   * invitee without a company of its own is not a HubSpot lead.
+   *
+   * <p><b>One reader.</b> Only {@code CompanyActionsFlag} reads this key, per request and never
+   * cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the caller; no account,
+   * no email or a failed lookup reads off. Locally {@code etendo.go.flags.company-actions} /
+   * {@code ETGO_FLAG_COMPANY_ACTIONS}. The SPA evaluates the same key ({@code COMPANY_ACTIONS} in
+   * {@code flag-keys.js}) to show the actions. TTL 2027-03-31.
+   */
+  public static final String FLAG_COMPANY_ACTIONS = "company-actions";
 
   /**
    * ConfigCat SDK key. Set ⇒ flags come from ConfigCat and can be flipped without a restart; unset

@@ -153,6 +153,8 @@ public class UserRoleAssignmentHandlerTest {
   /** ETP-5351 (T6) — appended whenever the read has a client: the tenant's support user is hidden. */
   private static final String SUPPORT_USER_EXCLUSION =
       "e.id <> '" + SupportAccessGuard.supportUserIdFor(CLIENT_ID) + "'";
+  /** ETP-6787 — a tenant's user list never carries the platform (client 0) accounts. */
+  private static final String SYSTEM_CLIENT_EXCLUSION = "e.client.id <> '0'";
 
   /**
    * ETP-4830 — bundles the three collaborators {@link
@@ -524,7 +526,7 @@ public class UserRoleAssignmentHandlerTest {
 
     assertEquals(List.of(
         "e.id = '" + OWNER_ID + "' or exists (select 1 from ETGO_Invitation i where i.user = e)",
-        SUPPORT_USER_EXCLUSION),
+        SUPPORT_USER_EXCLUSION, SYSTEM_CLIENT_EXCLUSION),
         predicates);
   }
 
@@ -546,7 +548,8 @@ public class UserRoleAssignmentHandlerTest {
       predicates = handler.readPredicates(listGetContext(new HashMap<>(), obContext));
     }
 
-    assertEquals(List.of(CONTACT_EXCLUSION, SUPPORT_USER_EXCLUSION), predicates);
+    assertEquals(List.of(CONTACT_EXCLUSION, SUPPORT_USER_EXCLUSION, SYSTEM_CLIENT_EXCLUSION),
+        predicates);
   }
 
   @Test

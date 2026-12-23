@@ -1561,4 +1561,20 @@ class McpConfigSourcedataTest {
         new Locale(language),
         ResourceBundle.Control.getNoFallbackControl(ResourceBundle.Control.FORMAT_PROPERTIES));
   }
+
+  /**
+   * ETP-6110: the manual journal description has an AD default that resolves to nothing over the
+   * API, so the config states that the caller must send it.
+   */
+  @Test
+  @DisplayName("gLJournal.description is declared caller-required, with a reason")
+  void manualJournalDescriptionIsCallerRequired() throws IOException, JSONException {
+    JSONObject fields = fieldPayloadOf("9B483F7AC81A4D01938E06C19ED7DA3D")
+        .getJSONObject(McpFieldsSection.NAME);
+
+    assertTrue(fields.getBoolean("userRequired"));
+    assertFalse(fields.getString("reason").isBlank());
+    assertTrue(McpFieldsSection.validate(fields).isEmpty(),
+        String.valueOf(McpFieldsSection.validate(fields)));
+  }
 }

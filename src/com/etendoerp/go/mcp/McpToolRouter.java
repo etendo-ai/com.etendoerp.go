@@ -1606,7 +1606,9 @@ public class McpToolRouter {
     if (McpDefaultsView.isGroupingView(view) && neoResponse.getHttpStatus() < 400
         && neoResponse.getBody() != null) {
       java.util.Set<String> editable =
-          McpQuerySupport.editablePropertyNames(sfEntity, adTab);
+          McpQuerySupport.propertyNames(sfEntity, adTab, McpFieldView::isEditable);
+      McpDefaultsView.blankMissing(neoResponse.getBody(),
+          McpQuerySupport.propertyNames(sfEntity, adTab, McpFieldView::isCallerRequired));
       neoResponse = NeoResponse.ok(
           McpDefaultsView.apply(neoResponse.getBody(), editable, view));
     }
@@ -1829,6 +1831,7 @@ public class McpToolRouter {
     // them, so an agent could not know they existed and its fields:[…] here called them unknown.
     fieldsArray = McpSchemaResponseHints.withEnrichedReadFields(fieldsArray,
         McpServerResolvedFields.enrichedOnRead(sfEntity));
+    fieldsArray = McpSchemaResponseHints.withAuditDates(fieldsArray, dalEntity);
 
     // IMP-12: fields:[…] — an explicit whitelist, for an agent that already knows what it wants.
     // Unmatched names are echoed back rather than dropped in silence (cf. IMP-18).

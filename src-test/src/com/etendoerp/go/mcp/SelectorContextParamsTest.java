@@ -30,6 +30,8 @@ import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
 import org.mockito.Mockito;
+import org.openbravo.model.ad.datamodel.Column;
+import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.model.ad.ui.Window;
 
@@ -237,6 +239,7 @@ public class SelectorContextParamsTest {
     Window salesWindow = Mockito.mock(Window.class);
     when(salesTab.getWindow()).thenReturn(salesWindow);
     when(salesWindow.isSalesTransaction()).thenReturn(true);
+    givenColumn(salesTab, "IsSOTrx");
 
     JSONObject args = new JSONObject();
 
@@ -253,6 +256,7 @@ public class SelectorContextParamsTest {
     Window purchaseWindow = Mockito.mock(Window.class);
     when(purchaseTab.getWindow()).thenReturn(purchaseWindow);
     when(purchaseWindow.isSalesTransaction()).thenReturn(false);
+    givenColumn(purchaseTab, "IsSOTrx");
 
     JSONObject args = new JSONObject();
 
@@ -261,6 +265,32 @@ public class SelectorContextParamsTest {
     assertEquals("N", result.get("IsSOTrx"));
     assertEquals("N", result.get("isSOTrx"));
     assertEquals("Y", result.get("isVendor"));
+  }
+
+  /** ETP-6510: a table without a direction column (a journal) lists every partner, as its form does. */
+  @Test
+  public void testNoPartnerRoleWhenTheTableHasNoDirection() throws Exception {
+    Tab journalTab = Mockito.mock(Tab.class);
+    Window journalWindow = Mockito.mock(Window.class);
+    when(journalTab.getWindow()).thenReturn(journalWindow);
+    when(journalWindow.isSalesTransaction()).thenReturn(false);
+    givenColumn(journalTab, "C_BPartner_ID");
+
+    Map<String, String> result =
+        McpSelectorContextHelper.buildSelectorContextParams(new JSONObject(), journalTab);
+
+    assertEquals("N", result.get("IsSOTrx"));
+    assertNull(result.get("isVendor"));
+    assertNull(result.get("isCustomer"));
+  }
+
+  private static void givenColumn(Tab tab, String columnName) {
+    Column column = Mockito.mock(Column.class);
+    when(column.isActive()).thenReturn(true);
+    when(column.getDBColumnName()).thenReturn(columnName);
+    Table table = Mockito.mock(Table.class);
+    when(table.getADColumnList()).thenReturn(List.of(column));
+    when(tab.getTable()).thenReturn(table);
   }
 
   @Test

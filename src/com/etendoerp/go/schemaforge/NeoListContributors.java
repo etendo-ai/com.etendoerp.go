@@ -17,6 +17,8 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /** Runs the {@link NeoListContributor}s discovered by CDI; the only way shared NEO code reaches them. */
 public final class NeoListContributors {
@@ -69,19 +71,44 @@ public final class NeoListContributors {
   }
 
   /**
-   * The narrowing of a {@code _distinct} value fetch: every contributor's, ANDed (ETP-6832).
+   * The narrowing of a read over the list's filtered set other than the page (a {@code _distinct} value fetch,
+   * ETP-6832; a {@code _summary} fetch or a whole-set aggregate, ETP-6833): every contributor's, ANDed.
    *
    * @throws NeoRefusalException when a contributor refuses a parameter it owns
    */
-  static NeoListNarrowing distinctNarrowing(NeoContext context) {
-    return distinctNarrowing(NeoContributorDiscovery.instances(NeoListContributor.class), context);
+  static NeoListNarrowing listNarrowing(NeoContext context) {
+    return listNarrowing(NeoContributorDiscovery.instances(NeoListContributor.class), context);
   }
 
-  static NeoListNarrowing distinctNarrowing(Iterable<NeoListContributor> contributors, NeoContext context) {
+  static NeoListNarrowing listNarrowing(Iterable<NeoListContributor> contributors, NeoContext context) {
     NeoListNarrowing narrowing = NeoListNarrowing.none();
     for (NeoListContributor contributor : contributors) {
-      narrowing = narrowing.and(contributor.distinctNarrowing(context));
+      narrowing = narrowing.and(contributor.listNarrowing(context));
     }
     return narrowing;
+  }
+
+  /** The contributors that serve conditions of the {@code criteria} tree (ETP-6828), by their key. */
+  static Map<String, NeoListContributor> criteriaContributors() {
+    Map<String, NeoListContributor> byKey = new LinkedHashMap<>();
+    for (NeoListContributor contributor : NeoContributorDiscovery.instances(NeoListContributor.class)) {
+      if (contributor.criteriaKey() != null) {
+        byKey.put(contributor.criteriaKey(), contributor);
+      }
+    }
+    return byKey;
+  }
+
+  /**
+   * Whether a clause of a {@code criteria} text has a member named {@code key} (ETP-6828). The text is parsed as the
+   * guard and {@link NeoContributedCriteria#rewrite} parse it, so the three always agree, however the name is spelled.
+   *
+   * @param criteria the {@code criteria} value as received; may be {@code null}
+   * @param key      a contributor's {@link NeoListContributor#criteriaKey}
+   * @return {@code true} when some clause names it; {@code false} also for a text that does not parse, which the guard
+   *     refuses
+   */
+  public static boolean criteriaNames(String criteria, String key) {
+    return NeoContributedCriteria.names(criteria, key);
   }
 }

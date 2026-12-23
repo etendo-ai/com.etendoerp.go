@@ -16,11 +16,15 @@
  */
 package com.etendoerp.go.schemaforge;
 
+import static org.mockito.Mockito.when;
+import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.rawNode;
+import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.amountOf;
 import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.describeFailure;
 import static com.etendoerp.go.schemaforge.AbstractAccountTreeReportHandlerTest.stubHappyPathObContextAndDal;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -28,11 +32,14 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 
+import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.Collections;
 import java.util.List;
 
 import javax.inject.Named;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.query.NativeQuery;
 import org.junit.jupiter.api.DisplayName;
@@ -55,6 +62,7 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * {@code AbstractAccountTreeReportHandlerTest}.
  *
  * @covers com.etendoerp.go.schemaforge.ProfitLossReportHandler
+ * @covers com.etendoerp.go.schemaforge.AccountTreeBreakdown
  */
 class ProfitLossReportHandlerTest {
 
@@ -383,5 +391,99 @@ class ProfitLossReportHandlerTest {
     String where = factsWhere(c.nodeSql());
     assertTrue(where.matches("(?s).*AND \\(fa\\.dateacct >= :\\w+ AND fa\\.dateacct <= :\\w+\\) .*"),
         where);
+  }
+
+  @Test
+  @DisplayName("invalidError accepts none, month and quarter and refuses anything else with 400")
+  void invalidErrorOnlyRefusesUnknownBreakdowns() throws Exception {
+    assertNull(AccountTreeBreakdown.invalidError("none"));
+    assertNull(AccountTreeBreakdown.invalidError("month"));
+    assertNull(AccountTreeBreakdown.invalidError("quarter"));
+    NeoResponse refused = AccountTreeBreakdown.invalidError("week");
+    assertEquals(400, refused.getHttpStatus());
+    assertEquals("breakdown_invalid", refused.getBody().getString("error"));
+  }
+
+  @Test
+  @DisplayName("slicesFor gives no slices for none, clipped months and 3-month quarters")
+  void slicesForFollowsTheBreakdown() {
+    LocalDate from = LocalDate.of(2026, 1, 15);
+    LocalDate to = LocalDate.of(2026, 3, 10);
+
+    assertTrue(AccountTreeBreakdown.slicesFor("none", from, to).isEmpty());
+    List<LocalDate[]> months = AccountTreeBreakdown.slicesFor("month", from, to);
+    assertEquals(3, months.size());
+    assertEquals(from, months.get(0)[0]);
+    assertEquals(to, months.get(2)[1]);
+    List<LocalDate[]> quarters = AccountTreeBreakdown.slicesFor("quarter", from, to);
+    assertEquals(1, quarters.size());
+    assertEquals("2026-01/2026-03", AccountTreeBreakdown.sliceKey(quarters.get(0)));
+    assertEquals(4, AccountTreeBreakdown.slicesFor("quarter", from,
+        LocalDate.of(2026, 12, 31)).size());
+  }
+
+  @Test
+  @DisplayName("the list-keyed write puts byPeriod on each row in order, 0 for a missing key")
+  void listKeyedWriteFillsByPeriodWithZeroDefaults() throws Exception {
+    List<LocalDate[]> slices = AccountTreeBreakdown.slicesFor("month",
+        LocalDate.of(2026, 1, 1), LocalDate.of(2026, 2, 28));
+    JSONArray data = new JSONArray()
+        .put(new JSONObject()).put(new JSONObject());
+    JSONObject meta = new JSONObject();
+
+    AccountTreeBreakdown.write(List.of("k1", "k2"), data, meta, "month", slices, List.of(
+        java.util.Map.of("k1", new BigDecimal("5"), "k2", new BigDecimal("7")),
+        java.util.Map.of("k2", new BigDecimal("9"))));
+
+    JSONObject first = data.getJSONObject(0).getJSONObject("byPeriod");
+    JSONObject second = data.getJSONObject(1).getJSONObject("byPeriod");
+    assertEquals(0, new BigDecimal("5").compareTo(new BigDecimal(
+        first.getString("2026-01"))));
+    assertEquals(0, BigDecimal.ZERO.compareTo(new BigDecimal(
+        first.getString("2026-02"))));
+    assertEquals(0, new BigDecimal("7").compareTo(new BigDecimal(
+        second.getString("2026-01"))));
+    assertEquals(0, new BigDecimal("9").compareTo(new BigDecimal(
+        second.getString("2026-02"))));
+    assertEquals("month", meta.getString("breakdown"));
+    assertEquals(2, meta.getJSONArray("periods").length());
+    assertEquals("2026-01-31", meta.getJSONArray("periods").getJSONObject(0).getString("dateTo"));
+  }
+
+  @Test
+  @DisplayName("months that cancel out leave the row listed with total 0 and both values")
+  void breakdownListsARowWhoseMonthsCancelOut() throws Exception {
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
+      NativeQuery<Object[]> nodes = stubHappyPathObContextAndDal(contextMock, obDalMock,
+          Collections.emptyList(), Collections.emptyList());
+      // the range, then January and February
+      when(nodes.list()).thenReturn(
+          List.of(
+              rawNode("R", null, "0", "E", "0", null, 'Y'),
+              rawNode("1", "R", "0.1", "S", "0", null, 'N')),
+          List.of(
+              rawNode("R", null, "0", "E", "0", null, 'Y'),
+              rawNode("1", "R", "0.1", "S", "100", null, 'N')),
+          List.of(
+              rawNode("R", null, "0", "E", "0", null, 'Y'),
+              rawNode("1", "R", "0.1", "S", "-100", null, 'N')));
+
+      NeoResponse response = handler.handle(context("POST", new JSONObject()
+          .put("dateFrom", "2026-01-01").put("dateTo", "2026-02-28").put("breakdown", "month").put("accountLevel", "S")));
+
+      assertEquals(200, response.getHttpStatus(), () -> describeFailure(response));
+      JSONArray data = response.getBody().getJSONObject("response")
+          .getJSONArray("data");
+      assertEquals(1, data.length(), data.toString());
+      assertEquals(0, BigDecimal.ZERO.compareTo(amountOf(data, "1")));
+      JSONObject byPeriod = data.getJSONObject(0).getJSONObject("byPeriod");
+      assertEquals(0, new BigDecimal("100").compareTo(new BigDecimal(
+          byPeriod.getString("2026-01"))));
+      assertEquals(0, new BigDecimal("-100").compareTo(new BigDecimal(
+          byPeriod.getString("2026-02"))));
+    }
   }
 }

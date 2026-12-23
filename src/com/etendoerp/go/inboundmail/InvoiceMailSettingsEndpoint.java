@@ -169,17 +169,36 @@ public final class InvoiceMailSettingsEndpoint {
       }
       new InboundMailStore().enableAlias(connection, scope, domain, body.optString(LOCAL_PART, null));
     }
+    updateSettings(connection, scope, actor, enabled, senders);
+    return null;
+  }
+
+  static void updateSettings(Connection connection, Organization scope, String actor,
+      boolean enabled, String senders) throws SQLException {
+    // The update holds the alias lock through identity creation and the caller's commit.
     try (PreparedStatement statement = connection.prepareStatement("""
         UPDATE etgo_mail_alias SET isactive = ?, invoice_senders = ?, updatedby = ?, updated = now()
          WHERE ad_client_id = ? AND ad_org_id = ?
+        RETURNING invoice_user_id
         """)) {
       statement.setString(1, enabled ? "Y" : "N");
       statement.setString(2, senders);
       statement.setString(3, actor);
       bindScope(statement, scope, 4);
-      statement.executeUpdate();
+      try (ResultSet rows = statement.executeQuery()) {
+        if (!enabled) {
+          return;
+        }
+        if (!rows.next()) {
+          throw new SQLException("Missing invoice mail alias during activation");
+        }
+        if (rows.getString(1) != null) {
+          // An existing identity may have been suspended deliberately.
+          return;
+        }
+      }
     }
-    return null;
+    InvoiceMailIdentity.createAndAssign(connection, scope, actor);
   }
 
   static String normalizeSenders(JSONArray input)

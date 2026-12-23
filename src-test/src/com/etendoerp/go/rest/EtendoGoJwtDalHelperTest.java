@@ -81,6 +81,7 @@ import com.smf.securewebservices.utils.SecureWebServicesUtils;
  * Unit tests for {@link EtendoGoJwtDalHelper}.
  *
  * @covers com.etendoerp.go.rest.EtendoGoJwtDalHelper
+ * @covers com.etendoerp.go.rest.EmailVerificationDalHelper
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -107,6 +108,42 @@ class EtendoGoJwtDalHelperTest {
     }
     if (obProviderMock != null) {
       obProviderMock.close();
+    }
+  }
+
+  @Nested
+  @DisplayName("EmailVerificationDalHelper.dropUnprovenCredentials (ETP-6778)")
+  class DropUnprovenCredentials {
+
+    @Test
+    @DisplayName("clears the password, the legacy token and the reset token, and stamps the change")
+    void clearsPasswordLegacyTokenAndResetToken() {
+      Account account = mock(Account.class);
+      when(account.getPasswordHash()).thenReturn("salt:hash");
+      Date provenAt = new Date();
+
+      EmailVerificationDalHelper.dropUnprovenCredentials(account, provenAt);
+
+      verify(account).setPasswordHash(null);
+      verify(account).setSessionToken(null);
+      verify(account).set(Account.PROPERTY_RESETTOKENHASH, null);
+      verify(account).set(Account.PROPERTY_RESETTOKENEXPIRES, null);
+      verify(account).set(Account.PROPERTY_PASSWORDCHANGED, provenAt);
+      verify(obDal).save(account);
+      // Saves only: the confirming call that follows commits, so a failure there drops nothing.
+      verify(obDal, never()).commitAndClose();
+    }
+
+    @Test
+    @DisplayName("a passwordless account keeps PASSWORD_CHANGED untouched")
+    void aPasswordlessAccountLeavesPasswordChangedAlone() {
+      Account account = mock(Account.class);
+      when(account.getPasswordHash()).thenReturn(null);
+
+      EmailVerificationDalHelper.dropUnprovenCredentials(account, new Date());
+
+      verify(account, never()).set(eq(Account.PROPERTY_PASSWORDCHANGED), any());
+      verify(account).setSessionToken(null);
     }
   }
 
@@ -473,6 +510,48 @@ class EtendoGoJwtDalHelperTest {
       verify(query).setNamedParameter("accountPrefix", "user@test.com+%");
       verify(query).setFilterOnReadableClients(false);
       verify(query).setFilterOnReadableOrganization(false);
+    }
+
+    @Test
+    @DisplayName("leaves out users whose invitation is not accepted (ETP-6733)")
+    void leavesOutUnacceptedInvitees() {
+      ArgumentCaptor<String> hql = ArgumentCaptor.forClass(String.class);
+      when(obDal.createQuery(eq(User.class), hql.capture())).thenReturn(query);
+      when(query.list()).thenReturn(Collections.emptyList());
+
+      EtendoGoJwtDalHelper.findEnvironmentUsersByAccountEmail("user@test.com");
+
+      assertTrue(hql.getValue().contains(EtendoGoJwtDalHelper.HQL_USER_IS_MEMBER));
+    }
+  }
+
+  @Nested
+  @DisplayName("isUnacceptedInvitee")
+  class IsUnacceptedInvitee {
+
+    @Mock private OBQuery<User> query;
+
+    @Test
+    @DisplayName("is true when the user matches the not-a-member query")
+    void trueWhenQueryFindsTheUser() {
+      ArgumentCaptor<String> hql = ArgumentCaptor.forClass(String.class);
+      when(obDal.createQuery(eq(User.class), hql.capture())).thenReturn(query);
+      when(query.list()).thenReturn(Collections.singletonList(mock(User.class)));
+
+      assertTrue(EtendoGoJwtDalHelper.isUnacceptedInvitee("user-1"));
+      assertTrue(hql.getValue().contains("not " + EtendoGoJwtDalHelper.HQL_USER_IS_MEMBER));
+      verify(query).setNamedParameter("userId", "user-1");
+      verify(query).setFilterOnReadableClients(false);
+      verify(query).setFilterOnReadableOrganization(false);
+    }
+
+    @Test
+    @DisplayName("is false when the user is a member")
+    void falseWhenQueryFindsNothing() {
+      when(obDal.createQuery(eq(User.class), anyString())).thenReturn(query);
+      when(query.list()).thenReturn(Collections.emptyList());
+
+      assertFalse(EtendoGoJwtDalHelper.isUnacceptedInvitee("user-1"));
     }
   }
 
@@ -1941,19 +2020,78 @@ class EtendoGoJwtDalHelperTest {
     }
 
     @Test
-    @DisplayName("consuming marks the address verified without clearing the token or the session")
+    @DisplayName("consuming a confirmation-only token marks the address verified and keeps the token")
     void consumeEmailVerification() {
       Account account = mock(Account.class);
+      when(account.get(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH)).thenReturn("other");
       Date verifiedAt = new Date();
 
-      EmailVerificationDalHelper.consumeEmailVerification(account, verifiedAt);
+      EmailVerificationDalHelper.consumeEmailVerification(account, verifiedAt, "h");
 
       verify(account).set(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED, verifiedAt);
       // Keeping the hash is what makes a second click on the link answer 200 instead of "invalid".
       verify(account, never()).set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH, null);
+      verify(account, never()).set(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH, null);
       // And the user stays signed in — they are usually mid-onboarding when they click.
       verify(account, never()).setSessionToken(any());
       verify(obDal).save(account);
+    }
+
+    @Test
+    @DisplayName("consuming a shared token spends the login link and the confirmation token in one commit")
+    void consumeSharedTokenSpendsBothPairs() {
+      Account account = mock(Account.class);
+      when(account.get(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH)).thenReturn("h");
+      Date verifiedAt = new Date();
+
+      EmailVerificationDalHelper.consumeEmailVerification(account, verifiedAt, "h");
+
+      verify(account).set(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED, verifiedAt);
+      verify(account).set(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH, null);
+      verify(account).set(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_EXPIRES, null);
+      verify(account).set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH, null);
+      verify(account).set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_EXPIRES, null);
+      verify(obDal, times(1)).save(account);
+      verify(obDal, times(1)).commitAndClose();
+    }
+
+    @Test
+    @DisplayName("an already verified account with a confirmation-only token is not written")
+    void consumeAlreadyVerifiedConfirmationOnlyTokenWritesNothing() {
+      Account account = mock(Account.class);
+      when(account.get(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED)).thenReturn(new Date(0));
+      when(account.get(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH)).thenReturn("other");
+
+      EmailVerificationDalHelper.consumeEmailVerification(account, new Date(), "h");
+
+      verify(obDal, never()).save(any());
+      verify(obDal, never()).commitAndClose();
+    }
+
+    @Test
+    @DisplayName("an already verified account still spends a shared token")
+    void consumeAlreadyVerifiedSharedTokenSpendsIt() {
+      Account account = mock(Account.class);
+      when(account.get(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED)).thenReturn(new Date(0));
+      when(account.get(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH)).thenReturn("h");
+
+      EmailVerificationDalHelper.consumeEmailVerification(account, new Date(), "h");
+
+      verify(account, never()).set(eq(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED), any());
+      verify(account).set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH, null);
+      verify(account).set(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH, null);
+      verify(obDal, times(1)).commitAndClose();
+    }
+
+    @Test
+    @DisplayName("a null token hash never matches an account without a login link")
+    void consumeNullTokenHashDoesNotMatchANullLoginLink() {
+      Account account = mock(Account.class);
+      when(account.get(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED)).thenReturn(new Date(0));
+
+      EmailVerificationDalHelper.consumeEmailVerification(account, new Date(), null);
+
+      verify(obDal, never()).save(any());
     }
 
     @Test

@@ -733,15 +733,17 @@ class InventoryStockReportHandlerTest {
   /**
    * Without includeZeroStock the never-moved query must not run (one native query, rows flagged
    * noStockHistory=false); with it, the never-moved rows are appended after the main rows with
-   * the documented shape and counted, and their query has the stockable and NOT EXISTS
-   * predicates and no warehouse predicate. No existing test reads the second query or the row flag.
+   * the documented shape and counted, and their query selects the unit cost, has the stockable and
+   * NOT EXISTS predicates and no warehouse predicate. A product without a cost carries JSON null
+   * unit cost and valuation; one with a cost carries it with valuation 0. No existing test reads
+   * the second query or the row flag.
    */
   @Test
   @SuppressWarnings("unchecked")
   void testNeverMovedRowsAreOptInAndAppendedWithTheirOwnShape() throws Exception {
     List<Object[]> neverMoved = Arrays.asList(
-        new Object[]{ "Cat N", "N-1", "Never 1", "Unit", "nm-1" },
-        new Object[]{ "Cat N", "N-2", "Never 2", "Unit", "nm-2" });
+        new Object[]{ "Cat N", "N-1", "Never 1", "Unit", "nm-1", null },
+        new Object[]{ "Cat N", "N-2", "Never 2", "Unit", "nm-2", new BigDecimal("4.25") });
     mockQueries(Collections.singletonList(stockRow("p1", "3")), Collections.emptyList(), neverMoved);
 
     JSONObject off = handler.handle(postContext(new JSONObject())).getBody().getJSONObject("response");
@@ -765,11 +767,18 @@ class InventoryStockReportHandlerTest {
     assertTrue(row.getBoolean("noStockHistory"));
     assertEquals("nm-1", row.getString("productId"));
     assertEquals("Never 1", row.getString("product"));
-    assertEquals("nm-2", data.getJSONObject(2).getString("productId"));
+    JSONObject costed = data.getJSONObject(2);
+    assertEquals("nm-2", costed.getString("productId"));
+    assertTrue(costed.isNull("warehouse"));
+    assertEquals(new BigDecimal("4.25"), costed.get("unitCost"));
+    assertEquals(BigDecimal.ZERO, costed.get("totalValuation"));
+    assertEquals(BigDecimal.ZERO, costed.get("qtyOnHand"));
+    assertTrue(costed.getBoolean("noStockHistory"));
 
     ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
     verify(session, org.mockito.Mockito.times(3)).createNativeQuery(sqlCaptor.capture());
     String sql = sqlCaptor.getAllValues().get(2).toLowerCase(java.util.Locale.ROOT);
+    assertTrue(sql.contains("etgo_product_cost(p.m_product_id) as unit_cost"));
     assertTrue(sql.contains("isstocked = 'y'") && sql.contains("producttype = 'i'"));
     assertTrue(sql.contains("not exists (select 1 from m_transaction t where t.m_product_id = p.m_product_id)"));
     assertFalse(sql.contains("warehouse"), "a never-moved product belongs to no warehouse");
@@ -784,7 +793,7 @@ class InventoryStockReportHandlerTest {
   @SuppressWarnings("unchecked")
   void testNeverMovedQueryBindsProductAndCategoryButNotWarehouse() throws Exception {
     mockQueries(Collections.emptyList(), Collections.emptyList(),
-        Collections.singletonList(new Object[]{ "Cat N", "N-1", "Never 1", "Unit", "nm-1" }));
+        Collections.singletonList(new Object[]{ "Cat N", "N-1", "Never 1", "Unit", "nm-1", null }));
 
     JSONObject body = new JSONObject();
     body.put("includeZeroStock", true);
@@ -810,7 +819,7 @@ class InventoryStockReportHandlerTest {
   @SuppressWarnings("unchecked")
   void testRequestedNeverMovedProductIsNoStock() throws Exception {
     mockQueries(Collections.emptyList(), Collections.singletonList("nm-1"),
-        Collections.singletonList(new Object[]{ "Cat N", "N-1", "Never 1", "Unit", "nm-1" }));
+        Collections.singletonList(new Object[]{ "Cat N", "N-1", "Never 1", "Unit", "nm-1", null }));
 
     JSONObject body = new JSONObject();
     body.put("includeZeroStock", true);

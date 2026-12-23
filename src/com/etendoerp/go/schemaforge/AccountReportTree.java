@@ -420,6 +420,15 @@ final class AccountReportTree {
    */
   static List<OutputRow> build(List<NodeRow> nodeRows, List<OperandRow> operandRows,
       String accountLevel, boolean showOnlyWithValue) {
+    return build(nodeRows, operandRows, accountLevel, showOnlyWithValue, Set.of());
+  }
+
+  /**
+   * The same, where {@code showOnlyWithValue} also keeps the {@code keptNodeIds}: the nodes with a
+   * value in some column of a month / quarter breakdown, even if the total is zero (ETP-6293).
+   */
+  static List<OutputRow> build(List<NodeRow> nodeRows, List<OperandRow> operandRows,
+      String accountLevel, boolean showOnlyWithValue, Set<String> keptNodeIds) {
     Map<String, Node> byId = buildNodeIndex(nodeRows);
     List<Node> roots = findRoots(byId);
 
@@ -440,8 +449,8 @@ final class AccountReportTree {
     // lastGroup is threaded through the recursive walk via a 1-element holder, mirroring the JS
     // closure over `lastGroup`.
     String[] lastGroup = { null };
-    VisitContext ctx = new VisitContext(cutoffRank, showOnlyWithValue, operandsByOwner, out,
-        lastGroup, byPath);
+    VisitContext ctx = new VisitContext(cutoffRank, showOnlyWithValue, keptNodeIds, operandsByOwner,
+        out, lastGroup, byPath);
     for (Node root : sortedRoots) {
       visit(root, 0, true, false, false, ctx);
     }
@@ -626,16 +635,18 @@ final class AccountReportTree {
   private static final class VisitContext {
     final int cutoffRank;
     final boolean showOnlyWithValue;
+    final Set<String> keptNodeIds;
     final Map<String, List<OperandRow>> operandsByOwner;
     final List<OutputRow> out;
     final String[] lastGroup;
     final Comparator<Node> byPath;
 
-    VisitContext(int cutoffRank, boolean showOnlyWithValue,
+    VisitContext(int cutoffRank, boolean showOnlyWithValue, Set<String> keptNodeIds,
         Map<String, List<OperandRow>> operandsByOwner, List<OutputRow> out, String[] lastGroup,
         Comparator<Node> byPath) {
       this.cutoffRank = cutoffRank;
       this.showOnlyWithValue = showOnlyWithValue;
+      this.keptNodeIds = keptNodeIds;
       this.operandsByOwner = operandsByOwner;
       this.out = out;
       this.lastGroup = lastGroup;
@@ -675,7 +686,7 @@ final class AccountReportTree {
     return underReset ? BigDecimal.ZERO : applyShowValueCond(value, row);
   }
 
-  private static boolean hasValue(BigDecimal amount, BigDecimal amountRef) {
+  static boolean hasValue(BigDecimal amount, BigDecimal amountRef) {
     return amount.abs().compareTo(HAS_VALUE_EPSILON) > 0
         || amountRef.abs().compareTo(HAS_VALUE_EPSILON) > 0;
   }
@@ -684,7 +695,8 @@ final class AccountReportTree {
       boolean underResetRef, VisitContext ctx) {
     BigDecimal amount = displayedAmount(node.amount, underReset, node.row);
     BigDecimal amountRef = displayedAmount(node.amountRef, underResetRef, node.row);
-    if (ctx.showOnlyWithValue && !hasValue(amount, amountRef) && !node.row.alwaysShown) {
+    if (ctx.showOnlyWithValue && !hasValue(amount, amountRef) && !node.row.alwaysShown
+        && !ctx.keptNodeIds.contains(node.row.nodeId)) {
       return;
     }
     ctx.out.add(buildOutputRow(node, indent, amount, amountRef, ctx));

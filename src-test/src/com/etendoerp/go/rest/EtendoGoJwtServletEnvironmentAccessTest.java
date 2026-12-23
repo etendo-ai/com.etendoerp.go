@@ -121,6 +121,7 @@ public class EtendoGoJwtServletEnvironmentAccessTest {
   private MockedStatic<SecureWebServicesUtils> sws;
   private User user;
   private Role role;
+  private Account account;
 
   @Before
   public void setUp() throws Exception {
@@ -134,7 +135,7 @@ public class EtendoGoJwtServletEnvironmentAccessTest {
     obDal = mockStatic(OBDal.class);
     sws = mockStatic(SecureWebServicesUtils.class);
 
-    Account account = mock(Account.class);
+    account = mock(Account.class);
     when(account.getEmail()).thenReturn("user@test.com");
     dalHelper.when(() -> EtendoGoJwtDalHelper.findActiveAccountByBearerToken("valid-token"))
         .thenReturn(account);
@@ -277,6 +278,61 @@ public class EtendoGoJwtServletEnvironmentAccessTest {
 
   private static void assertSameGuard(Object expected, Object actual) {
     org.junit.Assert.assertSame("one guard instance for the servlet's life", expected, actual);
+  }
+
+  // ===================== ETP-6778: no tenant before the address is proven =====================
+
+  /** An account that registered and never confirmed: a verification token, no verified stamp. */
+  private void theAccountIsStillUnconfirmed() {
+    when(account.get(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH)).thenReturn("pending-hash");
+  }
+
+  @Test
+  public void anUnconfirmedAccountCannotEnterATenantThatKnowsItsEmail() throws Exception {
+    decide(Decision.ALLOWED);
+    theAccountIsStillUnconfirmed();
+    Captured resp = new Captured();
+
+    servlet.doPost(sessionEnvironmentRequest(), resp.response);
+
+    assertEquals(HttpServletResponse.SC_FORBIDDEN, resp.status);
+    assertEquals("EMAIL_NOT_VERIFIED", new JSONObject(resp.body.toString())
+        .getJSONObject("error").getString("code"));
+    verify(goSessionService, never()).rotate(any());
+    support.verify(() -> EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(anyString(),
+        anyString()), never());
+  }
+
+  @Test
+  public void anUnconfirmedAccountGetsNoEnvironmentJwt() throws Exception {
+    decide(Decision.ALLOWED);
+    theAccountIsStillUnconfirmed();
+    Captured resp = new Captured();
+
+    servlet.doGet(loginRequest(), resp.response);
+
+    assertEquals(HttpServletResponse.SC_FORBIDDEN, resp.status);
+    JSONObject body = new JSONObject(resp.body.toString());
+    assertFalse("an unproven address must not get an Etendo JWT", body.has("token"));
+    assertEquals("EMAIL_NOT_VERIFIED", body.getJSONObject("error").getString("code"));
+    sws.verify(() -> SecureWebServicesUtils.generateToken(any(), any()), never());
+  }
+
+  @Test
+  public void aConfirmedAccountStillEntersItsTenant() throws Exception {
+    decide(Decision.ALLOWED);
+    when(account.get(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH)).thenReturn("old-hash");
+    when(account.get(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED)).thenReturn(new Date());
+    Captured entered = new Captured();
+    Captured login = new Captured();
+
+    servlet.doPost(sessionEnvironmentRequest(), entered.response);
+    servlet.doGet(loginRequest(), login.response);
+
+    assertEquals(HttpServletResponse.SC_OK, entered.status);
+    assertEquals(HttpServletResponse.SC_OK, login.status);
+    // A legacy account with neither column set (it predates ETP-4798) is never pending: every
+    // other test of this class relies on that and still enters.
   }
 
   // ===================== POST /session/environment =====================

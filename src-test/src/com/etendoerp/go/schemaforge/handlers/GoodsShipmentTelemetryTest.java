@@ -493,6 +493,8 @@ class GoodsShipmentTelemetryTest {
       completeFor(obContext);
 
       policy.verify(ProductMovementsPolicy::isEnabled, times(2));
+      // Both sends must happen here, not on the next test's mock.
+      verify(telemetry, timeout(WAIT_MS).times(2)).emit(anyString(), anyMap(), any());
     }
   }
 

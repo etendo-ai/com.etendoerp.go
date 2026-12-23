@@ -616,8 +616,10 @@ El router MCP normaliza estos valores a los parametros que espera Classic:
 `C_BPartner_ID`, `C_BPartner_Location_ID`, `priceList`/`PriceList`/`M_PriceList_ID`,
 `isSOTrx`/`IsSOTrx`, `DateInvoiced` y `DateOrdered`. Las fechas ISO
 `YYYY-MM-DD` se convierten a `DD-MM-YYYY` porque varias validaciones Classic las
-consumen con ese formato. Si no se envia `isSOTrx`, se deriva desde la ventana y
-tambien se inyecta `isCustomer=Y` o `isVendor=Y` para selectors de terceros.
+consumen con ese formato. Si no se envia `isSOTrx`, se deriva desde la ventana.
+Tambien se inyecta `isCustomer=Y` o `isVendor=Y` para selectors de terceros si se
+envio `isSOTrx` o si la tabla tiene la columna `IsSOTrx` (pedidos, facturas,
+albaranes); un asiento o un pago lista todos los terceros (ETP-6510).
 
 Cuando el selector devuelve cero resultados, la respuesta MCP puede incluir
 `diagnostics.missingContext` con los parametros recomendados para reintentar la

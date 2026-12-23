@@ -4,7 +4,7 @@
 # Una clase de test por línea (nombre completo). Las *IntegrationTest / *DbTest son de integración;
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=plataforma [-Pkind=mock|integration|all]
 
-# --- con mocks (731)
+# --- con mocks (733)
 com.etendoerp.go.attributes.CustomFieldsListContributorTest
 com.etendoerp.go.mcp.McpListSortCallSiteTest
 com.etendoerp.go.mcp.McpSortResolverTest
@@ -299,6 +299,7 @@ com.etendoerp.go.rest.AccountRegistrationServiceTest
 com.etendoerp.go.rest.CompanyInvitationDalHelperTest
 com.etendoerp.go.rest.CompanyInvitationEmailCorrectionTest
 com.etendoerp.go.rest.CompanyInvitationServiceTest
+com.etendoerp.go.rest.CompanyMembershipServiceTest
 com.etendoerp.go.rest.DebugInvitationBypassServiceTest
 com.etendoerp.go.rest.DevLifecycleToolServiceTest
 com.etendoerp.go.rest.DevProvisioningFailureFixtureServiceTest
@@ -339,6 +340,7 @@ com.etendoerp.go.rest.EtendoGoJwtServletTenantSessionCookieTest
 com.etendoerp.go.rest.EtendoGoJwtServletTest
 com.etendoerp.go.rest.EtendoGoJwtSupportTest
 com.etendoerp.go.rest.GoSessionEndpointsTest
+com.etendoerp.go.rest.LoginAttemptLimiterTest
 com.etendoerp.go.rest.OnboardingFieldLimitsTest
 com.etendoerp.go.rest.PaidProvisioningServiceTest
 com.etendoerp.go.rest.PaidReactivationServiceTest
@@ -349,6 +351,7 @@ com.etendoerp.go.rest.ProvisioningClientNameTest
 com.etendoerp.go.rest.SignupAccountDalHelperTest
 com.etendoerp.go.rest.SignupAccountServiceTest
 com.etendoerp.go.rest.SignupPhoneTest
+com.etendoerp.go.rest.SignupRateLimitsTest
 com.etendoerp.go.rest.SupportSessionEndpointsTest
 com.etendoerp.go.rest.SupportUserNeverPairedTest
 com.etendoerp.go.rest.TenantPoolFillProcessTest
@@ -422,6 +425,7 @@ com.etendoerp.go.schemaforge.NeoCertificateHelperTest
 com.etendoerp.go.schemaforge.NeoCommercialDocumentFactoryTest
 com.etendoerp.go.schemaforge.NeoCommercialLinePolicyTest
 com.etendoerp.go.schemaforge.NeoContextTest
+com.etendoerp.go.schemaforge.NeoContributedCriteriaTest
 com.etendoerp.go.schemaforge.NeoContributorDiscoveryTest
 com.etendoerp.go.schemaforge.NeoConversionHelperTest
 com.etendoerp.go.schemaforge.NeoCrudHandlerBatchQualifierTest
@@ -459,6 +463,7 @@ com.etendoerp.go.schemaforge.NeoHandlerUtilsTest
 com.etendoerp.go.schemaforge.NeoHeaderActionRouterTest
 com.etendoerp.go.schemaforge.NeoHintsTest
 com.etendoerp.go.schemaforge.NeoHookDispatcherTest
+com.etendoerp.go.schemaforge.NeoInvalidReferenceResponseTest
 com.etendoerp.go.schemaforge.NeoListAggregateQueryTest
 com.etendoerp.go.schemaforge.NeoListContributorsTest
 com.etendoerp.go.schemaforge.NeoListNarrowingTest
@@ -652,6 +657,7 @@ com.etendoerp.go.schemaforge.webhooks.SFPromoteUserRoleTest
 com.etendoerp.go.schemaforge.webhooks.SFRefreshTokenSupportTest
 com.etendoerp.go.schemaforge.webhooks.SFRefreshTokenTest
 com.etendoerp.go.schemaforge.webhooks.SFResendInvitationTest
+com.etendoerp.go.schemaforge.webhooks.SFRevokeInvitationTest
 com.etendoerp.go.schemaforge.webhooks.SFRolesOverviewTest
 com.etendoerp.go.schemaforge.webhooks.SFSystemRoleTemplatesTest
 com.etendoerp.go.schemaforge.webhooks.SFUpsertEntityTest
@@ -662,6 +668,7 @@ com.etendoerp.go.schemaforge.webhooks.SFWindowAccessMapTest
 com.etendoerp.go.security.CspPolicyTest
 com.etendoerp.go.security.CspReportCollectorTest
 com.etendoerp.go.security.CspReportSanitizerTest
+com.etendoerp.go.security.FixedWindowRateLimiterTest
 com.etendoerp.go.session.CopilotSessionBridgeFilterTest
 com.etendoerp.go.session.DalRoleDirectoryTest
 com.etendoerp.go.session.GoLegacyBearerTest
@@ -695,6 +702,7 @@ com.etendoerp.go.support.SupportJiraEscalationTest
 com.etendoerp.go.support.SupportJiraWebhookHandlerTest
 com.etendoerp.go.support.SupportRegexRewritesTest
 com.etendoerp.go.support.SupportRoadmapTest
+com.etendoerp.go.support.SupportTicketsEndpointTest
 com.etendoerp.go.support.SupportUserFeaturesTest
 com.etendoerp.go.supportaccess.JdbcSupportAccessStoreTest
 com.etendoerp.go.supportaccess.SupportAccessGuardTest

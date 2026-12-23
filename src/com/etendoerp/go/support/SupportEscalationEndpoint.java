@@ -72,6 +72,11 @@ import com.etendoerp.go.schemaforge.data.SupportConversation;
  * </ul>
  * A case that has a ticket but is not under takeover (handed back to the bot) reuses its ticket instead
  * of opening a second one; a closed case is reopened first.
+ *
+ * <p>With flag {@code support-ticket-followup} the body may carry {@code previousTicket}: the ticket the new one
+ * continues. It is honoured only when it is the user's ({@link SupportTicketOwnership}); the new ticket then says
+ * "[Seguimiento de …]" and is linked to it, and when that ticket is closed it is not reused and the case moves to the
+ * new one.
  */
 final class SupportEscalationEndpoint {
 
@@ -83,6 +88,7 @@ final class SupportEscalationEndpoint {
   private static final String FIELD_KIND = "kind";
   private static final String FIELD_TICKET = "ticket";
   private static final String FIELD_FINDINGS = "findings";
+  private static final String FIELD_PREVIOUS_TICKET = "previousTicket";
   private static final String FIELD_ALREADY_ESCALATED = "alreadyEscalated";
   private static final String ERROR_NOT_A_SYSTEM_FAILURE = "not_a_system_failure";
   private static final String ERROR_TICKET_UNAVAILABLE = "ticket_unavailable";
@@ -152,8 +158,10 @@ final class SupportEscalationEndpoint {
         return;
       }
       try {
+        String previousTicket = SupportFeatureFlags.supportTicketFollowup(accountEmail, ctx.clientId)
+            ? body.optString(FIELD_PREVIOUS_TICKET, "").trim() : "";
         escalateLocked(chatId, body, reason, kind,
-            SupportFeatureFlags.supportJiraCreateVerify(accountEmail, ctx.clientId));
+            SupportFeatureFlags.supportJiraCreateVerify(accountEmail, ctx.clientId), previousTicket);
       } finally {
         lock.unlock();
       }
@@ -174,7 +182,7 @@ final class SupportEscalationEndpoint {
   }
 
   /** Waits up to {@link SupportConversationsServlet#escalationLockWaitMs} for the lock; false if it was not got. */
-  private static boolean tryAcquire(ReentrantLock lock) {
+  static boolean tryAcquire(ReentrantLock lock) {
     try {
       return lock.tryLock(SupportConversationsServlet.escalationLockWaitMs, TimeUnit.MILLISECONDS);
     } catch (InterruptedException e) {
@@ -202,8 +210,8 @@ final class SupportEscalationEndpoint {
   }
 
   /** The escalation proper, with the chat's lock held. */
-  private void escalateLocked(String chatId, JSONObject body, String reason, String kind, boolean createVerify)
-      throws Exception {
+  private void escalateLocked(String chatId, JSONObject body, String reason, String kind, boolean createVerify,
+      String previousTicket) throws Exception {
     SupportConversation conv = store.findConversation(chatId);
     if (conv != null && !SupportConversationsServlet.belongsToUser(conv, ctx.userId)) {
       SupportConversationsServlet.writeError(response, HttpServletResponse.SC_NOT_FOUND,
@@ -213,7 +221,10 @@ final class SupportEscalationEndpoint {
     // The files the user attached in the chat (F4): validated here, uploaded to the ticket by the escalation.
     List<SupportJiraAttachments.FileToUpload> files = SupportJiraAttachments.select(
         body.optJSONArray(SupportConversationsServlet.FIELD_ATTACHMENTS));
-    if (isEscalatedToPerson(conv)) {
+    SupportJiraTickets.Ticket previous = ownTicket(previousTicket);
+    String closedKey = closedKeyOf(previous);
+    // A case still on the ticket that is being followed up after its closure has nobody on it any more.
+    if (isEscalatedToPerson(conv) && !conv.getJiraTicketKey().equals(closedKey)) {
       replyAlreadyEscalated(conv, files);
       return;
     }
@@ -245,7 +256,10 @@ final class SupportEscalationEndpoint {
     }
 
     SupportJiraEscalation.Request req = buildEscalationRequest(conv, chatId, ctx, reason, kind, userEmail,
-        appContext);
+        appContext, closedKey);
+    if (previous != null) {
+      req.previousKey = previous.key;
+    }
     req.attachments = files;
     req.createVerify = createVerify;
     if (createVerify) {
@@ -261,6 +275,7 @@ final class SupportEscalationEndpoint {
     // A hand-off links the case AND puts it under takeover; a report's ticket is linked without the takeover
     // (the agent keeps the chat), so Jira's comments and its closure reach the chat all the same.
     req.onTicketCreated = key -> {
+      releaseClosedTicket(caseHolder[0], req.closedKey);
       caseHolder[0] = linkTicket(caseHolder[0], chatId, reason, key, null, new Date(), handOver);
       linkedEarly[0] = true;
       store.commitAndStart();
@@ -285,6 +300,43 @@ final class SupportEscalationEndpoint {
         escalationResult(result.ticketKey, false));
   }
 
+  /** The key of the ticket being followed up when it is already closed; null otherwise. */
+  private static String closedKeyOf(SupportJiraTickets.Ticket previous) {
+    return previous != null && previous.closed() ? previous.key : null;
+  }
+
+  /**
+   * The ticket {@code key} when it is the user's; null otherwise, and also when Jira cannot say (the escalation goes
+   * on without the follow-up link).
+   */
+  private SupportJiraTickets.Ticket ownTicket(String key) {
+    if (key.isEmpty()) {
+      return null;
+    }
+    try {
+      SupportJiraTickets.Ticket ticket = SupportTicketOwnership.load(store, ctx).find(key);
+      if (ticket == null) {
+        log.warn("Escalation: previousTicket ignored, not a ticket of the user");
+      }
+      return ticket;
+    } catch (SupportJiraTickets.Unavailable e) {
+      log.warn("Escalation: previousTicket ignored, it cannot be checked: {}", e.getMessage());
+      return null;
+    }
+  }
+
+  /**
+   * Lets the case go of the closed ticket the new one replaces (keeping it as the previous one), so the new ticket can
+   * be linked. Does nothing when the case follows another ticket. Saves nothing: the link that follows does.
+   */
+  static void releaseClosedTicket(SupportConversation conv, String closedKey) {
+    if (conv != null && closedKey != null && closedKey.equals(conv.getJiraTicketKey())) {
+      conv.setPreviousJiraTicketKey(closedKey);
+      conv.setJiraTicketKey(null);
+      conv.setHumanTakeover(false);
+    }
+  }
+
   /** Nothing to escalate, but files that arrive now still belong in Etendo (first: it does not
    * depend on Jira) and on the ticket (both fail-soft). */
   private void replyAlreadyEscalated(SupportConversation conv,
@@ -298,7 +350,7 @@ final class SupportEscalationEndpoint {
   }
 
   /** The app context sent by the front, plus the findings, validated together with the account's facts. */
-  private JSONObject buildAppContext(JSONObject body) throws JSONException {
+  JSONObject buildAppContext(JSONObject body) throws JSONException {
     String environment = SupportIntegrationClient.resolveEnvironment(request.getServerName());
     JSONObject frontContext = body.optJSONObject(SupportAppContext.FIELD_CONTEXT);
     JSONObject merged = frontContext == null ? new JSONObject() : new JSONObject(frontContext.toString());
@@ -444,11 +496,12 @@ final class SupportEscalationEndpoint {
   /** What to ask Jira for: reuse the case's open ticket, or create one (linked to the previous, if any). */
   private static SupportJiraEscalation.Request buildEscalationRequest(SupportConversation conv, String chatId,
       SupportConversationsServlet.AuthContext ctx, String reason, String kind, String userEmail,
-      JSONObject appContext) throws JSONException {
+      JSONObject appContext, String closedKey) throws JSONException {
     SupportJiraEscalation.Request req = new SupportJiraEscalation.Request();
     req.reporterEmail = userEmail;
     req.reason = reason;
     req.kind = kind;
+    req.closedKey = closedKey;
     JSONArray findings = appContext.optJSONArray(FIELD_FINDINGS);
     for (int i = 0; findings != null && i < findings.length(); i++) {
       req.findings.add(findings.optString(i));
@@ -456,7 +509,7 @@ final class SupportEscalationEndpoint {
     // An idea or a failure report always gets its own, new ticket: the case's ticket belongs to the person
     // hand-off and is never reused (or linked to) by a report.
     String key = conv == null || SupportJiraEscalation.isUserReport(kind) ? null : conv.getJiraTicketKey();
-    boolean hasKey = key != null && !key.isEmpty();
+    boolean hasKey = key != null && !key.isEmpty() && !key.equals(closedKey);
     boolean closed = conv != null && SupportConversationsServlet.STATUS_CLOSED.equals(conv.getStatus());
     if (hasKey && !closed) {
       req.existingKey = key;

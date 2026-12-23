@@ -229,6 +229,42 @@ final class TrialBalanceFolding {
     return result;
   }
 
+  /**
+   * {@code range} plus a zero-amount row for every row only a period carries, in {@link #fold}'s
+   * order (ETP-6293). A range across a year end leaves the closing entries out, so the result
+   * account has no row in it, yet it holds a balance from the new year on: without its row the
+   * period columns would not net to zero. The SPA lists those rows too.
+   */
+  static List<FoldedRow> withPeriodRows(List<FoldedRow> range, List<List<FoldedRow>> periods,
+      boolean grouped) {
+    Map<String, FoldedRow> byKey = new LinkedHashMap<>();
+    range.forEach(r -> byKey.put(rowKey(r), r));
+    for (List<FoldedRow> period : periods) {
+      period.forEach(r -> byKey.computeIfAbsent(rowKey(r), k -> withoutAmounts(r)));
+    }
+    List<FoldedRow> result = new ArrayList<>(byKey.values());
+    result.sort(buildComparator(grouped));
+    return result;
+  }
+
+  private static FoldedRow withoutAmounts(FoldedRow r) {
+    MutableAccumulator acc = new MutableAccumulator();
+    acc.accountNo = r.accountNo;
+    acc.accountId = r.accountId;
+    acc.accountName = r.accountName;
+    acc.dimensionValue = r.dimensionValue;
+    acc.dimensionId = r.dimensionId;
+    return new FoldedRow(acc);
+  }
+
+  /**
+   * A row's identity across the range and its periods: what {@link #fold} folds by. Not the
+   * dimension id: same-named values share a row, whose id is just the first one seen.
+   */
+  static String rowKey(FoldedRow r) {
+    return safe(r.dimensionValue) + "\u0000" + safe(r.accountNo);
+  }
+
   /** Folds one input row into its accumulator, creating the accumulator on first sight of its key. */
   private static void accumulate(Map<String, MutableAccumulator> folded, Row r, boolean grouped) {
     String dimValue = null;

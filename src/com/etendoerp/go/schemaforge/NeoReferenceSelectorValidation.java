@@ -52,6 +52,7 @@ import org.openbravo.service.json.DataToJsonConverter;
 
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.selector.meta.SelectorMeta;
+import com.etendoerp.go.schemaforge.util.DocumentDirection;
 import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
 
 /**
@@ -829,7 +830,8 @@ public final class NeoReferenceSelectorValidation {
    * The window's sales flag is the document direction when the record does not say. A flag the
    * record already carries under any casing ({@code Isreceipt}) wins: the selector reads rule
    * variables regardless of case (ETP-6452), so a window value under another casing would shadow
-   * the record's.
+   * the record's. The partner role follows only on a table that has a direction (ETP-6510): a
+   * journal takes customers and vendors alike.
    */
   private static void addWindowDirection(Tab adTab, Map<String, String> context) {
     if (adTab.getWindow() == null || adTab.getWindow().isSalesTransaction() == null) {
@@ -849,7 +851,9 @@ public final class NeoReferenceSelectorValidation {
       context.put("IsReceipt", flag);
       context.put("Isreceipt", flag);
     }
-    context.putIfAbsent(YES.equals(flag) ? "isCustomer" : "isVendor", YES);
+    if (DocumentDirection.isDeclaredBy(adTab)) {
+      context.putIfAbsent(YES.equals(flag) ? "isCustomer" : "isVendor", YES);
+    }
   }
 
   /** The field (DAL property name) refused, its target entity, the refused value and the cause. */

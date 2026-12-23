@@ -171,4 +171,17 @@ class TrialBalanceFoldingTest {
     assertTrue(TrialBalanceFolding.fold(null, false).isEmpty());
     assertTrue(TrialBalanceFolding.fold(List.of(), true).isEmpty());
   }
+
+  @Test
+  @DisplayName("rowKey is fold's own key: dimension value and account, not the dimension id")
+  void rowKeyIsDimensionValueAndAccount() {
+    assertEquals("\u0000700", rowKeyOf("700", null, null, false));
+    assertEquals("Acme\u0000700", rowKeyOf("700", "Acme", "bp-1", true));
+    assertEquals(rowKeyOf("700", "Acme", "bp-1", true), rowKeyOf("700", "Acme", "bp-2", true));
+  }
+
+  private static String rowKeyOf(String accountNo, String value, String id, boolean grouped) {
+    return TrialBalanceFolding.rowKey(TrialBalanceFolding.fold(
+        List.of(row(accountNo, "acc", "n", value, id, "1", "0", "0", "1")), grouped).get(0));
+  }
 }

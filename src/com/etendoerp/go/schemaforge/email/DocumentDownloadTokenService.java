@@ -35,6 +35,8 @@ import org.openbravo.base.exception.OBException;
 
 /**
  * Creates and validates signed download tokens tied to a successful email audit event.
+ *
+ * <p>follow-up: Rate-limit invalid document download tokens (failed attempts are not counted).</p>
  */
 public final class DocumentDownloadTokenService {
 

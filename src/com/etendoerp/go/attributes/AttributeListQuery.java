@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
+import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 
@@ -72,7 +73,7 @@ public final class AttributeListQuery {
     // A query-string id makes this a read by id, which carries no list read predicate
     // (NeoReadPredicates.forRestListGet): the page and its count must not run without it.
     if (context.isReadById()) {
-      throw new NeoRefusalException(AttributeListRequest.refusalWithRecordId(context),
+      throw new NeoRefusalException(AttributeListRequest.recordIdRefusal(),
           AttributeListRequest.MSG_WITH_RECORD_ID);
     }
     if (!CustomFieldTargets.isHeaderRequest(context)) {
@@ -100,34 +101,67 @@ public final class AttributeListQuery {
   }
 
   /**
-   * The attribute filter of a {@code ?_distinct=<field>} value fetch (ETP-6832): the same {@code exists} predicate
-   * and binds the list page ANDs onto core's query ({@link AttributeListHql}), so the values offered are those of
-   * the rows the list returns. The attribute sort does not apply: the values have their own order. The caller ran
-   * the toggle point ({@link CustomFieldsFlag#refusalForListParameters}) first.
+   * The attribute filter of a read over the list's filtered set other than the page itself: a
+   * {@code ?_distinct=<field>} value fetch (ETP-6832), a {@code _summary} fetch and the list's whole-set aggregates
+   * (ETP-6833). It is the same {@code exists} predicate and binds the list page ANDs onto core's query
+   * ({@link AttributeListHql}), so the values and totals are those of the rows the list returns. The attribute sort
+   * does not apply: neither has a row order. The caller ran the toggle point
+   * ({@link CustomFieldsFlag#refusalForListParameters}) first.
    *
-   * @param context the {@code _distinct} fetch context
+   * @param context the list read context
    * @return the predicate and its binds, or {@link NeoListNarrowing#none()} when the request names no attribute
    *     filter
    * @throws NeoRefusalException (400, keyed and worded in the request language) when an attribute parameter is
    *     invalid
    */
-  public static NeoListNarrowing distinctNarrowing(NeoContext context) {
+  public static NeoListNarrowing narrowing(NeoContext context) {
     if (!AttributeListRequest.applies(context.getQueryParams())) {
       return NeoListNarrowing.none();
     }
-    // The window check already ran at the toggle point (CustomFieldsListContributor#distinctNarrowing).
+    // The window check already ran at the toggle point (CustomFieldsListContributor#listNarrowing).
     AttributeListHql hql = hql(context);
     return NeoListNarrowing.of(hql.getPredicate(), hql.getCountBinds());
   }
 
+  /**
+   * The predicate of one attribute condition of the list's {@code criteria} tree (ETP-6828), which core ORs or ANDs
+   * with the native ones around it. The caller ran the toggle point first.
+   *
+   * @param context   the list read context
+   * @param condition the condition, in the form of an {@code attrFilters} entry
+   * @param index     zero-based position among the request's criteria conditions
+   * @return the predicate and its binds
+   * @throws NeoRefusalException (400, keyed and worded in the request language) when it is invalid or one too many
+   */
+  static NeoListNarrowing criteriaPredicate(NeoContext context, JSONObject condition, int index) {
+    if (index >= AttributeListRequest.MAX_FILTERS) {
+      throw AttributeListRequest.invalid(AttributeListRequest.MSG_TOO_MANY_FILTERS,
+          AttributeListRequest.CRITERIA_FILTER, AttributeListRequest.MAX_FILTERS);
+    }
+    requireClientAndOrganization(context);
+    SFSpec targetSpec = context.getSfEntity().getETGOSFSpec();
+    AttributeListRequest.Filter filter = AttributeListRequest.parseFilterObject(condition,
+        AttributeListRequest.CRITERIA_FILTER, id -> definition(id, targetSpec));
+    AttributeListHql hql = AttributeListHql.ofCriteria(filter, index, readableOrganizations());
+    return NeoListNarrowing.of(hql.getPredicate(), hql.getCountBinds());
+  }
+
+  /** The fragments read {@code e.client} and {@code e.organization}: the listed table must carry them. */
+  private static void requireClientAndOrganization(NeoContext context) {
+    AttributeTargetResolver.entity(context.getAdTab() == null ? null : context.getAdTab().getTable());
+  }
+
+  private static List<String> readableOrganizations() {
+    return Arrays.asList(OBContext.getOBContext().getReadableOrganizations());
+  }
+
   /** The attribute fragments of a header list request: its definitions resolved, its parameters parsed. */
   private static AttributeListHql hql(NeoContext context) {
-    // The fragments read e.client and e.organization: the listed table must carry them.
-    AttributeTargetResolver.entity(context.getAdTab() == null ? null : context.getAdTab().getTable());
+    requireClientAndOrganization(context);
     SFSpec targetSpec = context.getSfEntity().getETGOSFSpec();
     AttributeListRequest request = AttributeListRequest.parse(context.getQueryParams(),
         id -> definition(id, targetSpec));
-    return AttributeListHql.build(request, Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
+    return AttributeListHql.build(request, readableOrganizations());
   }
 
   /** The definition must be active, belong to the request's window (spec) and to a readable client. */

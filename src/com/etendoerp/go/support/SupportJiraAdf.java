@@ -33,6 +33,8 @@ final class SupportJiraAdf {
   private static final String TEXT = "text";
   private static final String TYPE = "type";
   private static final String CONTENT = "content";
+  private static final String STRONG = "strong";
+  static final String ADDITION_TITLE = "El usuario agrega desde el chat";
   private static final Pattern INLINE = Pattern.compile("(\\*\\*[^*\\n]+\\*\\*|`[^`\\n]+`)");
 
   private SupportJiraAdf() {
@@ -42,10 +44,25 @@ final class SupportJiraAdf {
   static JSONObject transcript(List<String> turns) {
     try {
       JSONArray blocks = new JSONArray();
-      blocks.put(paragraph(new JSONArray().put(textNode(SupportJiraEscalation.TRANSCRIPT_TITLE, "strong"))));
+      blocks.put(paragraph(new JSONArray().put(textNode(SupportJiraEscalation.TRANSCRIPT_TITLE, STRONG))));
       for (String turn : turns) {
         blocks.put(paragraph(plainNodes(turn)));
       }
+      return doc(blocks);
+    } catch (JSONException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  /**
+   * The public comment with what the user adds to an open ticket (flag support-ticket-followup): a bold title and the
+   * text as they wrote it, with no markdown interpretation.
+   */
+  static JSONObject addition(String text) {
+    try {
+      JSONArray blocks = new JSONArray();
+      blocks.put(paragraph(new JSONArray().put(textNode(ADDITION_TITLE, STRONG))));
+      blocks.put(paragraph(plainNodes(text)));
       return doc(blocks);
     } catch (JSONException e) {
       throw new IllegalStateException(e);
@@ -117,7 +134,7 @@ final class SupportJiraAdf {
       }
       String part = m.group();
       if (part.startsWith("**")) {
-        nodes.put(textNode(part.substring(2, part.length() - 2), "strong"));
+        nodes.put(textNode(part.substring(2, part.length() - 2), STRONG));
       } else {
         nodes.put(textNode(part.substring(1, part.length() - 1), "code"));
       }

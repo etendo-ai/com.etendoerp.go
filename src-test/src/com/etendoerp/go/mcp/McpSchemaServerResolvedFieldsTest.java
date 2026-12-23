@@ -98,6 +98,7 @@ import com.etendoerp.go.schemaforge.selector.policy.NeoSelectorPolicy;
  * @covers com.etendoerp.go.schemaforge.SalesOrderLineHandler
  * @covers com.etendoerp.go.schemaforge.FinancialAccountHandler
  * @covers com.etendoerp.go.mcp.McpSchemaCreateView
+ * @covers com.etendoerp.go.mcp.McpSchemaResponseHints
  */
 @DisplayName("ETP-5368 / ETP-5535 — server-resolved fields in view:\"create\" and etendo_create")
 class McpSchemaServerResolvedFieldsTest {
@@ -767,5 +768,65 @@ class McpSchemaServerResolvedFieldsTest {
     fieldObj.put("readOnly", false);
     fieldObj.put(McpSchemaFieldBuilder.KEY_USER_REQUIRED, userRequired);
     return fieldObj;
+  }
+
+  // ── ETP-6105: audit dates in view:"full" ────────────────────────────────
+
+  @Test
+  @DisplayName("withAuditDates appends read-only datetime created/updated without touching the input")
+  void auditDatesAreAppended() throws Exception {
+    JSONArray input = new JSONArray().put(field("phone", false));
+
+    JSONArray all = McpSchemaResponseHints.withAuditDates(input, traceable(true));
+
+    assertEquals(1, input.length());
+    assertEquals(3, all.length());
+    assertEquals("created", all.getJSONObject(1).getString("name"));
+    assertEquals("updated", all.getJSONObject(2).getString("name"));
+    for (int i = 1; i < 3; i++) {
+      assertTrue(all.getJSONObject(i).getBoolean("readOnly"));
+      assertEquals("datetime", all.getJSONObject(i).getString("type"));
+    }
+  }
+
+  @Test
+  @DisplayName("withAuditDates does not duplicate a field the schema already names")
+  void auditDatesAreNotDuplicated() throws Exception {
+    JSONArray all = McpSchemaResponseHints.withAuditDates(
+        new JSONArray().put(field("created", false)).put(field("updated", false)), traceable(true));
+
+    assertEquals(2, all.length());
+  }
+
+  @Test
+  @DisplayName("withAuditDates adds nothing to an entity without audit columns")
+  void auditDatesNeedATraceableEntity() throws Exception {
+    JSONArray input = new JSONArray().put(field("phone", false));
+
+    assertEquals(1, McpSchemaResponseHints.withAuditDates(input, traceable(false)).length());
+    assertEquals(1, McpSchemaResponseHints.withAuditDates(input, null).length());
+  }
+
+  private static Entity traceable(boolean value) {
+    Entity entity = mock(Entity.class);
+    when(entity.isTraceable()).thenReturn(value);
+    return entity;
+  }
+
+  /** {@code handleSchema} needs a live DAL, so the call is pinned at its call site. */
+  @Test
+  @DisplayName("handleSchema adds the audit dates after view:\"create\"")
+  void handleSchemaAddsTheAuditDatesToTheFullViewOnly() {
+    String body = McpSourceScanner.methodBody(McpSourceScanner.read(ROUTER), "handleSchema");
+
+    Matcher union = UNION.matcher(body);
+    assertTrue(union.find());
+    int createView = body.indexOf("buildResponse(", union.end());
+    Matcher call = Pattern.compile(
+        "fieldsArray\\s*=\\s*McpSchemaResponseHints\\.withAuditDates\\(fieldsArray, dalEntity\\)")
+        .matcher(body);
+    assertTrue(call.find(), "handleSchema must add the audit dates");
+    assertTrue(createView >= 0 && createView < call.start(),
+        "view:\"create\" must be answered before the audit dates are added");
   }
 }

@@ -142,4 +142,27 @@ class SupportFeatureFlagsTest {
       }
     }
   }
+
+  @Test
+  @DisplayName("Ticket follow-up needs native support, the roadmap tool and its own flag; off is the default")
+  void ticketFollowupNeedsTheRoadmapTool() {
+    String[] chain = { GoFeatureFlags.FLAG_UNIFIED_SUPPORT_COPILOT, GoFeatureFlags.FLAG_COPILOT_NATIVE_SUPPORT,
+        GoFeatureFlags.FLAG_SUPPORT_ROADMAP_TOOL, GoFeatureFlags.FLAG_SUPPORT_TICKET_FOLLOWUP };
+    for (String missing : chain) {
+      try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+        for (String key : chain) {
+          flags.when(() -> GoFeatureFlags.isEnabled(eq(key), any(FeatureFlagContext.class)))
+              .thenReturn(!key.equals(missing));
+        }
+        assertFalse(SupportFeatureFlags.supportTicketFollowup("a@b.c", "C1"), "off without " + missing);
+      }
+    }
+    try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+      assertFalse(SupportFeatureFlags.supportTicketFollowup("a@b.c", "C1"), "everything off is the default");
+      for (String key : chain) {
+        flags.when(() -> GoFeatureFlags.isEnabled(eq(key), any(FeatureFlagContext.class))).thenReturn(true);
+      }
+      assertTrue(SupportFeatureFlags.supportTicketFollowup("a@b.c", "C1"), "all on");
+    }
+  }
 }

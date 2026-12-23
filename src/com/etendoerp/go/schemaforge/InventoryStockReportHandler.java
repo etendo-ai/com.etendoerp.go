@@ -44,7 +44,8 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  *
  * <p>ETP-6711: with {@code includeZeroStock} the report also lists the stockable products
  * ({@code isstocked = 'Y'} and {@code producttype = 'I'}) that never had a stock movement, in a
- * second query. Those rows belong to no warehouse and carry {@code noStockHistory: true}.</p>
+ * second query. Those rows belong to no warehouse and carry {@code noStockHistory: true}; a product
+ * with a cost shows it with valuation 0, one without a cost has neither.</p>
  *
  * <p>Bound by {@code @NeoExtension} since ETP-6711 (the report dispatch builds the context with
  * {@code entityName = specName}, so spec and entity are both {@code inventory-stock-report}).</p>
@@ -95,8 +96,9 @@ public class InventoryStockReportHandler implements NeoHandler {
             "Include product/warehouse pairs whose on-hand quantity is zero but that had stock "
                 + "movements in that warehouse. Also include the stockable products (stocked "
                 + "items) that never had a stock movement in any warehouse: those rows have no "
-                + "warehouse (null), quantity 0, no cost or valuation and noStockHistory = true; "
-                + "they are not affected by the warehouse filter. A requested product that never "
+                + "warehouse (null), quantity 0, its unit cost and valuation 0 (both null when the "
+                + "product has no cost) and noStockHistory = true; they are not affected by the "
+                + "warehouse filter. A requested product that never "
                 + "moved is reported under requested.products.noStock. Default: false.")));
   }
 
@@ -309,7 +311,8 @@ public class InventoryStockReportHandler implements NeoHandler {
    * that have no {@code m_transaction} at all, in any warehouse. Same product-side visibility as
    * the main query (client, org tree or org '0', no system category) and the same product and
    * category filters, but never the warehouse filter: such a product belongs to no warehouse.
-   * Columns: category, search key, name, uom, product id.
+   * Columns: category, search key, name, uom, product id, unit cost ({@code etgo_product_cost},
+   * the function the main query uses; null when the product has no cost).
    */
   private static List<Object[]> findNeverMovedStockableProducts(List<String> productIds,
       List<String> categoryIds, String clientId, Set<String> orgTree, String language) {
@@ -318,7 +321,8 @@ public class InventoryStockReportHandler implements NeoHandler {
         + "p.value AS product_search_key, "
         + "p.name AS product_name, "
         + "COALESCE(uomt.name, uom.name, '') AS uom_name, "
-        + "p.m_product_id AS product_id "
+        + "p.m_product_id AS product_id, "
+        + "etgo_product_cost(p.m_product_id) AS unit_cost "
         + "FROM m_product p "
         + "LEFT JOIN c_uom uom ON uom.c_uom_id = p.c_uom_id "
         + "LEFT JOIN c_uom_trl uomt ON uomt.c_uom_id = uom.c_uom_id AND uomt.ad_language = :lang "
@@ -341,8 +345,8 @@ public class InventoryStockReportHandler implements NeoHandler {
   }
 
   /**
-   * Appends the never-moved products to the response data: no warehouse, zero quantity, no cost
-   * or valuation, flagged {@code noStockHistory}. Rows of the main query carry
+   * Appends the never-moved products to the response data: no warehouse, zero quantity, their
+   * unit cost and a zero valuation (both null without a cost), flagged {@code noStockHistory}. Rows of the main query carry
    * {@code noStockHistory: false}.
    */
   private static void appendNeverMovedRows(JSONArray data, List<Object[]> neverMoved)
@@ -355,8 +359,9 @@ public class InventoryStockReportHandler implements NeoHandler {
       item.put("product", row[2]);
       item.put("uom", row[3]);
       item.put("qtyOnHand", BigDecimal.ZERO);
-      item.put("unitCost", JSONObject.NULL);
-      item.put("totalValuation", JSONObject.NULL);
+      boolean hasCost = row[5] != null;
+      item.put("unitCost", hasCost ? toBigDecimal(row[5]) : JSONObject.NULL);
+      item.put("totalValuation", hasCost ? BigDecimal.ZERO : JSONObject.NULL);
       item.put(KEY_PRODUCT_ID, row[4]);
       item.put(KEY_NO_STOCK_HISTORY, true);
       data.put(item);

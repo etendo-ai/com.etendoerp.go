@@ -49,6 +49,51 @@ public interface NeoPrintableDataBuilder {
   String document();
 
   /**
+   * Identifies the root entity the printable endpoint must authorize before building the data.
+   *
+   * @return the name of the entity that holds the document header
+   */
+  String headerEntity();
+
+  /** Order-family previews may display a rate resolved from the record and the current session. */
+  interface WithExchangeRate extends NeoPrintableDataBuilder {
+    /**
+     * Builds the preview data with optional dual-currency display.
+     *
+     * @param recordId the document ID already authorized for the current user
+     * @param showExchangeRate whether to include the exchange rate when available
+     * @return the document data for the preview template
+     * @throws PrintableDataException if the document cannot be read or its data cannot be built
+     */
+    JSONObject build(String recordId, boolean showExchangeRate) throws PrintableDataException;
+
+    @Override
+    default JSONObject build(String recordId) throws PrintableDataException {
+      return build(recordId, false);
+    }
+  }
+
+  /**
+   * Finds the registered server builder for a printable.
+   *
+   * @param document the printable key declared in the document configuration
+   * @param builders the registered server builders to search
+   * @return the unique matching builder, or {@code null} if none or more than one match
+   */
+  static NeoPrintableDataBuilder find(String document, Iterable<NeoPrintableDataBuilder> builders) {
+    NeoPrintableDataBuilder found = null;
+    for (NeoPrintableDataBuilder candidate : builders) {
+      if (document.equals(candidate.document())) {
+        if (found != null) {
+          return null;
+        }
+        found = candidate;
+      }
+    }
+    return found;
+  }
+
+  /**
    * The document's data, in the shape the browser's builder returns (labels excluded: they come
    * from the manifest).
    *

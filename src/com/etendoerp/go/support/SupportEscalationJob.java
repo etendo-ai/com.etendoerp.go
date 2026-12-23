@@ -249,8 +249,10 @@ final class SupportEscalationJob {
       // and later a person's comments and the closure) look the case up by key. A report is linked too, only
       // without the takeover.
       req.onTicketCreated = key -> {
+        SupportConversation current = store.findConversation(chatId);
+        SupportEscalationEndpoint.releaseClosedTicket(current, req.closedKey);
         linkedCase = new SupportEscalationEndpoint(store, null, null, ctx).linkTicket(
-            store.findConversation(chatId), chatId, reason, key, null, new Date(), handOver());
+            current, chatId, reason, key, null, new Date(), handOver());
         linkedEarly = true;
         store.commitAndClose();
       };

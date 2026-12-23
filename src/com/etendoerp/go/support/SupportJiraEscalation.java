@@ -98,7 +98,7 @@ final class SupportJiraEscalation {
   static final long RECOVERY_WAIT_MS = 2_000;
   /** The unique reference a verified creation puts at the end of the description (letters and digits only, so a text search finds it as one word). */
   static final String REFERENCE_PREFIX = "etgoreq";
-  private static final long STEP_TIMEOUT_MS = 4_000;
+  static final long STEP_TIMEOUT_MS = 4_000;
   private static final long MIN_TIMEOUT_MS = 1_000;
 
   static final int MAX_SUMMARY = 255;
@@ -111,7 +111,7 @@ final class SupportJiraEscalation {
   static final String TRANSCRIPT_TITLE = "Conversación con el asistente";
 
   /** Jira issue REST path; the same setting {@link SupportIntegrationClient} reads, so both stay in step. */
-  private static final String JIRA_ISSUE_PATH = ConfigPropertyReader.readConfigValue(
+  static final String JIRA_ISSUE_PATH = ConfigPropertyReader.readConfigValue(
       "support.jira.issuePath", "ETGO_SUPPORT_JIRA_ISSUE_PATH", "/rest/api/3/issue/");
   private static final String HEADER_CONTENT_TYPE = "Content-Type";
   private static final String HEADER_AUTHORIZATION = "Authorization";
@@ -335,6 +335,11 @@ final class SupportJiraEscalation {
     String kind = KIND_PERSON;
     /** The ticket this one continues (a reopened case): linked with "Relates". */
     String previousKey;
+    /**
+     * A closed ticket the new one replaces on the case (flag support-ticket-followup): the case lets go of it when the
+     * new ticket is linked, and not before, so a failed creation changes nothing.
+     */
+    String closedKey;
     /** The case already has a ticket that was not escalated: reuse it instead of creating another. */
     String existingKey;
     /** The Copilot chat as labelled turns ("Cliente: …"); empty = no comment. */
@@ -498,7 +503,7 @@ final class SupportJiraEscalation {
 
   // --- Jira calls (ports of jira_client.py) ---
 
-  private static Duration timeout(long capMs, long deadlineNanos) {
+  static Duration timeout(long capMs, long deadlineNanos) {
     long left = (deadlineNanos - nanoClock.getAsLong()) / 1_000_000L;
     return Duration.ofMillis(Math.max(MIN_TIMEOUT_MS, Math.min(capMs, left)));
   }
@@ -683,7 +688,8 @@ final class SupportJiraEscalation {
     }
   }
 
-  private static void postComment(String base, String key, JSONObject adf, boolean internal, long deadline) {
+  /** Posts one comment; true when Jira accepted it (a refusal is logged). */
+  static boolean postComment(String base, String key, JSONObject adf, boolean internal, long deadline) {
     try {
       JSONObject property = new JSONObject().put("key", "sd.public.comment")
           .put("value", new JSONObject().put("internal", internal));
@@ -694,8 +700,10 @@ final class SupportJiraEscalation {
         log.warn("Jira {} comment on {} FAILED ← {}: {}", internal ? "internal" : "public", key, r.status,
             abbreviate(r.body));
       }
+      return r.ok();
     } catch (JSONException e) {
       log.warn("Jira comment on {} not built: {}", key, e.getMessage());
+      return false;
     }
   }
 
@@ -881,7 +889,7 @@ final class SupportJiraEscalation {
 
   // --- small helpers ---
 
-  private static String stripTrailingSlash(String url) {
+  static String stripTrailingSlash(String url) {
     String u = url == null ? "" : url;
     return u.endsWith("/") ? u.substring(0, u.length() - 1) : u;
   }
