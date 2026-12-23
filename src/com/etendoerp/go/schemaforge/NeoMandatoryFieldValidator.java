@@ -20,21 +20,30 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.FlushMode;
+import org.hibernate.criterion.ProjectionList;
+import org.hibernate.criterion.Projections;
+import org.hibernate.criterion.Restrictions;
 import org.openbravo.base.exception.OBException;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.model.Property;
+import org.openbravo.base.structure.BaseOBObject;
+import org.openbravo.dal.service.OBCriteria;
+import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.datamodel.Column;
 import org.openbravo.model.ad.ui.Tab;
 
 /**
- * Finds user-submitted mandatory fields that still have no value after default injection.
+ * Finds the mandatory fields a write would leave without a value: on a create, the ones still empty
+ * after default injection; on an update, the ones whose stored value the caller is clearing.
  */
 public final class NeoMandatoryFieldValidator {
 
@@ -43,7 +52,119 @@ public final class NeoMandatoryFieldValidator {
   private static final Set<String> SAFE_PRIMITIVE_REFS = Collections.unmodifiableSet(
       new HashSet<>(Arrays.asList("22", "29", "12", "11", "20")));
 
+  /**
+   * Request attribute with the body keys ({@code Set<String>}, as spelled by the caller) that
+   * arrived empty on an update. Absent when nothing arrived empty.
+   */
+  static final String ATTR_FIELDS_SENT_EMPTY = "neo.mandatory.fieldsSentEmpty";
+  private static final String DATA_WRAPPER = "data";
+
   private NeoMandatoryFieldValidator() {
+  }
+
+  /**
+   * Remembers which fields of an update arrived empty ({@code null}, {@code ""} or only spaces).
+   * Must run before any customization: a pre-hook edits the same body in place, and a field it
+   * blanks is not the caller's.
+   *
+   * @param context the update context, with the body as the client sent it (possibly wrapped under
+   *                {@code data})
+   */
+  static void rememberFieldsSentEmpty(NeoContext context) {
+    JSONObject body = context.getRequestBody();
+    if (body == null) {
+      return;
+    }
+    JSONObject wrapped = body.optJSONObject(DATA_WRAPPER);
+    JSONObject source = wrapped != null ? wrapped : body;
+    Set<String> sentEmpty = new HashSet<>();
+    Iterator<?> keys = source.keys();
+    while (keys.hasNext()) {
+      String key = String.valueOf(keys.next());
+      if (isEmptyValue(source.opt(key))) {
+        sentEmpty.add(key);
+      }
+    }
+    if (!sentEmpty.isEmpty()) {
+      context.setAttribute(ATTR_FIELDS_SENT_EMPTY, sentEmpty);
+    }
+  }
+
+  /**
+   * Finds the mandatory fields an update would clear: the caller sent them empty, they are still
+   * empty in the body about to be saved, their AD column is mandatory and the record holds a value
+   * for them. An empty value sent over an already empty one clears nothing and is not reported, so
+   * a record saved before the column was mandatory can still be edited.
+   *
+   * <p>Numbers and booleans are checked too: only a create has a server fallback for them.
+   *
+   * @param context the update context, after {@link #rememberFieldsSentEmpty}
+   * @param body    the filtered body about to be saved, keyed by DAL property name
+   * @param filter  the entity's field filter, which maps the caller's keys to property names
+   * @return the DAL property names being cleared; empty when the update may proceed
+   */
+  static List<String> findClearedMandatoryFields(NeoContext context, JSONObject body,
+      NeoFieldFilter filter) {
+    Object sentEmpty = context.getAttribute(ATTR_FIELDS_SENT_EMPTY);
+    Tab adTab = context.getAdTab();
+    if (!(sentEmpty instanceof Set) || body == null || adTab == null || adTab.getTable() == null) {
+      return Collections.emptyList();
+    }
+    Set<String> stillEmpty = new HashSet<>();
+    for (Object key : (Set<?>) sentEmpty) {
+      String propertyName = filter.resolveWritablePropName((String) key);
+      if (body.has(propertyName) && isMissingValue(body, propertyName)) {
+        stillEmpty.add(propertyName);
+      }
+    }
+    Entity dalEntity = stillEmpty.isEmpty() ? null
+        : ModelProvider.getInstance().getEntityByTableId(adTab.getTable().getId());
+    if (dalEntity == null) {
+      return Collections.emptyList();
+    }
+    List<Property> candidates = new ArrayList<>();
+    for (Column column : adTab.getTable().getADColumnList()) {
+      Property property = resolveMandatoryProperty(column, dalEntity);
+      if (property != null && !property.isComputedColumn()
+          && stillEmpty.contains(property.getName())) {
+        candidates.add(property);
+      }
+    }
+    return candidates.isEmpty() ? Collections.emptyList()
+        : withStoredValue(dalEntity, context.getRecordId(), candidates);
+  }
+
+  /**
+   * The names of the properties the record holds a value for. Reads the columns, not the session's
+   * object, which a hook or callout may have changed already, and without flushing such changes.
+   * The criteria filters by readable client and organization: a record out of reach yields nothing
+   * here and gets its usual answer from the save.
+   */
+  private static List<String> withStoredValue(Entity dalEntity, String recordId,
+      List<Property> properties) {
+    ProjectionList columns = Projections.projectionList();
+    for (Property property : properties) {
+      columns.add(Projections.property(
+          property.isPrimitive() ? property.getName() : property.getName() + ".id"));
+    }
+    OBCriteria<BaseOBObject> criteria = OBDal.getInstance().createCriteria(dalEntity.getName());
+    criteria.setFilterOnActive(false);
+    criteria.add(Restrictions.eq(BaseOBObject.ID, recordId));
+    criteria.setProjection(columns);
+    criteria.setFlushMode(FlushMode.MANUAL);
+    Object row = criteria.uniqueResult();
+    if (row == null) {
+      return Collections.emptyList();
+    }
+    // A single projected column comes back as the bare value, several as an array.
+    Object[] stored = row instanceof Object[] ? (Object[]) row : new Object[] { row };
+    List<String> names = new ArrayList<>();
+    for (int i = 0; i < stored.length; i++) {
+      if (!isEmptyValue(stored[i])) {
+        names.add(properties.get(i).getName());
+      }
+    }
+    return names;
   }
 
   /**
@@ -91,7 +212,8 @@ public final class NeoMandatoryFieldValidator {
   private static void collectMissingFields(JSONObject body, Tab adTab,
       Set<String> userSubmittedFields, List<String> missing, Entity dalEntity) {
     for (Column column : adTab.getTable().getADColumnList()) {
-      Property property = resolveMandatoryProperty(column, dalEntity);
+      Property property = isSafePrimitive(column) ? null
+          : resolveMandatoryProperty(column, dalEntity);
       if (property == null) {
         continue;
       }
@@ -105,8 +227,7 @@ public final class NeoMandatoryFieldValidator {
 
   private static Property resolveMandatoryProperty(Column column, Entity dalEntity) {
     if (!column.isActive() || !column.isMandatory()
-        || Boolean.TRUE.equals(column.isKeyColumn()) || isSafePrimitive(column)
-        || isAuditColumn(column)) {
+        || Boolean.TRUE.equals(column.isKeyColumn()) || isAuditColumn(column)) {
       return null;
     }
     Property property = dalEntity.getPropertyByColumnName(column.getDBColumnName());
@@ -136,10 +257,10 @@ public final class NeoMandatoryFieldValidator {
   }
 
   private static boolean isMissingValue(JSONObject body, String propertyName) {
-    if (!body.has(propertyName)) {
-      return true;
-    }
-    Object value = body.opt(propertyName);
+    return isEmptyValue(body.opt(propertyName));
+  }
+
+  private static boolean isEmptyValue(Object value) {
     return value == null || JSONObject.NULL.equals(value)
         || (value instanceof String && ((String) value).trim().isEmpty());
   }

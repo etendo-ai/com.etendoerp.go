@@ -31,6 +31,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -45,19 +46,30 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.stubbing.Answer;
+import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
+import org.openbravo.base.model.Property;
+import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.datamodel.Column;
+import org.openbravo.model.ad.datamodel.Table;
+import org.openbravo.model.ad.domain.Reference;
 import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.service.json.DefaultJsonDataService;
 
@@ -98,6 +110,7 @@ import com.etendoerp.go.schemaforge.util.NeoTypeCoercionHelper;
  * single and through {@code /batch} saves what the real {@code BusinessPartnerHandler} leaves.</p>
  *
  * @covers com.etendoerp.go.schemaforge.NeoCrudHandler
+ * @covers com.etendoerp.go.schemaforge.NeoMandatoryFieldValidator
  * @covers com.etendoerp.go.schemaforge.BatchService
  * @covers com.etendoerp.go.schemaforge.BusinessPartnerHandler
  */
@@ -832,6 +845,184 @@ class NeoCrudHandlerBatchQualifierTest {
       service.executeBatch(operations);
 
       assertOnlyCallerBillingFieldsSaved(saved);
+    }
+  }
+
+  /** Clearing a mandatory field on an update, which the database may well allow. */
+  @Nested
+  @DisplayName("update: a mandatory field that holds a value cannot be cleared")
+  class UpdateClearingAMandatoryField {
+
+    private static final String AMOUNT_REFERENCE = "12";
+    private static final String DATE_REFERENCE = "15";
+    private static final String SEARCH_REFERENCE = "30";
+
+    private final Tab adTab = mock(Tab.class);
+    private final Entity dalEntity = mock(Entity.class);
+    private final List<Column> columns = new ArrayList<>();
+    private final OBDal obDal = mock(OBDal.class);
+    @SuppressWarnings("unchecked")
+    private final OBCriteria<BaseOBObject> criteria = mock(OBCriteria.class);
+
+    /** The API key differs from the DAL name on purpose: the caller's keys must be translated. */
+    private void column(String apiKey, String property, String referenceId, boolean mandatory) {
+      Reference reference = mock(Reference.class);
+      when(reference.getId()).thenReturn(referenceId);
+      Column column = mock(Column.class);
+      when(column.isActive()).thenReturn(true);
+      when(column.isMandatory()).thenReturn(mandatory);
+      when(column.isKeyColumn()).thenReturn(false);
+      when(column.getReference()).thenReturn(reference);
+      when(column.getDBColumnName()).thenReturn("COL_" + apiKey);
+      Property dalProperty = mock(Property.class);
+      when(dalProperty.getName()).thenReturn(property);
+      when(dalProperty.isPrimitive()).thenReturn(!SEARCH_REFERENCE.equals(referenceId));
+      when(dalEntity.getPropertyByColumnName("COL_" + apiKey)).thenReturn(dalProperty);
+      columns.add(column);
+    }
+
+    /** Runs the update for a body the client sent; {@code hook} plays the pre-hook. */
+    private Throwable update(JSONObject body, Consumer<JSONObject> hook, List<JSONObject> saved)
+        throws Exception {
+      Table table = mock(Table.class);
+      when(table.getId()).thenReturn("TABLE-1");
+      when(table.getADColumnList()).thenReturn(columns);
+      when(adTab.getTable()).thenReturn(table);
+      when(dalEntity.getName()).thenReturn("Partner");
+      ModelProvider provider = mock(ModelProvider.class);
+      when(provider.getEntityByTableId("TABLE-1")).thenReturn(dalEntity);
+      when(obDal.<BaseOBObject>createCriteria("Partner")).thenReturn(criteria);
+      NeoFieldFilter filter = mock(NeoFieldFilter.class);
+      when(filter.resolveWritablePropName(anyString()))
+          .thenAnswer(inv -> "limit".equals(inv.getArgument(0)) ? "creditLimit"
+              : inv.getArgument(0));
+      when(filter.filterWriteRequest(any())).thenAnswer(inv -> {
+        JSONObject sent = inv.getArgument(0);
+        JSONObject target = sent.optJSONObject("data") != null ? sent.getJSONObject("data") : sent;
+        if (target.has("limit")) {
+          target.put("creditLimit", target.remove("limit"));
+        }
+        return target;
+      });
+      NeoContext context = updateContext(adTab, body);
+      NeoMandatoryFieldValidator.rememberFieldsSentEmpty(context);
+      hook.accept(body);
+
+      try (UpdatePipeline pipeline = new UpdatePipeline();
+           MockedStatic<ModelProvider> model = mockStatic(ModelProvider.class);
+           MockedStatic<OBDal> dal = mockStatic(OBDal.class)) {
+        model.when(ModelProvider::getInstance).thenReturn(provider);
+        dal.when(OBDal::getInstance).thenReturn(obDal);
+        Throwable raised = executeUpdateToTheJsonService(context, filter);
+        saved.addAll(pipeline.saved);
+        return raised;
+      }
+    }
+
+    private void assertRefused(JSONObject body, String... fields) throws Exception {
+      List<JSONObject> saved = new ArrayList<>();
+      try (MockedStatic<NeoErrorResponses> errors = mockStatic(NeoErrorResponses.class)) {
+        Throwable raised = update(body, sent -> { }, saved);
+
+        MissingRequiredFieldsException refusal = assertInstanceOf(
+            MissingRequiredFieldsException.class, raised);
+        assertEquals(List.of(fields), refusal.getFields());
+        assertTrue(saved.isEmpty(), "nothing is saved");
+        errors.verify(NeoErrorResponses::rollbackUnlessBatchOwned);
+      }
+    }
+
+    private void assertSaved(JSONObject body, Consumer<JSONObject> hook)
+        throws Exception {
+      List<JSONObject> saved = new ArrayList<>();
+      try (MockedStatic<NeoErrorResponses> errors = mockStatic(NeoErrorResponses.class)) {
+        // The JSON service is null: reaching it is what "accepted" looks like here.
+        assertInstanceOf(NullPointerException.class, update(body, hook, saved));
+        assertEquals(1, saved.size());
+        errors.verify(NeoErrorResponses::rollbackUnlessBatchOwned, never());
+      }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "null", "\"\"", "\"   \"" })
+    @DisplayName("null, an empty string and spaces are refused over a stored amount")
+    void clearingAStoredAmountIsRefused(String sent) throws Exception {
+      column("limit", "creditLimit", AMOUNT_REFERENCE, true);
+      when(criteria.uniqueResult()).thenReturn(new BigDecimal("500"));
+
+      assertRefused(new JSONObject("{\"limit\":" + sent + "}"), "creditLimit");
+    }
+
+    @Test
+    @DisplayName("a body wrapped under data is checked the same way")
+    void aWrappedBodyIsChecked() throws Exception {
+      column("limit", "creditLimit", AMOUNT_REFERENCE, true);
+      when(criteria.uniqueResult()).thenReturn(new BigDecimal("500"));
+
+      assertRefused(new JSONObject("{\"data\":{\"limit\":null}}"), "creditLimit");
+    }
+
+    @Test
+    @DisplayName("every cleared field is named; one already empty is not")
+    void everyClearedFieldIsNamed() throws Exception {
+      column("limit", "creditLimit", AMOUNT_REFERENCE, true);
+      column("promised", "promised", DATE_REFERENCE, true);
+      column("product", "product", SEARCH_REFERENCE, true);
+      column("note", "note", "10", true);
+      when(criteria.uniqueResult()).thenReturn(
+          new Object[] { new BigDecimal("0"), null, "PROD-1", "  " });
+
+      assertRefused(new JSONObject(
+          "{\"limit\":null,\"promised\":null,\"product\":null,\"note\":null}"),
+          "creditLimit", "product");
+    }
+
+    @Test
+    @DisplayName("an old NULL sent back is accepted")
+    void aStoredNullSentBackIsAccepted() throws Exception {
+      column("limit", "creditLimit", AMOUNT_REFERENCE, true);
+      when(criteria.uniqueResult()).thenReturn(null);
+
+      assertSaved(new JSONObject("{\"limit\":null}"), sent -> { });
+      verify(criteria).uniqueResult();
+    }
+
+    @Test
+    @DisplayName("a value the hook fills in is accepted, without reading the record")
+    void aFieldTheHookFillsIsAccepted() throws Exception {
+      column("promised", "promised", DATE_REFERENCE, true);
+
+      assertSaved(new JSONObject("{\"promised\":null}"), sent -> put(sent, "9999-12-31"));
+      verify(obDal, never()).createCriteria(anyString());
+    }
+
+    @Test
+    @DisplayName("a value the hook blanks is not blamed on the caller")
+    void aFieldTheHookBlanksIsNotTheCallers() throws Exception {
+      column("promised", "promised", DATE_REFERENCE, true);
+
+      assertSaved(new JSONObject("{\"promised\":\"2026-12-23\"}"),
+          sent -> put(sent, JSONObject.NULL));
+      verify(obDal, never()).createCriteria(anyString());
+    }
+
+    @Test
+    @DisplayName("optional and untouched fields are left alone, without reading the record")
+    void optionalAndUntouchedFieldsAreNotChecked() throws Exception {
+      column("limit", "creditLimit", AMOUNT_REFERENCE, true);
+      column("note", "note", "10", false);
+
+      assertSaved(new JSONObject("{\"note\":null}"), sent -> { });
+      assertSaved(new JSONObject("{\"note\":\"hello\"}"), sent -> { });
+      verify(obDal, never()).createCriteria(anyString());
+    }
+
+    private void put(JSONObject body, Object value) {
+      try {
+        body.put("promised", value);
+      } catch (JSONException e) {
+        throw new IllegalStateException(e);
+      }
     }
   }
 }

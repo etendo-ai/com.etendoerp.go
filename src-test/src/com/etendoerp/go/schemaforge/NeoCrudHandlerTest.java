@@ -786,6 +786,38 @@ class NeoCrudHandlerTest {
       verify(servlet).writeResponse(eq(response), eq(hookResponse));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "PATCH", "PUT", "POST" })
+    @DisplayName("The fields an update sent empty are remembered before the customization runs")
+    void remembersWhatAnUpdateSentEmptyBeforeTheHook(String method) throws Exception {
+      SFSpec spec = mock(SFSpec.class);
+      when(spec.getId()).thenReturn("SPEC-1");
+      SFEntity entity = createMockEntity(false, false, true, true, true, false);
+      Tab adTab = mock(Tab.class);
+      when(entity.getADTab()).thenReturn(adTab);
+      when(entity.getJavaQualifier()).thenReturn("myHook");
+      when(servlet.findEntity("SPEC-1", "orders")).thenReturn(entity);
+      when(servlet.extractQueryParams(any())).thenReturn(new HashMap<>());
+      List<Object> remembered = new ArrayList<>();
+      when(servlet.handleWithHooks(eq("myHook"), any(), any(), any())).thenAnswer(inv -> {
+        NeoContext context = inv.getArgument(1);
+        remembered.add(context.getAttribute(NeoMandatoryFieldValidator.ATTR_FIELDS_SENT_EMPTY));
+        return NeoResponse.ok(new JSONObject());
+      });
+      HttpServletRequest request = mock(HttpServletRequest.class);
+      when(request.getInputStream()).thenReturn(toServletInputStream(
+          "{\"data\":{\"limit\":null,\"note\":\" \",\"zero\":0,\"off\":false,\"name\":\"x\"}}"));
+
+      try (MockedStatic<NeoActionRecordGuard> guard = allowWriteTarget()) {
+        handler.handleWindowEntityCrud(spec, new NeoServlet.NeoPathInfo("testSpec", "orders",
+            "POST".equals(method) ? null : "REC-1"), method, request,
+            mock(HttpServletResponse.class));
+      }
+
+      assertEquals(1, remembered.size());
+      assertEquals("POST".equals(method) ? null : Set.of("limit", "note"), remembered.get(0));
+    }
+
     @Test
     @DisplayName("Returns null and sends 400 when body is malformed JSON on POST")
     void malformedBodySends400() throws Exception {
