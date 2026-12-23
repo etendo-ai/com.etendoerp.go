@@ -8060,7 +8060,8 @@ exist. `McpSchemaCreateView.buildNotCreatableResponse` answers
   spec or action. With none (none marked, or all gated, as on `conversion-rates` with
   `currency-conversion-v2` off) the key is absent. The hint then points at `view:"actions"` only
   when that view offers an invokable action (`McpActionsView#offersRunnableAction`, the view's own
-  count); otherwise it says the entity has no actions to run. The marker is not part of
+  count); otherwise it says the entity has no actions of its own to run and, when there is an
+  `agentPrompt`, tells the agent to follow it. The marker is not part of
   `toJson()`.
 - `updateFields` — the descriptors the agent may send, only when the MCP may `PUT` the entity
   (`etendo_update` requires `PUT`, so a `PATCH`-only entity is not updatable through the MCP) and at

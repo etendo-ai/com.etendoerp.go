@@ -169,7 +169,9 @@ final class McpSchemaCreateView {
   static final String NO_CREATE_ACTIONS_HINT =
       " etendo_schema with view:\"actions\" lists what can be run on this entity.";
 
-  static final String NO_ACTIONS_HINT = " It has no actions you can run either.";
+  static final String NO_ACTIONS_HINT = " This entity has no actions of its own to run.";
+
+  static final String FOLLOW_PROMPT_HINT = " Follow agentPrompt for how its records are handled.";
 
   static final String UPDATE_FIELDS_HINT =
       " Existing records can still be updated: the fields under 'updateFields' are valid only in "
@@ -341,6 +343,9 @@ final class McpSchemaCreateView {
       hint.append(NO_CREATE_ACTIONS_HINT);
     } else {
       hint.append(NO_ACTIONS_HINT);
+      if (response.has(KEY_AGENT_PROMPT)) {
+        hint.append(FOLLOW_PROMPT_HINT);
+      }
     }
     JSONArray updateFields = suppliableFields(updatable);
     if (updateFields.length() > 0) {
