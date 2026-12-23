@@ -38,6 +38,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.apache.logging.log4j.Level;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -74,6 +75,7 @@ import org.openbravo.model.procurement.ReceiptInvoiceMatch;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.usageevents.LogCapture;
 
 import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.ui.Tab;
@@ -1318,6 +1320,87 @@ public class DocumentPostingServiceTest {
 
       assertFalse(r.ok());
       assertNotNull(r.message());
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // ETP-6483: an expected refusal (closed period) logs one WARN, anything else one ERROR; both
+  // carry table, record, client and cause, with the exception attached.
+  // ---------------------------------------------------------------------------------------------
+
+  /** Runs {@code unpost("259", "rec-1")} with core's reset throwing {@code failure}. */
+  private static DocumentPostingService.PostResult unpostThrowing(RuntimeException failure) {
+    try (MockedStatic<ResetAccounting> ra = mockStatic(ResetAccounting.class);
+        MockedStatic<OBContext> obc = mockStatic(OBContext.class);
+        MockedStatic<OBMessageUtils> msg = mockStatic(OBMessageUtils.class)) {
+      stubObContext(obc);
+      ra.when(() -> ResetAccounting.delete(anyString(), anyString(), anyString(), anyString(), anyString(), anyString()))
+          .thenThrow(failure);
+      return new DocumentPostingService().unpost("259", "rec-1");
+    }
+  }
+
+  /** Asserts the single line at {@code level} identifies the unpost and carries {@code failure}. */
+  private static void assertUnpostLine(LogCapture logs, Level level, String prefix, String cause,
+      RuntimeException failure) {
+    assertEquals(level + " lines", 1, logs.events(level).size());
+    String line = logs.messages(level).get(0);
+    assertTrue(line, line.startsWith(prefix));
+    for (String part : new String[] { "259", "rec-1", "test-client-id", cause }) {
+      assertTrue(line + " must contain " + part, line.contains(part));
+    }
+    Throwable thrown = logs.events(level).get(0).getThrown();
+    assertNotNull("exception attached", thrown);
+    assertEquals(failure.getClass(), thrown.getClass());
+    assertEquals(failure.getMessage(), thrown.getMessage());
+  }
+
+  @Test
+  public void unpostInClosedPeriodLogsWarnWithCause() {
+    OBException failure = new OBException("@PeriodClosedForUnPosting@");
+
+    try (LogCapture logs = LogCapture.of(DocumentPostingService.class)) {
+      DocumentPostingService.PostResult r = unpostThrowing(failure);
+
+      assertFalse(r.ok());
+      assertEquals(List.of("PeriodClosedForUnPosting"), r.messageKeys());
+      assertTrue(logs.messages(Level.ERROR).toString(), logs.messages(Level.ERROR).isEmpty());
+      assertUnpostLine(logs, Level.WARN, "Unpost refused for table ", "PeriodClosedForUnPosting", failure);
+    }
+  }
+
+  @Test
+  public void unpostUnexpectedFailureLogsErrorWithCause() {
+    RuntimeException failure = new RuntimeException("DB error");
+
+    try (LogCapture logs = LogCapture.of(DocumentPostingService.class)) {
+      unpostThrowing(failure);
+
+      assertTrue(logs.messages(Level.WARN).isEmpty());
+      // The prefix is the Datadog fingerprint.
+      assertUnpostLine(logs, Level.ERROR, "Unpost failed for table ", "DB error", failure);
+    }
+  }
+
+  @Test
+  public void unpostFailureWithoutMessageStillAnswers() {
+    try (LogCapture logs = LogCapture.of(DocumentPostingService.class)) {
+      DocumentPostingService.PostResult r = unpostThrowing(new RuntimeException());
+
+      assertFalse(r.ok());
+      assertEquals(1, logs.events(Level.ERROR).size());
+    }
+  }
+
+  @Test
+  public void unpostOtherBusinessRefusalStaysAnError() {
+    OBException failure = new OBException("@SomeOtherKey@");
+
+    try (LogCapture logs = LogCapture.of(DocumentPostingService.class)) {
+      unpostThrowing(failure);
+
+      assertTrue(logs.messages(Level.WARN).isEmpty());
+      assertUnpostLine(logs, Level.ERROR, "Unpost failed for table ", "SomeOtherKey", failure);
     }
   }
 

@@ -196,7 +196,7 @@ import com.smf.securewebservices.utils.SecureWebServicesUtils;
  *   POST /sws/go/login        — Authenticate and get session token (public, no auth)
  *   POST /sws/go/sso/{provider} — Exchange a provider credential for a session token (public)
  *   POST /sws/go/password-reset/request — Request neutral password reset email (public)
- *   POST /sws/go/password-reset/confirm — Confirm password reset token (public)
+ *   POST /sws/go/password-reset/confirm — Confirm password reset token (public); ends the account's sessions
  *   POST /sws/go/change-password — Change local password (requires session token)
  *   POST /sws/go/onboarding   — Create a new environment (requires session token, streams NDJSON)
  *   GET  /sws/go/onboarding/draft  — Get the saved onboarding wizard draft (requires session token)
@@ -363,6 +363,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private static final String CODE_INVALID_EMAIL_FORMAT = "INVALID_EMAIL_FORMAT";
   private static final String CODE_EMAIL_ALREADY_REGISTERED = "EMAIL_ALREADY_REGISTERED";
   private static final String CODE_REGISTER_SERVER_ERROR = "REGISTER_SERVER_ERROR";
+  /** ETP-6780: the caller is over the register/resend budget. */
+  private static final String CODE_RATE_LIMITED = "RATE_LIMITED";
+  /** {@code HttpServletResponse} has no constant for 429. */
+  private static final int HTTP_TOO_MANY_REQUESTS = 429;
+  private static final String RATE_LIMITED_MESSAGE = "Too many requests, try again later";
   private static final String CODE_LOGIN_MISSING_FIELDS = "LOGIN_MISSING_FIELDS";
   private static final String CODE_INVALID_CREDENTIALS = "INVALID_CREDENTIALS";
   private static final String CODE_LOGIN_SERVER_ERROR = "LOGIN_SERVER_ERROR";
@@ -623,6 +628,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private final GoSessionService goSessionService;
   // Package-visible so tests can swap the database-backed role lookups for a fake.
   GoSessionRoleReconciler sessionRoleReconciler = new GoSessionRoleReconciler();
+  /** ETP-6780: per-IP and per-target budgets of register and verification resend. */
+  SignupRateLimits signupRateLimits = new SignupRateLimits();
   // ETP-6781 — throttling and temporary lockout of the password sign-in. Package-visible so tests
   // can swap in one with a controllable clock.
   LoginAttemptLimiter loginAttemptLimiter = new LoginAttemptLimiter();
@@ -3183,6 +3190,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
           "Invalid email format", "Invalid email format");
       return;
     }
+    // ETP-6780 (pentest PR291026.1 M2): the budget is charged before any lookup or mail, so a
+    // refused call costs nothing and answers the same whether or not the address exists.
+    SignupRateLimits.Decision budget = signupRateLimits.allowRegister(request.getRemoteAddr(),
+        email);
+    if (!budget.allowed()) {
+      writeRateLimited(response, budget.retryAfterSeconds());
+      return;
+    }
     // ETP-4665: the email later becomes AD_USER.USERNAME/NAME (60) during provisioning, so an
     // over-long address is only detected halfway through tenant creation. Reject it at signup.
     OnboardingFieldLimits.LengthViolation violation = OnboardingFieldLimits.firstViolation(
@@ -3706,6 +3721,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * Body: { "email": "..." }
    * Always returns neutral success for syntactically valid requests.
    */
+  // follow-up: Rate-limit the password reset request endpoint per IP
   private void handlePasswordResetRequest(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
     JSONObject body;
@@ -3762,6 +3778,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   /**
    * POST /sws/go/password-reset/confirm
    * Body: { "token": "...", "password": "..." }
+   *
+   * <p>ETP-6789: revokes every cookie session of the account (so a session opened before the reset
+   * answers 401). follow-up: Revoke OAuth2 and MCP tokens on password reset and change
    */
   private void handlePasswordResetConfirm(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
@@ -3803,6 +3822,10 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
             PASSWORD_RESET_INVALID_MESSAGE, PASSWORD_RESET_INVALID_MESSAGE);
         return;
       }
+      // ETP-6789 (pentest M11): a reset ends every session opened before it, refresh tokens
+      // included. Not committed here: consumePasswordReset commits it with the new password, and
+      // the rollback below undoes both.
+      goSessionService.revokeAllForAccount(account.getId());
       EtendoGoJwtDalHelper.consumePasswordReset(account, hashPassword(password), new Date());
       // ETP-6781 — the owner proved control of the mailbox: do not keep them waiting out a lock.
       loginAttemptLimiter.clearAccount(account.getEmail());
@@ -3970,7 +3993,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * confirmed, or nothing was pending, so the response carries no account state and a double-click
    * on "resend" is harmless. Neutrality here is about not restating what the caller already knows —
    * unlike the password-reset request, this endpoint is authenticated, so a genuine server failure
-   * is reported as one rather than hidden behind a success.
+   * is reported as one rather than hidden behind a success. The one exception is the rate limit
+   * (ETP-6780): over the per-account or per-IP budget it answers 429 {@code RATE_LIMITED} with
+   * {@code Retry-After}, and does not re-issue the token.
    *
    * <p>Only re-issues when a confirmation is genuinely pending. In particular it does not mint a
    * first token for an account that predates ETP-4798: doing so would move that account from
@@ -3979,6 +4004,13 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private void handleResendVerifyEmail(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
     runWithAuthenticatedAccount(request, response, "email verification resend", account -> {
+      // ETP-6780: per-account and per-IP budget, charged before the token is re-issued.
+      SignupRateLimits.Decision budget = signupRateLimits.allowResend(request.getRemoteAddr(),
+          account.getId());
+      if (!budget.allowed()) {
+        writeRateLimited(response, budget.retryAfterSeconds());
+        return;
+      }
       String language = StringUtils.trimToNull(request.getParameter(FIELD_LANGUAGE));
       if (EmailVerificationDalHelper.isEmailVerificationPending(account)) {
         issueEmailVerification(account, language, false);
@@ -4102,6 +4134,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       if (!enrolling && !currentPasswordAccepted(response, account, currentPassword)) {
         return;
       }
+      // ETP-6789 (pentest M11): every other session of the account ends; the caller's own is
+      // rotated below. Committed together with the password by changePassword.
+      goSessionService.revokeAllForAccountExcept(account.getId(), callerSessionId(authenticated));
       String sessionToken = generateToken();
       EtendoGoJwtDalHelper.changePassword(account, hashPassword(newPassword), sessionToken,
           new Date());
@@ -4281,6 +4316,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       }
     }
 
+    // follow-up: End other sessions when a sign-in method is removed
     String sessionToken = generateToken();
     if (removingPassword) {
       EtendoGoJwtDalHelper.removeLocalPassword(account, sessionToken, new Date());
@@ -4488,6 +4524,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       return null;
     }
     return new AuthenticatedAccount(account, null);
+  }
+
+  /** The caller's cookie-session id, or null for a legacy bearer (which has no session row). */
+  private static String callerSessionId(AuthenticatedAccount authenticated) {
+    return authenticated.sessionRecord == null ? null : authenticated.sessionRecord.getId();
   }
 
   private static final class AuthenticatedAccount {
@@ -8868,6 +8909,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         FIELD_MESSAGE,
         FIELD_STATUS,
         PROGRESS_ERROR);
+  }
+
+  /** ETP-6780: 429 {@code RATE_LIMITED} with a {@code Retry-After} of the refusing window. */
+  private void writeRateLimited(HttpServletResponse response, long retryAfterSeconds)
+      throws IOException {
+    response.setHeader(HEADER_RETRY_AFTER, String.valueOf(retryAfterSeconds));
+    writeError(response, HTTP_TOO_MANY_REQUESTS, CODE_RATE_LIMITED, RATE_LIMITED_MESSAGE,
+        RATE_LIMITED_MESSAGE);
   }
 
   /**

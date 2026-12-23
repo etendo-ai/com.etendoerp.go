@@ -7,6 +7,9 @@ on:
     paths:
       - compose/Dockerfile
       - compose/jsreport.config.json
+      - compose/jsreport-start.js
+      - scripts/check-jsreport.js
+      - scripts/promote-jsreport.sh
 
 env:
   AWS_REGION: eu-west-3
@@ -21,14 +24,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve image tag
-        id: tag
+      - name: Verify private service defaults and rollout gates
+        run: python3 -B -m unittest scripts/test_jsreport_configuration.py
+
+      - name: Allocate a unique candidate for this commit and build attempt
         run: |
-          # develop → develop
-          # epic/ETP-3504 (or any other branch) → replace / with -
-          TAG="${GITHUB_REF_NAME//\//-}"
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "Image tag: $TAG"
+          candidate="$ECR_REGISTRY/$ECR_REPO:sha-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "JSREPORT_CANDIDATE=$candidate" >> "$GITHUB_ENV"
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -41,27 +43,30 @@ jobs:
         uses: aws-actions/amazon-ecr-login@v2
 
       - name: Build image
+        run: docker build -t "$JSREPORT_CANDIDATE" compose/
+
+      - name: Verify authenticated rendering in isolation
         run: |
-          docker build \
-            -t ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPO }}:${{ steps.tag.outputs.tag }} \
-            compose/
+          JSREPORT_USERNAME="renderer-$(openssl rand -hex 8)"
+          echo "::add-mask::$JSREPORT_USERNAME"
+          export JSREPORT_USERNAME
+          JSREPORT_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$JSREPORT_PASSWORD"
+          export JSREPORT_PASSWORD
+          cid="$(docker run --network none --detach --env JSREPORT_USERNAME --env JSREPORT_PASSWORD \
+            "$JSREPORT_CANDIDATE")"
+          trap 'docker rm -fv "$cid" >/dev/null' EXIT
+          for _ in {1..30}; do
+            if docker exec "$cid" node /app/jsreport-start.js --healthcheck 2>/dev/null; then break; fi
+            sleep 2
+          done
+          docker exec -i "$cid" node < scripts/check-jsreport.js
 
-      - name: Push image
-        run: |
-          docker push ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPO }}:${{ steps.tag.outputs.tag }}
+      - name: Publish the verified candidate
+        run: docker push "$JSREPORT_CANDIDATE"
 
-      - name: Force ECS redeploy
-        run: |
-          if [[ "${{ github.ref_name }}" == "develop" ]]; then
-            CLUSTER=etendo-staging
-          else
-            CLUSTER=etendo-experimental
-          fi
-
-          aws ecs update-service \
-            --cluster $CLUSTER \
-            --service jsreport-service \
-            --force-new-deployment \
-            --region ${{ env.AWS_REGION }}
-
-          echo "Redeployment triggered on cluster: $CLUSTER"
+      - name: Promote only when the target environment is ready
+        env:
+          JSREPORT_STAGING_PRIVATE_READY: ${{ vars.JSREPORT_STAGING_PRIVATE_READY }}
+          JSREPORT_EXPERIMENTAL_PRIVATE_READY: ${{ vars.JSREPORT_EXPERIMENTAL_PRIVATE_READY }}
+        run: bash scripts/promote-jsreport.sh
