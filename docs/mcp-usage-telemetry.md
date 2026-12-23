@@ -147,8 +147,8 @@ The in-app chat (`schema_forge/tools/ai-bff`) is an MCP client like any other, a
 `clientInfo = {name: "etendo-copilot", version: <ai-bff version>}`, so `client_name =
 'etendo-copilot'` tells copilot traffic apart from external agents. On every MCP request of a chat
 turn it also sends `X-Etendo-Conversation: <conversation id>` (the id it receives as
-`x-opencode-session`, equal to `ETCOP_CONVERSATION.EXTERNAL_ID`); page-help requests with no
-conversation omit it.
+`x-opencode-session`, equal to `ETCOP_CONVERSATION.EXTERNAL_ID`); a request with no
+conversation omits it.
 
 `McpServlet.doPost` reads the header through `McpUsageTelemetry.conversationKeyFrom`: trimmed, and
 kept only when it matches `[A-Za-z0-9_-]{1,60}` — the value is caller-supplied, so anything else is
