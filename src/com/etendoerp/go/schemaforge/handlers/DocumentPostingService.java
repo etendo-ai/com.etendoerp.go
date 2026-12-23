@@ -137,6 +137,8 @@ public class DocumentPostingService {
    * pair maintained only in Java.</p>
    */
   static final String MSG_NOT_CALCULATED_COST = "NotCalculatedCost";
+  /** Core AD_MESSAGE key {@link ResetAccounting} raises when the entry's period is closed. */
+  private static final String MSG_PERIOD_CLOSED_FOR_UNPOSTING = "PeriodClosedForUnPosting";
 
   /**
    * How long a caller should wait before posting again when cost is still being calculated
@@ -572,8 +574,16 @@ public class DocumentPostingService {
       int deleted = counts.getOrDefault("deleted", 0);
       return new PostResult(true, "Unposted (" + deleted + " entries removed)");
     } catch (Exception e) {
-      log.error("Unpost failed for table {} record {}", adTableId, recordId, e);
-      return translatedFailure(e.getMessage());
+      PostResult failure = translatedFailure(e.getMessage());
+      // A closed period is a legitimate refusal the user can act on, not a fault to alert on.
+      if (failure.messageKeys().contains(MSG_PERIOD_CLOSED_FOR_UNPOSTING)) {
+        log.warn("Unpost refused for table {} record {} client {}: {}", adTableId, recordId,
+            clientId, e.getMessage(), e);
+      } else {
+        log.error("Unpost failed for table {} record {} client {}: {}", adTableId, recordId,
+            clientId, e.getMessage(), e);
+      }
+      return failure;
     }
   }
 
