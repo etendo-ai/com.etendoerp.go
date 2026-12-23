@@ -351,6 +351,7 @@ com.etendoerp.go.rest.ProvisioningClientNameTest
 com.etendoerp.go.rest.SignupAccountDalHelperTest
 com.etendoerp.go.rest.SignupAccountServiceTest
 com.etendoerp.go.rest.SignupPhoneTest
+com.etendoerp.go.rest.SignupRateLimitsTest
 com.etendoerp.go.rest.SupportSessionEndpointsTest
 com.etendoerp.go.rest.SupportUserNeverPairedTest
 com.etendoerp.go.rest.TenantPoolFillProcessTest
@@ -424,6 +425,7 @@ com.etendoerp.go.schemaforge.NeoCertificateHelperTest
 com.etendoerp.go.schemaforge.NeoCommercialDocumentFactoryTest
 com.etendoerp.go.schemaforge.NeoCommercialLinePolicyTest
 com.etendoerp.go.schemaforge.NeoContextTest
+com.etendoerp.go.schemaforge.NeoContributedCriteriaTest
 com.etendoerp.go.schemaforge.NeoContributorDiscoveryTest
 com.etendoerp.go.schemaforge.NeoConversionHelperTest
 com.etendoerp.go.schemaforge.NeoCrudHandlerBatchQualifierTest
@@ -666,6 +668,7 @@ com.etendoerp.go.schemaforge.webhooks.SFWindowAccessMapTest
 com.etendoerp.go.security.CspPolicyTest
 com.etendoerp.go.security.CspReportCollectorTest
 com.etendoerp.go.security.CspReportSanitizerTest
+com.etendoerp.go.security.FixedWindowRateLimiterTest
 com.etendoerp.go.session.CopilotSessionBridgeFilterTest
 com.etendoerp.go.session.DalRoleDirectoryTest
 com.etendoerp.go.session.GoLegacyBearerTest
