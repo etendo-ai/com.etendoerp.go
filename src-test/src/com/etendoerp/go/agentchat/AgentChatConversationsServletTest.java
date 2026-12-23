@@ -218,7 +218,7 @@ class AgentChatConversationsServletTest {
     Message message = ownedAssistantMessage("{\"model\":\"kimi\",\"rating\":{\"value\":\"up\"}}");
     try (MockedStatic<UsageEventRecorder> recorder = mockStatic(UsageEventRecorder.class)) {
       servlet.doPost(request(RATING_PATH,
-          "{\"rating\":\"down\",\"comment\":\"secret customer name\",\"target\":\"page-help\"}"),
+          "{\"rating\":\"down\",\"comment\":\"secret customer name\",\"target\":\"agent-chat\"}"),
           response);
 
       assertStatus(200);
@@ -236,7 +236,7 @@ class AgentChatConversationsServletTest {
       recorder.verify(() -> UsageEventRecorder.submit(event.capture()));
       assertEquals(UsageEventTypes.AI_AGENT_FEEDBACK, event.getValue().eventType());
       assertEquals("down", event.getValue().outcome());
-      assertEquals("page-help", event.getValue().target());
+      assertEquals("agent-chat", event.getValue().target());
       assertEquals(C1, event.getValue().sessionKey());
       assertEquals("A1", new JSONObject(event.getValue().properties()).getString("messageId"));
       assertTrue(!event.getValue().properties().contains("secret"), "the comment never leaves");

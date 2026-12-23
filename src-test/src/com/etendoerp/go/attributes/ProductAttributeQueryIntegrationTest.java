@@ -85,6 +85,7 @@ import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoRefusalException;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.NeoServlet;
+import com.etendoerp.go.schemaforge.data.ETGOAttrDefOption;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.NeoListAggregateQuery;
 import com.etendoerp.go.schemaforge.NeoListPage;
@@ -109,6 +110,8 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
   private static final String CLIENT_A = "23C59575B9CF467C9620760EB255B389";
   /** QA Testing sample client: another tenant, never readable from client A. */
   private static final String CLIENT_B = "4028E6C72959682B01295A070852010D";
+  /** An organization of client B (QA Testing sample data), so client A's session cannot read it. */
+  private static final String ORG_B = "43D590B4814049C6B85C6545E8264E37";
   private static final Path OUT = Path.of("build", "poc");
   private static final int PAGE = 50;
   private static final int MATCHING_PRODUCTS = PAGE * 4;
@@ -472,6 +475,127 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     JSONObject error = call.response.getBody().getJSONObject("error");
     assertEquals(call.body(), AttributeListRequest.CODE_INVALID_PARAMETER, error.getString("code"));
     assertEquals(AttributeListRequest.MSG_OPERATOR_NOT_FOR_TYPE, error.getJSONArray("messageKeys").getString(0));
+  }
+
+  // ---- ETP-6835: a list sorts by the option label ----
+
+  /**
+   * Keys run against labels (k3 = apple, k1 = cherry), so a sort by key fails. An inactive or missing option, or one of
+   * an organization the session cannot read, sorts by its key (the DAL refuses these states, hence SQL), records
+   * without a value are last in both directions, a relabel moves its records, and a filter on the same field still
+   * matches keys.
+   */
+  @Test
+  public void aListSortFollowsTheOptionLabelWhileItsFilterMatchesTheKey() {
+    String definition = newDefinition("ls", "L", 96);
+    String appleOption = newOption(definition, "k3", "apple");
+    newOption(definition, "k2", "banana");
+    newOption(definition, "k1", "cherry");
+    String inactiveOption = newOption(definition, "blueberry", "zulu");
+    String missingOption = newOption(definition, "avocado", "yankee");
+    String unreadableOption = newOption(definition, "apricot", "xigua");
+    String apple = newListProduct("LS_APPLE", definition, "k3");
+    String banana = newListProduct("LS_BANANA", definition, "k2");
+    String cherry = newListProduct("LS_CHERRY", definition, "k1");
+    String inactive = newListProduct("LS_INACTIVE", definition, "blueberry");
+    String missing = newListProduct("LS_MISSING", definition, "avocado");
+    String unreadable = newListProduct("LS_UNREADABLE", definition, "apricot");
+    List<String> empty = new ArrayList<>(List.of(newProduct("LS_EMPTY_1"), newProduct("LS_EMPTY_2")));
+    // Records without a value tie, so they follow the list's own order: id descending.
+    empty.sort(Collections.reverseOrder());
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    exec("update etgo_attr_def_option set isactive = 'N' where etgo_attr_def_option_id = '" + inactiveOption + "'");
+    exec("delete from etgo_attr_def_option where etgo_attr_def_option_id = '" + missingOption + "'");
+    exec("update etgo_attr_def_option set ad_org_id = '" + ORG_B + "' where etgo_attr_def_option_id = '"
+        + unreadableOption + "'");
+    asClientA();
+    assertFalse("the option's organization must be unreadable",
+        Arrays.asList(OBContext.getOBContext().getReadableOrganizations()).contains(ORG_B));
+
+    assertEquals(concat(List.of(apple, unreadable, missing, banana, inactive, cherry), empty),
+        sortedIds(definition, "asc", "LS_", 0, 49));
+    assertEquals(concat(List.of(cherry, inactive, banana, missing, unreadable, apple), empty),
+        sortedIds(definition, "desc", "LS_", 0, 49));
+
+    Map<String, String> filtered = sortParams(definition, "asc", "LS_", 0, 49);
+    filtered.put("attrFilters", "[{\"definitionId\":\"" + definition
+        + "\",\"operator\":\"equals\",\"value\":[\"k1\",\"k3\"]}]");
+    NeoListPage page = listPageOf(filtered);
+    assertEquals(List.of(apple, cherry), page.getIds());
+    assertEquals(2, page.getTotalRows());
+
+    OBDal.getInstance().get(ETGOAttrDefOption.class, appleOption).setName("damson");
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+
+    assertEquals(concat(List.of(unreadable, missing, banana, inactive, cherry, apple), empty),
+        sortedIds(definition, "asc", "LS_", 0, 49));
+  }
+
+  /** Two keys share one label: their records tie, so pages follow the list's own order (id descending). */
+  @Test
+  public void optionsWithTheSameLabelTieAndPagingNeitherRepeatsNorLosesRows() {
+    String definition = newDefinition("tie", "L", 97);
+    newOption(definition, "k1", "same");
+    newOption(definition, "k2", "same");
+    List<String> products = new ArrayList<>();
+    for (int i = 0; i < 6; i++) {
+      products.add(newProduct("TIE_" + i));
+    }
+    products.sort(Collections.reverseOrder());
+    // Keys alternate along the expected order, so an order by key would differ from it.
+    for (int i = 0; i < products.size(); i++) {
+      newValue(products.get(i), definition, i % 2 == 0 ? "k1" : "k2", null);
+    }
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+
+    for (String direction : new String[] { "asc", "desc" }) {
+      List<String> walked = new ArrayList<>();
+      for (int start = 0; start < products.size(); start += 2) {
+        walked.addAll(sortedIds(definition, direction, "TIE_", start, start + 1));
+      }
+      assertEquals(direction, products, walked);
+    }
+  }
+
+  /** The page params of an attribute sort, narrowed by a core criterion to this test's products named by prefix. */
+  private Map<String, String> sortParams(String definition, String direction, String namePrefix, int start, int end) {
+    return new HashMap<>(Map.of("attrSortDef", definition, "attrSortDir", direction,
+        "criteria", "{\"_constructor\":\"AdvancedCriteria\",\"operator\":\"and\",\"criteria\":"
+            + "[{\"fieldName\":\"name\",\"operator\":\"startsWith\",\"value\":\"" + marker + "_" + namePrefix + "\"}]}",
+        "_startRow", String.valueOf(start), "_endRow", String.valueOf(end), "_noCount", "false"));
+  }
+
+  private List<String> sortedIds(String definition, String direction, String namePrefix, int start, int end) {
+    return listPageOf(sortParams(definition, direction, namePrefix, start, end)).getIds();
+  }
+
+  private static List<String> concat(List<String> first, List<String> second) {
+    List<String> all = new ArrayList<>(first);
+    all.addAll(second);
+    return all;
+  }
+
+  private String newOption(String definitionId, String key, String label) {
+    ETGOAttrDefOption option = OBProvider.getInstance().get(ETGOAttrDefOption.class);
+    option.setAttributeDefinition(OBDal.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class, definitionId));
+    option.setValue(key);
+    option.setName(label);
+    OBDal.getInstance().save(option);
+    // The value handler looks the key up with a query, and the DAL session never auto-flushes.
+    OBDal.getInstance().flush();
+    return option.getId();
+  }
+
+  private String newListProduct(String suffix, String definitionId, String key) {
+    String product = newProduct(suffix);
+    newValue(product, definitionId, key, null);
+    return product;
   }
 
   // ---- ETP-6591: through the real REST list path (NeoCrudHandler builds the DAL params) ----

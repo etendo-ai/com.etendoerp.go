@@ -165,7 +165,7 @@ re-read the live proof and revoked the other account's session.
 
 | Method + path | Replaces | Request | Response to JS | Effect |
 |---|---|---|---|---|
-| `POST /sws/go/session` | `/login` | `{email,password}` | `{account, csrfToken}` + `Set-Cookie` ×2 | create session (password); **no token in body** |
+| `POST /sws/go/session` | `/login` | `{email,password}` | `{account, csrfToken}` + `Set-Cookie` ×2 | create session (password); **no token in body**; throttled: `429 LOGIN_RATE_LIMITED` + `Retry-After` after repeated failures (ETP-6781, see onboarding-flow.md) |
 | `POST /sws/go/session/register` | `/register` | `{email,password,name,language?}` | `{account, csrfToken}` + `Set-Cookie` ×2 | register + create session; **no token in body** |
 | `POST /sws/go/session/sso/{provider}` | `/sso/{provider}` | provider raw body (e.g. `{credential}`) | `{account, csrfToken}` + `Set-Cookie` ×2 | create session (SSO); **no token in body** |
 | `GET /sws/go/session` | client-side restore from `sf_auth_*` | — (cookie) | `{account, environment, roleList, csrfToken}` | restore context after reload |

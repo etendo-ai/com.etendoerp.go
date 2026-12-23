@@ -171,7 +171,7 @@ final class InvoiceInboxConfirmSeeds {
 
   /**
    * The country id of the address: Spain when the document prints none, the matching one when it
-   * prints one (by ISO code, by name or label, or by the explicit marker {@code id:<c_country_id>} with the
+   * prints one (by ISO code, by the printed alias {@code UK}/{@code EL}, by name or label, or by the explicit marker {@code id:<c_country_id>} with the
    * exact id of an active country, which the SPA stores for a country whose label maps to no ISO code; a
    * bare id is not matched), {@code null} when it prints one that matches nothing.
    *
@@ -203,7 +203,35 @@ final class InvoiceInboxConfirmSeeds {
         return row.id;
       }
     }
-    return relaxedCountryId(printed, countries);
+    String aliased = idOfCodeAlias(wanted, countries);
+    return aliased != null ? aliased : relaxedCountryId(printed, countries);
+  }
+
+  /**
+   * Codes people print that are not the ISO 3166-1 alpha-2 code of the country: the European {@code UK}
+   * (Great Britain, {@code GB}) and {@code EL} (Greece, {@code GR}). Lowercase keys, the twin of
+   * {@code CODE_ALIASES} of the SPA ({@code invoiceInboxCountry.js}): keep both in step.
+   */
+  private static final java.util.Map<String, String> CODE_ALIASES = java.util.Map.of("uk", "GB",
+      "el", "GR");
+
+  /**
+   * The id of the country a printed code alias stands for, tried only once the exact ISO code / name
+   * matched nothing, so no other input changes. Dots are ignored ({@code "U.K."} is {@code "UK"}); the
+   * text must be the code alone, never the end of a longer one. {@code null} when it is no alias or the
+   * tenant has no country with that ISO code.
+   */
+  private static String idOfCodeAlias(String folded, List<CountryRow> countries) {
+    String iso = CODE_ALIASES.get(StringUtils.remove(folded, '.'));
+    if (iso == null) {
+      return null;
+    }
+    for (CountryRow row : countries) {
+      if (iso.equalsIgnoreCase(row.isoCode)) {
+        return row.id;
+      }
+    }
+    return null;
   }
 
   /** The connectors after a country word, longest first, the empty one last; declared BEFORE the prefixes that use it. */
@@ -255,8 +283,12 @@ final class InvoiceInboxConfirmSeeds {
       java.util.regex.Pattern.compile("\\s*\\p{Cntrl}[\\p{Cntrl}\\s]*");
   /** Length of {@code C_BPartner_Location.NAME} (NVARCHAR(60)), as {@code ContactAddressName.NAME_MAX_LENGTH}. */
   private static final int LOCATION_NAME_MAX_LENGTH = 60;
-  /** What a cut may leave dangling at the end of a name. */
-  private static final String TRAILING_SEPARATORS = " ,";
+  /**
+   * What a cut may leave dangling at the end of a name: blanks, comma, semicolon, colon, period and the
+   * hyphen or dashes (the {@code " - "} the composed Address1 puts between street, number and building
+   * name). Only the cut of a name longer than 60 strips them, a name that fits is kept as it is.
+   */
+  private static final String TRAILING_SEPARATORS = " ,;:.-\u2013\u2014\t\n\r\f";
 
   /**
    * The fallback of {@link #countryId} once the exact ISO code / folded name matched nothing, the twin of
@@ -420,26 +452,12 @@ final class InvoiceInboxConfirmSeeds {
     putIfPresent(body, "cityName", line(extracted, K_CITY));
     putIfPresent(body, K_REGION, regionId);
     if (structured) {
-      String number = line(extracted, K_BUILDING_NUMBER);
-      String buildingName = line(extracted, K_BUILDING_NAME);
-      String street = addressLine;
-      if (number.isEmpty()) {
-        // A document read while the flag was off, or a number the OCR line did not carry: the same
-        // split the OCR applies when the flag is on (InboxMatcher), so the result is what the form
-        // would have shown. An explicit number (typed or seeded) is never split again.
-        AddressLineSplitter.Parts parts = AddressLineSplitter.split(addressLine,
-            line(extracted, K_POSTAL_CODE), line(extracted, K_CITY));
-        street = parts.street();
-        number = parts.number();
-        if (buildingName.isEmpty()) {
-          buildingName = parts.detail();
-        }
-      }
-      putIfPresent(body, "streetName", street);
-      putIfPresent(body, K_BUILDING_NUMBER, number);
-      putIfPresent(body, K_BUILDING_NAME, buildingName);
-      addressLine = StructuredAddressComposer.composeAddressLines(street, number, buildingName)
-          .getAddress1();
+      StructuredLines lines = structuredLines(extracted, addressLine);
+      putIfPresent(body, "streetName", lines.street);
+      putIfPresent(body, K_BUILDING_NUMBER, lines.number);
+      putIfPresent(body, K_BUILDING_NAME, lines.buildingName);
+      addressLine = StructuredAddressComposer.composeAddressLines(lines.street, lines.number,
+          lines.buildingName).getAddress1();
     }
     String name = locationName(line(extracted, K_CITY), addressLine);
     if (!hasLetterOrDigit(name)) {
@@ -449,6 +467,78 @@ final class InvoiceInboxConfirmSeeds {
     }
     putIfPresent(body, "name", hasLetterOrDigit(name) ? name : "");
     return body;
+  }
+
+  /** The street, building number and building name an address is written with while the flag is on. */
+  private static final class StructuredLines {
+    private final String street;
+    private final String number;
+    private final String buildingName;
+
+    private StructuredLines(String street, String number, String buildingName) {
+      this.street = street;
+      this.number = number;
+      this.buildingName = buildingName;
+    }
+  }
+
+  /**
+   * The structured lines of an address, the one rule for {@link #addressBody} and
+   * {@link #overflowingAddressFields}: an explicit number (typed or seeded) is never split again, and
+   * with none the printed line is split as the OCR does ({@link AddressLineSplitter}); a typed or
+   * seeded building name always wins over the one the split finds.
+   */
+  private static StructuredLines structuredLines(JSONObject extracted, String addressLine) {
+    String number = line(extracted, K_BUILDING_NUMBER);
+    String buildingName = line(extracted, K_BUILDING_NAME);
+    String street = addressLine;
+    if (number.isEmpty()) {
+      // A document read while the flag was off, or a number the OCR line did not carry: the same
+      // split the OCR applies when the flag is on (InboxMatcher), so the result is what the form
+      // would have shown.
+      AddressLineSplitter.Parts parts = AddressLineSplitter.split(addressLine,
+          line(extracted, K_POSTAL_CODE), line(extracted, K_CITY));
+      street = parts.street();
+      number = parts.number();
+      if (buildingName.isEmpty()) {
+        buildingName = parts.detail();
+      }
+    }
+    return new StructuredLines(street, number, buildingName);
+  }
+
+  /**
+   * The fields of the address the confirmation would create from {@code extracted} that do not fit the
+   * column (street 60, number 16, building name 35), named as the review names them:
+   * {@code address}, {@code buildingNumber}, {@code buildingName}, in that order. Judged on exactly the
+   * values {@link #addressBody} sends while the {@code structured-address-for-sepa} flag is on, so the
+   * confirmation can refuse BEFORE creating anything, instead of the address handler's raw
+   * {@code Field(s) exceed maximum length} after the vendor was planned. Only meaningful with the flag
+   * on (with it off the address is not split and this is not asked).
+   *
+   * @param extracted the {@code vendor.extracted} block, or the draft of a linked vendor's address
+   * @return the review keys of the overflowing fields; empty when the address fits
+   */
+  static List<String> overflowingAddressFields(JSONObject extracted) {
+    StructuredLines lines = structuredLines(extracted, line(extracted, K_ADDRESS));
+    List<String> fields = new ArrayList<>();
+    for (String payloadKey : StructuredAddressComposer.fieldsExceedingMaxLength(lines.street,
+        lines.number, lines.buildingName)) {
+      fields.add("streetName".equals(payloadKey) ? K_ADDRESS : payloadKey);
+    }
+    return fields;
+  }
+
+  /** The cap of a review address field named by {@link #overflowingAddressFields}. */
+  static int addressFieldMaxLength(String reviewKey) {
+    switch (reviewKey) {
+      case K_BUILDING_NUMBER:
+        return StructuredAddressComposer.buildingNumberMaxLength();
+      case K_BUILDING_NAME:
+        return StructuredAddressComposer.buildingNameMaxLength();
+      default:
+        return StructuredAddressComposer.streetNameMaxLength();
+    }
   }
 
   /**
@@ -503,7 +593,7 @@ final class InvoiceInboxConfirmSeeds {
   /**
    * The rule when {@code "<city>, <line>"} exceeds the 60 characters of {@code C_BPartner_Location.NAME}
    * (NVARCHAR(60)): the city is kept and the address line is cut to what is left after {@code ", "}, then
-   * the separators and spaces a cut leaves at its end are dropped; a line that leaves nothing is
+   * the separators and spaces a cut leaves at its end (see {@link #TRAILING_SEPARATORS}) are dropped; a line that leaves nothing is
    * dropped with its separator; a city that alone fills the column ({@code >= 58} characters) is cut to 60
    * the same way. Mirrored by the app's editor ({@code purchaseInvoiceDescriptor.js}).
    */

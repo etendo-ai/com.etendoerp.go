@@ -180,7 +180,6 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 |------|----------|---------------------|---------|
 | `bp-portal-link` | `etendo.go.flags.bp-portal-link` | `ETGO_FLAG_BP_PORTAL_LINK` | absent ⇒ **`false`** |
 | `environment-access-enforcement-off` | `etendo.go.flags.environment-access-enforcement-off` | `ETGO_FLAG_ENVIRONMENT_ACCESS_ENFORCEMENT_OFF` | absent ⇒ **`false`** = enforcing (an OFF switch — see its section below) |
-| `batch-callout-skip-disabled` | `etendo.go.flags.batch-callout-skip-disabled` | `ETGO_FLAG_BATCH_CALLOUT_SKIP_DISABLED` | absent ⇒ **`false`** (opt-in skip honoured) |
 | `contact-category-type` | `etendo.go.flags.contact-category-type` | `ETGO_FLAG_CONTACT_CATEGORY_TYPE` | absent ⇒ **`false`** (pre-ETP-5791 contact behaviour); per account on a hosted arm only — see its section below |
 | `billing-reconciliation-schedule` | `etendo.go.flags.billing-reconciliation-schedule` | `ETGO_FLAG_BILLING_RECONCILIATION_SCHEDULE` | absent ⇒ **`false`** (no schedule is planted) |
 | `usage-aggregation-schedule` | `etendo.go.flags.usage-aggregation-schedule` | `ETGO_FLAG_USAGE_AGGREGATION_SCHEDULE` | absent ⇒ **`false`** (no schedule is planted) |
@@ -196,6 +195,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `currency-conversion-v2` | `etendo.go.flags.currency-conversion-v2` | `ETGO_FLAG_CURRENCY_CONVERSION_V2` | absent ⇒ **`false`** (Currency Conversion as before ETP-6365: read-only; the manual rate writes, their preview and delete refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled` — a write carrying a reference gets the preflight's 422 `REFERENCE_NOT_ALLOWED` first, see its section —, `capabilities.customFields` false; per account on a hosted arm only, per tenant owner on the public API; TTL 2027-03-31, placeholder) — see its section below |
 | `dynamic-tax-report` | `etendo.go.flags.dynamic-tax-report` | `ETGO_FLAG_DYNAMIC_TAX_REPORT` | absent ⇒ **`false`** (Tax Report as before ETP-6618: no `data.view`, no view parameters, `bpNameType` declared; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
+| `company-actions` | `etendo.go.flags.company-actions` | `ETGO_FLAG_COMPANY_ACTIONS` | absent ⇒ **`false`** (invitations accepted from the email link only; no in-app accept/decline, rename, leave or revoke: each answers 403 `feature_disabled`; per account on a hosted arm; TTL 2027-03-31, placeholder) — see its section below |
 | `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
 | `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
 | `support-ticket-followup` | `etendo.go.flags.support-ticket-followup` | `ETGO_FLAG_SUPPORT_TICKET_FOLLOWUP` | absent ⇒ **`false`** (the agent only opens tickets, it does not read or add to them; needs `copilot-native-support` and `support-roadmap-tool`). Placeholder TTL 2027-03-31 |
@@ -592,22 +592,13 @@ instance that must keep no READY tenants sets `etendo.go.onboarding.pool.size` /
 `ETGO_FLAG_ONBOARDING_TENANT_POOL` setting, or a Datadog / ConfigCat key of that name, is no longer
 read and can be deleted. Full reference: [`onboarding-flow.md`](onboarding-flow.md), "Tenant pool".
 
-### `batch-callout-skip-disabled` (ETP-5676) — backend-only kill switch, inverted
+### `batch-callout-skip-disabled` — retired (ETP-6919)
 
-Turns off the per-batch redundant-callout skip: `true` makes every `/sws/neo/batch` and
-`etendo_batch` request run every create-cascade callout, even one sent with
-`_skipRedundantCallouts: true`. Unset or `false` honours that opt-in; a batch without it never
-skips anything either way. **Inverted on purpose**: every flag resolves to `false` when it is missing
-or the control plane is unreachable, and that must not change behaviour. Environment level (empty context),
-evaluated once per batch; its only caller is `NeoBatchScope.calloutSkipKillSwitchOn()`. Retire it,
-keeping the skip, once the skip has run on real tenant imports without a wrong default. Full
-reference: [`neo-headless.md`](neo-headless.md) §4.3.6.
-
-To flip it: set it to `true` in ConfigCat (live within one 60 s poll). The local value
-(`etendo.go.flags.batch-callout-skip-disabled=true` in `Openbravo.properties`, or
-`ETGO_FLAG_BATCH_CALLOUT_SKIP_DISABLED=true`, plus a Tomcat restart) is read **only where no
-ConfigCat SDK key is configured**: `GoFeatureFlags#createProvider()` installs one provider, ConfigCat
-when `etendo.go.configcat.sdkKey` resolves, `PropertiesFeatureProvider` otherwise, never both.
+The kill switch is gone and the per-batch redundant-callout skip is permanent: a batch sent with
+`_skipRedundantCallouts: true` always gets it, and turning it off takes a deploy. A leftover
+`etendo.go.flags.batch-callout-skip-disabled` / `ETGO_FLAG_BATCH_CALLOUT_SKIP_DISABLED` setting, or
+a Datadog / ConfigCat key of that name, is no longer read and can be deleted. Reference:
+[`neo-headless.md`](neo-headless.md) §4.3.6.
 
 ### `contact-category-type` (ETP-5791) — per account, read on both ends
 
@@ -1166,6 +1157,30 @@ changes no Tax Report behaviour, and this one changes no Finance report. Full an
 `docs/neo-headless.md` (*Tax Report dynamic view*). **Retire:** keep the view branch, delete
 `TaxReportFlag` and `FLAG_DYNAMIC_TAX_REPORT`, the `bpNameType` branch of `reportParameters()` and
 `capabilities.dynamicTaxReport` (after the SPA stops reading it).
+
+### `company-actions` (ETP-6733) — per account, off by default, shared with the SPA
+
+Gates **answering invitations and acting on a company from the app**. Positive polarity: `true` =
+the in-app actions. Default and every failure = `false`, the product before ETP-6733 (an invitation
+is accepted from its email link). One evaluator, `CompanyActionsFlag` (`com.etendoerp.go.rest`):
+`FeatureFlagContext.forAccount(<ETGO_ACCOUNT email>)` — the authenticated account on `/sws/go`, the
+request user's account (`GoAccountResolver.currentAccountEmail()`) on the NEO webhook. Write
+Datadog rules on the lowercase `email` attribute. Locally `etendo.go.flags.company-actions=true` /
+`ETGO_FLAG_COMPANY_ACTIONS=true` (Tomcat restart). The SPA evaluates the same key
+(`COMPANY_ACTIONS` in `flag-keys.js`) to show the actions; both ends must be targeted alike.
+
+**What it gates** (off, each answers `403` with `error.code = feature_disabled`):
+- `POST /sws/go/company-invitations/mine/accept` and `/mine/decline`;
+- `POST /sws/go/companies/rename` and `/companies/leave` (so no `COMPANY_RENAMED` reaches the
+  HubSpot outbox either);
+- `POST /sws/neo/revokeinvitation` (`CompanyInvitationRevocation#revokeInvitation`);
+- the resend of a `REVOKED` invitation, which answers its pre-ETP-6733 400
+  `INVITATION_NOT_RESENDABLE`.
+
+**Not gated**, because they are fixes rather than features: an invitee is not a member of the
+company until the invitation is `ACCEPTED` (`EtendoGoJwtDalHelper.HQL_USER_IS_MEMBER`), the
+`userCount` of "Mis empresas" follows the seat rule (`TenantSeatCounter.SEAT_CONDITION`), and an
+invitee without a company of its own is not reported to HubSpot as a lead.
 
 ### `mcp-routines` — retired (ETP-6794)
 
