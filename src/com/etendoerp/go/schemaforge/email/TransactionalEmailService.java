@@ -480,7 +480,10 @@ public class TransactionalEmailService {
 
     Optional<EmailAuditRecord> duplicate = safetyStore.findSentByIdempotencyKey(context,
         idempotencyKey);
-    if (duplicate.isPresent() && isWithinDuplicateWindow(duplicate.get())) {
+    // Only a recent SENT audit suppresses a repeat (double click, network retry). After the window
+    // an operator may intentionally resend the same document to the same recipients (ETP-5484).
+    if (duplicate.isPresent()
+        && clock.getAsLong() - duplicate.get().getCreatedAtMillis() < duplicateWindowMillis) {
       EmailAuditRecord prior = duplicate.get();
       recordAudit(context, idempotencyKey, HttpServletResponse.SC_OK, STATUS_DUPLICATE,
           MESSAGE_DUPLICATE, prior.getProviderStatus(), true);
@@ -501,14 +504,6 @@ public class TransactionalEmailService {
               ObservationFields.throttle(throttle.getScope())));
     }
     return null;
-  }
-
-  /**
-   * Only a recent SENT audit suppresses a repeat (double click, network retry). After the window an
-   * operator may intentionally resend the same document to the same recipients (ETP-5484).
-   */
-  private boolean isWithinDuplicateWindow(EmailAuditRecord prior) {
-    return clock.getAsLong() - prior.getCreatedAtMillis() < duplicateWindowMillis;
   }
 
   private NeoResponse submitProviderRequest(long startedAtNanos, EmailSendContext context,

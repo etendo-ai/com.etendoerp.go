@@ -62,6 +62,10 @@ public final class CompanyInvitationEmailContract implements EmailContract {
 
   private final BooleanSupplier serverCaller;
 
+  /**
+   * Creates the contract accepting commands only from server code running in
+   * {@link ServerEmailScope}.
+   */
   public CompanyInvitationEmailContract() {
     this(ServerEmailScope::isActive);
   }
