@@ -214,7 +214,7 @@ public class CustomFieldsListContributorTest {
   }
 
   @Test
-  public void theTwentyFirstCriteriaConditionIsRefusedAndTheTwentiethIsNot() throws Exception {
+  public void theTwentyFirstCriteriaConditionIsRefusedAndTheTwentiethIsNot() {
     withAUsableDefinition("N", context -> {
       assertTrue(contributor.criteriaPredicate(context, condition("isNull"), 19).getPredicate()
           .contains("not exists"));
