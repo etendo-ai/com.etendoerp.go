@@ -8048,6 +8048,25 @@ through the entity's own `isPost()`/`isPut()`/`isPatch()`/`isDelete()`. That inc
 the **MCP** advertises, so an unparented entity whose writes `verbs` hides stays publishable. REST
 keeps reading `NeoMethodPolicy` and is unchanged.
 
+**`view:"create"` on an entity with `ISPOST` off (ETP-6922).** `etendo_create` always answers 405
+there, so no create contract is published. The call is not refused either: it is also the documented
+step before `etendo_update`, and the entity's `agentPrompt` may be what says how its records come to
+exist. `McpSchemaCreateView.buildNotCreatableResponse` answers
+`{spec, entity, agentPrompt?, creatable:false, createActions?, updateFields?, hint}`:
+
+- `createActions` — the names of the offered declared actions marked
+  `NeoActionContract#asCreateRoute()` ("creates, or previews creating, a record of this entity"),
+  minus the hidden, excluded and redirected ones. The marker is on the contract, so the MCP names no
+  spec or action. With none (none marked, or all gated, as on `conversion-rates` with
+  `currency-conversion-v2` off) the key is absent and the hint points at `view:"actions"`. The
+  marker is not part of `toJson()`.
+- `updateFields` — the descriptors the agent may send, only when the MCP may `PUT` the entity
+  (`etendo_update` requires `PUT`, so a `PATCH`-only entity is not updatable through the MCP) and at
+  least one field is suppliable.
+
+No server defaults are resolved. A create hidden by `MCP_CONFIG.verbs` still answers 405, and an
+entity with `ISPOST` on is unchanged.
+
 The refusal:
 
 ```json
