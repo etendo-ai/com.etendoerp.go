@@ -33,6 +33,19 @@ Rejected provider passthrough shape:
 }
 ```
 
+### Server-only contracts
+
+This endpoint accepts only the document-send contracts (the subclasses of
+`DefaultDocumentSendEmailContract`). Every other registered contract, `login-alert` and
+`organization-joined` included, answers 403 `UNAUTHORIZED` here (ETP-6784) and can only be sent by
+server code through `TransactionalEmailService.send`. A new contract is server-only unless it
+extends that class.
+
+In addition, `company-invitation`, `reset-password`, `set-password`, `new-account`,
+`verify-email` and `new-account-invitee` take their link from the command, so
+`TransactionalEmailService.send` also refuses them outside `ServerEmailScope`, which
+`TransactionalAuthEmailSender` sets after building the link server side.
+
 ## Runtime Components
 
 | Component | Responsibility |
@@ -192,8 +205,9 @@ the hour — indistinguishable, from the operator's side, from the email system 
 | `etendo.go.email.throttle.maxPerUser` | `ETGO_EMAIL_THROTTLE_MAX_PER_USER` | 50 | sending operator |
 | `etendo.go.email.throttle.maxPerTenant` | `ETGO_EMAIL_THROTTLE_MAX_PER_TENANT` | 100 | client |
 | `etendo.go.email.throttle.maxPerDomain` | `ETGO_EMAIL_THROTTLE_MAX_PER_DOMAIN` | 200 | recipient domain |
+| `etendo.go.email.throttle.maxPerTenantFreeDaily` | `ETGO_EMAIL_THROTTLE_MAX_PER_TENANT_FREE_DAILY` | 30 | client, **trial tenants only**, per 24 h (ETP-6784) |
 
-All windows are one rolling hour. Set them in the Etendo root `gradle.properties`; the defaults are
+All windows are one rolling hour, except the trial daily ceiling, which is 24 hours. Set them in the Etendo root `gradle.properties`; the defaults are
 the production values, so an environment that configures nothing behaves exactly as before this
 existed.
 
@@ -209,6 +223,37 @@ Two behaviours worth knowing:
 - **A malformed override is ignored**, with a warning logged. This is deliberate: `EmailThrottleRule`
   clamps with `Math.max(1, maxAttempts)`, so a typo parsing as `0` would silently mean *one* email
   per hour — a far worse failure than the limit staying where it was.
+
+### Trial tenants: recipients restricted to the document's contacts (ETP-6784)
+
+A trial tenant is one whose `TenantPlanService.resolvePlan` is `free`. Its document emails leave
+Etendo's sender, so the document-send family limits where they can go and how many can go:
+
+- **Recipients.** An address added in `recipientEdits` (`to.add` or `cc.add`) must be one of: the
+  business partner's own email (`C_BPartner.EM_ETGO_EMAIL`), the email of one of its active contact
+  persons, the address the document would go to anyway, or the operator's own login address
+  (`AD_User.USERNAME` when it is an email, not `AD_User.EMAIL`, which the user can edit). Stored
+  fields holding several addresses count each one, trimmed and case-insensitive
+  (`BusinessPartnerContactEmails`, shared with the portal link renewal rule of ETP-6209).
+- **Refusal.** One address outside the set refuses the whole send: HTTP 400, `VALIDATION_FAILED`,
+  `reasonCode: RECIPIENT_NOT_CONTACT`. Nothing is sent, and the response and the WARN log name no
+  address, so they cannot be used to find out which addresses are contacts. Removing recipients is
+  never refused. The rule runs in `DefaultDocumentSendEmailContract.resolveRecipient`, so the SPA,
+  the MCP tool `etendo_send_document_email` and direct API calls all meet it.
+- **Daily ceiling.** On top of the hourly rules, a trial tenant has 30 sends per 24 hours
+  (`etendo.go.email.throttle.maxPerTenantFreeDaily`). Over it the usual `THROTTLED` (429) answer
+  applies.
+- **Fail closed.** `resolvePlan` degrades to `free` when the plan cannot be read, and unreadable
+  contacts leave only the base and operator addresses. Paying tenants are unchanged.
+
+Not covered here, marked in code and tracked in `follow-ups.md`:
+
+- follow-up: Verify non-contact recipient addresses for trial tenants. A trial user can still create
+  a business partner or contact with any address and send to it, within the daily ceiling.
+- follow-up: Alert on document email abuse signals. Each refusal logs one WARN line and each
+  over-limit send leaves a `THROTTLED` audit row, but no monitor alerts on them yet.
+- follow-up: Rate-limit invalid document download tokens. The `document-download` links are signed
+  and work without a session by design; failed attempts are not counted.
 
 `EmailSafetyStore` is the persistence boundary for:
 

@@ -72,6 +72,7 @@ final class DalShipmentEmailDocumentResolver implements EmailDocumentRecordResol
             EmailDocumentDetail.date("document.detail.movementDate", shipment.getMovementDate()),
             EmailDocumentDetail.date("document.detail.shipDate", shipment.getShipDate()),
             EmailDocumentDetail.date("document.detail.orderDate", shipment.getOrderDate())))
-        .withDocumentStatus(shipment.getDocumentStatus()));
+        .withDocumentStatus(shipment.getDocumentStatus())
+        .withBusinessPartnerId(businessPartner == null ? null : businessPartner.getId()));
   }
 }
