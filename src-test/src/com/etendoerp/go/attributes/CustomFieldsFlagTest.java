@@ -23,7 +23,6 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -37,7 +36,6 @@ import java.util.Map;
 import javax.servlet.http.HttpServletRequest;
 
 import org.codehaus.jettison.json.JSONArray;
-import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -178,6 +176,60 @@ public class CustomFieldsFlagTest {
       assertEquals(parameter, 403, response.getHttpStatus());
       assertEquals(parameter, "feature_disabled", errorCode(response));
     }
+  }
+
+  @Test
+  public void aCriteriaAttributeConditionIsAListParameterAndNativeCriteriaIsNot() throws Exception {
+    on = false;
+
+    assertNull(CustomFieldsFlag.refusalForListParameters(
+        context("sales-order", "header", params("criteria", "{\"fieldName\":\"name\"}"))));
+    assertTrue("native criteria never reads the flag", keys.isEmpty());
+
+    NeoResponse refused = CustomFieldsFlag.refusalForListParameters(
+        context("sales-order", "header", params("criteria", "{\"attrFilter\":{}}")));
+
+    assertEquals(403, refused.getHttpStatus());
+    assertEquals("feature_disabled", errorCode(refused));
+  }
+
+  /** The leaf key as a client may also spell it: a JSON unicode escape, unquoted, single quoted (ETP-6828). */
+  private static final String[] SPELLINGS = { "{\"attr\\u0046ilter\":{}}", "{attrFilter:{}}", "{'attrFilter':{}}" };
+
+  @Test
+  public void everySpellingOfTheLeafKeyIsGatedByTheFlagTheWindowAndTheReadById() throws Exception {
+    for (String spelled : SPELLINGS) {
+      on = false;
+      assertEquals(spelled, "feature_disabled", errorCode(CustomFieldsFlag.refusalForListParameters(
+          context("sales-order", "header", params("criteria", spelled)))));
+      on = true;
+      assertEquals(spelled, "custom_fields_window_not_allowed", errorCode(CustomFieldsFlag.refusalForListParameters(
+          context("chart-of-accounts", "header", params("criteria", spelled)))));
+      NeoResponse byId = CustomFieldsFlag.refusalForListParameters(
+          context("sales-order", "header", params("criteria", spelled, "id", "REC1")));
+      assertEquals(spelled, 400, byId.getHttpStatus());
+      assertEquals(spelled, "custom_fields_with_record_id", errorCode(byId));
+    }
+  }
+
+  @Test
+  public void aCriteriaConditionIsRefusedOnAReadByIdEvenWhenNoLeafIsDetected() throws Exception {
+    on = true;
+
+    NeoResponse refused = CustomFieldsFlag.refusalForCriteriaCondition(
+        context("sales-order", "header", params("id", "REC1")));
+
+    assertNotNull(refused);
+    assertEquals("custom_fields_with_record_id", errorCode(refused));
+    assertNull(CustomFieldsFlag.refusalForCriteriaCondition(context("sales-order", "header", params())));
+  }
+
+  @Test
+  public void theGridAloneIsStillAcceptedOnAReadById() {
+    on = true;
+
+    assertNull(CustomFieldsFlag.refusalForListParameters(
+        context("sales-order", "header", params("attrGrid", "true", "id", "REC1"))));
   }
 
   @Test

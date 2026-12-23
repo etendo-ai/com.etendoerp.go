@@ -158,23 +158,42 @@ public final class CustomFieldsFlag {
     if (context == null || !carriesListParameter(context.getQueryParams())) {
       return null;
     }
-    NeoResponse disabled = refusalIfDisabled();
-    if (disabled != null) {
-      return disabled;
-    }
-    NeoResponse window = CustomFieldTargets.refusalUnlessHeaderRequest(context);
-    if (window != null) {
-      return window;
+    NeoResponse refusal = windowRefusal(context);
+    if (refusal != null) {
+      return refusal;
     }
     NeoResponse withRecordId = AttributeListRequest.refusalWithRecordId(context);
     return withRecordId != null ? withRecordId : AttributeListRequest.refusal(context.getQueryParams());
   }
 
   /**
+   * The same toggle point for an attribute condition of the list's {@code criteria} (ETP-6828), run by the contributor
+   * that is about to serve it: it depends on no detection of the condition in the request.
+   *
+   * @param context the NEO request
+   * @return the refusal, or {@code null} when the request may use the condition; a read by id never may
+   */
+  static NeoResponse refusalForCriteriaCondition(NeoContext context) {
+    NeoResponse refusal = windowRefusal(context);
+    if (refusal != null) {
+      return refusal;
+    }
+    return context.isReadById() ? AttributeListRequest.recordIdRefusal()
+        : AttributeListRequest.refusal(context.getQueryParams());
+  }
+
+  /** The refusal of the flag being off, else of a request that is not an allowed window's header. */
+  private static NeoResponse windowRefusal(NeoContext context) {
+    NeoResponse disabled = refusalIfDisabled();
+    return disabled != null ? disabled : CustomFieldTargets.refusalUnlessHeaderRequest(context);
+  }
+
+  /**
    * Whether the parameters name any attribute list parameter.
    *
    * @param params the request query parameters; may be {@code null}
-   * @return {@code true} when at least one of {@link #LIST_PARAMETERS} is present
+   * @return {@code true} when at least one of {@link #LIST_PARAMETERS} is present, or the {@code criteria} holds an
+   *     attribute condition (ETP-6828)
    */
   static boolean carriesListParameter(Map<String, String> params) {
     if (params == null || params.isEmpty()) {
@@ -185,7 +204,7 @@ public final class CustomFieldsFlag {
         return true;
       }
     }
-    return false;
+    return AttributeListRequest.carriesCriteriaFilter(params);
   }
 
   /**
