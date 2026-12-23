@@ -21,32 +21,28 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import org.apache.commons.lang3.StringUtils;
-import org.openbravo.client.kernel.RequestContext;
 import org.openbravo.dal.core.OBContext;
 
 import com.etendoerp.go.common.GoAccountResolver;
 import com.etendoerp.go.featureflags.FeatureFlagContext;
 import com.etendoerp.go.featureflags.GoFeatureFlags;
-import com.etendoerp.go.oauth2.PublicApiKeyAttribution;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoErrorResponses;
 import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
-import com.etendoerp.go.usageevents.PublicApiCaller;
 
 /**
  * ETP-6587 — the one gate of the {@value GoFeatureFlags#FLAG_CUSTOM_FIELDS} flag (custom fields,
  * etendo-ai/etendo-ai#12). Retiring the flag is a grep for this class. It is the <b>only</b> reader
  * of the flag: never evaluate the key anywhere else.
  *
- * <p><b>Evaluate at request entry.</b> {@link #isEnabled()} resolves the account from the
- * {@code OBContext} user, which exists only while the request runs as the account owner. Nothing is
- * cached: every call asks {@link GoFeatureFlags}, which owns any caching of the evaluation.
+ * <p><b>Evaluate at request entry.</b> {@link #isEnabled()} resolves the tenant from the
+ * {@code OBContext}, which is bound only while the request runs. Nothing is cached: every call asks
+ * {@link GoFeatureFlags}, which owns any caching of the evaluation.
  *
- * <p><b>Per person in the app and MCP, per tenant on the public API</b> (ETP-6831). A public API
- * request is evaluated for the tenant owner's account, never for the key's user, so every key of a
- * tenant gets the same {@code custom_fields} contract; see {@link #isEnabled()}.
+ * <p><b>Per tenant on every channel</b> (ETP-6831, ETP-6882). The flag is evaluated for the tenant
+ * owner's account, never for the request user, so every user and API key of a tenant gets the same
+ * answer and mandatory fields are enforced on all of them or on none; see {@link #isEnabled()}.
  *
  * <p><b>Off is the default.</b> {@link GoFeatureFlags#isEnabled} answers {@code false} for an
  * unconfigured flag, an unreachable control plane and any evaluation error; no method throws.
@@ -63,7 +59,7 @@ import com.etendoerp.go.usageevents.PublicApiCaller;
  *       never silently ignored; a request without them is untouched and does not evaluate the
  *       flag;</li>
  *   <li>{@code capabilities.customFields} of {@code SFWindowAccessMap}, through
- *       {@link #isEnabledFor(String)}.</li>
+ *       {@link #isEnabled()}.</li>
  * </ul>
  *
  * <p><b>Not every refusal is the 403.</b> {@code NeoWritePreflight} runs before the customizations,
@@ -116,7 +112,7 @@ public final class CustomFieldsFlag {
   /**
    * The spec-level toggle point of the {@code attribute-definition} customizations.
    *
-   * @return {@link #featureDisabled()} when the flag is off for the request account, otherwise
+   * @return {@link #featureDisabled()} when the flag is off for the request tenant, otherwise
    *     {@code null} (the request proceeds)
    */
   public static NeoResponse refusalIfDisabled() {
@@ -208,52 +204,27 @@ public final class CustomFieldsFlag {
   }
 
   /**
-   * Whether custom fields are enabled for the current request. Call it at request entry only.
+   * Whether custom fields are enabled for the current request, on every channel (REST single, REST
+   * batch, MCP, public API). Call it at request entry only.
    *
-   * <ul>
-   *   <li><b>App and MCP</b> (per person): targeted on the {@code ETGO_ACCOUNT} email of the
-   *       request user ({@link GoAccountResolver#currentAccountEmail()}) plus the tenant of the
-   *       current {@link OBContext}.</li>
-   *   <li><b>Public API</b> (per tenant, ETP-6831): when the request carries a
-   *       {@link PublicApiCaller} ({@link PublicApiKeyAttribution}), targeted on the email of the
-   *       key's tenant <b>owner</b> ({@link GoAccountResolver#tenantOwnerAccountEmail(String)})
-   *       plus that tenant, never on the key's own user. Every key of a tenant therefore sees the
-   *       same contract whoever its user is. A tenant whose owner does not resolve evaluates with
-   *       no account, so the flag reads off; it never falls back to the key's user.</li>
-   * </ul>
+   * <p>Targeted on the account email of the <b>owner</b> of the current {@link OBContext} tenant
+   * ({@link GoAccountResolver#tenantOwnerAccountEmail(String)}) plus that tenant, never on the
+   * request user. For a public API key the {@code OBContext} tenant is the key's tenant. A tenant
+   * whose owner does not resolve evaluates with no account, which no email rule matches, so the flag
+   * reads off for the whole tenant; it never falls back to the request user.
    *
    * @return {@code true} only when the flag resolves to on; {@code false} otherwise
    */
   public static boolean isEnabled() {
-    PublicApiCaller caller = currentPublicApiCaller();
-    if (caller != null) {
-      String tenant = StringUtils.defaultIfBlank(caller.clientId(), currentClientId());
-      return isEnabled(GoAccountResolver.tenantOwnerAccountEmail(tenant), tenant);
-    }
-    return isEnabled(GoAccountResolver.currentAccountEmail(), currentClientId());
+    String clientId = currentClientId();
+    return isEnabled(GoAccountResolver.tenantOwnerAccountEmail(clientId), clientId);
   }
 
   /**
-   * The public API caller of the request being served, read from the request the kernel filter
-   * binds to {@link RequestContext}. {@code null} outside a request (a background thread) or on any
-   * request that is not a public API key's.
-   */
-  private static PublicApiCaller currentPublicApiCaller() {
-    try {
-      RequestContext requestContext = RequestContext.get();
-      return requestContext == null ? null
-          : PublicApiKeyAttribution.of(requestContext.getRequest());
-    } catch (RuntimeException e) {
-      return null; // targeting enrichment must never fail the request
-    }
-  }
-
-  /**
-   * Whether custom fields are enabled for an explicit account and tenant, for callers that do not
-   * run as the account owner.
+   * Whether custom fields are enabled for an explicit account and tenant.
    *
-   * @param accountEmail the account email captured at request entry; blank is omitted, so an email
-   *     rule does not match and the default stays off
+   * @param accountEmail the account email to target; blank is omitted, so an email rule does not
+   *     match and the default stays off
    * @param clientId the tenant, published as {@link FeatureFlagContext#ATTRIBUTE_CLIENT_ID};
    *     blank is omitted
    * @return {@code true} only when the flag resolves to on; {@code false} otherwise
@@ -262,20 +233,6 @@ public final class CustomFieldsFlag {
     return GoFeatureFlags.isEnabled(GoFeatureFlags.FLAG_CUSTOM_FIELDS,
         FeatureFlagContext.forAccount(accountEmail)
             .with(FeatureFlagContext.ATTRIBUTE_CLIENT_ID, clientId));
-  }
-
-  /**
-   * Whether custom fields are enabled for an account the caller has already resolved, on the
-   * current request's tenant. Used by {@code SFWindowAccessMap}, which resolves the account once for
-   * every capability it publishes and republishes this answer as {@code capabilities.customFields},
-   * so the browser never evaluates the flag itself.
-   *
-   * @param accountEmail the {@code ETGO_ACCOUNT} email the flag is targeted on; blank means no
-   *     account, which no per-account rule matches
-   * @return {@code true} only when the flag resolves to on; {@code false} otherwise
-   */
-  public static boolean isEnabledFor(String accountEmail) {
-    return isEnabled(accountEmail, currentClientId());
   }
 
   /** The tenant of the current {@link OBContext}, or {@code null} when there is none. */
