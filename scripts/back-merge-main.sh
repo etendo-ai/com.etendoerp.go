@@ -13,7 +13,7 @@
 # approves the PR when develop requires a review: GitHub never lets the PR's author approve it.
 #
 # The PR is assigned to the GitHub user of main's last commit (after a cut or a hotfix, its merge
-# commit: whoever merged it), or, when etendobot merged it as it does with an automatic cut
+# commit: whoever merged it), or, when the bot merged it as it does with an automatic cut
 # (ETP-6040), to the assignee of the PR it merged. Without conflicts it gets the approval and
 # auto-merge, so GitHub merges it once the required checks pass; with conflicts it gets neither and
 # waits for its assignee. An already open PR gets whatever of that it lacks.
@@ -40,12 +40,14 @@ set -e
 
 # Who moved main: the author of its last commit, else whoever merged that commit's PR, else that
 # PR's assignee. The last one covers an automatic cut (ETP-6040): the merge block job merges it as
-# etendobot, and its owner is the PR's assignee. Never the bot that opens the PR. Empty when none
-# resolves (a failed lookup leaves the PR unassigned).
+# the bot, and its owner is the PR's assignee. Never a bot: neither the one that opens the PR nor
+# etendobot or EtendoAI-bot, which replaces it (ETP-6935). Both are named because the job and this
+# script change tokens at different times. Empty when none resolves (a failed lookup leaves the PR
+# unassigned).
 MAIN_SHA="$(git rev-parse "origin/$HEAD")"
 MERGED_NUMBER="$(gh api "repos/{owner}/{repo}/commits/$MAIN_SHA/pulls" --jq '.[0].number // empty' 2>/dev/null || true)"
 BOT="$(gh api user --jq .login 2>/dev/null || true)"
-person() { [ -n "$1" ] && [ "$1" != "$BOT" ]; }
+person() { case "$1" in ""|"$BOT"|etendobot|EtendoAI-bot) return 1 ;; esac; }
 ASSIGNEE="$(gh api "repos/{owner}/{repo}/commits/$MAIN_SHA" --jq '.author.login // empty' 2>/dev/null || true)"
 if ! person "$ASSIGNEE" && [ -n "$MERGED_NUMBER" ]; then
   ASSIGNEE="$(gh pr view "$MERGED_NUMBER" --json mergedBy --jq '.mergedBy.login // empty' 2>/dev/null || true)"
