@@ -24,6 +24,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
@@ -44,6 +45,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.openbravo.base.session.OBPropertiesProvider;
 import org.openbravo.dal.core.OBContext;
@@ -53,6 +55,8 @@ import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.payment.DemoTrialNotice;
 import com.etendoerp.go.payment.DemoTrialNoticeRecord;
 import com.etendoerp.go.payment.DemoTrialNoticeSource;
+import com.etendoerp.go.payment.TenantPlanService;
+import com.etendoerp.go.rest.ServerEmailScope;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.email.contracts.CoreEmailContractProvider;
 import com.etendoerp.go.schemaforge.email.contracts.GoodsShipmentSendEmailContract;
@@ -98,6 +102,106 @@ public class InitialEmailContractsTest {
   @After
   public void releaseWriteTier() {
     writeTierGranted.close();
+  }
+
+  /**
+   * ETP-6784 — a document send reads the tenant's plan (a trial tenant has its recipients
+   * restricted and a daily cap). These tests exercise the paying-tenant path, so every plan read
+   * answers productive; the trial rule is pinned in {@code DocumentSendRecipientEditsTest} and
+   * {@code DocumentEmailThrottleConfigTest}.
+   */
+  private MockedConstruction<TenantPlanService> productivePlan;
+
+  @Before
+  public void resolveProductivePlan() {
+    productivePlan = mockConstruction(TenantPlanService.class,
+        (mock, context) -> when(mock.resolvePlan(any()))
+            .thenReturn(TenantPlanService.PLAN_PRODUCTIVE));
+  }
+
+  @After
+  public void releaseProductivePlan() {
+    productivePlan.close();
+  }
+
+  /**
+   * ETP-6784 — the account-link and invitation contracts accept only the server's own sender.
+   * These tests exercise what that sender gets; {@code contractsRefuseACallerThatIsNotTheServer}
+   * pins the refusal.
+   */
+  private MockedStatic<ServerEmailScope> serverSender;
+
+  @Before
+  public void runAsServerSender() {
+    serverSender = mockStatic(ServerEmailScope.class);
+    serverSender.when(ServerEmailScope::isActive).thenReturn(true);
+  }
+
+  @After
+  public void releaseServerSender() {
+    serverSender.close();
+  }
+
+  @Test
+  public void contractsRefuseACallerThatIsNotTheServer() throws Exception {
+    serverSender.when(ServerEmailScope::isActive).thenReturn(false);
+
+    for (String contractName : Arrays.asList("company-invitation", "reset-password",
+        "set-password", "new-account", "verify-email", "new-account-invitee")) {
+      FakeProviderAdapter adapter = new FakeProviderAdapter();
+      JSONObject command = baseCommand();
+      command.put("company-invitation".equals(contractName)
+          ? EmailContractCommandSupport.FIELD_RECORD_ID
+          : EmailContractCommandSupport.FIELD_ACCOUNT_ID, "account-1");
+      command.put(EmailContractCommandSupport.FIELD_LINK, "https://other.example.test/x");
+
+      NeoResponse response = service(adapter).send(contractName, command);
+
+      assertEquals(contractName, 403, response.getHttpStatus());
+      assertEquals(contractName, TransactionalEmailService.STATUS_UNAUTHORIZED,
+          responseData(response).getString("status"));
+      assertEquals(contractName, 0, adapter.getSendCount());
+    }
+  }
+
+  /** ETP-6784 — the browser-facing endpoint refuses every contract but the document sends. */
+  @Test
+  public void theEndpointRefusesEveryContractThatIsNotADocumentSend() throws Exception {
+    List<String> refused = new ArrayList<>();
+    for (EmailContract contract : DefaultEmailContractRegistry.create(fixtureProviders())
+        .contracts()) {
+      if (contract instanceof DefaultDocumentSendEmailContract) {
+        continue;
+      }
+      FakeProviderAdapter adapter = new FakeProviderAdapter();
+      // Enough for login-alert and organization-joined to be sent if they got through.
+      JSONObject command = baseCommand();
+      command.put(EmailContractCommandSupport.FIELD_USER_ID, "user-1");
+      command.put(EmailContractCommandSupport.FIELD_ACCOUNT_ID, "account-1");
+      command.put("companyName", "Acme");
+
+      NeoResponse response = service(adapter).sendFromEndpoint(contract.getName(), command);
+
+      assertEquals(contract.getName(), 403, response.getHttpStatus());
+      assertEquals(contract.getName(), TransactionalEmailService.STATUS_UNAUTHORIZED,
+          responseData(response).getString("status"));
+      assertEquals(contract.getName(), 0, adapter.getSendCount());
+      refused.add(contract.getName());
+    }
+    assertTrue(refused.toString(),
+        refused.containsAll(Arrays.asList("login-alert", "organization-joined")));
+  }
+
+  @Test
+  public void theEndpointStillSendsADocument() throws Exception {
+    FakeProviderAdapter adapter = new FakeProviderAdapter();
+    JSONObject command = baseCommand();
+    command.put(EmailContractCommandSupport.FIELD_RECORD_ID, "invoice-1");
+
+    NeoResponse response = service(adapter).sendFromEndpoint("sales-invoice-send", command);
+
+    assertSent(response);
+    assertEquals("billing@example.com", adapter.getLastRequest().getRecipient());
   }
 
   @After

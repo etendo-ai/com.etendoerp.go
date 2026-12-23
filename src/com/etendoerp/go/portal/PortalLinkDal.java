@@ -17,14 +17,12 @@
 
 package com.etendoerp.go.portal;
 
-import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Objects;
 import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.StringUtils;
-import org.hibernate.Session;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.provider.OBProvider;
 import org.openbravo.base.structure.BaseOBObject;
@@ -35,6 +33,8 @@ import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.enterprise.Organization;
+
+import com.etendoerp.go.schemaforge.email.BusinessPartnerContactEmails;
 
 /**
  * DAO boundary for {@code etgo_portal_link} (ETP-6209).
@@ -307,25 +307,7 @@ final class PortalLinkDal {
    * @return the addresses as stored, blanks left out; empty when there are none
    */
   static List<String> findCustomerEmails(String clientId, String bpartnerId) {
-    List<String> emails = new ArrayList<>();
-    if (StringUtils.isBlank(clientId) || StringUtils.isBlank(bpartnerId)) {
-      return emails;
-    }
-    Session session = OBDal.getInstance().getSession();
-    emails.addAll(session.createQuery("select bp." + PortalContactShare.PROPERTY_CONTACT_EMAIL
-            + " from BusinessPartner bp where bp.id = :bpartnerId and bp.client.id = :clientId",
-        String.class)
-        .setParameter(PARAM_BPARTNER_ID, bpartnerId)
-        .setParameter(PARAM_CLIENT_ID, clientId)
-        .list());
-    emails.addAll(session.createQuery("select u.email from ADUser u"
-            + " where u.businessPartner.id = :bpartnerId and u.client.id = :clientId"
-            + " and u.active = true", String.class)
-        .setParameter(PARAM_BPARTNER_ID, bpartnerId)
-        .setParameter(PARAM_CLIENT_ID, clientId)
-        .list());
-    emails.removeIf(StringUtils::isBlank);
-    return emails;
+    return BusinessPartnerContactEmails.find(clientId, bpartnerId);
   }
 
   /**

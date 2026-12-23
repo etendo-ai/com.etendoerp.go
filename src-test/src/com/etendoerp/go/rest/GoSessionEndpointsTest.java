@@ -575,7 +575,7 @@ public class GoSessionEndpointsTest {
           any())).thenReturn(account);
       verify.when(() -> EmailVerificationDalHelper.isEmailVerified(account)).thenReturn(false);
       recordOrder(events, "drop", verify);
-      verify.when(() -> EmailVerificationDalHelper.consumeEmailVerification(any(), any()))
+      verify.when(() -> EmailVerificationDalHelper.consumeEmailVerification(any(), any(), any()))
           .thenAnswer(inv -> {
             events.add("consume");
             return null;

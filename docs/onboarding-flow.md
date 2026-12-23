@@ -901,7 +901,13 @@ The register form asks for name, email and, optionally, a phone. No password.
     (`isEmailVerificationPending`, ETP-4798);
   - following the link (`POST /sws/go/session/link`) spends it, confirms the address and opens a
     session in any browser;
-  - an old `?verifyToken=` link keeps working, because the confirmation columns are unchanged.
+  - an old confirmation-only `?verifyToken=` link (from before ETP-6081) keeps working: its hash
+    differs from the login link, so spending the link leaves it alone.
+  - the token is single-use for **both** purposes (ETP-6791): whichever of `/session/link` and
+    `/verify-email` takes it first clears the login link and the confirmation token together, so
+    the other one then answers `LOGIN_LINK_INVALID` / `EMAIL_VERIFY_INVALID`. Only an old
+    confirmation-only `?verifyToken=` link (a token that is not also a login link) can still be
+    re-clicked and answer 200.
 - **Resend.** "Send the link again" (`/verify-email/resend`) mails a fresh login link in the
   `verify-email` message; a send that fails puts back the previous token and link, so the one
   already in the inbox keeps working.
