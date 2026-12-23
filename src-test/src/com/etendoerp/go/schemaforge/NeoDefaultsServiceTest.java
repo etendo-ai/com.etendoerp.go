@@ -27,6 +27,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -38,6 +39,8 @@ import java.lang.reflect.Method;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -49,9 +52,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.exception.SQLGrammarException;
 import org.junit.After;
 import org.junit.Test;
 import org.mockito.MockedStatic;
@@ -5918,6 +5926,98 @@ public class NeoDefaultsServiceTest {
     }
   }
 
+  // ── comboOptionIds: the first N options of a combo, shared with resolveFirstComboOption ────
+
+  private static Column comboColumn() {
+    Column column = mock(Column.class);
+    Table table = mock(Table.class);
+    when(table.getDBTableName()).thenReturn("C_Order");
+    when(column.getTable()).thenReturn(table);
+    when(column.getDBColumnName()).thenReturn("FIN_Paymentmethod_ID");
+    return column;
+  }
+
+  private static NeoResponse optionsResponse(String... ids) throws Exception {
+    JSONArray items = new JSONArray();
+    for (String id : ids) {
+      items.put(new JSONObject().put("id", id));
+    }
+    return NeoResponse.ok(new JSONObject().put("items", items));
+  }
+
+  @Test
+  public void comboOptionIdsListsTheOptionsInSelectorOrderAskingForTheLimit() throws Exception {
+    Column column = comboColumn();
+    try (MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
+      selector.when(() -> NeoSelectorService.getBaseReferenceId(column)).thenReturn("17");
+      selector.when(() -> NeoSelectorService.hasObuiselSelector(column)).thenReturn(false);
+      selector.when(() -> NeoSelectorService.querySelectorByColumn(eq(column),
+          eq("FIN_Paymentmethod_ID"), eq(null), eq(3), eq(0), any()))
+          .thenReturn(optionsResponse("A", "", "B", "C"));
+
+      assertEquals(java.util.List.of("A", "B", "C"),
+          NeoSingleFieldDefault.comboOptionIds(column, null, null, 3));
+    }
+  }
+
+  @Test
+  public void comboOptionIdsIsEmptyForAnExcludedColumnWithoutAskingTheSelector() {
+    Column column = mock(Column.class);
+    Table table = mock(Table.class);
+    when(table.getDBTableName()).thenReturn("AD_User");
+    when(column.getTable()).thenReturn(table);
+    when(column.getDBColumnName()).thenReturn("Default_Ad_Role_ID");
+    try (MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
+      assertTrue(NeoSingleFieldDefault.comboOptionIds(column, null, null, 5).isEmpty());
+      selector.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  public void comboOptionIdsIsEmptyForANonComboOrAnObuiselSelectorOrAFailure() throws Exception {
+    Column column = comboColumn();
+    try (MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
+      selector.when(() -> NeoSelectorService.getBaseReferenceId(column)).thenReturn("10");
+      assertTrue("a String reference is no combo",
+          NeoSingleFieldDefault.comboOptionIds(column, null, null, 5).isEmpty());
+
+      selector.when(() -> NeoSelectorService.getBaseReferenceId(column)).thenReturn("17");
+      selector.when(() -> NeoSelectorService.hasObuiselSelector(column)).thenReturn(true);
+      assertTrue(NeoSingleFieldDefault.comboOptionIds(column, null, null, 5).isEmpty());
+
+      selector.when(() -> NeoSelectorService.hasObuiselSelector(column)).thenReturn(false);
+      selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), anyString(), any(),
+          anyInt(), anyInt(), any())).thenReturn(NeoResponse.error(500, "boom"));
+      assertTrue("a non-200 answer is no options",
+          NeoSingleFieldDefault.comboOptionIds(column, null, null, 5).isEmpty());
+
+      selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), anyString(), any(),
+          anyInt(), anyInt(), any())).thenThrow(new IllegalStateException("db"));
+      assertTrue("a throwing selector is total",
+          NeoSingleFieldDefault.comboOptionIds(column, null, null, 5).isEmpty());
+    }
+  }
+
+  @Test
+  public void resolveFirstComboOptionIsTheFirstOfTheListAndNullWhenThereIsNone() throws Exception {
+    Column column = comboColumn();
+    try (MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
+      selector.when(() -> NeoSelectorService.getBaseReferenceId(column)).thenReturn("17");
+      selector.when(() -> NeoSelectorService.hasObuiselSelector(column)).thenReturn(false);
+      selector.when(() -> NeoSelectorService.querySelectorByColumn(eq(column),
+          eq("FIN_Paymentmethod_ID"), eq(null), eq(1), eq(0), any()))
+          .thenReturn(optionsResponse("A", "B"));
+      assertEquals("A", invokePrivate("resolveFirstComboOption",
+          new Class<?>[]{ Column.class, NeoContext.class, String.class }, column, null, null));
+
+      selector.when(() -> NeoSelectorService.querySelectorByColumn(eq(column),
+          eq("FIN_Paymentmethod_ID"), eq(null), eq(1), eq(0), any()))
+          .thenReturn(optionsResponse());
+      assertNull(invokePrivate("resolveFirstComboOption",
+          new Class<?>[]{ Column.class, NeoContext.class, String.class }, column, null, null));
+    }
+  }
+
   // ETP-5745 CP-17 note: applyDefaultWithComboFallback is now also gated on the column being
   // mandatory, mirroring the identical gate the tryInjectFirstFromLookup method of
   // NeoMandatoryDefaultsService already applies on the CREATE path from ETP-4274. The /defaults
@@ -6641,6 +6741,380 @@ public class NeoDefaultsServiceTest {
       sqlMock.verify(() -> NeoDefaultsSqlHelper.resolveDbColumnDefault(anyString(), anyString()),
           never());
     }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // Failure log context and savepoint isolation of the JDBC defaults
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  /** Runs {@code body} while capturing the formatted messages (with level) of {@code owner}. */
+  private static List<String> captureLog(Class<?> owner, Runnable body) {
+    Logger logger = (Logger) LogManager.getLogger(owner);
+    List<String> messages = new ArrayList<>();
+    AbstractAppender appender = new AbstractAppender("neoDefaultsLog", null, null, true,
+        org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY) {
+      @Override
+      public void append(LogEvent event) {
+        messages.add(event.getLevel() + " " + event.getMessage().getFormattedMessage());
+      }
+    };
+    appender.start();
+    logger.addAppender(appender);
+    try {
+      body.run();
+    } finally {
+      logger.removeAppender(appender);
+      appender.stop();
+    }
+    return messages;
+  }
+
+  private static SQLGrammarException missingColumnFailure() {
+    return new SQLGrammarException("could not extract ResultSet",
+        new SQLException("column \"foo\" does not exist", "42703"));
+  }
+
+  /** Drives resolveDefaults with the given fields criteria answer and returns the response. */
+  @SuppressWarnings("unchecked")
+  private static NeoResponse resolveDefaultsWithFields(OBCriteria<SFField> fieldCriteria)
+      throws Exception {
+    OBDal dal = mock(OBDal.class);
+    SFEntity sfEntity = mock(SFEntity.class);
+    Tab adTab = mock(Tab.class);
+    OBContext obContext = mock(OBContext.class);
+    VariablesSecureApp vars = mock(VariablesSecureApp.class);
+    Entity dalEntity = mock(Entity.class);
+    when(sfEntity.getId()).thenReturn("sf-entity-1");
+    when(adTab.getId()).thenReturn("TAB-9");
+    when(dalEntity.getTableName()).thenReturn("C_Order");
+    when(fieldCriteria.add(any())).thenReturn(fieldCriteria);
+    when(dal.createCriteria(SFField.class)).thenReturn(fieldCriteria);
+    NeoContext ctx = NeoContext.builder().sfEntity(sfEntity).obContext(obContext).adTab(adTab)
+        .build();
+    try (MockedStatic<OBContext> obContextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+         MockedStatic<NeoCalloutService> calloutMock = mockStatic(NeoCalloutService.class);
+         MockedStatic<NeoDefaultsCascadeHelper> cascadeMock =
+             mockStatic(NeoDefaultsCascadeHelper.class);
+         MockedStatic<Utility> utilityMock = mockStatic(Utility.class)) {
+      obContextMock.when(OBContext::setAdminMode).thenAnswer(inv -> null);
+      obContextMock.when(OBContext::restorePreviousMode).thenAnswer(inv -> null);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      calloutMock.when(() -> NeoCalloutService.buildVars(obContext, adTab)).thenReturn(vars);
+      cascadeMock.when(() -> NeoDefaultsCascadeHelper.resolveDalEntity(sfEntity))
+          .thenReturn(dalEntity);
+      return NeoDefaultsService.resolveDefaults(ctx, null);
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void resolveDefaultsFailureLogKeepsFingerprintAndNamesLoadFieldsStageAndSqlState()
+      throws Exception {
+    OBCriteria<SFField> fieldCriteria = mock(OBCriteria.class);
+    when(fieldCriteria.list()).thenThrow(missingColumnFailure());
+    NeoResponse[] response = new NeoResponse[1];
+
+    List<String> logged = captureLog(NeoDefaultsService.class, () -> {
+      try {
+        response[0] = resolveDefaultsWithFields(fieldCriteria);
+      } catch (Exception e) {
+        throw new IllegalStateException(e);
+      }
+    });
+
+    assertEquals(500, response[0].getHttpStatus());
+    assertTrue(response[0].getBody().toString()
+        .contains("Failed to resolve defaults: could not extract ResultSet"));
+    String line = logged.stream().filter(m -> m.startsWith("ERROR Error resolving defaults: "))
+        .findFirst().orElse("");
+    assertTrue(line, line.startsWith("ERROR Error resolving defaults: could not extract ResultSet"));
+    assertTrue(line, line.contains("sf-entity-1"));
+    assertTrue(line, line.contains("TAB-9"));
+    assertTrue(line, line.contains("stage load-fields"));
+    assertTrue(line, line.contains("42703"));
+    assertTrue(line, line.contains("column \"foo\" does not exist"));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void resolveDefaultsFailureLogNamesPass1StageAndSfFieldWhenColumnReadFails()
+      throws Exception {
+    OBCriteria<SFField> fieldCriteria = mock(OBCriteria.class);
+    SFField sfField = mock(SFField.class);
+    Column adColumn = mock(Column.class);
+    when(sfField.getId()).thenReturn("SFF-1");
+    when(sfField.getADColumn()).thenReturn(adColumn);
+    // FieldPartition.of reads the name once (isSequenceField); pass 1 reads it again and fails.
+    when(adColumn.getDBColumnName()).thenReturn("Name").thenThrow(missingColumnFailure());
+    when(fieldCriteria.list()).thenReturn(Collections.singletonList(sfField));
+    NeoResponse[] response = new NeoResponse[1];
+
+    List<String> logged = captureLog(NeoDefaultsService.class, () -> {
+      try {
+        response[0] = resolveDefaultsWithFields(fieldCriteria);
+      } catch (Exception e) {
+        throw new IllegalStateException(e);
+      }
+    });
+
+    assertEquals(500, response[0].getHttpStatus());
+    String line = logged.stream().filter(m -> m.startsWith("ERROR Error resolving defaults: "))
+        .findFirst().orElse("");
+    assertTrue(line, line.contains("stage pass1"));
+    assertTrue(line, line.contains("table C_Order"));
+    assertTrue(line, line.contains("column sfField:SFF-1"));
+    assertTrue(line, line.contains("42703"));
+  }
+
+  /** Drives resolveDefaults with one pass-1 field whose default read throws {@code failure}. */
+  @SuppressWarnings("unchecked")
+  private static List<String> logOfSwallowedFieldFailure(RuntimeException failure) {
+    OBCriteria<SFField> fieldCriteria = mock(OBCriteria.class);
+    SFField sfField = mock(SFField.class);
+    Column adColumn = mock(Column.class);
+    when(sfField.getADColumn()).thenReturn(adColumn);
+    when(adColumn.getDBColumnName()).thenReturn("Name");
+    when(sfField.getDefaultValue()).thenThrow(failure);
+    when(fieldCriteria.list()).thenReturn(Collections.singletonList(sfField));
+    return captureLog(NeoDefaultsService.class, () -> {
+      try {
+        resolveDefaultsWithFields(fieldCriteria);
+      } catch (Exception e) {
+        throw new IllegalStateException(e);
+      }
+    });
+  }
+
+  @Test
+  public void resolveDefaultsWarnsWithSqlStateWhenAFieldSqlFailureIsSwallowed() {
+    List<String> logged = logOfSwallowedFieldFailure(missingColumnFailure());
+
+    String line = logged.stream().filter(m -> m.startsWith("WARN SQL failure resolving"))
+        .findFirst().orElse("");
+    assertTrue(String.join("\n", logged), line.contains("column Name"));
+    assertTrue(line, line.contains("(SQLState 42703)"));
+  }
+
+  @Test
+  public void resolveDefaultsKeepsNonSqlFieldFailureAtDebug() {
+    List<String> logged = logOfSwallowedFieldFailure(new IllegalStateException("not sql"));
+
+    assertTrue(String.join("\n", logged),
+        logged.stream().noneMatch(m -> m.startsWith("WARN SQL failure resolving")));
+  }
+
+  @Test
+  public void resolveDefaultsFailureLogDoesNotThrowWhenEntityAndTabAreNull() {
+    NeoContext ctx = NeoContext.builder().sfEntity(null).obContext(mock(OBContext.class)).build();
+    NeoResponse[] response = new NeoResponse[1];
+
+    List<String> logged = captureLog(NeoDefaultsService.class, () -> {
+      try (MockedStatic<OBContext> obContextMock = mockStatic(OBContext.class)) {
+        obContextMock.when(OBContext::setAdminMode)
+            .thenThrow(new RuntimeException("Simulated failure"));
+        response[0] = NeoDefaultsService.resolveDefaults(ctx, null);
+      }
+    });
+
+    assertEquals(500, response[0].getHttpStatus());
+    assertTrue(logged.stream().anyMatch(m -> m.startsWith("ERROR Error resolving defaults: "
+        + "Simulated failure") && m.contains("stage init")));
+  }
+
+  /** Runs resolveSQLDefaultWithOutcome against a mocked connection; query behaviour by caller. */
+  private static NeoDefaultsSqlHelper.SqlDefaultOutcome resolveSqlOn(Connection conn,
+      PreparedStatement ps, String bound) throws Exception {
+    OBDal dal = mock(OBDal.class);
+    VariablesSecureApp vars = mock(VariablesSecureApp.class);
+    Column adColumn = mock(Column.class);
+    Table table = mock(Table.class);
+    when(adColumn.getDBColumnName()).thenReturn("Foo_ID");
+    when(adColumn.getTable()).thenReturn(table);
+    when(table.getDBTableName()).thenReturn("C_Order");
+    when(dal.getConnection(false)).thenReturn(conn);
+    when(conn.prepareStatement(anyString())).thenReturn(ps);
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+         MockedStatic<Utility> utilityMock = mockStatic(Utility.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      utilityMock.when(() -> Utility.getContext(any(), any(), anyString(), anyString()))
+          .thenReturn(bound);
+      return NeoDefaultsSqlHelper.resolveSQLDefaultWithOutcome(
+          "@SQL=SELECT foo FROM c_order WHERE x = '@Some_ID@'", vars,
+          mock(DalConnectionProvider.class), "WIN-1", adColumn, null, true);
+    }
+  }
+
+  @Test
+  public void resolveSqlDefaultRollsBackToSavepointAndWarnsWhenQueryFails() throws Exception {
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    Savepoint sp = mock(Savepoint.class);
+    when(conn.setSavepoint()).thenReturn(sp);
+    when(ps.executeQuery()).thenThrow(new SQLException("column \"foo\" does not exist", "42703"));
+    NeoDefaultsSqlHelper.SqlDefaultOutcome[] outcome = new NeoDefaultsSqlHelper.SqlDefaultOutcome[1];
+
+    List<String> logged = captureLog(NeoDefaultsSqlHelper.class, () -> {
+      try {
+        outcome[0] = resolveSqlOn(conn, ps, "SENTINEL-CLIENT-VALUE");
+      } catch (Exception e) {
+        throw new IllegalStateException(e);
+      }
+    });
+
+    verify(conn).rollback(sp);
+    verify(conn, never()).releaseSavepoint(any(Savepoint.class));
+    assertNull(outcome[0].getValue());
+    assertFalse(outcome[0].isZeroRows());
+    assertNull(outcome[0].getMissingParentToken());
+    String warn = logged.stream().filter(m -> m.startsWith("WARN ")).findFirst().orElse("");
+    assertTrue(warn, warn.contains("Foo_ID"));
+    assertTrue(warn, warn.contains("C_Order"));
+    assertTrue(warn, warn.contains("42703"));
+    assertFalse(logged.toString(), logged.toString().contains("SENTINEL-CLIENT-VALUE"));
+  }
+
+  @Test
+  public void resolveSqlDefaultReleasesSavepointOnSuccess() throws Exception {
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    ResultSet rs = mock(ResultSet.class);
+    Savepoint sp = mock(Savepoint.class);
+    when(conn.setSavepoint()).thenReturn(sp);
+    when(ps.executeQuery()).thenReturn(rs);
+    when(rs.next()).thenReturn(true);
+    when(rs.getString(1)).thenReturn("V1");
+
+    NeoDefaultsSqlHelper.SqlDefaultOutcome outcome = resolveSqlOn(conn, ps, "x");
+
+    assertEquals("V1", outcome.getValue());
+    verify(conn).releaseSavepoint(sp);
+    verify(conn, never()).rollback(any(Savepoint.class));
+  }
+
+  @Test
+  public void resolveSqlDefaultStillResolvesWhenSavepointCannotBeCreated() throws Exception {
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    ResultSet rs = mock(ResultSet.class);
+    when(conn.setSavepoint()).thenThrow(new SQLException("no savepoints"));
+    when(ps.executeQuery()).thenReturn(rs);
+    when(rs.next()).thenReturn(true);
+    when(rs.getString(1)).thenReturn("V1");
+
+    assertEquals("V1", resolveSqlOn(conn, ps, "x").getValue());
+  }
+
+  @Test
+  public void resolveSqlDefaultRollsBackWhenReleaseFailsAfterSwallowedError() throws Exception {
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    ResultSet rs = mock(ResultSet.class);
+    Savepoint sp = mock(Savepoint.class);
+    when(conn.setSavepoint()).thenReturn(sp);
+    doThrow(new SQLException("current transaction is aborted", "25P02"))
+        .when(conn).releaseSavepoint(sp);
+    when(ps.executeQuery()).thenReturn(rs);
+    when(rs.next()).thenReturn(true);
+    when(rs.getString(1)).thenReturn("V1");
+
+    assertEquals("V1", resolveSqlOn(conn, ps, "x").getValue());
+    verify(conn).rollback(sp);
+  }
+
+  @Test
+  public void resolveSqlDefaultRethrowsOriginalErrorEvenWhenRollbackFails() throws Exception {
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    Savepoint sp = mock(Savepoint.class);
+    when(conn.setSavepoint()).thenReturn(sp);
+    doThrow(new SQLException("rollback failed")).when(conn).rollback(sp);
+    when(ps.executeQuery()).thenThrow(new SQLException("boom", "42703"));
+
+    NeoDefaultsSqlHelper.SqlDefaultOutcome outcome = resolveSqlOn(conn, ps, "x");
+
+    assertNull(outcome.getValue());
+    verify(conn).rollback(sp);
+  }
+
+  @Test
+  public void resolveDbColumnDefaultRollsBackToSavepointOnFailure() throws Exception {
+    OBDal dal = mock(OBDal.class);
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    Savepoint sp = mock(Savepoint.class);
+    when(dal.getConnection(false)).thenReturn(conn);
+    when(conn.setSavepoint()).thenReturn(sp);
+    when(conn.prepareStatement(anyString())).thenReturn(ps);
+    when(ps.executeQuery()).thenThrow(new SQLException("bad", "42703"));
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      assertNull(NeoDefaultsSqlHelper.resolveDbColumnDefault("C_Order", "Foo"));
+    }
+    verify(conn).rollback(sp);
+  }
+
+  @Test
+  public void resolveDbColumnDefaultReleasesSavepointOnSuccess() throws Exception {
+    OBDal dal = mock(OBDal.class);
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    ResultSet rs = mock(ResultSet.class);
+    Savepoint sp = mock(Savepoint.class);
+    when(dal.getConnection(false)).thenReturn(conn);
+    when(conn.setSavepoint()).thenReturn(sp);
+    when(conn.prepareStatement(anyString())).thenReturn(ps);
+    when(ps.executeQuery()).thenReturn(rs);
+    when(rs.next()).thenReturn(true);
+    when(rs.getString(1)).thenReturn("'Y'::bpchar");
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      assertEquals("Y", NeoDefaultsSqlHelper.resolveDbColumnDefault("C_Order", "IsActive"));
+    }
+    verify(conn).releaseSavepoint(sp);
+    verify(conn, never()).rollback(any(Savepoint.class));
+  }
+
+  @Test
+  public void resolveFirstOrgForClientRollsBackToSavepointOnFailure() throws Exception {
+    OBDal dal = mock(OBDal.class);
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    Savepoint sp = mock(Savepoint.class);
+    when(dal.getConnection(false)).thenReturn(conn);
+    when(conn.setSavepoint()).thenReturn(sp);
+    when(conn.prepareStatement(anyString())).thenReturn(ps);
+    when(ps.executeQuery()).thenThrow(new SQLException("bad", "42703"));
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      assertNull(NeoDefaultsSqlHelper.resolveFirstOrgForClient("CLIENT-1"));
+    }
+    verify(conn).rollback(sp);
+  }
+
+  @Test
+  public void resolveFirstOrgForClientReleasesSavepointOnSuccess() throws Exception {
+    OBDal dal = mock(OBDal.class);
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    ResultSet rs = mock(ResultSet.class);
+    Savepoint sp = mock(Savepoint.class);
+    when(dal.getConnection(false)).thenReturn(conn);
+    when(conn.setSavepoint()).thenReturn(sp);
+    when(conn.prepareStatement(anyString())).thenReturn(ps);
+    when(ps.executeQuery()).thenReturn(rs);
+    when(rs.next()).thenReturn(true);
+    when(rs.getString(1)).thenReturn("ORG-1");
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      assertEquals("ORG-1", NeoDefaultsSqlHelper.resolveFirstOrgForClient("CLIENT-1"));
+    }
+    verify(conn).releaseSavepoint(sp);
+    verify(conn, never()).rollback(any(Savepoint.class));
   }
 
   // ═══════════════════════════════════════════════════════════════════════════

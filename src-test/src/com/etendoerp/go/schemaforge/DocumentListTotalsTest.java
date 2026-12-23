@@ -231,6 +231,24 @@ public class DocumentListTotalsTest {
     assertNull(response.opt("listTotals"));
   }
 
+  /** ETP-6833: a contributor refusing its parameter inside groupBy omits the totals; the list is not failed. */
+  @Test
+  public void injectOmitsTheTotalsWhenAContributorRefusesInsideTheGroupedQuery() throws Exception {
+    JSONObject response = new JSONObject();
+    JSONObject body = new JSONObject().put("response", response);
+    NeoContext ctx = NeoContext.builder().httpMethod("GET").build();
+    NeoListAggregateQuery.remember(ctx, Map.of());
+    DocumentListTotals refused = new DocumentListTotals(false) {
+      @Override
+      List<Object[]> loadRows(NeoListAggregateQuery query) {
+        throw new NeoRefusalException(NeoResponse.error(400, "refused"), "KEY");
+      }
+    };
+
+    assertFalse(refused.inject(ctx, body));
+    assertFalse(response.has("listTotals"));
+  }
+
   private static NeoContext previousListBody(NeoContext ctx) throws Exception {
     NeoListAggregateQuery.remember(ctx, Collections.emptyMap());
     ctx.setPreviousResult(NeoResponse.ok(new JSONObject().put("response", new JSONObject())));

@@ -51,6 +51,16 @@ public final class OcrSanitizer {
   private static final String KEY_PROPERTIES = "properties";
   private static final String KEY_ITEMS = "items";
 
+  /**
+   * Text fields where a line break separates two statements ("Efectivo" / "No se aceptan tarjetas"):
+   * it is kept as a {@code ;} clause separator instead of collapsing into a space, so a negation on
+   * one line cannot swallow the other lines (ETP-6890).
+   */
+  private static final Set<String> LINE_SEPARATED = Set.of("payment_method_raw",
+      "payment_terms_raw");
+  private static final java.util.regex.Pattern LINE_BREAKS = java.util.regex.Pattern.compile(
+      "[\\r\\n\\u2028\\u2029]+");
+
   private OcrSanitizer() {
   }
 
@@ -71,8 +81,11 @@ public final class OcrSanitizer {
     Iterator<?> keys = properties.keys();
     while (keys.hasNext()) {
       String key = (String) keys.next();
-      out.put(key, clean(payload == null ? null : payload.opt(key),
-          properties.getJSONObject(key)));
+      Object value = payload == null ? null : payload.opt(key);
+      if (value instanceof String && LINE_SEPARATED.contains(key)) {
+        value = LINE_BREAKS.matcher((String) value).replaceAll(" ; ");
+      }
+      out.put(key, clean(value, properties.getJSONObject(key)));
     }
     normalizeCurrency(out);
     return out;

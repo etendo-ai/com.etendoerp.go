@@ -118,8 +118,9 @@ public class ProfitLossReportHandler extends AbstractAccountTreeReportHandler {
   // -------------------------------------------------------------------------
 
   /**
-   * The shared account-tree parameters, with two P&amp;L-only changes (ETP-5850): {@code yearId}
-   * is optional when both dates are given, and {@code breakdown} adds month or quarter columns.
+   * The shared account-tree parameters, with two changes (ETP-5850): {@code yearId} is optional
+   * when both dates are given (P&amp;L only), and {@code breakdown} adds month or quarter columns
+   * (the Balance Sheet has it too since ETP-6292, as snapshots per column).
    */
   @Override
   public Optional<List<NeoReportParam>> reportParameters() {

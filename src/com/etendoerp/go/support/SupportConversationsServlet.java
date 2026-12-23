@@ -45,6 +45,8 @@ import com.etendoerp.go.common.GoAccountResolver;
 import com.etendoerp.go.common.ConfigPropertyReader;
 import com.etendoerp.go.common.EtendoGoCorsServlet;
 import com.etendoerp.go.common.ProtocolErrorAdapters;
+import com.etendoerp.go.payment.EnvironmentAccessPolicy;
+import com.etendoerp.go.payment.TenantEnvironmentLifecycleService;
 import com.etendoerp.go.schemaforge.data.SupportConversation;
 import com.etendoerp.go.schemaforge.data.SupportMessage;
 
@@ -69,6 +71,11 @@ import com.etendoerp.go.schemaforge.data.SupportMessage;
  *                                                              of the org, for internal use (flag support-code-search)
  *   POST /sws/support/features                               — Copilot native support: the state of the product flags
  *                                                              for the caller's account (flag support-user-features)
+ *   GET  /sws/support/tickets[?key=]                          — Copilot native support: the caller's own support
+ *                                                              tickets, or one with the team's replies
+ *                                                              (flag support-ticket-followup)
+ *   POST /sws/support/tickets/:key/comments                   — Copilot native support: add to one of the caller's
+ *                                                              open tickets (flag support-ticket-followup)
  *
  * Conversations and messages are persisted through a {@link SupportConversationStore}
  * ({@link DalSupportConversationStore}: OBDal) against the AD-registered entities
@@ -215,6 +222,10 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       handleCapabilities(response, ctx);
       return;
     }
+    if ("/tickets".equals(pathInfo)) {
+      SupportTicketsEndpoint.handleList(store, request, response, ctx);
+      return;
+    }
 
     String[] parts = pathInfo.split("/");
     if (parts.length == 4 && FIELD_CONVERSATIONS.equals(parts[1]) && FIELD_MESSAGES.equals(parts[3])) {
@@ -261,6 +272,12 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
 
     if ("/features".equals(pathInfo)) {
       SupportFeaturesEndpoint.handle(store, request, response, ctx);
+      return;
+    }
+
+    String[] ticketParts = pathInfo.split("/");
+    if (ticketParts.length == 4 && "tickets".equals(ticketParts[1]) && "comments".equals(ticketParts[3])) {
+      SupportTicketsEndpoint.handleComment(store, request, response, ctx, ticketParts[2]);
       return;
     }
 
@@ -910,6 +927,12 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
           SupportFeatureFlags.supportCodeSearch(accountEmail, ctx.clientId));
       result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_USER_FEATURES,
           SupportFeatureFlags.supportUserFeatures(accountEmail, ctx.clientId));
+      // Usage limits of the AI BFF (ETP-6785): who the counters belong to, and whether the tenant is a trial.
+      putTrial(result, ctx.clientId);
+      result.put(SupportFeatureFlags.CAPABILITY_ACCOUNT, ctx.userId);
+      result.put(SupportFeatureFlags.CAPABILITY_TENANT, ctx.clientId);
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_TICKET_FOLLOWUP,
+          SupportFeatureFlags.supportTicketFollowup(accountEmail, ctx.clientId));
       writeJson(store, response, HttpServletResponse.SC_OK, result);
     } catch (Exception e) {
       log.error("Error resolving support capabilities", e);
@@ -917,6 +940,22 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
     } finally {
       restoreTenantContext(previous);
     }
+  }
+
+  /** Adds `trial`; when the environment cannot be resolved it is left out (the BFF then applies the trial limits) and the other capabilities are still published. */
+  private void putTrial(JSONObject result, String clientId) {
+    try {
+      result.put(SupportFeatureFlags.CAPABILITY_TRIAL, isTrialTenant(clientId));
+    } catch (Exception e) {
+      log.warn("Could not resolve the environment type for the trial capability", e);
+    }
+  }
+
+  /** True when the tenant's environment is a demo (trial); an unresolved environment is not a trial. */
+  static boolean isTrialTenant(String clientId) {
+    TenantEnvironmentLifecycleService.EnvironmentSnapshot snapshot =
+        new TenantEnvironmentLifecycleService().resolve(clientId);
+    return snapshot != null && snapshot.getType() == EnvironmentAccessPolicy.EnvironmentType.DEMO;
   }
 
   static String newId() {

@@ -48,6 +48,8 @@ final class InboxFakeLookups implements OcrLookups {
   /** The tax id stored for each vendor id. */
   final Map<String, String> storedTaxIds = new HashMap<>();
   Address address = new Address(AddressState.PRESENT, "LOC1");
+  /** Whether the vendor has any active location, whatever its flags (ETP-6843 CP-01); the lookups' own default. */
+  boolean hasActiveLocation = true;
   Duplicates duplicates = new Duplicates(true, List.of());
   /** One list of candidates per line description, in line order. */
   List<List<Candidate>> products = new ArrayList<>();
@@ -67,6 +69,8 @@ final class InboxFakeLookups implements OcrLookups {
   final Map<String, RegionRef> regions = new HashMap<>();
   /** The country id each printed country resolves to; a text not in the map resolves to none. */
   final Map<String, String> countriesByPrinted = new HashMap<>();
+  /** The ISO code and EU flag each printed country resolves to; a text not in the map resolves to none. */
+  final Map<String, CountryFacts> countryFacts = new HashMap<>();
 
   @Override
   public Optional<List<List<HistoryProduct>>> productHistory(String vendorId,
@@ -160,6 +164,24 @@ final class InboxFakeLookups implements OcrLookups {
   @Override
   public Optional<Party> vendorById(String id) {
     return Optional.empty();
+  }
+
+  @Override
+  public Optional<CountryFacts> countryFactsByPrinted(String printed) {
+    return Optional.ofNullable(countryFacts.get(printed));
+  }
+
+  /** What {@link #vendorOrganizationWritable} answers: whether the user may write in the vendor's organization. */
+  boolean organizationWritable = true;
+
+  @Override
+  public boolean vendorOrganizationWritable(String vendorId) {
+    return organizationWritable;
+  }
+
+  @Override
+  public boolean vendorHasActiveLocation(String vendorId) {
+    return hasActiveLocation;
   }
 
   @Override

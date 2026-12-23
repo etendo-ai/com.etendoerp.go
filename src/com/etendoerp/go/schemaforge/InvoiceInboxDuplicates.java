@@ -211,8 +211,8 @@ final class InvoiceInboxDuplicates {
     // The stored value is the raw text read from the document: compare it the way
     // PurchaseInvoiceOcrLookups.vendorsByTaxId does, cleaned and in every prefix spelling.
     OBQuery<IncomingDocument> query = OBDal.getInstance().createQuery(IncomingDocument.class,
-        "as d where d.client.id = :client and upper(replace(replace(replace(replace("
-            + "d.extractedTaxID, '-', ''), ' ', ''), '.', ''), '/', '')) in (:spellings)" + common);
+        "as d where d.client.id = :client and "
+            + TaxIdNormalizer.cleanedExpression("d.extractedTaxID") + " in (:spellings)" + common);
     query.setNamedParameter("spellings", TaxIdNormalizer.variants(taxId));
     return query;
   }

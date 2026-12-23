@@ -34,6 +34,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import javax.servlet.http.HttpServletRequest;
+
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
@@ -41,20 +43,23 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.openbravo.client.kernel.RequestContext;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.ad.system.Client;
 
 import com.etendoerp.go.common.GoAccountResolver;
 import com.etendoerp.go.featureflags.FeatureFlagContext;
 import com.etendoerp.go.featureflags.GoFeatureFlags;
+import com.etendoerp.go.oauth2.PublicApiKeyAttribution;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.usageevents.PublicApiCaller;
 
 /**
  * The one gate of the {@code custom-fields} flag: the refusal envelope, the always-false read predicate, the
  * attribute list parameters (refused when the flag is off, window-checked when it is on) and the evaluation
- * context (account email plus tenant).
+ * context (account email plus tenant; on a public API request, the tenant owner's email).
  *
  * @covers com.etendoerp.go.attributes.CustomFieldsFlag
  */
@@ -85,6 +90,7 @@ public class CustomFieldsFlagTest {
   public void closeStatics() {
     flags.close();
     messages.close();
+    RequestContext.clear(); // never leak the thread-local to another test
   }
 
   private static NeoContext context(String spec, String entity, Map<String, String> params) {
@@ -337,6 +343,112 @@ public class CustomFieldsFlagTest {
     assertEquals(CLIENT, context.getAttributes().get(FeatureFlagContext.ATTRIBUTE_CLIENT_ID));
   }
 
+  // --- public API: the tenant decides, not the key's user (ETP-6831) ----------------------------
+
+  private static final String OWNER_EMAIL = "owner@tenant.example";
+  private static final String KEY_USER_A = "alice@tenant.example";
+  private static final String KEY_USER_B = "bob@tenant.example";
+
+  /** A request carrying the public API caller of a key of {@link #CLIENT} acting as {@code userId}. */
+  private static RequestContext publicApiRequest(String userId) {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getAttribute(PublicApiKeyAttribution.REQUEST_ATTRIBUTE))
+        .thenReturn(new PublicApiCaller(CLIENT, "ORG", userId, "ROLE", "key-" + userId));
+    RequestContext requestContext = mock(RequestContext.class);
+    when(requestContext.getRequest()).thenReturn(request);
+    return requestContext;
+  }
+
+  /** Answers the evaluation with the flag on only for {@link #OWNER_EMAIL}, as an email ring would. */
+  private void ringHoldsOnlyTheOwner() {
+    flags.when(() -> GoFeatureFlags.isEnabled(any(), any())).thenAnswer(invocation -> {
+      FeatureFlagContext context = invocation.getArgument(1);
+      contexts.add(context);
+      return OWNER_EMAIL.equals(context.getAttributes().get(FeatureFlagContext.ATTRIBUTE_EMAIL));
+    });
+    // re-stubbing a static runs the previous answer once with matcher placeholders
+    contexts.clear();
+    keys.clear();
+  }
+
+  @Test
+  public void twoPublicApiKeysOfOneTenantWithDifferentUsersGetTheSameAnswer() {
+    ringHoldsOnlyTheOwner();
+    OBContext obContext = mock(OBContext.class);
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn(CLIENT);
+    when(obContext.getCurrentClient()).thenReturn(client);
+    RequestContext requestOfKeyA = publicApiRequest("USER_A");
+    RequestContext requestOfKeyB = publicApiRequest("USER_B");
+
+    boolean keyA;
+    boolean keyB;
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<RequestContext> requests = mockStatic(RequestContext.class);
+        MockedStatic<GoAccountResolver> resolver = mockStatic(GoAccountResolver.class)) {
+      ctx.when(OBContext::getOBContext).thenReturn(obContext);
+      resolver.when(() -> GoAccountResolver.tenantOwnerAccountEmail(CLIENT)).thenReturn(OWNER_EMAIL);
+
+      resolver.when(GoAccountResolver::currentAccountEmail).thenReturn(KEY_USER_A);
+      requests.when(RequestContext::get).thenReturn(requestOfKeyA);
+      keyA = CustomFieldsFlag.isEnabled();
+
+      resolver.when(GoAccountResolver::currentAccountEmail).thenReturn(KEY_USER_B);
+      requests.when(RequestContext::get).thenReturn(requestOfKeyB);
+      keyB = CustomFieldsFlag.isEnabled();
+    }
+
+    assertTrue("a key of a tenant whose owner is in the ring sees custom fields", keyA);
+    assertEquals("every key of one tenant must get the same contract", keyA, keyB);
+    for (FeatureFlagContext context : contexts) {
+      assertEquals(OWNER_EMAIL, context.getAttributes().get(FeatureFlagContext.ATTRIBUTE_EMAIL));
+      assertEquals(CLIENT, context.getAttributes().get(FeatureFlagContext.ATTRIBUTE_CLIENT_ID));
+    }
+  }
+
+  @Test
+  public void aPublicApiRequestOnATenantWithNoResolvableOwnerIsOff() {
+    ringHoldsOnlyTheOwner();
+    RequestContext requestOfKey = publicApiRequest("USER_A");
+
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<RequestContext> requests = mockStatic(RequestContext.class);
+        MockedStatic<GoAccountResolver> resolver = mockStatic(GoAccountResolver.class)) {
+      ctx.when(OBContext::getOBContext).thenReturn(null);
+      resolver.when(() -> GoAccountResolver.tenantOwnerAccountEmail(CLIENT)).thenReturn(null);
+      resolver.when(GoAccountResolver::currentAccountEmail).thenReturn(OWNER_EMAIL);
+      requests.when(RequestContext::get).thenReturn(requestOfKey);
+
+      assertFalse("no owner must never fall back to the key's own user", CustomFieldsFlag.isEnabled());
+    }
+
+    FeatureFlagContext context = contexts.get(0);
+    assertFalse(context.getAttributes().containsKey(FeatureFlagContext.ATTRIBUTE_EMAIL));
+    assertEquals("the tenant comes from the key", CLIENT,
+        context.getAttributes().get(FeatureFlagContext.ATTRIBUTE_CLIENT_ID));
+  }
+
+  @Test
+  public void aRequestWithoutAPublicApiCallerStaysPerUser() {
+    ringHoldsOnlyTheOwner();
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    RequestContext requestContext = mock(RequestContext.class);
+    when(requestContext.getRequest()).thenReturn(request);
+
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<RequestContext> requests = mockStatic(RequestContext.class);
+        MockedStatic<GoAccountResolver> resolver = mockStatic(GoAccountResolver.class)) {
+      ctx.when(OBContext::getOBContext).thenReturn(null);
+      resolver.when(GoAccountResolver::currentAccountEmail).thenReturn(KEY_USER_A);
+      requests.when(RequestContext::get).thenReturn(requestContext);
+
+      assertFalse(CustomFieldsFlag.isEnabled());
+      resolver.verify(() -> GoAccountResolver.tenantOwnerAccountEmail(any()), Mockito.never());
+    }
+
+    assertEquals(KEY_USER_A, contexts.get(0).getAttributes().get(FeatureFlagContext.ATTRIBUTE_EMAIL));
+  }
+
   @Test
   public void aFailingOBContextNeverFailsTheEvaluation() {
     on = true;
@@ -348,5 +460,128 @@ public class CustomFieldsFlagTest {
     }
 
     assertFalse(contexts.get(0).getAttributes().containsKey(FeatureFlagContext.ATTRIBUTE_CLIENT_ID));
+  }
+
+  private static OBContext contextOfTenant() {
+    OBContext obContext = mock(OBContext.class);
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn(CLIENT);
+    when(obContext.getCurrentClient()).thenReturn(client);
+    return obContext;
+  }
+
+  @Test
+  public void aCallerWithABlankClientIdFallsBackToTheContextTenant() {
+    ringHoldsOnlyTheOwner();
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getAttribute(PublicApiKeyAttribution.REQUEST_ATTRIBUTE))
+        .thenReturn(new PublicApiCaller("", "ORG", "USER_A", "ROLE", "key-a"));
+    RequestContext requestContext = mock(RequestContext.class);
+    when(requestContext.getRequest()).thenReturn(request);
+    OBContext tenantContext = contextOfTenant();
+
+    boolean enabled;
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<RequestContext> requests = mockStatic(RequestContext.class);
+        MockedStatic<GoAccountResolver> resolver = mockStatic(GoAccountResolver.class)) {
+      ctx.when(OBContext::getOBContext).thenReturn(tenantContext);
+      resolver.when(() -> GoAccountResolver.tenantOwnerAccountEmail(CLIENT)).thenReturn(OWNER_EMAIL);
+      requests.when(RequestContext::get).thenReturn(requestContext);
+
+      enabled = CustomFieldsFlag.isEnabled();
+
+      resolver.verify(() -> GoAccountResolver.tenantOwnerAccountEmail(CLIENT));
+      resolver.verify(GoAccountResolver::currentAccountEmail, never());
+    }
+
+    assertTrue(enabled);
+    assertEquals(CLIENT, contexts.get(0).getAttributes().get(FeatureFlagContext.ATTRIBUTE_CLIENT_ID));
+  }
+
+  @Test
+  public void noRequestContextFallsBackToThePerUserPath() {
+    ringHoldsOnlyTheOwner();
+    OBContext tenantContext = contextOfTenant();
+
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<RequestContext> requests = mockStatic(RequestContext.class);
+        MockedStatic<GoAccountResolver> resolver = mockStatic(GoAccountResolver.class)) {
+      ctx.when(OBContext::getOBContext).thenReturn(tenantContext);
+      resolver.when(GoAccountResolver::currentAccountEmail).thenReturn(KEY_USER_A);
+      requests.when(RequestContext::get).thenReturn(null);
+
+      assertFalse(CustomFieldsFlag.isEnabled());
+
+      resolver.verify(() -> GoAccountResolver.tenantOwnerAccountEmail(any()), never());
+    }
+
+    assertEquals(KEY_USER_A, contexts.get(0).getAttributes().get(FeatureFlagContext.ATTRIBUTE_EMAIL));
+  }
+
+  @Test
+  public void aFailingRequestContextFallsBackToThePerUserPath() {
+    ringHoldsOnlyTheOwner();
+    OBContext tenantContext = contextOfTenant();
+
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<RequestContext> requests = mockStatic(RequestContext.class);
+        MockedStatic<GoAccountResolver> resolver = mockStatic(GoAccountResolver.class)) {
+      ctx.when(OBContext::getOBContext).thenReturn(tenantContext);
+      resolver.when(GoAccountResolver::currentAccountEmail).thenReturn(OWNER_EMAIL);
+      requests.when(RequestContext::get).thenThrow(new IllegalStateException("no request"));
+
+      assertTrue("the per-user email is the owner's here, so the flag is on", CustomFieldsFlag.isEnabled());
+
+      resolver.verify(() -> GoAccountResolver.tenantOwnerAccountEmail(any()), never());
+    }
+
+    assertEquals(OWNER_EMAIL, contexts.get(0).getAttributes().get(FeatureFlagContext.ATTRIBUTE_EMAIL));
+  }
+
+  /** The key's user is not in the ring, the owner is: every gate must follow the owner. */
+  @Test
+  public void theGatesFollowTheTenantOwnerOnAPublicApiRequest() {
+    ringHoldsOnlyTheOwner();
+    OBContext tenantContext = contextOfTenant();
+    RequestContext requestOfKey = publicApiRequest("USER_A");
+
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<RequestContext> requests = mockStatic(RequestContext.class);
+        MockedStatic<GoAccountResolver> resolver = mockStatic(GoAccountResolver.class)) {
+      ctx.when(OBContext::getOBContext).thenReturn(tenantContext);
+      resolver.when(() -> GoAccountResolver.tenantOwnerAccountEmail(CLIENT)).thenReturn(OWNER_EMAIL);
+      resolver.when(GoAccountResolver::currentAccountEmail).thenReturn(KEY_USER_A);
+      requests.when(RequestContext::get).thenReturn(requestOfKey);
+
+      assertNull(CustomFieldsFlag.refusalIfDisabled());
+      assertTrue(CustomFieldsFlag.readPredicatesIfDisabled().isEmpty());
+      assertNull(CustomFieldsFlag.refusalForListParameters(
+          context("sales-order", "header", params("attrGrid", "true"))));
+    }
+  }
+
+  @Test
+  public void theGatesRefuseOnAPublicApiRequestWhenTheOwnerIsNotInTheRing() throws Exception {
+    ringHoldsOnlyTheOwner();
+    OBContext tenantContext = contextOfTenant();
+    RequestContext requestOfKey = publicApiRequest("USER_A");
+
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<RequestContext> requests = mockStatic(RequestContext.class);
+        MockedStatic<GoAccountResolver> resolver = mockStatic(GoAccountResolver.class)) {
+      ctx.when(OBContext::getOBContext).thenReturn(tenantContext);
+      resolver.when(() -> GoAccountResolver.tenantOwnerAccountEmail(CLIENT)).thenReturn("other@tenant.example");
+      resolver.when(GoAccountResolver::currentAccountEmail).thenReturn(OWNER_EMAIL);
+      requests.when(RequestContext::get).thenReturn(requestOfKey);
+
+      NeoResponse refusal = CustomFieldsFlag.refusalIfDisabled();
+      assertNotNull(refusal);
+      assertEquals(403, refusal.getHttpStatus());
+      assertEquals(List.of("1 = 0"), CustomFieldsFlag.readPredicatesIfDisabled());
+      NeoResponse listRefusal = CustomFieldsFlag.refusalForListParameters(
+          context("sales-order", "header", params("attrGrid", "true")));
+      assertNotNull(listRefusal);
+      assertEquals(403, listRefusal.getHttpStatus());
+    }
   }
 }
