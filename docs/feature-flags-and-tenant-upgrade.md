@@ -858,7 +858,7 @@ catalog-only key in `neo_hints_{en,es}.properties`):
   `?attributeTargets=true` and `?attrSpec=`), `attributeValue` and `enumOption`;
 - any NEO CRUD request of **any** spec that carries one of the attribute list parameters `attrGrid`,
   `attrFilters`, `attrFilterDef`, `attrFilterMin`, `attrFilterMax`, `attrFilterPrefix`,
-  `attrFilterEq`, `attrSortDef` or `attrSortDir`. Presence is enough, whatever the value: the
+  `attrFilterEq`, `attrSortDef` or `attrSortDir`, or an `attrFilter` condition inside `criteria` (ETP-6828). Presence is enough, whatever the value: the
   parameters are refused, never silently ignored. A request without them is untouched and does not
   even evaluate the flag;
 - `SFWindowAccessMap`, which publishes `capabilities.customFields` (per account, outside the admin

@@ -262,6 +262,8 @@ included, plus the read predicate), see "NEO contract".
   of `attrFilters`. The leaf holds only its `attrFilter` key: next to any other key, or
   inside a clause that is not a group, the request answers 400 `query_parameter_refused`. How it reaches the query: `docs/neo-headless.md`, *List parameters core reads as query
   text*. The app sends it only for an advanced filter joined with OR; the public API has no OR and never sends it.
+  Performance: with 100k records and 300k values, the slowest OR request took about 0.7 s over HTTP. No index serves a
+  "contains" search; if it becomes slow, a trigram index on `upper(value_text)` is the first option.
 - Semantics shared by both forms:
   - Only an **active** value row counts. `isNull` = the record has no active value row for the definition
     (`not exists`); `isNotNull` = it has one.

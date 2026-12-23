@@ -13400,8 +13400,11 @@ native marker, `id equals <random token>`, in its place, and only then the stric
 one on a write, on an MCP call or on a list no contributor serves, is therefore refused with the same `400`. Core
 compiles the tree with its own joins and nesting, and `NeoListAggregateQuery` swaps each compiled marker
 (`e.id = :alias_N`) for the predicate in every query it builds: page, count, `_distinct`, `_summary` and `groupBy`. A
-marker that is not found exactly once (the leaf hangs from a clause core does not read as a group, e.g. one with a
-`fieldName` or a `value` of its own) refuses the read with the same `400`. The key is always looked for in the parsed
+marker that is not found exactly once refuses the read with the same `400`: the leaf hangs from a clause core does not
+read as a group. Core reads a clause as a group when its `operator` is `and` or `or` (or `not`, with a `_constructor`),
+and then ignores a `fieldName` or a non-empty `value` next to it, so that request is answered normally. With any other
+`operator`, core reads the clause as a condition on its `fieldName`, never looks at its `criteria`, and the read is
+refused. The key is always looked for in the parsed
 tree (`NeoListContributors#criteriaNames` for a contributor's own checks), never in the raw text, where JSON allows
 other spellings of it; a clause that has the key plus any other member is refused. Two details:
 
