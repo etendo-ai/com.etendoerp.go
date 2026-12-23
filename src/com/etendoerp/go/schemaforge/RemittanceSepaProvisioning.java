@@ -25,9 +25,7 @@ import java.util.Locale;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.openbravo.base.exception.OBSecurityException;
 import org.openbravo.base.provider.OBProvider;
-import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.ad.datamodel.Table;
@@ -40,7 +38,6 @@ import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
 import org.openbravo.model.financialmgmt.payment.FinAccPaymentMethod;
 import org.openbravo.model.financialmgmt.payment.PaymentExecutionProcess;
-import org.openbravo.model.financialmgmt.payment.PaymentExecutionProcessParameter;
 import org.openbravo.module.remittance.Remittance;
 import org.openbravo.module.remittance.RemittanceType;
 import org.openbravo.module.remittance.RemittanceTypeParameter;
@@ -93,8 +90,9 @@ import org.openbravo.module.remittance.RemittanceTypeParameter;
  *
  * <p><b>Permissions.</b> Callers run in admin mode with the organization/client check on
  * ({@code setAdminMode(true)}). The client setup lives in organization {@code 0}, which many roles
- * cannot write, so its writes run in {@link #writeClientSetup}, the only place that lifts that
- * check (ETP-6933). The account links live in the account's own organization and keep it.
+ * cannot write, so its writes run in {@link RemittanceClientSetupWrites#writeClientSetup}, the only
+ * place that lifts that check (ETP-6933). The account links live in the account's own organization
+ * and keep it.
  *
  * <p>Plain static utility; the DAL is the only collaborator.
  */
@@ -150,8 +148,6 @@ public final class RemittanceSepaProvisioning {
   /** The module's return method: deposit and withdrawal use of its reference data. */
   private static final String RETURN_UPON_DEPOSIT_USE = "DEP";
   private static final String RETURN_UPON_WITHDRAWAL_USE = "WIT";
-  private static final String PARAM_TYPE_IN = "IN";
-  private static final String INPUT_CHECK = "CHECK";
   private static final long SEQUENCE_START = 1000000L;
   static final List<String> SCHEMES = Arrays.asList(SCHEME_CORE, SCHEME_SCT);
   private static final int MAX_NAME_ATTEMPTS = 20;
@@ -169,52 +165,21 @@ public final class RemittanceSepaProvisioning {
    * @param client the tenant
    */
   public static void ensureClient(Client client) {
-    writeClientSetup(client, () -> createMissingClientSetup(client));
+    RemittanceClientSetupWrites.writeClientSetup(client, () -> createMissingClientSetup(client));
   }
 
   private static void createMissingClientSetup(Client client) {
-    lockClient(client);
+    RemittanceClientSetupWrites.lockClient(client);
     Organization star = OBDal.getInstance().getProxy(Organization.class, ORG_STAR);
     boolean spanish = isSpanish(client);
-    PaymentExecutionProcess process = ensureExecutionProcess(client, star);
+    PaymentExecutionProcess process =
+        RemittanceClientSetupWrites.ensureExecutionProcess(client, star);
     ensureDocumentType(client, star, spanish);
     for (String scheme : SCHEMES) {
       ensureType(client, star, scheme, process, spanish);
     }
     if (findReturnPaymentMethod(client) == null) {
       createReturnPaymentMethod(client, star);
-    }
-  }
-
-  /**
-   * ETP-6933 — runs {@code writes}, which create or complete the setup rows of {@code client} in
-   * organization {@code 0}, without the organization/client write check, and flushes them inside
-   * that scope. {@code setAdminMode(true)} keeps that check, so a role whose writable organizations
-   * do not include {@code 0} could not provision its own tenant.
-   *
-   * <p>Lifting it also drops the client check, hence two safeguards: the client must be the one of
-   * the context whenever the caller was subject to that check (a System context, as in the
-   * onboarding, is not), and whatever the caller left pending is flushed first, still under the
-   * caller's own checks.
-   *
-   * @param client the tenant every row in {@code writes} belongs to
-   * @param writes the writes, limited to the client's setup rows
-   * @throws OBSecurityException when {@code client} is not the current tenant
-   */
-  static void writeClientSetup(Client client, Runnable writes) {
-    OBContext context = OBContext.getOBContext();
-    if (context != null && context.doOrgClientAccessCheck()
-        && !StringUtils.equals(client.getId(), context.getCurrentClient().getId())) {
-      throw new OBSecurityException("The remittance setup of client " + client.getId()
-          + " cannot be written from client " + context.getCurrentClient().getId());
-    }
-    OBDal.getInstance().flush();
-    OBContext.setAdminMode(false);
-    try {
-      writes.run();
-      OBDal.getInstance().flush();
-    } finally {
-      OBContext.restorePreviousMode();
     }
   }
 
@@ -237,8 +202,9 @@ public final class RemittanceSepaProvisioning {
       return existing;
     }
     FIN_PaymentMethod[] created = new FIN_PaymentMethod[1];
-    writeClientSetup(client, () -> created[0] = createReturnPaymentMethod(client,
-        OBDal.getInstance().getProxy(Organization.class, ORG_STAR)));
+    RemittanceClientSetupWrites.writeClientSetup(client,
+        () -> created[0] = createReturnPaymentMethod(client,
+            OBDal.getInstance().getProxy(Organization.class, ORG_STAR)));
     return created[0];
   }
 
@@ -285,67 +251,6 @@ public final class RemittanceSepaProvisioning {
     query.setFilterOnReadableOrganization(false);
     query.setMaxResult(1);
     return query.uniqueResult();
-  }
-
-  /**
-   * Serializes the provisioning of one client: a PostgreSQL transaction-level advisory lock keyed on
-   * the client, released at commit or rollback. Two first-time enables of the same client (two
-   * accounts saved at once) would otherwise both see nothing, both insert, and the second would
-   * either duplicate the methods and types or hit {@code c_doctype_name}. With the lock the second
-   * waits for the first to commit and its lookups then find the committed rows. {@code
-   * com.etendoerp.go} targets PostgreSQL only.
-   */
-  private static void lockClient(Client client) {
-    OBDal.getInstance().getSession()
-        .createNativeQuery("select 1 from (select pg_advisory_xact_lock(hashtext(:key))) as l")
-        .setParameter("key", "etgo-remittance-provisioning:" + client.getId())
-        .getSingleResult();
-  }
-
-  private static PaymentExecutionProcess ensureExecutionProcess(Client client, Organization star) {
-    OBQuery<PaymentExecutionProcess> query = OBDal.getInstance().createQuery(
-        PaymentExecutionProcess.class,
-        "as p where p.client.id = :client and p.javaClassName = :className order by p.creationDate");
-    query.setNamedParameter(Q_CLIENT, client.getId());
-    query.setNamedParameter("className", IN_REMITTANCE_CLASS);
-    query.setFilterOnReadableClients(false);
-    query.setFilterOnReadableOrganization(false);
-    query.setFilterOnActive(false);
-    query.setMaxResult(1);
-    PaymentExecutionProcess existing = query.uniqueResult();
-    if (existing != null) {
-      return existing;
-    }
-    PaymentExecutionProcess process = OBProvider.getInstance().get(PaymentExecutionProcess.class);
-    process.setNewOBObject(true);
-    process.setClient(client);
-    process.setOrganization(star);
-    process.setName("In Remittance");
-    process.setDescription("It creates remittances for selected payments.");
-    process.setJavaClassName(IN_REMITTANCE_CLASS);
-    OBDal.getInstance().save(process);
-    saveExecutionParameter(process, "Include in existing remittance or create a new one", 10L, "Y",
-        "IsInRemittance");
-    saveExecutionParameter(process, "Write off total amount", 20L, "N", "IsWriteOff");
-    return process;
-  }
-
-  private static void saveExecutionParameter(PaymentExecutionProcess process, String name,
-      long sequence, String defaultFlag, String searchKey) {
-    PaymentExecutionProcessParameter parameter =
-        OBProvider.getInstance().get(PaymentExecutionProcessParameter.class);
-    parameter.setNewOBObject(true);
-    parameter.setClient(process.getClient());
-    parameter.setOrganization(process.getOrganization());
-    parameter.setPaymentExecutionProcess(process);
-    parameter.setName(name);
-    parameter.setSequenceNumber(sequence);
-    parameter.setInputType(INPUT_CHECK);
-    parameter.setMandatory(true);
-    parameter.setDefaultValueForFlag(defaultFlag);
-    parameter.setParameterType(PARAM_TYPE_IN);
-    parameter.setSearchKey(searchKey);
-    OBDal.getInstance().save(parameter);
   }
 
   private static void ensureDocumentType(Client client, Organization star, boolean spanish) {

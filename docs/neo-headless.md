@@ -4132,7 +4132,7 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
   account leaves Bank (above).
 - **Writing the client setup in organization `0`** (ETP-6933). Many roles cannot write organization
   `0`, and `setAdminMode(true)` keeps the organization/client check.
-  `RemittanceSepaProvisioning.writeClientSetup` is the only place allowed to write there without
+  `RemittanceClientSetupWrites.writeClientSetup` is the only place allowed to write there without
   that check; `ensureClient`, `ensureReturnPaymentMethod` and `RemittanceSepaFileSetup.ensure` go
   through it. Lifting the check drops the client check too, so it refuses (`OBSecurityException`)
   a client other than the current one when the caller was subject to it (a System context, as in

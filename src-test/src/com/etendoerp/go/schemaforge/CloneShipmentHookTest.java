@@ -49,6 +49,8 @@ import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
  *   <li>{@code preCopy()} — must return the original record unchanged.</li>
  *   <li>{@code postCopy()} — must reset header state fields to draft on the clone.</li>
  * </ul>
+ *
+ * @covers com.etendoerp.go.schemaforge.CloneShipmentHook
  */
 public class CloneShipmentHookTest {
 

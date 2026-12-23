@@ -39,6 +39,8 @@ import org.openbravo.model.ad.system.Client;
 /**
  * Unit tests for {@link FiscalTestModeResolver} — the effective {@code ETSG_ForceTestMode}
  * lookup backing {@code GET /sws/neo/fiscal-test-mode}.
+ *
+ * @covers com.etendoerp.go.common.FiscalTestModeResolver
  */
 public class FiscalTestModeResolverTest {
 

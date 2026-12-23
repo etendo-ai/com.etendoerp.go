@@ -104,7 +104,7 @@ final class RemittanceSepaFileSetup {
 
   /**
    * Completes the file setup of {@code type} and flushes it. The type belongs to organization
-   * {@code 0}, so the writes go through {@link RemittanceSepaProvisioning#writeClientSetup}; a
+   * {@code 0}, so the writes go through {@link RemittanceClientSetupWrites#writeClientSetup}; a
    * complete type is left alone without entering it. The caller runs in admin mode.
    *
    * @param type   a provisioned remittance type
@@ -117,7 +117,7 @@ final class RemittanceSepaFileSetup {
     if (type == null || generatorOf(scheme) == null || isComplete(type, scheme)) {
       return false;
     }
-    RemittanceSepaProvisioning.writeClientSetup(type.getClient(), () -> fill(type, scheme));
+    RemittanceClientSetupWrites.writeClientSetup(type.getClient(), () -> fill(type, scheme));
     return true;
   }
 
@@ -129,7 +129,7 @@ final class RemittanceSepaFileSetup {
 
   /**
    * The writes of {@link #ensure}, for a caller already inside
-   * {@link RemittanceSepaProvisioning#writeClientSetup}, which flushes them.
+   * {@link RemittanceClientSetupWrites#writeClientSetup}, which flushes them.
    *
    * @param type   a provisioned remittance type
    * @param scheme its {@link RemittanceSepaProvisioning#PARAM_SCHEME} marker value
