@@ -71,6 +71,9 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups;
  */
 final class InvoiceInboxConfirmChecks {
 
+  /** The {@code error.fields} key of the address refusals. */
+  private static final String KEY_FIELDS = "fields";
+
   private InvoiceInboxConfirmChecks() {
   }
 
@@ -219,7 +222,7 @@ final class InvoiceInboxConfirmChecks {
    * {@code any}); no internal field name reaches the text.
    */
   private static NeoResponse vendorAddressIncomplete(JSONObject gap) {
-    JSONObject details = InvoiceInboxEditGate.details("fields", gap.optJSONArray("fields"));
+    JSONObject details = InvoiceInboxEditGate.details(KEY_FIELDS, gap.optJSONArray(KEY_FIELDS));
     try {
       details.put("require", gap.optString("require", InvoiceInboxAddressGap.REQUIRE_ALL));
     } catch (JSONException e) {
@@ -262,7 +265,7 @@ final class InvoiceInboxConfirmChecks {
       throw new IllegalStateException("Could not build the address details", e);
     }
     return InvoiceInboxEditGate.refuse(422, InvoiceInboxConfirm.CODE_VENDOR_ADDRESS_TOO_LONG,
-        InvoiceInboxMessages.VENDOR_ADDRESS_TOO_LONG, InvoiceInboxEditGate.details("fields", fields));
+        InvoiceInboxMessages.VENDOR_ADDRESS_TOO_LONG, InvoiceInboxEditGate.details(KEY_FIELDS, fields));
   }
 
   static NeoResponse vendorAddressMissing() {

@@ -123,6 +123,9 @@ public final class AddressLineSplitter {
   /** Words after a leading number that make it part of the street name ({@code "25 de Mayo"}). */
   private static final Set<String> NAME_CONNECTORS = Set.of("de", "del", "da", "do", "di");
 
+  /** What the overflow cut strips at both ends of the parts it separates: commas and blanks. */
+  private static final String OVERFLOW_STRIP = ", \t\n\r\f";
+
   private AddressLineSplitter() {
   }
 
@@ -382,8 +385,8 @@ public final class AddressLineSplitter {
     if (cut <= 0) {
       return parts;
     }
-    String kept = StringUtils.stripEnd(street.substring(0, cut), ", \t\n\r\f");
-    String rest = StringUtils.strip(street.substring(cut + 1), ", \t\n\r\f");
+    String kept = StringUtils.stripEnd(street.substring(0, cut), OVERFLOW_STRIP);
+    String rest = StringUtils.strip(street.substring(cut + 1), OVERFLOW_STRIP);
     String detail = rest.isEmpty() || parts.detail().isEmpty() ? rest + parts.detail()
         : rest + ", " + parts.detail();
     if (kept.isEmpty() || detail.length() > MAX_DETAIL_LENGTH) {
