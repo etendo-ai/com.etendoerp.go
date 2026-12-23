@@ -1981,6 +1981,29 @@ public class ReturnToVendorShipmentHeaderHandlerTest {
         new JSONObject().put(Invoice.PROPERTY_AEATSIIMOTIVORECTIF, "R1"));
   }
 
+  /** An import with DUA (F5 / LC) is not created and completed in one step: nothing is read or saved. */
+  @Test
+  public void handleCreateReturnInvoice_refusesAnImportTypeBeforeCreatingAnything()
+      throws Exception {
+    for (String type : List.of("F5", "LC")) {
+      try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+           MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+           MockedStatic<ReturnInvoiceSupport> support =
+               Mockito.mockStatic(ReturnInvoiceSupport.class)) {
+        NeoResponse result = handler.handle(NeoContext.builder()
+            .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+            .fieldName("createReturnInvoice").recordId("ret-1")
+            .requestBody(new JSONObject().put(InvoiceSifPreset.PARAM_SIF_FIELDS,
+                new JSONObject().put(Invoice.PROPERTY_AEATSIICLAVETIPOFC, type))).build());
+
+        assertEquals(type, NeoActionContract.SC_UNPROCESSABLE, result.getHttpStatus());
+        assertEquals(PurchaseInvoiceImportDua.MSG_NOT_IN_ONE_STEP, result.getBody()
+            .getJSONObject("error").getJSONArray("messageKeys").getString(0));
+        support.verifyNoInteractions();
+      }
+    }
+  }
+
   /**
    * The caller's sifFields reach InvoiceSifPreset.applyBeforeCompletion with the invoice once it
    * is saved and flushed — so its header row exists — and before it is completed.

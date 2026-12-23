@@ -60,6 +60,7 @@ import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 import org.openbravo.advpaymentmngt.ProcessInvoiceUtil;
+import org.openbravo.base.model.Entity;
 import org.openbravo.base.secureApp.VariablesSecureApp;
 import org.openbravo.base.weld.WeldUtils;
 import org.openbravo.client.kernel.RequestContext;
@@ -68,6 +69,7 @@ import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 import org.openbravo.erpCommon.utility.OBError;
+import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.ui.Process;
 import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.model.ad.ui.Window;
@@ -1480,6 +1482,82 @@ public class PurchaseInvoiceHeaderHandlerTest {
       Mockito.verify(totalDiscountService, Mockito.never()).recalculate(anyString(), anyBoolean());
       Mockito.verify(processInvoiceUtil, Mockito.never()).process(any(), any(), any(), any(),
           any(), any(), any());
+    }
+  }
+
+  /**
+   * ETP-6284: an import with DUA without import tax lines is refused before anything is written:
+   * no discount line, no SII type F5 on the stored invoice, no document action.
+   */
+  @Test
+  public void handle_completionOfAnImportWithoutTaxLines_isRefusedBeforeAnythingIsWritten()
+      throws Exception {
+    assertImportWithoutTaxLinesRefused("documentAction", new JSONObject().put("fieldValues",
+        new JSONObject().put("documentAction", "CO")));
+  }
+
+  /** ETP-6284: the same button without docAction runs the stored CO, so it is refused as well. */
+  @Test
+  public void handle_buttonWithoutDocActionOnAnImportWithoutTaxLines_isRefused() throws Exception {
+    assertImportWithoutTaxLinesRefused("documentAction", new JSONObject());
+    assertImportWithoutTaxLinesRefused("DocAction", new JSONObject());
+  }
+
+  private void assertImportWithoutTaxLinesRefused(String button, JSONObject body)
+      throws Exception {
+    Tab tab = mock(Tab.class);
+    Table table = mock(Table.class);
+    when(tab.getId()).thenReturn("tab-pinv");
+    when(tab.getTable()).thenReturn(table);
+    when(table.getName()).thenReturn(Invoice.ENTITY_NAME);
+    NeoContext ctx = NeoContext.builder()
+        .httpMethod("POST")
+        .endpointType(NeoEndpointType.ACTION)
+        .fieldName(button)
+        .recordId("inv-import-no-tax")
+        .adTab(tab)
+        .requestBody(body)
+        .build();
+    ProcessInvoiceUtil processInvoiceUtil = mock(ProcessInvoiceUtil.class);
+
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<SiiImportDuaFlag> flag =
+             Mockito.mockStatic(SiiImportDuaFlag.class, Mockito.CALLS_REAL_METHODS);
+         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
+      flag.when(SiiImportDuaFlag::isEnabled).thenReturn(true);
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(false);
+      Invoice invoice = mock(Invoice.class);
+      when(dal.get(Invoice.class, "inv-import-no-tax")).thenReturn(invoice);
+      when(dal.get(Tab.class, "tab-pinv")).thenReturn(tab);
+      when(dal.get(Invoice.ENTITY_NAME, "inv-import-no-tax")).thenReturn(invoice);
+      Entity entity = mock(Entity.class);
+      when(invoice.getEntity()).thenReturn(entity);
+      when(entity.hasProperty("documentAction")).thenReturn(true);
+      when(invoice.get("documentAction")).thenReturn("CO");
+      when(invoice.get(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA)).thenReturn(true);
+      when(invoice.getAeatsiiClaveTipoFc()).thenReturn("F1");
+      when(invoice.getDocumentStatus()).thenReturn("DR");
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(processInvoiceUtil);
+
+      NeoResponse result = handler.handle(ctx);
+
+      assertNotNull(result);
+      assertEquals(422, result.getHttpStatus());
+      assertEquals(PurchaseInvoiceImportDua.MSG_NO_IMPORT_TAX, result.getBody()
+          .getJSONObject("error").getJSONArray(NeoProcessService.MESSAGE_KEYS).getString(0));
+      Mockito.verifyNoInteractions(totalDiscountService, processInvoiceUtil);
+      Mockito.verify(invoice, Mockito.never()).setAeatsiiClaveTipoFc(any());
     }
   }
 
