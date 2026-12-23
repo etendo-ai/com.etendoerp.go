@@ -915,16 +915,17 @@ and the public API all evaluate the flag for the **owner** of the `OBContext` te
 key, the key's tenant), never for the request user:
 `FeatureFlagContext.forAccount(GoAccountResolver.tenantOwnerAccountEmail(clientId))` plus `clientId`.
 The owner is the `AD_User` flagged `EM_ETGO_IS_OWNER`, then its active `ETGO_ACCOUNT`; with more than one
-flagged, the active one wins, then the oldest (`OwnerSupport.findOwnerUserId`). Every user and API key of
+flagged, the active one wins, then the oldest, then the lowest id (`OwnerSupport.findOwnerUserId`). Every user and API key of
 a tenant therefore gets the same answer, mandatory fields included.
 - Write Datadog rules on the lowercase `email` attribute only. The ring must hold the **owner's** account
   email (the `ETGO_ACCOUNT` email, without the `+suffix` a later environment's username carries); it
   turns the feature on for the whole tenant. A ring member who does not own a tenant does not get it there.
 - No owner, an inactive owner user or an owner without an active account evaluates with no account, which
-  no email rule matches: off for the whole tenant. It never falls back to the request user. Stored values
-  are kept.
+  no email rule matches: off for the whole tenant. It never falls back to the request user. A `clientId`
+  rule or the local setting would still turn it on. Stored values are kept.
 - `grid-column-views`, which the grid columns also need, stays per person: a user of an enabled tenant
-  outside that flag's ring sees the custom fields tab but not the columns.
+  outside that flag's ring sees the custom fields tab and is bound by mandatory fields, but gets no
+  custom-field columns, filters or sort.
 
 **Turning it on locally:** `etendo.go.flags.custom-fields=true` in `Openbravo.properties` (or
 `-Detendo.go.flags.custom-fields=true`, or `ETGO_FLAG_CUSTOM_FIELDS=true` in Tomcat's environment),
