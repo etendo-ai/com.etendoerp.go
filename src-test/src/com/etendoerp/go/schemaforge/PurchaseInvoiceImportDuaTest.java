@@ -857,6 +857,42 @@ public class PurchaseInvoiceImportDuaTest {
     assertNoImportTax(completionOf(button("DocAction", new JSONObject(), "CO"), false));
   }
 
+  /** C_Invoice_Post completes a draft with AP (Approve) exactly as with CO. */
+  @Test
+  public void approvingAnImportWithoutTaxLinesIsRefused() throws Exception {
+    storedImportDraft("F5");
+    JSONObject approve = new JSONObject().put("docAction", "AP");
+
+    assertNoImportTax(completionOf(button("documentAction", approve, "CO"), false));
+    assertNoImportTax(completionOf(button("DocAction", approve, "CO"), false));
+    assertNoImportTax(completionOf(button("documentAction", new JSONObject(), "AP"), false));
+  }
+
+  @Test
+  public void approvingAnImportWithATaxLineContinues() throws Exception {
+    storedImportDraft("F5");
+
+    assertNull(completionOf(
+        button("DocAction", new JSONObject().put("docAction", "AP"), "CO"), true));
+  }
+
+  /** A PUT/PATCH with AP saves the value and runs no process. */
+  @Test
+  public void savingApproveAsAFieldIsNotACompletion() throws Exception {
+    storedImportDraft("F5");
+
+    assertNull(completionOf(crud("PATCH", INVOICE_ID,
+        new JSONObject().put("documentAction", "AP")), false));
+  }
+
+  @Test
+  public void anotherRequestedActionWinsOverAStoredCompletion() throws Exception {
+    storedImportDraft("F5");
+
+    assertNull(completionOf(
+        button("documentAction", new JSONObject().put("docAction", "XL"), "CO"), false));
+  }
+
   @Test
   public void aButtonCallThatReactivatesIsNotRefused() throws Exception {
     storedImportDraft("F5");

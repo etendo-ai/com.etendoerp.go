@@ -83,6 +83,9 @@ final class PurchaseInvoiceImportDua {
 
   private static final int HTTP_UNPROCESSABLE = 422;
 
+  /** The DocAction values {@code C_Invoice_Post} completes a draft with: Complete and Approve. */
+  private static final Set<String> COMPLETING_ACTIONS = Set.of("CO", "AP");
+
   /** The SII invoice type an import with DUA gets when it has another one (the SIF tab's). */
   static final String DEFAULT_IMPORT_TYPE = "F5";
 
@@ -190,13 +193,27 @@ final class PurchaseInvoiceImportDua {
   /**
    * Whether the request ends up completing the invoice: the forms the header completes itself
    * ({@link InvoiceCalloutHelper#isInvoiceCompleteAction}), or the DocAction button, under its
-   * field or its column name, when the action that will really run is CO — a call without
-   * {@code docAction} runs the stored one. The predicate is the one of the exchange-rate guard,
-   * structural despite its name; an action it cannot resolve reads as not completing.
+   * field or its column name, when the action that will really run
+   * ({@link DocActionRequestSupport#effectiveDocAction}: a call without {@code docAction} runs the
+   * stored one) is one of {@link #COMPLETING_ACTIONS}. An action that cannot be resolved reads as
+   * not completing, as in {@link DocumentRateGuards}. A PUT/PATCH with {@code AP} only saves the
+   * value, so it is not a completion.
    */
   private static boolean completes(NeoContext context) {
-    return InvoiceCalloutHelper.isInvoiceCompleteAction(context)
-        || DocumentRateGuards.orderCompletesThroughAction(context);
+    if (InvoiceCalloutHelper.isInvoiceCompleteAction(context)) {
+      return true;
+    }
+    if (!DocActionRequestSupport.isDocActionButtonPost(context)) {
+      return false;
+    }
+    try {
+      String action = DocActionRequestSupport.effectiveDocAction(context);
+      return action != null && COMPLETING_ACTIONS.contains(action);
+    } catch (RuntimeException e) {
+      log.debug("[ETP-6284] Could not resolve the DocAction of {}: {}", context.getRecordId(),
+          e.getMessage());
+      return false;
+    }
   }
 
   /**
