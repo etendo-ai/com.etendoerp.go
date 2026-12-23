@@ -25,7 +25,6 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BinaryOperator;
 import java.util.function.Consumer;
@@ -43,6 +42,7 @@ import org.codehaus.jettison.json.JSONObject;
 
 import com.etendoerp.go.common.BoundedJsonParser;
 import com.etendoerp.go.common.MalformedJsonException;
+import com.etendoerp.go.security.FixedWindowRateLimiter;
 import com.etendoerp.go.usageevents.UsageEvent;
 import com.etendoerp.go.usageevents.UsageEventRecorder;
 import com.etendoerp.go.usageevents.UsageEventTypes;
@@ -121,8 +121,8 @@ class NeoUsageEventEndpoint {
 
   private final Consumer<UsageEvent> sink;
   private final LongSupplier clock;
-  private final RateLimiter sessionRateLimiter;
-  private final RateLimiter userRateLimiter;
+  private final FixedWindowRateLimiter sessionRateLimiter;
+  private final FixedWindowRateLimiter userRateLimiter;
   private final AtomicLong lastFailureLogAt = new AtomicLong();
   private final BinaryOperator<String> savedVariant;
 
@@ -145,9 +145,9 @@ class NeoUsageEventEndpoint {
     this.sink = sink;
     this.clock = clock;
     this.savedVariant = savedVariant;
-    this.sessionRateLimiter = new RateLimiter(RATE_LIMIT_EVENTS, RATE_WINDOW_MS,
+    this.sessionRateLimiter = new FixedWindowRateLimiter(RATE_LIMIT_EVENTS, RATE_WINDOW_MS,
         RATE_LIMIT_MAX_KEYS, clock);
-    this.userRateLimiter = new RateLimiter(USER_RATE_LIMIT_EVENTS, RATE_WINDOW_MS,
+    this.userRateLimiter = new FixedWindowRateLimiter(USER_RATE_LIMIT_EVENTS, RATE_WINDOW_MS,
         RATE_LIMIT_MAX_KEYS, clock);
   }
 
@@ -355,59 +355,6 @@ class NeoUsageEventEndpoint {
       log.warn("Unexpected failure recording usage events; the rest of the batch is dropped.", t);
     } else {
       log.debug("Unexpected failure recording usage events.", t);
-    }
-  }
-
-  /**
-   * Fixed-window counter per key, in memory and per instance. Deliberately simple: it only has to
-   * stop one runaway client from flooding the table, not to be exact across a cluster.
-   */
-  static final class RateLimiter {
-    private final int limit;
-    private final long windowMs;
-    private final int maxKeys;
-    private final LongSupplier clock;
-    private final Map<String, Window> windows = new ConcurrentHashMap<>();
-
-    RateLimiter(int limit, long windowMs, int maxKeys, LongSupplier clock) {
-      this.limit = limit;
-      this.windowMs = windowMs;
-      this.maxKeys = maxKeys;
-      this.clock = clock;
-    }
-
-    boolean tryAcquire(String key) {
-      long now = clock.getAsLong();
-      if (windows.size() >= maxKeys && !windows.containsKey(key)) {
-        evict(now);
-      }
-      Window window = windows.compute(key, (k, current) ->
-          current == null || now - current.start >= windowMs ? new Window(now) : current);
-      return window.count.incrementAndGet() <= limit;
-    }
-
-    /**
-     * Drop the expired windows; when every key is still live, start over. Clearing lets the burst
-     * through for one window — the cheaper failure than growing without bound.
-     */
-    private void evict(long now) {
-      windows.values().removeIf(w -> now - w.start >= windowMs);
-      if (windows.size() >= maxKeys) {
-        windows.clear();
-      }
-    }
-
-    int size() {
-      return windows.size();
-    }
-
-    private static final class Window {
-      private final long start;
-      private final AtomicLong count = new AtomicLong();
-
-      private Window(long start) {
-        this.start = start;
-      }
     }
   }
 }
