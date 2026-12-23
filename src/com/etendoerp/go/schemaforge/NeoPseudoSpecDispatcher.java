@@ -33,6 +33,7 @@ import com.etendoerp.go.schemaforge.webhooks.SFMyReportAccess;
 import com.etendoerp.go.schemaforge.webhooks.SFPromoteUserRole;
 import com.etendoerp.go.schemaforge.webhooks.SFRefreshToken;
 import com.etendoerp.go.schemaforge.webhooks.SFResendInvitation;
+import com.etendoerp.go.schemaforge.webhooks.SFRevokeInvitation;
 import com.etendoerp.go.schemaforge.webhooks.SFRolesOverview;
 import com.etendoerp.go.schemaforge.webhooks.SFSystemRoleTemplates;
 import com.etendoerp.go.schemaforge.webhooks.SFUserRoleAssignments;
@@ -228,6 +229,13 @@ class NeoPseudoSpecDispatcher {
       case "resendinvitation":
         return dispatchGoWebhookWrite("Resendinvitation", method, request, response,
             new SFResendInvitation());
+
+      // ETP-6733 — admin "Revoke invitation" action on the user detail header: withdraws an
+      // unanswered invitation and switches the user off. Same access boundary as resendinvitation.
+      // POST-only (ETP-6777), see assignuserroles above.
+      case "revokeinvitation":
+        return dispatchGoWebhookWrite("Revokeinvitation", method, request, response,
+            new SFRevokeInvitation());
 
       // ETP-5269 — status/history of the accounting server process, plus an admin-only manual
       // trigger (?Action=trigger). The trigger schedules a SEPARATE one-shot AD_PROCESS_REQUEST and
