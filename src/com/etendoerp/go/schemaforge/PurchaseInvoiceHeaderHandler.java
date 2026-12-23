@@ -309,6 +309,11 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
     if (completionRefusal != null) {
       return completionRefusal;
     }
+    // ETP-6284: an import with DUA needs at least one import tax line to be completed.
+    NeoResponse importWithoutTaxes = PurchaseInvoiceImportDua.checkCompletion(context);
+    if (importWithoutTaxes != null) {
+      return importWithoutTaxes;
+    }
     // Must run BEFORE completeInvoiceIfNeeded: the discount line has to reflect the final set of
     // product lines before ProcessInvoiceUtil.process() completes/posts the document (ETP-4388).
     AbstractOrderHeaderHandler.applyTotalDiscountBeforeComplete(context, totalDiscountService, true);

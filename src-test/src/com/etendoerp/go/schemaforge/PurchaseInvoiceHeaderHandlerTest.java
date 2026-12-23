@@ -1484,6 +1484,58 @@ public class PurchaseInvoiceHeaderHandlerTest {
   }
 
   /**
+   * ETP-6284: an import with DUA without import tax lines is refused before anything is written:
+   * no discount line, no SII type F5 on the stored invoice, no document action.
+   */
+  @Test
+  public void handle_completionOfAnImportWithoutTaxLines_isRefusedBeforeAnythingIsWritten()
+      throws Exception {
+    NeoContext ctx = NeoContext.builder()
+        .httpMethod("POST")
+        .endpointType(NeoEndpointType.ACTION)
+        .fieldName("documentAction")
+        .recordId("inv-import-no-tax")
+        .requestBody(new JSONObject().put("fieldValues",
+            new JSONObject().put("documentAction", "CO")))
+        .build();
+    ProcessInvoiceUtil processInvoiceUtil = mock(ProcessInvoiceUtil.class);
+
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<SiiImportDuaFlag> flag =
+             Mockito.mockStatic(SiiImportDuaFlag.class, Mockito.CALLS_REAL_METHODS);
+         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
+      flag.when(SiiImportDuaFlag::isEnabled).thenReturn(true);
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(false);
+      Invoice invoice = mock(Invoice.class);
+      when(dal.get(Invoice.class, "inv-import-no-tax")).thenReturn(invoice);
+      when(invoice.get(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA)).thenReturn(true);
+      when(invoice.getAeatsiiClaveTipoFc()).thenReturn("F1");
+      when(invoice.getDocumentStatus()).thenReturn("DR");
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(processInvoiceUtil);
+
+      NeoResponse result = handler.handle(ctx);
+
+      assertNotNull(result);
+      assertEquals(422, result.getHttpStatus());
+      assertEquals(PurchaseInvoiceImportDua.MSG_NO_IMPORT_TAX, result.getBody()
+          .getJSONObject("error").getJSONArray(NeoProcessService.MESSAGE_KEYS).getString(0));
+      Mockito.verifyNoInteractions(totalDiscountService, processInvoiceUtil);
+      Mockito.verify(invoice, Mockito.never()).setAeatsiiClaveTipoFc(any());
+    }
+  }
+
+  /**
    * Non-completion requests must not trigger discount recalculation at all — only the CO path
    * does (guarded by {@code applyTotalDiscountBeforeComplete}'s own completion check).
    */

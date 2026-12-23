@@ -77,6 +77,12 @@ final class PurchaseInvoiceImportDua {
 
   static final String MSG_DUA_REQUIRED = "ETGO_PurchaseInvoiceImportDuaRequired";
 
+  /** Hints-catalog keys (neo_hints_{es,en}.properties, no AD_MESSAGE). */
+  static final String MSG_NO_IMPORT_TAX = "purchaseInvoiceImportWithoutTaxes";
+  static final String MSG_NO_IMPORT_TAX_HINT = "purchaseInvoiceImportWithoutTaxesHint";
+
+  private static final int HTTP_UNPROCESSABLE = 422;
+
   /** The SII invoice type an import with DUA gets when it has another one (the SIF tab's). */
   static final String DEFAULT_IMPORT_TYPE = "F5";
 
@@ -145,6 +151,40 @@ final class PurchaseInvoiceImportDua {
     return state.missesDua() && orgFilesSii(orgIdOf(body, stored), accountingDateOf(body, stored))
         ? NeoMessageText.error(HttpServletResponse.SC_BAD_REQUEST, MSG_DUA_REQUIRED)
         : null;
+  }
+
+  /**
+   * Refuses to complete ({@code documentAction} CO) an import with DUA that has no import tax line,
+   * i.e. no active manual {@code C_InvoiceTax} row ({@link PurchaseInvoiceManualTaxLines}) — the
+   * rows the SPA lists and counts under "Impuestos de importación". Neither SII nor Múltiple DUA
+   * matters. With the feature flag off nothing is refused: the user could not add the line.
+   *
+   * <p>Judged on the <b>stored</b> invoice, not on the request body: a completion answers from the
+   * pre-hook, so header fields sent next to {@code documentAction} are never saved. Call it before
+   * any pre-completion write.
+   *
+   * @param context the header request
+   * @return the 422 refusal, or {@code null}
+   */
+  static NeoResponse checkCompletion(NeoContext context) {
+    if (context == null || !InvoiceCalloutHelper.isInvoiceCompleteAction(context)) {
+      return null;
+    }
+    Invoice stored = readInvoice(context.getRecordId());
+    // An invoice already completed keeps the core's own answer to a second completion.
+    if (!isImportDua(stored) || Boolean.TRUE.equals(stored.isProcessed())
+        || !SiiImportDuaFlag.isEnabled()
+        || !PurchaseInvoiceManualTaxLines.lacksManualTaxLines(context.getRecordId())) {
+      return null;
+    }
+    NeoResponse refusal = NeoMessageText.error(HTTP_UNPROCESSABLE, MSG_NO_IMPORT_TAX);
+    try {
+      refusal.getBody().getJSONObject("error").put(NeoCrudHandler.KEY_HINT,
+          NeoMessageText.text(MSG_NO_IMPORT_TAX_HINT));
+    } catch (JSONException e) {
+      log.debug("[ETP-6284] Could not attach the hint: {}", e.getMessage());
+    }
+    return refusal;
   }
 
   /**
