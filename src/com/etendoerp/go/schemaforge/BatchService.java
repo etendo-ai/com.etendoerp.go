@@ -215,8 +215,7 @@ public class BatchService {
    * argument), default {@code false}. {@code true} lets a create-cascade callout be skipped once an
    * earlier operation of the same batch, on the same tab, field and trigger value, proved that
    * every value it writes is discarded by the caller's own fields (see
-   * {@link NeoCalloutDiscardMemory}). Without it every batch runs every callout. The server-side
-   * kill switch {@code batch-callout-skip-disabled} overrides it.
+   * {@link NeoCalloutDiscardMemory}). Without it every batch runs every callout.
    */
   public static final String PARAM_SKIP_REDUNDANT_CALLOUTS = "_skipRedundantCallouts";
   private static final String FIELD_PARENT_ID = "parentId";

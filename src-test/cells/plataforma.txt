@@ -340,6 +340,7 @@ com.etendoerp.go.rest.EtendoGoJwtServletTenantSessionCookieTest
 com.etendoerp.go.rest.EtendoGoJwtServletTest
 com.etendoerp.go.rest.EtendoGoJwtSupportTest
 com.etendoerp.go.rest.GoSessionEndpointsTest
+com.etendoerp.go.rest.LoginAttemptLimiterTest
 com.etendoerp.go.rest.OnboardingFieldLimitsTest
 com.etendoerp.go.rest.PaidProvisioningServiceTest
 com.etendoerp.go.rest.PaidReactivationServiceTest

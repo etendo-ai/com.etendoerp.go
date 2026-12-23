@@ -444,7 +444,7 @@ class TransactionalAuthEmailSender {
       // pop it even then.
       adminModeSet = true;
       OBContext.setAdminMode(true);
-      NeoResponse response = emailService.send(contractName, body);
+      NeoResponse response = ServerEmailScope.call(() -> emailService.send(contractName, body));
       OBDal.getInstance().flush();
       OBDal.getInstance().commitAndClose();
       if (response != null && response.getHttpStatus() >= 400) {

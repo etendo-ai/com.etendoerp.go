@@ -1157,15 +1157,7 @@ in `NeoBatchScope`; it never affects REST single or MCP `etendo_create`.
 **Opt-in: `_skipRedundantCallouts` — a batch skips callouts whose output it already saw thrown
 away.** Optional top-level boolean of the batch request (REST body, MCP `etendo_batch` argument),
 default `false`: **without it every batch runs every callout, exactly as before ETP-5676.** The
-products/contacts import sends it; OCR and every other caller do not. The server-side kill switch
-`batch-callout-skip-disabled` (`GoFeatureFlags#FLAG_BATCH_CALLOUT_SKIP_DISABLED`, environment level,
-backend-only) overrides the request: unset or `false` honours the opt-in, `true` turns the skip off
-for every batch. It is evaluated once per batch, when `NeoBatchScope` opens.
-To flip it: set it to `true` in ConfigCat (live within one 60 s poll). The local value
-(`etendo.go.flags.batch-callout-skip-disabled=true` in `Openbravo.properties`, or
-`ETGO_FLAG_BATCH_CALLOUT_SKIP_DISABLED=true`, plus a Tomcat restart) is read **only where no
-ConfigCat SDK key is configured**: `GoFeatureFlags#createProvider()` installs one provider, ConfigCat
-when `etendo.go.configcat.sdkKey` resolves, `PropertiesFeatureProvider` otherwise, never both.
+products/contacts import sends it; OCR and every other caller do not.
 
 The create path runs
 the callout of every field present in the body (§ callout cascade). On a uniform import most of that
@@ -1968,6 +1960,8 @@ New entity-specific selector behavior should be implemented as a selector policy
 **Account selectors list posting accounts only (ETP-5681).** `PostingAccountCombinationSelectorPolicy` (entity-keyed, `FinancialMgmtAccountingCombination`) adds `e.account.summaryLevel = false and e.account.active = true` to every `C_ValidCombination` selector — the 186 account columns all share the one OBUISEL "Valid Combination Selector", so the target entity is the only common hook. A summary account is a heading that only adds up its children; Etendo does not reject one at posting time, so offering it let a heading be configured as, e.g., a default receivables account and be posted to silently. The two handlers that ship their own account catalog instead of using `/selectors` — `GeneralLedgerConfigurationHandler` (Esquema contable) and `FinancialAccountAccountingHandler` — apply the same rule through `schemaforge/util/PostingAccountCombinations.forSchema()`. `ElementValue` selectors are deliberately left alone (the chart of accounts "parent account" field must list headings). Scope: selector **lists** only, on every channel (REST and MCP); writes are guarded separately (next paragraph).
 
 **Account writes are guarded too (ETP-5693).** `schemaforge/util/PostingAccountGuard` applies the same rule on create/update, on REST single, REST batch and MCP alike: every account combination submitted to an accounting field must be an active combination with an active, non-summary account (R1: `ETGO_AccountIsSummary` / `ETGO_AccountIsInactive` — rejecting an inactive *combination* goes beyond posting on purpose, it is the selectors' rule) and must belong to the row's ledger (R5: `ETGO_AccountWrongLedger`); on update the ledger of an existing row cannot change (R6: `ETGO_LedgerNotUpdatable` — REST used to write it, MCP already answered `422 read_only_field`). A value equal to the stored one is not re-checked (R2), so the few pre-existing rows with an inactive combination stay saveable; an id that does not load for the caller is left to the default path (R3); clearing is allowed (R4). The refusal is a 400 with `error.messageKeys`; its text names the field (API key) and the account (`<code> - <name>`) so an MCP/REST caller can correct itself, while the SPA shows a generic sentence per key. Wiring: `AbstractAccountingSchemaAutoFillHandler` (bp-category, customer, vendor, product, product-category, tax accounting, plus the `@NeoExtension` subclasses for warehouse, asset-group, assets and the two generic General-ledger-configuration tabs), `GLJournalLineHandler` (the parent journal's ledger), and the two aggregate handlers (`GeneralLedgerConfigurationHandler`, `FinancialAccountAccountingHandler`, which now also roll back on a refusal). The ledger auto-fill of those `*_Acct` tabs is now deterministic: the ledger of the parent record's organization (`OBLedgerUtils.getOrgLedger`, walks the org tree), else of the caller's organization, else the client's first active ledger by name — a create that omits `accountingSchema` may land on a different ledger than before (previously an arbitrary active ledger of the client). Not wired: `C_BP_Employee_Acct` (its fields are `discarded`) — exposing them requires wiring the guard for `contacts/employeeAccounting`.
+
+**Platform users are never offered to a tenant (ETP-6787, pentest PR291026.1 M9).** A tenant session reads `{tenant, '0'}`, so the HQL selector route and the `AD_User` list reads would list the platform (client 0) accounts (`admin`, `System`, …). `SupportUserSelectorPolicy` (every selector whose target is `AD_User`, whatever the column) and `SupportUserExclusion.userReadPredicates` (the `user` and `contacts` list reads, REST and MCP) add the structural predicate `client.id <> '0'` next to the support-user exclusion. Sessions of the platform client itself are not filtered, a single record is still readable by id (so "created by Admin" labels resolve), and write validation (`offersValue`) refuses a platform user as a new reference value while an untouched stored value is left alone. The SQL-rule combo route was already limited to the current client. Shared client-0 data such as taxes is unaffected: the filter only applies to users. follow-up: Harden platform (client 0) accounts and block their backoffice login from the public host
 
 ### 4.5 Button Actions (Process Execution on Records)
 
@@ -4136,6 +4130,14 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
   Serialized per client by a PostgreSQL advisory lock. Both methods are linked to the account with
   the setup Classic's `checkPMSetup` requires; links are never removed, only deactivated when the
   account leaves Bank (above).
+- **Writing the client setup in organization `0`** (ETP-6933). Many roles cannot write organization
+  `0`, and `setAdminMode(true)` keeps the organization/client check.
+  `RemittanceClientSetupWrites.writeClientSetup` is the only place allowed to write there without
+  that check; `ensureClient`, `ensureReturnPaymentMethod` and `RemittanceSepaFileSetup.ensure` go
+  through it. Lifting the check drops the client check too, so it refuses (`OBSecurityException`)
+  a client other than the current one when the caller was subject to it (a System context, as in
+  the onboarding, is not), and it first flushes what the caller left pending, still under the
+  caller's own checks. The account links keep the check: they live in the account's organization.
 - **Header** (`RemittanceHeaderHandler`, `@NeoExtension(spec = "remittance", entity =
   "remittance")`; its account rules and their seams live in the base class `RemittanceAccountRules`,
   the lazy provisioning in `RemittanceLazyProvisioning`): flag off is `403 feature_disabled` on every surface. A **remittance account** is a
@@ -7752,6 +7754,18 @@ no-op, no failing test and no log line. `ALWAYS_READABLE_PROPS` therefore holds 
 only — deliberately not merged into `apiKeyToPropName`, or `remapApiKeys` would turn a client-sent
 `created` into a writable `creationDate` on the write path.
 
+**In MCP (ETP-6105).** `etendo_schema` with `view:"full"` publishes `created` and `updated` as
+read-only `datetime` fields on every traceable entity; `view:"create"` does not. `etendo_list` and
+`etendo_get` also take `creationDate` in `fields` and answer it under that name, as filters and
+`orderBy` already did. A date without time means 00:00 in a filter, so `lte` or `between` leave out
+that day's records: use `lt` with the next day. Rows a customization serves itself may not carry the
+dates (`product/price` and `product/stock` have only `updated`; `financial-account/accountingConfiguration`
+and `general-ledger-configuration/General` have neither): there the name comes back in
+`unknownFields`, and a filter or sort on it is refused with 422 and the available names. A write that sends `created`, `creationDate`,
+`createdBy` or `updatedBy` is refused with 422 `read_only_field` (`McpQuerySupport.writeGate`);
+before, `etendo_create` stored the creation date it was sent. `updated` is still accepted: it is the
+concurrency token of `etendo_update`.
+
 **Keys a customization injects are declared by it (ETP-5576).** A key added to every GET record by a
 handler's `afterHandle()` — not an `ETGO_SF_FIELD`, so `NeoFieldFilter` does not know it — hit the
 same self-contradiction: `fields:["followUp"]` on an invoice returned the value **and** listed it in
@@ -7836,8 +7850,11 @@ metadata.
   It changes the advice, never the contract: the raw `required` (AD NOT NULL) is left as it is and
   no write-side check is relaxed. Ignored on buttons. Applied before the precondition overlay
   (`ETGO_SF_ENTITY.preconditions`), which can still force `userRequired:true`. An absent key leaves
-  the derived flag standing. Meant for the field level — at entity/spec level it would set the flag
-  on every field of the scope.
+  the derived flag standing. `true` is for the opposite case, a mandatory field whose AD default
+  resolves to nothing over the API: `manual-journals/gLJournal.description` (default `@DESCRIPTION0@`,
+  ETP-6110). `etendo_defaults` with `view:"grouped"` or `"minimal"` then lists the field in
+  `metadata.unresolvedFields` when it has no value for it. Meant for the field level — at entity/spec
+  level it would set the flag on every field of the scope.
 - `reason` — **mandatory** whenever the section is present, and non-blank. Every row of this section
   asserts that the shared curation is wrong for agent use; that claim has to be auditable on the row
   that makes it.
@@ -7869,7 +7886,7 @@ low-risk path: MCP-only, blast radius of one entity. Only `bpLocation` carries i
 single source of `visibility` / `included` / `readOnly` / `businessCritical` / `isEditable` for the
 places
 that previously derived them independently — `McpSchemaFieldBuilder.loadFieldMetadata`
-(`etendo_schema`), `McpQuerySupport.editablePropertyNames` (`etendo_selectors`, which computed its own
+(`etendo_schema`), `McpQuerySupport.propertyNames` (`etendo_selectors`, which computed its own
 `isIncluded && !isReadOnly`) and `McpResourceProvider`. Without it an override honoured by only the
 first reader would have `etendo_schema` and `etendo_selectors` contradicting each other about the same
 field. A field that neither the row nor the override classifies still reports **no** `visibility`
@@ -10805,7 +10822,7 @@ this endpoint — some are recorded by the backend itself through `UsageEventRec
 
 | Event type | Recorded by | When | Columns |
 |------------|-------------|------|---------|
-| `ai.agent.message` | AI BFF (`tools/ai-bff/src/usage.js`), through this endpoint | One AI agent chat or page-help turn, also when it failed or was aborted (`outcome = error`) | `target` = `agent-chat`/`page-help`, `sessionKey` = the conversation's external id; `COST_USD` from the body's `costUsd` (when the provider priced it); `properties`: `model`, `inputTokens`, `outputTokens`, `cachedInputTokens`, `steps`, `toolCalls`, `finishReason` |
+| `ai.agent.message` | AI BFF (`tools/ai-bff/src/usage.js`), through this endpoint | One AI agent chat turn, also when it failed or was aborted (`outcome = error`) | `target` = `agent-chat`, `sessionKey` = the conversation's external id; `COST_USD` from the body's `costUsd` (when the provider priced it); `properties`: `model`, `inputTokens`, `outputTokens`, `cachedInputTokens`, `steps`, `toolCalls`, `finishReason` |
 | `ai.support.message` | Backend (defined; no caller yet) | One completed support chat (ValerIA) turn | `properties`: model, token counts |
 | `ai.tool.execute` | Backend (`CopilotToolUsageRecorder`, a `CopilotToolUsageHook` of `com.etendoerp.copilot`) | One `/sws/copilot/executeTool` call whose tool reported model usage — today the document OCR (`SimpleOcrTool`). Never on a non-2xx answer. | client/org/user/role from `OBContext`; `target` = tool name, `action = execute`, `outcome = ok`, `durationMs` = Copilot's answer time; `COST_USD` (when the LiteLLM proxy priced it); `properties`: `model`, `inputTokens`, `outputTokens` |
 | `ai.decision.execute` | Backend (`com.etendoerp.go.llm.LlmDecider`, see `llm-decisions.md`) | One Decisions API request (`/decisions` on the LiteLLM proxy) that was sent, answered or not: `outcome = error` with `errorCode` `http_<status>`, `unreachable` or `invalid_response`. Not recorded when the request was never sent (invalid arguments, no key). | client/org/user/role from `OBContext`; `target` = the feature that asked (`new LlmDecider("<target>")`, default `decisions`), `action = decide`, `durationMs` = request time; `COST_USD` from the `x-litellm-response-cost` header (when present); `properties`: `model`, `inputTokens`, `questions` |
@@ -10814,7 +10831,7 @@ this endpoint — some are recorded by the backend itself through `UsageEventRec
 | `document.pdf.generate` | App, through this endpoint (`download`, `print`, `email`); backend (`NeoPrintAfterComplete`, `server_render`) — ETP-5993 | One effective PDF of a document; a preview never | `target` = document type, `action` = channel, `outcome = ok`, `properties.variant` = template. Rebuilt by `DocumentPdfUsage`: anything else the body carries is discarded, an unknown type or channel (`preview`) is dropped. Full reference: [`document-pdf-telemetry.md`](document-pdf-telemetry.md) |
 | `neo.write.completed` | Backend (`NeoWriteUsage`) — ETP-6557 | One business write, every channel, UI included: a single REST CRUD write (`NeoCrudHandler`), a REST action run (`POST …/action/…`, `NeoSubEndpointDispatcher`), every operation of a REST or MCP batch, sync or job row (`BatchService.executeBatch`: all `ok` once committed; on a refusal only the refused operation, `error`; when the commit itself fails every operation that ran, `error`), and an MCP `etendo_create`/`etendo_update`/`etendo_delete`/`etendo_action` plus each document of `etendo_action_batch` (`McpWriteUsage`, in `McpToolRouter`, so routine steps count too). A write inside a server process (e.g. the fiscal setup's internal batch) counts on its own channel; `BatchService.executeInCallerTransaction` (invoice inbox confirm) is not recorded | `source` = write channel (`rest`, `mcp`, `rest_batch`, `mcp_batch`, from `NeoWriteChannel`), `target` = `spec/entity`, `action` = `create`/`update`/`delete`/`action`, `outcome` `ok`/`error`, `errorCode` (body `error.code` or `http_<status>`, `server_error` when it threw), `durationMs`; `properties`: `recordId`, `clientName` (MCP channels: `etendo-copilot` for the in-app chat), `conversationKey` (when the copilot sent `X-Etendo-Conversation`) |
 | `batch.job.finished` | Backend (`BatchJobService.recordFinished`) — ETP-6557 | An `ETGO_BATCH_JOB` reached a final state, once, only when its conditional update applied: `SUCCEEDED`/`PARTIAL`/`FAILED`/`CANCELLED` by the worker, `CANCELLED` of a queued job by the owner, `FAILED` on a worker failure, `INTERRUPTED` by the stale-heartbeat sweep. Kept because the job rows are purged after 24 h | client/org/user/role of the job owner (from the job row, never the thread); `source` = job channel (`rest`/`mcp`), `outcome` = final state lower-cased; `properties`: `totalRows`, `processedRows`, `committedRows`, `failedRows` |
-| `ai.agent.feedback` | Backend (`AgentChatMessageRatings`, `POST /sws/agent-chat/conversations/{id}/messages/{messageId}/rating`) — ETP-6557 | The user rated an assistant reply with a thumb up or down, after the rating was committed to `ETCOP_MESSAGE.METADATA` | `target` = `agent-chat`/`page-help`, `action = rate`, `outcome` = `up`/`down`, `sessionKey` = the conversation id; `properties.messageId`. The comment of a thumbs down stays in the message metadata and is **never** in the event |
+| `ai.agent.feedback` | Backend (`AgentChatMessageRatings`, `POST /sws/agent-chat/conversations/{id}/messages/{messageId}/rating`) — ETP-6557 | The user rated an assistant reply with a thumb up or down, after the rating was committed to `ETCOP_MESSAGE.METADATA` | `target` = `agent-chat`, `action = rate`, `outcome` = `up`/`down`, `sessionKey` = the conversation id; `properties.messageId`. The comment of a thumbs down stays in the message metadata and is **never** in the event |
 
 `COST_USD` (`NUMERIC`, nullable) is the money the LiteLLM proxy (`llm.etendo.software`) charged
 for the call, in USD, as it reports it (`usage.cost` when streaming, header
@@ -14104,7 +14121,9 @@ period's flag overwrites the main one. Totals are identical either way.
 `document_type`, `docbasetype`, `isreturn`, `doc_window`, `doc_record_id`, `doc_query_key`,
 `doc_query_value`, `record_id`, `ad_table_id`, and `entry_description` when `showEntryDescription`
 is true) and a `lines` array (`account_no`, `account_name`, `amtacctdr`, `amtacctcr`, plus
-`bpname`/`productname`/`projectname`/`costcentername` when `showDimensions` is true). `doc_window`
+`bpname`/`productname`/`projectname`/`costcentername` when `showDimensions` is true). `lines` lists
+the debit lines first, then the credit lines, each group in posting order, as in the SPA (ETP-6164);
+a negative debit stays with the debits. `doc_window`
 is the NEO spec name of the entry's source document, so an MCP caller reads it with
 `etendo_get(spec: doc_window, id: doc_record_id)`.
 

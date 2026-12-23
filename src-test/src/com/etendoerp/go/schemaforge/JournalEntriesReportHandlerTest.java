@@ -233,6 +233,14 @@ class JournalEntriesReportHandlerTest {
       assertTrue(mainSql[0].contains(JournalEntriesReportHandler.FACT_DESCRIPTION_SQL),
           "entry_description must strip the automatic fact description prefix with the shared expression");
 
+      // ETP-6164: debit lines before credit lines inside each entry.
+      String dcPriority = JournalEntriesReportHandler.DC_PRIORITY_SQL;
+      assertTrue(mainSql[0].endsWith("ORDER BY dateacct, fact_acct_group_id, dc_priority, min_seqno"),
+          mainSql[0]);
+      assertTrue(mainSql[0].contains(dcPriority + " AS dc_priority"), mainSql[0]);
+      String groupBy = mainSql[0].substring(mainSql[0].indexOf("GROUP BY"), mainSql[0].indexOf("HAVING"));
+      assertTrue(groupBy.contains(dcPriority), "GROUP BY must use the same expression: " + groupBy);
+
       ArgumentCaptor<Object> valueCaptor = ArgumentCaptor.forClass(Object.class);
       ArgumentCaptor<String> nameCaptor = ArgumentCaptor.forClass(String.class);
       verify(mainQuery, atLeastOnce())

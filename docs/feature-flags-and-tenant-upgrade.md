@@ -180,7 +180,6 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 |------|----------|---------------------|---------|
 | `bp-portal-link` | `etendo.go.flags.bp-portal-link` | `ETGO_FLAG_BP_PORTAL_LINK` | absent ⇒ **`false`** |
 | `environment-access-enforcement-off` | `etendo.go.flags.environment-access-enforcement-off` | `ETGO_FLAG_ENVIRONMENT_ACCESS_ENFORCEMENT_OFF` | absent ⇒ **`false`** = enforcing (an OFF switch — see its section below) |
-| `batch-callout-skip-disabled` | `etendo.go.flags.batch-callout-skip-disabled` | `ETGO_FLAG_BATCH_CALLOUT_SKIP_DISABLED` | absent ⇒ **`false`** (opt-in skip honoured) |
 | `contact-category-type` | `etendo.go.flags.contact-category-type` | `ETGO_FLAG_CONTACT_CATEGORY_TYPE` | absent ⇒ **`false`** (pre-ETP-5791 contact behaviour); per account on a hosted arm only — see its section below |
 | `billing-reconciliation-schedule` | `etendo.go.flags.billing-reconciliation-schedule` | `ETGO_FLAG_BILLING_RECONCILIATION_SCHEDULE` | absent ⇒ **`false`** (no schedule is planted) |
 | `usage-aggregation-schedule` | `etendo.go.flags.usage-aggregation-schedule` | `ETGO_FLAG_USAGE_AGGREGATION_SCHEDULE` | absent ⇒ **`false`** (no schedule is planted) |
@@ -593,22 +592,13 @@ instance that must keep no READY tenants sets `etendo.go.onboarding.pool.size` /
 `ETGO_FLAG_ONBOARDING_TENANT_POOL` setting, or a Datadog / ConfigCat key of that name, is no longer
 read and can be deleted. Full reference: [`onboarding-flow.md`](onboarding-flow.md), "Tenant pool".
 
-### `batch-callout-skip-disabled` (ETP-5676) — backend-only kill switch, inverted
+### `batch-callout-skip-disabled` — retired (ETP-6919)
 
-Turns off the per-batch redundant-callout skip: `true` makes every `/sws/neo/batch` and
-`etendo_batch` request run every create-cascade callout, even one sent with
-`_skipRedundantCallouts: true`. Unset or `false` honours that opt-in; a batch without it never
-skips anything either way. **Inverted on purpose**: every flag resolves to `false` when it is missing
-or the control plane is unreachable, and that must not change behaviour. Environment level (empty context),
-evaluated once per batch; its only caller is `NeoBatchScope.calloutSkipKillSwitchOn()`. Retire it,
-keeping the skip, once the skip has run on real tenant imports without a wrong default. Full
-reference: [`neo-headless.md`](neo-headless.md) §4.3.6.
-
-To flip it: set it to `true` in ConfigCat (live within one 60 s poll). The local value
-(`etendo.go.flags.batch-callout-skip-disabled=true` in `Openbravo.properties`, or
-`ETGO_FLAG_BATCH_CALLOUT_SKIP_DISABLED=true`, plus a Tomcat restart) is read **only where no
-ConfigCat SDK key is configured**: `GoFeatureFlags#createProvider()` installs one provider, ConfigCat
-when `etendo.go.configcat.sdkKey` resolves, `PropertiesFeatureProvider` otherwise, never both.
+The kill switch is gone and the per-batch redundant-callout skip is permanent: a batch sent with
+`_skipRedundantCallouts: true` always gets it, and turning it off takes a deploy. A leftover
+`etendo.go.flags.batch-callout-skip-disabled` / `ETGO_FLAG_BATCH_CALLOUT_SKIP_DISABLED` setting, or
+a Datadog / ConfigCat key of that name, is no longer read and can be deleted. Reference:
+[`neo-headless.md`](neo-headless.md) §4.3.6.
 
 ### `contact-category-type` (ETP-5791) — per account, read on both ends
 

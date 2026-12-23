@@ -58,7 +58,7 @@ import org.codehaus.jettison.json.JSONObject;
  * keeps its historical shape for backward compatibility.
  *
  * <p>The classification input — the set of writable DAL property names — is computed by
- * {@link McpToolRouterSupport#editablePropertyNames} (which owns the DAL/model access); this class
+ * {@link McpQuerySupport#propertyNames} (which owns the DAL/model access); this class
  * only rearranges the JSON, so it is unit-testable without a running instance.
  */
 final class McpDefaultsView {
@@ -130,6 +130,28 @@ final class McpDefaultsView {
             .getEntityByTableName(adTab.getTable().getDBTableName())));
     dropped.addAll(McpServerResolvedFields.unsetOnCreate(sfEntity));
     withoutExcluded(answer.getBody(), dropped);
+  }
+
+  /**
+   * ETP-6110: puts a blank in the {@code defaults} for each of {@code names} that has no entry
+   * there. A default expression that resolves to nothing over the API leaves its key out, so
+   * {@link #apply} could not tell the agent that the value is still missing. Mutates
+   * {@code response} in place.
+   *
+   * @param response the etendo_defaults body
+   * @param names    the fields the caller must send
+   *                 ({@link McpFieldView#isCallerRequired})
+   */
+  static void blankMissing(JSONObject response, Set<String> names) throws JSONException {
+    JSONObject defaults = response == null ? null : response.optJSONObject(KEY_DEFAULTS);
+    if (defaults == null) {
+      return;
+    }
+    for (String name : names) {
+      if (!defaults.has(name)) {
+        defaults.put(name, JSONObject.NULL);
+      }
+    }
   }
 
   /**

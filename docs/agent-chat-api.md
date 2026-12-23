@@ -43,7 +43,7 @@ have no ownership check; they are unchanged.)
 | `POST /conversations/{id}/archive` | | `{"success":true}` |
 | `POST /conversations/{id}/restore` | | `{"success":true}` |
 | `POST /conversations/{id}/permanent-delete` | | `{"success":true}` |
-| `POST /conversations/{id}/messages/{messageId}/rating` | `{rating:"up"\|"down", comment?:string\|null, target:"agent-chat"\|"page-help"}` | `{"rating":"up"\|"down"}` |
+| `POST /conversations/{id}/messages/{messageId}/rating` | `{rating:"up"\|"down", comment?:string\|null, target:"agent-chat"}` | `{"rating":"up"\|"down"}` |
 
 `create` and `messages` follow `docs/conversation-write-api.md` of the Copilot module (idempotent on
 `external_id`, batch validated before anything is written, up to 100 messages). For `messages` the
@@ -60,7 +60,7 @@ Writes are committed only on success and rolled back otherwise.
 
 * `404 Conversation not found` for a foreign or missing conversation; `404 Message not found` when
   the conversation has no assistant message with that external id.
-* `400` when `rating` is not `up`/`down`, `target` is missing or not `agent-chat`/`page-help`, a
+* `400` when `rating` is not `up`/`down`, `target` is missing or not `agent-chat`, a
   comment comes with `up`, or the comment is longer than 1000 characters (trimmed; a blank comment
   counts as none).
 * `{"rating":{"value","comment","ratedAt"}}` is merged into the message's `METADATA`, keeping every
