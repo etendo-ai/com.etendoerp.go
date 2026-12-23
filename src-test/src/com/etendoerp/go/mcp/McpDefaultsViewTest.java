@@ -21,8 +21,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -338,6 +341,65 @@ class McpDefaultsViewTest {
       McpDefaultsView.copyRecordContext(new JSONObject().put("justFits",
           "x".repeat(McpDefaultsView.MAX_RECORD_CONTEXT_VALUE_LENGTH)), fits);
       assertEquals(McpDefaultsView.MAX_RECORD_CONTEXT_VALUE_LENGTH, fits.get("justFits").length());
+    }
+  }
+
+  /** ETP-6110: caller-required fields AD defaults resolve to nothing for. */
+  @Nested
+  @DisplayName("blankMissing (ETP-6110)")
+  class BlankMissing {
+
+    private static List<String> names(JSONArray array) throws JSONException {
+      List<String> names = new ArrayList<>();
+      for (int i = 0; i < array.length(); i++) {
+        names.add(array.getString(i));
+      }
+      return names;
+    }
+
+    @Test
+    @DisplayName("grouped and minimal list an absent caller-required field as unresolved, once")
+    void absentAndBlankAreListedOnce() throws JSONException {
+      for (String view : new String[] { "grouped", "minimal" }) {
+        JSONObject response = sampleResponse();
+        response.getJSONObject("defaults").put("blankNote", "");
+
+        McpDefaultsView.blankMissing(response, editable("description", "blankNote"));
+        JSONObject out = McpDefaultsView.apply(response,
+            editable("description", "blankNote", "invoiceDate"), view);
+
+        List<String> unresolved = names(out.getJSONObject("metadata")
+            .getJSONArray("unresolvedFields"));
+        Collections.sort(unresolved);
+        assertEquals(List.of("blankNote", "description"), unresolved, view);
+        JSONObject confirm = out.getJSONObject(McpDefaultsView.GROUP_CONFIRM);
+        assertFalse(confirm.has("description"), view);
+        assertFalse(confirm.has("blankNote"), view);
+      }
+    }
+
+    @Test
+    @DisplayName("a caller-required field with a value keeps it and is not listed")
+    void valueIsKept() throws JSONException {
+      JSONObject response = sampleResponse();
+
+      McpDefaultsView.blankMissing(response, editable("invoiceDate"));
+      JSONObject out = McpDefaultsView.apply(response, editable("invoiceDate"), "grouped");
+
+      assertEquals("21-07-2026",
+          out.getJSONObject(McpDefaultsView.GROUP_CONFIRM).getString("invoiceDate"));
+      assertEquals(0, out.getJSONObject("metadata").getJSONArray("unresolvedFields").length());
+    }
+
+    @Test
+    @DisplayName("a response without a defaults object, or none at all, is left alone")
+    void noDefaultsIsNoOp() throws JSONException {
+      JSONObject response = new JSONObject().put("metadata", new JSONObject());
+
+      McpDefaultsView.blankMissing(response, editable("description"));
+      McpDefaultsView.blankMissing(null, editable("description"));
+
+      assertFalse(response.has("defaults"));
     }
   }
 }

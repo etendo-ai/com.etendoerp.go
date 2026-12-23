@@ -19,8 +19,8 @@ package com.etendoerp.go.schemaforge.email;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
 import java.util.Objects;
+import java.util.Optional;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -105,6 +105,25 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
   public static final String ENV_MAX_PER_RECORD = "ETGO_EMAIL_THROTTLE_MAX_PER_RECORD";
   public static final String ENV_MAX_PER_RECIPIENT = "ETGO_EMAIL_THROTTLE_MAX_PER_RECIPIENT";
   public static final String ENV_MAX_PER_DOMAIN = "ETGO_EMAIL_THROTTLE_MAX_PER_DOMAIN";
+
+  /**
+   * ETP-6784: a trial (free-plan) tenant also has a daily ceiling per tenant, on top of the hourly
+   * ones, because a trial account must not be able to send hundreds of emails in Etendo's name.
+   * Paying tenants have no daily ceiling.
+   */
+  static final int DEFAULT_MAX_PER_TENANT_FREE_DAILY = 30;
+  private static final int DAILY_WINDOW_SECONDS = 86400;
+  /** System property that overrides the trial tenant's daily ceiling. */
+  public static final String PROP_MAX_PER_TENANT_FREE_DAILY =
+      "etendo.go.email.throttle.maxPerTenantFreeDaily";
+  /** Environment variable that overrides the trial tenant's daily ceiling. */
+  public static final String ENV_MAX_PER_TENANT_FREE_DAILY =
+      "ETGO_EMAIL_THROTTLE_MAX_PER_TENANT_FREE_DAILY";
+
+  /**
+   * The trial-tenant recipient rule (ETP-6784). Replaced by unit tests so they run without the DAL.
+   */
+  TrialRecipientRestriction trialRestriction = new TrialRecipientRestriction();
 
   private static final String DOCUMENT_RECORD_NOT_FOUND = "Email document record was not found";
 
@@ -408,6 +427,11 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
       }
       return EmailRecipientResolution.serverResolved(baseTo.get(0));
     }
+    EmailRecipientResolution notContact = trialRestriction.refuseNonContacts(name,
+        document.get(), edits.get(), baseTo);
+    if (notContact != null) {
+      return notContact;
+    }
     EmailRecipientSet finalSet = edits.get().applyTo(baseTo);
     if (finalSet.isToEmpty()) {
       return EmailRecipientResolution.noRecipient("Final recipient list is empty");
@@ -511,21 +535,27 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
     EmailRecipientSet finalRecipients = recipient.getRecipientSet() != null
         ? recipient.getRecipientSet()
         : providerRequest.getRecipients();
+    List<EmailThrottleRule> rules = new ArrayList<>(java.util.Arrays.asList(
+        EmailThrottleRule.perTenant(maxAttempts(PROP_MAX_PER_TENANT, ENV_MAX_PER_TENANT,
+            DEFAULT_MAX_PER_TENANT), THROTTLE_WINDOW_SECONDS),
+        EmailThrottleRule.perUser(maxAttempts(PROP_MAX_PER_USER, ENV_MAX_PER_USER,
+            DEFAULT_MAX_PER_USER), THROTTLE_WINDOW_SECONDS),
+        EmailThrottleRule.perRecord(maxAttempts(PROP_MAX_PER_RECORD, ENV_MAX_PER_RECORD,
+            DEFAULT_MAX_PER_RECORD), THROTTLE_WINDOW_SECONDS),
+        EmailThrottleRule.perRecipient(maxAttempts(PROP_MAX_PER_RECIPIENT,
+            ENV_MAX_PER_RECIPIENT, DEFAULT_MAX_PER_RECIPIENT), THROTTLE_WINDOW_SECONDS),
+        EmailThrottleRule.perDomain(maxAttempts(PROP_MAX_PER_DOMAIN, ENV_MAX_PER_DOMAIN,
+            DEFAULT_MAX_PER_DOMAIN), THROTTLE_WINDOW_SECONDS),
+        EmailThrottleRule.global(DEFAULT_MAX_GLOBAL, GLOBAL_WINDOW_SECONDS)));
+    if (trialRestriction.isRestricted(tenantId)) {
+      rules.add(EmailThrottleRule.perTenant(maxAttempts(PROP_MAX_PER_TENANT_FREE_DAILY,
+          ENV_MAX_PER_TENANT_FREE_DAILY, DEFAULT_MAX_PER_TENANT_FREE_DAILY),
+          DAILY_WINDOW_SECONDS));
+    }
     return EmailDeliveryPolicy.serverDerived(
         resolveSendIdempotencyKey(tenantId, documentRecordId, finalRecipients,
             EmailMessageEdits.fromBodyQuietly(command == null ? null : command.getBody())),
-        java.util.Arrays.asList(
-            EmailThrottleRule.perTenant(maxAttempts(PROP_MAX_PER_TENANT, ENV_MAX_PER_TENANT,
-                DEFAULT_MAX_PER_TENANT), THROTTLE_WINDOW_SECONDS),
-            EmailThrottleRule.perUser(maxAttempts(PROP_MAX_PER_USER, ENV_MAX_PER_USER,
-                DEFAULT_MAX_PER_USER), THROTTLE_WINDOW_SECONDS),
-            EmailThrottleRule.perRecord(maxAttempts(PROP_MAX_PER_RECORD, ENV_MAX_PER_RECORD,
-                DEFAULT_MAX_PER_RECORD), THROTTLE_WINDOW_SECONDS),
-            EmailThrottleRule.perRecipient(maxAttempts(PROP_MAX_PER_RECIPIENT,
-                ENV_MAX_PER_RECIPIENT, DEFAULT_MAX_PER_RECIPIENT), THROTTLE_WINDOW_SECONDS),
-            EmailThrottleRule.perDomain(maxAttempts(PROP_MAX_PER_DOMAIN, ENV_MAX_PER_DOMAIN,
-                DEFAULT_MAX_PER_DOMAIN), THROTTLE_WINDOW_SECONDS),
-            EmailThrottleRule.global(DEFAULT_MAX_GLOBAL, GLOBAL_WINDOW_SECONDS)));
+        rules);
   }
 
   /**
