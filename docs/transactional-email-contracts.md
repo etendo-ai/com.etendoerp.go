@@ -35,9 +35,15 @@ Rejected provider passthrough shape:
 
 ### Server-only contracts
 
-`company-invitation`, `reset-password`, `set-password`, `new-account`, `verify-email` and
-`new-account-invitee` take their link from the command, so this endpoint answers them with 403
-`UNAUTHORIZED` (ETP-6784). They are accepted only inside `ServerEmailScope`, which
+This endpoint accepts only the document-send contracts (the subclasses of
+`DefaultDocumentSendEmailContract`). Every other registered contract, `login-alert` and
+`organization-joined` included, answers 403 `UNAUTHORIZED` here (ETP-6784) and can only be sent by
+server code through `TransactionalEmailService.send`. A new contract is server-only unless it
+extends that class.
+
+In addition, `company-invitation`, `reset-password`, `set-password`, `new-account`,
+`verify-email` and `new-account-invitee` take their link from the command, so
+`TransactionalEmailService.send` also refuses them outside `ServerEmailScope`, which
 `TransactionalAuthEmailSender` sets after building the link server side.
 
 ## Runtime Components

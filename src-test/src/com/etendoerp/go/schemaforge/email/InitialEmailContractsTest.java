@@ -164,6 +164,46 @@ public class InitialEmailContractsTest {
     }
   }
 
+  /** ETP-6784 — the browser-facing endpoint refuses every contract but the document sends. */
+  @Test
+  public void theEndpointRefusesEveryContractThatIsNotADocumentSend() throws Exception {
+    List<String> refused = new ArrayList<>();
+    for (EmailContract contract : DefaultEmailContractRegistry.create(fixtureProviders())
+        .contracts()) {
+      if (contract instanceof DefaultDocumentSendEmailContract) {
+        continue;
+      }
+      FakeProviderAdapter adapter = new FakeProviderAdapter();
+      // Enough for login-alert and organization-joined to be sent if they got through.
+      JSONObject command = baseCommand();
+      command.put(EmailContractCommandSupport.FIELD_USER_ID, "user-1");
+      command.put(EmailContractCommandSupport.FIELD_ACCOUNT_ID, "account-1");
+      command.put("companyName", "Acme");
+
+      NeoResponse response = service(adapter).sendFromEndpoint(contract.getName(), command);
+
+      assertEquals(contract.getName(), 403, response.getHttpStatus());
+      assertEquals(contract.getName(), TransactionalEmailService.STATUS_UNAUTHORIZED,
+          responseData(response).getString("status"));
+      assertEquals(contract.getName(), 0, adapter.getSendCount());
+      refused.add(contract.getName());
+    }
+    assertTrue(refused.toString(),
+        refused.containsAll(Arrays.asList("login-alert", "organization-joined")));
+  }
+
+  @Test
+  public void theEndpointStillSendsADocument() throws Exception {
+    FakeProviderAdapter adapter = new FakeProviderAdapter();
+    JSONObject command = baseCommand();
+    command.put(EmailContractCommandSupport.FIELD_RECORD_ID, "invoice-1");
+
+    NeoResponse response = service(adapter).sendFromEndpoint("sales-invoice-send", command);
+
+    assertSent(response);
+    assertEquals("billing@example.com", adapter.getLastRequest().getRecipient());
+  }
+
   @After
   public void clearProperties() {
     System.clearProperty(PublicUrlResolver.APP_BASE_URL_PROPERTY);

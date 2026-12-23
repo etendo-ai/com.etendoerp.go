@@ -181,6 +181,30 @@ public class TransactionalEmailService {
   }
 
   /**
+   * Executes a command posted to {@code /sws/neo/email-contracts/{contract}/send}.
+   *
+   * <p>ETP-6784: the caller of that endpoint controls the whole command, so it accepts only the
+   * document-send contracts and refuses every other registered one. Server code sends the rest
+   * through {@link #send}.</p>
+   *
+   * @param contractName stable contract name from the route
+   * @param commandBody contract-specific command body
+   * @return the {@link #send} response, or 403 for a contract the endpoint does not accept
+   */
+  public NeoResponse sendFromEndpoint(String contractName, JSONObject commandBody) {
+    String normalizedContract = StringUtils.trimToNull(contractName);
+    Optional<EmailContract> contract = normalizedContract == null
+        ? Optional.empty()
+        : contractRegistry.find(normalizedContract);
+    if (contract.isPresent() && !(contract.get() instanceof DefaultDocumentSendEmailContract)) {
+      return observedResponse(System.nanoTime(), null, null,
+          ResponseOutcome.of(HttpServletResponse.SC_FORBIDDEN, STATUS_UNAUTHORIZED,
+              normalizedContract, "Email contract cannot be sent from this endpoint", null));
+    }
+    return send(contractName, commandBody);
+  }
+
+  /**
    * Executes a named email contract command.
    *
    * @param contractName stable contract name from the route

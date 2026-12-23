@@ -387,7 +387,7 @@ class NeoBuiltInEndpointHandler {
     try {
       JSONObject body = NeoRequestBodyParser.parseJsonObject(
           NeoRequestBodyParser.readRequestBody(request));
-      servlet.writeResponse(response, transactionalEmailService.send(pathInfo.entityName, body));
+      servlet.writeResponse(response, transactionalEmailService.sendFromEndpoint(pathInfo.entityName, body));
     } catch (JSONException e) {
       servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST, "Invalid JSON body");
     } catch (IOException e) {

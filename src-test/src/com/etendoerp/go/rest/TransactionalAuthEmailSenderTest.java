@@ -309,6 +309,7 @@ public class TransactionalAuthEmailSenderTest {
           "https://app.example.test/invite/abc"));
       assertTrue(sender.sendPasswordReset(account("account-1"), "hash",
           "https://app.example.test/reset?token=abc"));
+      assertTrue(sender.sendOrganizationJoined(account("account-1"), "Acme", null, "en_US"));
     }
     assertFalse("the scope must not outlive the send", ServerEmailScope.isActive());
   }
