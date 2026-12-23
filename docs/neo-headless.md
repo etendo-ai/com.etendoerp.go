@@ -7752,6 +7752,18 @@ no-op, no failing test and no log line. `ALWAYS_READABLE_PROPS` therefore holds 
 only — deliberately not merged into `apiKeyToPropName`, or `remapApiKeys` would turn a client-sent
 `created` into a writable `creationDate` on the write path.
 
+**In MCP (ETP-6105).** `etendo_schema` with `view:"full"` publishes `created` and `updated` as
+read-only `datetime` fields on every traceable entity; `view:"create"` does not. `etendo_list` and
+`etendo_get` also take `creationDate` in `fields` and answer it under that name, as filters and
+`orderBy` already did. A date without time means 00:00 in a filter, so `lte` or `between` leave out
+that day's records: use `lt` with the next day. Rows a customization serves itself may not carry the
+dates (`product/price` and `product/stock` have only `updated`; `financial-account/accountingConfiguration`
+and `general-ledger-configuration/General` have neither): there the name comes back in
+`unknownFields`, and a filter or sort on it is refused with 422 and the available names. A write that sends `created`, `creationDate`,
+`createdBy` or `updatedBy` is refused with 422 `read_only_field` (`McpQuerySupport.writeGate`);
+before, `etendo_create` stored the creation date it was sent. `updated` is still accepted: it is the
+concurrency token of `etendo_update`.
+
 **Keys a customization injects are declared by it (ETP-5576).** A key added to every GET record by a
 handler's `afterHandle()` — not an `ETGO_SF_FIELD`, so `NeoFieldFilter` does not know it — hit the
 same self-contradiction: `fields:["followUp"]` on an invoice returned the value **and** listed it in
@@ -7839,8 +7851,8 @@ metadata.
   the derived flag standing. `true` is for the opposite case, a mandatory field whose AD default
   resolves to nothing over the API: `manual-journals/gLJournal.description` (default `@DESCRIPTION0@`,
   ETP-6110). `etendo_defaults` with `view:"grouped"` or `"minimal"` then lists the field in
-  `metadata.unresolvedFields` when it has no value for it. Meant for the field level — at entity/spec level it would set the flag
-  on every field of the scope.
+  `metadata.unresolvedFields` when it has no value for it. Meant for the field level — at entity/spec
+  level it would set the flag on every field of the scope.
 - `reason` — **mandatory** whenever the section is present, and non-blank. Every row of this section
   asserts that the shared curation is wrong for agent use; that claim has to be auditable on the row
   that makes it.

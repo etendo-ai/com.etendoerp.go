@@ -496,6 +496,10 @@ final class McpQuerySupport {
     if (sfEntity == null) {
       return new WriteGate(excluded, readOnly, readOnlyDefaults);
     }
+    // ETP-6105: the audit columns have no ETGO_SF_FIELD row, so no curated row bars them, and core
+    // stores a creation date sent on a create. `updated` stays: it is the concurrency token.
+    dalEntity.getProperties().stream().filter(Property::isAuditInfo).map(Property::getName)
+        .filter(name -> !McpConstants.PARAM_UPDATED.equals(name)).forEach(readOnly::add);
     for (SFField sfField : activeFields(sfEntity)) {
       Column col = sfField.getADColumn();
       // A row with no column, and a column the DAL does not map, are the same non-answer here:

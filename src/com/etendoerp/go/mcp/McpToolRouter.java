@@ -1831,6 +1831,7 @@ public class McpToolRouter {
     // them, so an agent could not know they existed and its fields:[…] here called them unknown.
     fieldsArray = McpSchemaResponseHints.withEnrichedReadFields(fieldsArray,
         McpServerResolvedFields.enrichedOnRead(sfEntity));
+    fieldsArray = McpSchemaResponseHints.withAuditDates(fieldsArray, dalEntity);
 
     // IMP-12: fields:[…] — an explicit whitelist, for an agent that already knows what it wants.
     // Unmatched names are echoed back rather than dropped in silence (cf. IMP-18).

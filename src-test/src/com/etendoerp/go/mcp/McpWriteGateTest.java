@@ -16,6 +16,7 @@
  */
 package com.etendoerp.go.mcp;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -1711,6 +1712,53 @@ class McpWriteGateTest {
 
       assertEquals(Set.of("description"),
           McpQuerySupport.propertyNames(specEntity(), adTab, McpFieldView::isCallerRequired));
+    }
+  }
+
+  // ── audit columns (ETP-6105) ──────────────────────────────────────────
+
+  @Nested
+  @DisplayName("audit columns are refused on write, updated excepted (ETP-6105)")
+  class AuditColumns {
+
+    @BeforeEach
+    void declareAuditColumns() {
+      Property created = declareProperty("creationDate", "Created");
+      when(dalEntity.getPropertyByColumnName("created", false)).thenReturn(created);
+      List<Property> properties = new ArrayList<>(List.of(created,
+          declareProperty("createdBy", "CreatedBy"), declareProperty("updatedBy", "UpdatedBy"),
+          declareProperty("updated", "Updated")));
+      properties.forEach(p -> when(p.isAuditInfo()).thenReturn(true));
+      when(dalEntity.getProperties()).thenReturn(properties);
+    }
+
+    private void assertReadOnly(McpRoutingException thrown, String key) throws Exception {
+      JSONObject envelope = thrown.toEnvelope();
+      assertEquals(422, envelope.getInt(McpConstants.KEY_STATUS), key);
+      assertEquals(McpConstants.ERROR_READ_ONLY_FIELD,
+          envelope.getString(McpConstants.KEY_ERROR), key);
+      assertEquals(key, envelope.getString(McpConstants.PARAM_FIELD));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "creationDate", "Created", "created", "createdBy", "updatedBy" })
+    @DisplayName("422 read_only_field through the mapping and the batch gate")
+    void refusedOnBothPaths(String key) throws Exception {
+      assertReadOnly(assertThrows(McpRoutingException.class,
+          () -> write(fields(key, "2020-01-01"), specEntity())), key);
+      assertReadOnly(assertThrows(McpRoutingException.class,
+          () -> McpWriteRequestSupport.applyWriteGatesToDalBody(fields(key, "2020-01-01"), adTab,
+              specEntity(), dalEntity)), key);
+    }
+
+    @Test
+    @DisplayName("updated is still accepted: it is the concurrency token of etendo_update")
+    void updatedIsAccepted() throws Exception {
+      JSONObject body = fields("updated", "2026-01-01T00:00:00");
+
+      assertEquals("2026-01-01T00:00:00", write(body, specEntity()).getString("updated"));
+      assertDoesNotThrow(() -> McpWriteRequestSupport.applyWriteGatesToDalBody(body, adTab,
+          specEntity(), dalEntity));
     }
   }
 }
