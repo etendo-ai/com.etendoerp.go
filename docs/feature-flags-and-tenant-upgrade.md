@@ -886,6 +886,9 @@ catalog-only key in `neo_hints_{en,es}.properties`):
   call sites (`NeoProcessService`, the invoice header handlers, `NeoButtonActionHelper`) never read
   the flag.
 - `SFWindowAccessMap`: `CustomFieldsFlag.isEnabled()`.
+- `SupportUserFeatures` (`/sws/support/features` and the roadmap items of `/sws/support/roadmap`): the support
+  agent's state of `custom-fields` is `CustomFieldsFlag.isEnabled()` too, so it never contradicts the app. The
+  other product flags of that list stay per account.
 
 **Known ordering on REST writes (off).** `NeoWritePreflight` runs before any customization
 (ETP-5785), so with the flag off a write on the spec is refused by the preflight first when it fails
@@ -904,8 +907,8 @@ from the status of a write.
 
 **The one gate.** `CustomFieldsFlag` (`com.etendoerp.go.attributes`) is the only reader of
 `GoFeatureFlags.FLAG_CUSTOM_FIELDS`, through `isEnabled()` (the `OBContext` tenant and its
-owner's account, see *Targeting* below) and `isEnabled(email, clientId)` for an explicit account and
-tenant. It caches nothing. Evaluate it at request entry only.
+owner's account, see *Targeting* below) and `isEnabled(email, clientId)` (package-private) for an explicit
+account and tenant. It caches nothing. Evaluate it at request entry only.
 
 **Targeting: per tenant, on every channel (ETP-6831, ETP-6882).** REST single, `/sws/neo/batch`, MCP
 and the public API all evaluate the flag for the **owner** of the `OBContext` tenant (for a public API
@@ -934,7 +937,8 @@ rules on the lowercase `email` attribute (ETP-6592). An undefined key resolves t
 **Retirement (TTL 2027-03-31, placeholder until ETP-6592 plans the alpha):** custom fields then ship
 to everyone. Unwrap the toggle points (the `refusalIfDisabled` call of the three handlers, deleting
 `AttributeValueHandler` and `AttributeEnumOptionHandler` if they do nothing else, the
-`refusalForListParameters` call in `NeoServletSupport`, the `SFWindowAccessMap` capability), delete
+`refusalForListParameters` call in `NeoServletSupport`, the `SFWindowAccessMap` capability, the
+`SupportUserFeatures` branch and its `product-features.json` entry), delete
 `CustomFieldsFlag.java`, its test and the `ETGO_CustomFieldsDisabled` catalog key, delete
 `FLAG_CUSTOM_FIELDS` from `GoFeatureFlags`, remove this section and the configuration-table row, and
 delete the hosted setting. Keep the registry feature entry in `etendo_schema_forge`.

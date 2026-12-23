@@ -59,6 +59,8 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  *       never silently ignored; a request without them is untouched and does not evaluate the
  *       flag;</li>
  *   <li>{@code capabilities.customFields} of {@code SFWindowAccessMap}, through
+ *       {@link #isEnabled()};</li>
+ *   <li>the state the support agent reads for the feature ({@code SupportUserFeatures}), through
  *       {@link #isEnabled()}.</li>
  * </ul>
  *
@@ -229,7 +231,7 @@ public final class CustomFieldsFlag {
    *     blank is omitted
    * @return {@code true} only when the flag resolves to on; {@code false} otherwise
    */
-  public static boolean isEnabled(String accountEmail, String clientId) {
+  static boolean isEnabled(String accountEmail, String clientId) {
     return GoFeatureFlags.isEnabled(GoFeatureFlags.FLAG_CUSTOM_FIELDS,
         FeatureFlagContext.forAccount(accountEmail)
             .with(FeatureFlagContext.ATTRIBUTE_CLIENT_ID, clientId));
