@@ -122,7 +122,7 @@ public class CompanyInvitationEmailContractTenantTest {
     JSONObject body = new JSONObject()
         .put(EmailContractCommandSupport.FIELD_RECORD_ID, INVITATION_ID)
         .put(EmailContractCommandSupport.FIELD_LINK, "https://app.example.test/invite/abc");
-    return new CompanyInvitationEmailContract()
+    return new CompanyInvitationEmailContract(() -> true)
         .authorize(new EmailContractCommand("company-invitation", body));
   }
 }
