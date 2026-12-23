@@ -83,8 +83,7 @@ class Fiscal390SnapshotSupport implements FiscalSnapshotSupport {
       inputsJson.put(e.getKey(), e.getValue().toPlainString());
     }
     JSONArray warnings = new JSONArray();
-    for (Map<String, String> w : Fiscal390BoxesCalculator.warningsFor(result,
-        taxReport.layoutYear)) {
+    for (Map<String, String> w : result.warnings) {
       warnings.put(new JSONObject(w));
     }
 

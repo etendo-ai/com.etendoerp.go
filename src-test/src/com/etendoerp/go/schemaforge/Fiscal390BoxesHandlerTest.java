@@ -53,7 +53,6 @@ import java.util.Set;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
-import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
@@ -654,38 +653,6 @@ public class Fiscal390BoxesHandlerTest {
     assertTrue(tr.getBoolean("fallback"));
     assertEquals("5", json.getJSONObject("inputs").getString("LIQANUAL_VAT_IMPORT"));
     assertEquals("NO_BOX", json.getJSONArray("warnings").getJSONObject(0).getString("code"));
-  }
-
-  /**
-   * ETP-6933: only from the 2014 design on does a rate without box tell that the file cannot be
-   * generated; the 2012 and 2013 beans have setters for rates the layout does not know. There the
-   * warning goes without rate, so neither the 422 nor the blocking incident applies.
-   */
-  @Test
-  public void testRateWithoutBoxOnlyRefusesTheFileFromThe2014Design() throws Exception {
-    Fiscal390BoxesCalculator.Result result = new Fiscal390BoxesCalculator.Result();
-    result.mode = Fiscal390DerivedBoxes.MODE_LIQUIDATION;
-    for (String rate : new String[] { "8.00", "18.00" }) {
-      result.warnings.add(Map.of("code", "NO_BOX", "parameter", "P", "rate", rate, "taxes", "T"));
-    }
-    result.warnings.add(Map.of("code", "UNSUPPORTED_RATE", "parameter", "P", "rate", "3.00"));
-
-    JSONArray current = warningsOfDesign(result, 2014);
-    assertEquals(3, current.length());
-    assertEquals(Collections.singleton("T"), Fiscal390BoxesCalculator.taxesWithoutBox(current));
-
-    JSONArray old = warningsOfDesign(result, 2013);
-    assertEquals("one NO_BOX per parameter", 2, old.length());
-    assertFalse(old.getJSONObject(0).has("rate"));
-    assertEquals("3.00", old.getJSONObject(1).getString("rate"));
-    assertTrue(Fiscal390BoxesCalculator.taxesWithoutBox(old).isEmpty());
-  }
-
-  private static JSONArray warningsOfDesign(Fiscal390BoxesCalculator.Result result, int year)
-      throws Exception {
-    return Fiscal390SnapshotSupport.buildResponse(result,
-        new AbstractFiscalHandler.ResolvedTaxReport(mock(TaxReport.class), "R", year, year),
-        Collections.emptyMap()).getJSONArray("warnings");
   }
 
   /** The snapshot keeps the whole payload, taxReport included (nothing excluded). */

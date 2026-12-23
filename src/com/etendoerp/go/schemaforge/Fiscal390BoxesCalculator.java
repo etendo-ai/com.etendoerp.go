@@ -19,7 +19,6 @@ package com.etendoerp.go.schemaforge;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -74,8 +73,6 @@ final class Fiscal390BoxesCalculator {
   /** Warning key: the names of the taxes of a rate without box. Only on {@code NO_BOX}. */
   static final String WARNING_TAXES = "taxes";
   private static final String WARNING_RATE = "rate";
-  /** First design whose classic beans {@link Fiscal390BoxLayout} describes. */
-  private static final int FIRST_LAYOUT_YEAR = 2014;
 
   // Classic bean elements the [47] formula reads (AEAT390Utility.calculateTotalCuotasIVA).
   private static final String ELEMENT_TOTAL_BASES_CUOTAS = "TotalBasesyCuotasIVA";
@@ -355,28 +352,6 @@ final class Fiscal390BoxesCalculator {
         : taxes.stream().filter(t -> engine.hasAmounts(p, t)).collect(Collectors.toList());
     return (used.isEmpty() ? taxes : used).stream().map(TaxRate::getName)
         .filter(StringUtils::isNotBlank).distinct().collect(Collectors.joining(", "));
-  }
-
-  /**
-   * The warnings of a declaration of design {@code layoutYear}. The designs before
-   * {@value #FIRST_LAYOUT_YEAR} have beans of their own, with setters for rates
-   * {@link Fiscal390BoxLayout} does not know (8 %, 18 %), so there a rate without box does not tell
-   * that the file cannot be generated: the {@code NO_BOX} goes without {@code rate} and
-   * {@code taxes}, once per parameter.
-   */
-  static Collection<Map<String, String>> warningsFor(Result result, int layoutYear) {
-    if (layoutYear >= FIRST_LAYOUT_YEAR) {
-      return result.warnings;
-    }
-    Set<Map<String, String>> out = new LinkedHashSet<>();
-    for (Map<String, String> w : result.warnings) {
-      Map<String, String> warning = new LinkedHashMap<>(w);
-      if (WARNING_NO_BOX.equals(w.get("code"))) {
-        warning.keySet().removeAll(Set.of(WARNING_RATE, WARNING_TAXES));
-      }
-      out.add(warning);
-    }
-    return out;
   }
 
   /**
