@@ -1392,6 +1392,13 @@ written (neither the override nor `c_tax`). It applies on every channel (UI, RES
 VERI*FACTU config, or if that lookup fails, the save is allowed; a `POST` is not checked (taxes
 are System rows), and the send-time validation still rejects E7/E8 outside IGIC.
 
+**Only the regime of the configured tax type (ETP-6727).** By the same config and with the same
+scope, `TaxSifOverrideHandler` refuses a `PUT`/`PATCH` that sets a non-blank VERI*FACTU regime of
+another tax type: `01` (IVA) takes only `etvfacVatRegime`, `02` (IPSI) only `etvfacIPSIRegime` and
+`03` (IGIC) only `etvfacIGICRegime`. The answer is `400` with `ETGO_TaxRegimeOtherTaxType`, before
+anything is written. Clearing any regime (blank or `null`) is always allowed, so a leftover of
+another type can be removed. An unknown tax type is not judged.
+
 The rules below concern references supplied by the caller, separately from the target record.
 
 **References do not write secondary records.** Scalar FK values and direct `reference.id` keys
