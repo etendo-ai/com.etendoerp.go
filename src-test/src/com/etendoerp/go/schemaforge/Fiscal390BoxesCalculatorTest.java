@@ -58,6 +58,8 @@ public class Fiscal390BoxesCalculatorTest {
     final TaxReportParameter parameter = mock(TaxReportParameter.class);
     final List<TaxRate> taxes = new ArrayList<>();
     final Map<TaxRate, BigDecimal[]> amounts = new HashMap<>();
+    /** No tax has amounts when asked one by one, only all of them together. */
+    boolean onlyTogether;
   }
 
   private static final class FakeEngine implements Fiscal390BoxesCalculator.Engine {
@@ -110,6 +112,12 @@ public class Fiscal390BoxesCalculatorTest {
         cuota = cuota.add(a[1]);
       }
       return new BigDecimal[] { base, cuota };
+    }
+
+    @Override
+    public boolean hasAmounts(TaxReportParameter parameter, TaxRate tax) {
+      BigDecimal[] own = amounts(parameter, List.of(tax));
+      return !find(parameter).onlyTogether && (own[0].signum() != 0 || own[1].signum() != 0);
     }
   }
 
@@ -311,6 +319,38 @@ public class Fiscal390BoxesCalculatorTest {
     when(p.taxes.get(0).getName()).thenReturn("Tax at 0%");
     tax(p, "21", "100", "21");
     assertEquals(Collections.singleton("Tax at 0%"), withoutBox(refused));
+  }
+
+  /** The {@code taxes} of the only warning of a year with three taxes at 0 %, which has no box. */
+  private static String namesOfSharedRateWithoutBox(boolean onlyTogether) {
+    FakeEngine e = new FakeEngine();
+    Param p = e.add(Fiscal390BoxesCalculator.VAT_PURCHASE, "VAT_PURCHASE_NORMAL",
+        "OpInterioresBienesServiciosCorrientes", true, true);
+    p.onlyTogether = onlyTogether;
+    tax(p, "0", "100", "0");
+    tax(p, "0", "0", "0");
+    tax(p, "0", "50", "0");
+    when(p.taxes.get(0).getName()).thenReturn("Exempt A");
+    when(p.taxes.get(1).getName()).thenReturn("Unused");
+    when(p.taxes.get(2).getName()).thenReturn("Exempt B");
+
+    List<Map<String, String>> warnings = Fiscal390BoxesCalculator.compute(e, inputs()).warnings;
+
+    assertEquals(1, warnings.size());
+    assertEquals("NO_BOX", warnings.get(0).get("code"));
+    return warnings.get(0).get("taxes");
+  }
+
+  /** Of several taxes sharing a rate without box, only those with their own amounts are named. */
+  @Test
+  public void testNoBoxNamesOnlyTheTaxesWithAmountsOfTheirOwn() {
+    assertEquals("Exempt A, Exempt B", namesOfSharedRateWithoutBox(false));
+  }
+
+  /** When none has amounts on its own, the warning names them all instead of none. */
+  @Test
+  public void testNoBoxNamesAllTheTaxesWhenTheyOnlyAddUpTogether() {
+    assertEquals("Exempt A, Unused, Exempt B", namesOfSharedRateWithoutBox(true));
   }
 
   /** Zero-amount rates and parameters with no taxes produce no box. */
