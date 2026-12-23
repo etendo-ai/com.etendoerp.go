@@ -98,6 +98,7 @@ import org.openbravo.model.pricing.pricelist.PriceList;
  * @covers com.etendoerp.go.schemaforge.CreatePurchaseInvoiceHandler
  * @covers com.etendoerp.go.schemaforge.NeoQuotaCreateCheck
  * @covers com.etendoerp.go.schemaforge.OrderInvoiceListSupport
+ * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceImportDua
  */
 public class CreatePurchaseInvoiceHandlerTest {
 
@@ -2068,6 +2069,76 @@ public class CreatePurchaseInvoiceHandlerTest {
             JSONObject data = response.getBody().getJSONObject("response").getJSONObject("data");
             assertEquals(name, (Boolean) c[2], data.has("existingDraftInvoices"));
           }
+        }
+      }
+    }
+  }
+
+  /**
+   * An import with DUA (F5 / LC) is not created and completed in one step: 422 with nothing
+   * created, from an order or a receipt, with sifFields as an object or as serialized JSON. F1, F6
+   * and no type at all create the invoice as before.
+   */
+  @Test
+  public void handle_importTypeInSifFields_isRefusedBeforeCreatingAnything() throws Exception {
+    for (String spec : List.of("purchase-order", "goods-receipt")) {
+      for (String type : List.of("F5", "LC")) {
+        JSONObject sif = new JSONObject().put(Invoice.PROPERTY_AEATSIICLAVETIPOFC, type);
+        for (Object sent : new Object[] { sif, sif.toString() }) {
+          try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+              MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class)) {
+            OBDal dal = mock(OBDal.class);
+            obDalMock.when(OBDal::getInstance).thenReturn(dal);
+            CompletingHandler handler = new CompletingHandler();
+
+            NeoResponse response = handler.handle(NeoContext.builder()
+                .endpointType(NeoEndpointType.ACTION).httpMethod("POST")
+                .fieldName("createPurchaseInvoice").specName(spec).recordId("src-1")
+                .requestBody(new JSONObject().put(InvoiceSifPreset.PARAM_SIF_FIELDS, sent))
+                .build());
+
+            assertEquals(spec + " " + type, 422, response.getHttpStatus());
+            assertEquals(PurchaseInvoiceImportDua.MSG_NOT_IN_ONE_STEP, response.getBody()
+                .getJSONObject("error").getJSONArray("messageKeys").getString(0));
+            assertEquals(0, handler.createCalls);
+            verify(dal, never()).get(eq(ShipmentInOut.class), any());
+            verify(dal, never()).save(any());
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void handle_ordinaryTypeOrNoneInSifFields_createsTheInvoice() throws Exception {
+    JSONObject noType = new JSONObject().put(Invoice.PROPERTY_AEATSIIDESCRIPCIONSII, "Compra");
+    for (JSONObject sif : new JSONObject[] {
+        new JSONObject().put(Invoice.PROPERTY_AEATSIICLAVETIPOFC, "F1"),
+        new JSONObject().put(Invoice.PROPERTY_AEATSIICLAVETIPOFC, "F6"), noType, null }) {
+      try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+          MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+          MockedStatic<InvoiceSifPreset> sifMock = Mockito.mockStatic(InvoiceSifPreset.class)) {
+        OBDal dal = mock(OBDal.class);
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        when(dal.getSession()).thenReturn(mock(Session.class));
+        CompletingHandler handler = new CompletingHandler();
+        handler.createdInvoice = mock(Invoice.class);
+        when(handler.createdInvoice.getId()).thenReturn("ap-inv-1");
+        when(dal.get(eq(Invoice.class), eq("ap-inv-1"))).thenReturn(mock(Invoice.class));
+        JSONObject body = new JSONObject();
+        if (sif != null) {
+          body.put(InvoiceSifPreset.PARAM_SIF_FIELDS, sif);
+        }
+
+        try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+          NeoResponse response = handler.handle(NeoContext.builder()
+              .endpointType(NeoEndpointType.ACTION).httpMethod("POST")
+              .fieldName("createPurchaseInvoice").specName("purchase-order")
+              .recordId("po-1").requestBody(body).build());
+
+          assertEquals(String.valueOf(sif), 201, response.getHttpStatus());
+          assertEquals(1, handler.createCalls);
+          sifMock.verify(() -> InvoiceSifPreset.applyBeforeCompletion(handler.createdInvoice, body));
         }
       }
     }

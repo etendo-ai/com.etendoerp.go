@@ -276,6 +276,11 @@ public class CreatePurchaseInvoiceHandler implements NeoHandler {
     if (StringUtils.isBlank(recordId)) {
       return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, ERR_RECORD_ID_REQUIRED);
     }
+    NeoResponse importRefusal =
+        PurchaseInvoiceImportDua.checkOneStepCreation(context.getRequestBody());
+    if (importRefusal != null) {
+      return importRefusal;
+    }
 
     try {
       OBContext.setAdminMode(true);

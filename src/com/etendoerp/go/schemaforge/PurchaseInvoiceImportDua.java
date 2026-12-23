@@ -35,6 +35,8 @@ import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.module.sii.data.AEATSIIConfig;
 import org.openbravo.module.sii.utils.SIIUtils;
 
+import com.etendoerp.go.schemaforge.util.NeoActionContract;
+
 /**
  * ETP-6284 — the "Importación con DUA" check of a purchase invoice ({@code C_Invoice.EM_Etgo_Import_Dua},
  * owned by com.etendoerp.go) and the header rule it brings.
@@ -80,6 +82,7 @@ final class PurchaseInvoiceImportDua {
   /** Hints-catalog keys (neo_hints_{es,en}.properties, no AD_MESSAGE). */
   static final String MSG_NO_IMPORT_TAX = "purchaseInvoiceImportWithoutTaxes";
   static final String MSG_NO_IMPORT_TAX_HINT = "purchaseInvoiceImportWithoutTaxesHint";
+  static final String MSG_NOT_IN_ONE_STEP = "purchaseInvoiceImportNotInOneStep";
 
   private static final int HTTP_UNPROCESSABLE = 422;
 
@@ -188,6 +191,24 @@ final class PurchaseInvoiceImportDua {
       log.debug("[ETP-6284] Could not attach the hint: {}", e.getMessage());
     }
     return refusal;
+  }
+
+  /**
+   * Refuses an import with DUA (SII type F5 / LC in {@code sifFields}) in the actions that create
+   * AND complete a purchase invoice in one call: such an invoice has no DUA nor import tax lines
+   * yet, and {@link #checkCompletion} never sees it. Called before anything is created, by the
+   * purchase order / goods receipt and by the vendor return.
+   *
+   * @param body the action's request body, may be {@code null}
+   * @return the 422, or {@code null} when the creation may go on
+   */
+  static NeoResponse checkOneStepCreation(JSONObject body) {
+    JSONObject sifFields = body == null ? null
+        : NeoActionContract.asObject(body.opt(InvoiceSifPreset.PARAM_SIF_FIELDS));
+    if (sifFields == null || !isImportKey(sifFields.optString(FIELD_SII_TYPE))) {
+      return null;
+    }
+    return NeoMessageText.error(HTTP_UNPROCESSABLE, MSG_NOT_IN_ONE_STEP);
   }
 
   /**
