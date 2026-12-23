@@ -105,18 +105,12 @@ public final class NeoMandatoryFieldValidator {
    */
   static List<String> findClearedMandatoryFields(NeoContext context, JSONObject body,
       NeoFieldFilter filter) {
-    Object sentEmpty = context.getAttribute(ATTR_FIELDS_SENT_EMPTY);
     Tab adTab = context.getAdTab();
-    if (!(sentEmpty instanceof Set) || body == null || adTab == null || adTab.getTable() == null) {
+    if (!(context.getAttribute(ATTR_FIELDS_SENT_EMPTY) instanceof Set<?> sentEmpty)
+        || body == null || adTab == null || adTab.getTable() == null) {
       return Collections.emptyList();
     }
-    Set<String> stillEmpty = new HashSet<>();
-    for (Object key : (Set<?>) sentEmpty) {
-      String propertyName = filter.resolveWritablePropName((String) key);
-      if (body.has(propertyName) && isMissingValue(body, propertyName)) {
-        stillEmpty.add(propertyName);
-      }
-    }
+    Set<String> stillEmpty = stillEmptyProperties(sentEmpty, body, filter);
     Entity dalEntity = stillEmpty.isEmpty() ? null
         : ModelProvider.getInstance().getEntityByTableId(adTab.getTable().getId());
     if (dalEntity == null) {
@@ -132,6 +126,19 @@ public final class NeoMandatoryFieldValidator {
     }
     return candidates.isEmpty() ? Collections.emptyList()
         : withStoredValue(dalEntity, context.getRecordId(), candidates);
+  }
+
+  /** The DAL names of the fields sent empty that no hook or callout has filled in since. */
+  private static Set<String> stillEmptyProperties(Set<?> sentEmpty, JSONObject body,
+      NeoFieldFilter filter) {
+    Set<String> stillEmpty = new HashSet<>();
+    for (Object key : sentEmpty) {
+      String propertyName = filter.resolveWritablePropName(String.valueOf(key));
+      if (body.has(propertyName) && isMissingValue(body, propertyName)) {
+        stillEmpty.add(propertyName);
+      }
+    }
+    return stillEmpty;
   }
 
   /**
