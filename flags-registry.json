@@ -1608,7 +1608,7 @@
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeListRequestTest.java",
-            "note": "PoC (ETP-5977): parsing of attrFilters / attrSortDef / attrSortDir."
+            "note": "PoC (ETP-5977): parsing of attrFilters / attrSortDef / attrSortDir and the HQL built from it."
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/ConfigurableAttributeRulesTest.java",
@@ -1652,7 +1652,7 @@
           }
         ]
       },
-      "$deferredItemsClosedComment": "CLOSED 2026-12-21 by ETP-6832 — `attr-filters-not-in-distinct` (kind: precondition) is closed, not deleted quietly: the REST `?_distinct=<field>` value fetch now applies the custom-field filter. `NeoCrudHandler#handleDistinctFetch` ANDs every `NeoListContributor#distinctNarrowing`; `CustomFieldsListContributor#distinctNarrowing` runs the toggle point `CustomFieldsFlag#refusalForListParameters` and returns the same `exists` predicate and binds the list page uses (`AttributeListQuery#distinctNarrowing` → `AttributeListHql`, values bound as parameters, ETP-6712). `AttributeListRequest#refusal` refuses attribute params on `_summary` only. The SPA keeps `attrFilters` in `buildDistinctQuery` (useEntity.js, schema_forge `75fcee03b`). Code commit `b39f3d22d`; evidence: `ProductAttributeQueryIntegrationTest#theRestDistinctFetchAppliesAttributeFilters` (a filter that excludes the sample returns no value, one that includes it returns the sample) and `useEntity.filterComposition.vitest.jsx` (keeps attrFilters in buildDistinctQuery). CLOSED 2026-12-21 by ETP-6833 — `attr-filters-not-in-aggregates` (kind: precondition) is closed, not deleted quietly: the list's whole-set totals and the grid summary now apply the custom-field filter. The hook is renamed `NeoListContributor#listNarrowing` (was `distinctNarrowing`); `NeoListAggregateQuery#groupBy` ANDs it onto the remembered list set, so `listTotals` (sales quotation/order, purchase order, sales/purchase invoice) and the sidebar `summary` (payment in/out, financial account) cover the filtered rows; a `_summary` fetch a contributor narrows is served by `NeoListAggregateQuery#summaryResponse` from `NeoReadPredicates#fetchRead` (core's summary select, values bound, ETP-6712). `AttributeListRequest#refusal` no longer refuses `_summary` (`custom_fields_with_list_criteria` and `ETGO_CustomFieldsWithListCriteria` removed). No SPA change: the totals travel in the list GET, which already sends `attrFilters`. Evidence: `AttributeListRequestTest#aSummaryFetchWithAttributeParametersIsNoLongerRefused`, `ProductAttributeQueryIntegrationTest#theRestSummaryFetchAppliesAttributeFilters`. Also closed — 2026-12-21, ETP-6831: public-api-flag-per-key-owner CLOSED — on a public API request (PublicApiKeyAttribution caller on the request bound to RequestContext) CustomFieldsFlag#isEnabled targets the tenant OWNER's account (GoAccountResolver#tenantOwnerAccountEmail: AD_User EM_ETGO_IS_OWNER, then its active ETGO_ACCOUNT) plus the key's tenant, never the key's own user, so every key of a tenant sees the same contract; no owner or an inactive owner reads off. App and MCP stay per person. Evidence: CustomFieldsFlagTest#twoPublicApiKeysOfOneTenantWithDifferentUsersGetTheSameAnswer (failed before, passes after), aPublicApiRequestOnATenantWithNoResolvableOwnerIsOff, aRequestWithoutAPublicApiCallerStaysPerUser; docs/feature-flags-and-tenant-upgrade.md custom-fields 'Public API: per tenant, not per key'. Mirrored in schema_forge flags-registry.json.",
+      "$deferredItemsClosedComment": "CLOSED 2026-12-21 by ETP-6832 — `attr-filters-not-in-distinct` (kind: precondition) is closed, not deleted quietly: the REST `?_distinct=<field>` value fetch now applies the custom-field filter. `NeoCrudHandler#handleDistinctFetch` ANDs every `NeoListContributor#distinctNarrowing`; `CustomFieldsListContributor#distinctNarrowing` runs the toggle point `CustomFieldsFlag#refusalForListParameters` and returns the same `exists` predicate and binds the list page uses (`AttributeListQuery#distinctNarrowing` → `AttributeListHql`, values bound as parameters, ETP-6712). `AttributeListRequest#refusal` refuses attribute params on `_summary` only. The SPA keeps `attrFilters` in `buildDistinctQuery` (useEntity.js, schema_forge `75fcee03b`). Code commit `b39f3d22d`; evidence: `ProductAttributeQueryIntegrationTest#theRestDistinctFetchAppliesAttributeFilters` (a filter that excludes the sample returns no value, one that includes it returns the sample) and `useEntity.filterComposition.vitest.jsx` (keeps attrFilters in buildDistinctQuery). CLOSED 2026-12-21 by ETP-6833 — `attr-filters-not-in-aggregates` (kind: precondition) is closed, not deleted quietly: the list's whole-set totals and the grid summary now apply the custom-field filter. The hook is renamed `NeoListContributor#listNarrowing` (was `distinctNarrowing`); `NeoListAggregateQuery#groupBy` ANDs it onto the remembered list set, so `listTotals` (sales quotation/order, purchase order, sales/purchase invoice) and the sidebar `summary` (payment in/out, financial account) cover the filtered rows; a `_summary` fetch a contributor narrows is served by `NeoListAggregateQuery#summaryResponse` from `NeoReadPredicates#fetchRead` (core's summary select, values bound, ETP-6712). `AttributeListRequest#refusal` no longer refuses `_summary` (`custom_fields_with_list_criteria` and `ETGO_CustomFieldsWithListCriteria` removed). No SPA change: the totals travel in the list GET, which already sends `attrFilters`. Evidence: `AttributeListRequestTest#aSummaryFetchWithAttributeParametersIsNoLongerRefused`, `ProductAttributeQueryIntegrationTest#theRestSummaryFetchAppliesAttributeFilters`. Also closed — 2026-12-21, ETP-6831: public-api-flag-per-key-owner CLOSED — on a public API request (PublicApiKeyAttribution caller on the request bound to RequestContext) CustomFieldsFlag#isEnabled targets the tenant OWNER's account (GoAccountResolver#tenantOwnerAccountEmail: AD_User EM_ETGO_IS_OWNER, then its active ETGO_ACCOUNT) plus the key's tenant, never the key's own user, so every key of a tenant sees the same contract; no owner or an inactive owner reads off. App and MCP stay per person. Evidence: CustomFieldsFlagTest#twoPublicApiKeysOfOneTenantWithDifferentUsersGetTheSameAnswer (failed before, passes after), aPublicApiRequestOnATenantWithNoResolvableOwnerIsOff, aRequestWithoutAPublicApiCallerStaysPerUser; docs/feature-flags-and-tenant-upgrade.md custom-fields 'Public API: per tenant, not per key'. Mirrored in schema_forge flags-registry.json. CLOSED 2026-12-22 by ETP-6835 — `list-attribute-sorts-by-key` (kind: precondition) is closed, not deleted quietly: a list custom field now sorts by the option LABEL the grid shows, no longer by the stored key (decision by Román, 2026-12-22: label, not the option's sequence). For a list definition `AttributeListHql#build` adds a left join on the value's active, readable `ETGO_Attr_Def_Option` row and `AttributeListHql#sortColumn` orders by `coalesce(option name, textValue)`, so a value with no such option sorts by its key, which is what the grid shows for it. The join never multiplies rows (unique ETGO_ADO_DEF_VALUE_UQ on definition and key) and is not part of the count, `_distinct`, `_summary` or the totals. Text, number and date sorts and every filter are unchanged. The public API sort (`sort=custom_fields.<code>`) follows the label too. Covering tests: `AttributeListRequestTest#aListSortOrdersByTheOptionLabelElseTheKeyWithNullsLast`, `#textNumberAndDateSortsOrderByTheValueWithoutJoiningTheOption`, `#aFilterOnASortedListFieldStillComparesTheKey`, `#bindNamesNeverCollideWithCoreOrObQueryParameters`; `ProductAttributeQueryIntegrationTest#aListSortFollowsTheOptionLabelWhileItsFilterMatchesTheKey`, `#optionsWithTheSameLabelTieAndPagingNeitherRepeatsNorLosesRows`.",
       "deferredItems": [
         {
           "id": "mandatory-not-enforced-system-generated",
@@ -1683,15 +1683,6 @@
             "ReportDrawer#fetchAllRecords (schema_forge, tools/app-shell)",
             "ListView — ReportDrawer props",
             "NeoCsvExportService#tryExport",
-            "ETP-6591"
-          ]
-        },
-        {
-          "id": "list-attribute-sorts-by-key",
-          "kind": "precondition",
-          "note": "ETP-6591 (decision S1, Román 2026-12-14): AttributeListHql sorts a list attribute by textValue, which holds the option KEY (option.value), while the grid shows the option LABEL. Therefore, when keys differ from labels, sorting a list custom-field column gives an order that looks random to the user. Fix before custom fields are opened to external users (ETP-6592): sort by the option label (join the enum option row) or by the option's sequence.",
-          "refs": [
-            "AttributeListHql#valueColumn (the sort column; named sortColumn before ETP-6591)",
             "ETP-6591"
           ]
         },
@@ -1768,6 +1759,43 @@
           }
         ],
         "e2e": []
+      }
+    },
+    {
+      "id": "company-actions",
+      "flagKey": "company-actions",
+      "symbols": [
+        "FLAG_COMPANY_ACTIONS",
+        "ETGO_FLAG_COMPANY_ACTIONS",
+        "etendo.go.flags.company-actions",
+        "CompanyActionsFlag",
+        "refuseWithoutCompanyActions"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/rest/CompanyActionsFlag.java",
+        "src/com/etendoerp/go/rest/CompanyInvitationAnswers.java",
+        "src/com/etendoerp/go/rest/CompanyInvitationRevocation.java",
+        "src/com/etendoerp/go/rest/CompanyMembershipService.java",
+        "src/com/etendoerp/go/schemaforge/webhooks/SFRevokeInvitation.java"
+      ],
+      "$gatingComment": "ETP-6733. ONE evaluator, CompanyActionsFlag, per request and per account (FeatureFlagContext.forAccount of the ETGO_ACCOUNT email; no account or a failed lookup reads OFF). GATED with 403 feature_disabled: POST /sws/go/company-invitations/mine/accept|decline and /sws/go/companies/rename|leave (EtendoGoJwtServlet.refuseWithoutCompanyActions), the revokeinvitation webhook (CompanyInvitationRevocation.revokeInvitation); the resend of a REVOKED invitation answers INVITATION_NOT_RESENDABLE while off. NOT gated (fixes): an unaccepted invitee is not a member (EtendoGoJwtDalHelper.HQL_USER_IS_MEMBER), the userCount seat rule, and HubSpot not reporting an invitee without a company of its own as a lead. COMPANY_RENAMED is only enqueued by the gated rename.",
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/AccountTargetedFlagTest.java",
+            "note": "CompanyActionsFlag added to the shared per-account reader cases."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/rest/CompanyInvitationServiceTest.java",
+            "expected": true,
+            "note": "Revoke refused with the flag off (403 feature_disabled, nothing written); resend of a REVOKED invitation refused off, reissued on."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/rest/EtendoGoJwtServletTest.java",
+            "expected": true,
+            "note": "The four /sws/go routes answer 403 feature_disabled off and reach their service on."
+          }
+        ]
       }
     }
   ]

@@ -1472,4 +1472,81 @@ class HubSpotEventSenderTest {
     assertTrue(calls.stream().noneMatch(c -> c.method().equals("GET")));
     call("POST", "/batch/upsert");
   }
+
+  // ETP-6733 — a renamed company.
+
+  private static PendingEvent renamed(String previous, String name) throws Exception {
+    return event(HubSpotOutboxStore.COMPANY_RENAMED, new JSONObject()
+        .put("companyName", name).put("previousName", previous).toString());
+  }
+
+  /** The deal has company-1, named {@code companyName}. */
+  private static Function<Call, Response> companyNamed(String companyName) {
+    return call -> {
+      if (call.method().equals("GET") && call.path().endsWith("/associations/companies")) {
+        return new Response(200, "{\"results\":[{\"id\":\"company-1\"}]}");
+      }
+      if (call.method().equals("GET") && call.path().contains("/companies/company-1")) {
+        return new Response(200, "{\"id\":\"company-1\",\"properties\":{\"name\":\""
+            + companyName + "\"}}");
+      }
+      return ok(call);
+    };
+  }
+
+  @Test
+  void aRenameRenamesTheDealAndTheCompanyThatStillBearsTheOldName() throws Exception {
+    when(store.findDealOfEnvironment(ACCOUNT, CLIENT))
+        .thenReturn(Optional.of(new EnvironmentDeal("deal-9", true)));
+    answers = companyNamed("acme");
+
+    Outcome outcome = sender.send(renamed("Acme", "Acme Labs"), NOW);
+
+    assertEquals(Outcome.Kind.SENT, outcome.kind());
+    assertEquals("deal-9", outcome.hubSpotObjectId());
+    assertEquals("Acme Labs" + HubSpotEventSender.DEAL_SUFFIX,
+        call("PATCH", "/deals/deal-9").properties().getString("dealname"));
+    assertEquals("Acme Labs",
+        call("PATCH", "/companies/company-1").properties().getString("name"));
+  }
+
+  @Test
+  void aRenameKeepsACompanyNamedAfterAnotherEnvironment() throws Exception {
+    when(store.findDealOfEnvironment(ACCOUNT, CLIENT))
+        .thenReturn(Optional.of(new EnvironmentDeal("deal-9", true)));
+    answers = companyNamed("Acme Holding");
+
+    Outcome outcome = sender.send(renamed("Acme", "Acme Labs"), NOW);
+
+    assertEquals(Outcome.Kind.SENT, outcome.kind());
+    call("PATCH", "/deals/deal-9");
+    assertTrue(calls.stream().noneMatch(c -> c.method().equals("PATCH")
+        && c.path().contains("/companies/")));
+  }
+
+  @Test
+  void aRenameLeavesMarketingsDealAlone() throws Exception {
+    when(store.findDealOfEnvironment(ACCOUNT, CLIENT))
+        .thenReturn(Optional.of(new EnvironmentDeal("deal-9", false)));
+
+    Outcome outcome = sender.send(renamed("Acme", "Acme Labs"), NOW);
+
+    assertEquals(Outcome.Kind.SKIPPED, outcome.kind());
+    assertTrue(calls.isEmpty());
+  }
+
+  @Test
+  void aRenameWaitsForADemoDealOnItsWayAndSkipsAnEnvironmentWithout() throws Exception {
+    when(store.findDealOfEnvironment(ACCOUNT, CLIENT)).thenReturn(Optional.empty());
+    when(store.findStatus(ACCOUNT, HubSpotOutboxStore.DEMO_READY))
+        .thenReturn(HubSpotOutboxStore.STATUS_PENDING);
+
+    assertEquals(Outcome.Kind.RETRY, sender.send(renamed("Acme", "Acme Labs"), NOW).kind());
+
+    when(store.findStatus(ACCOUNT, HubSpotOutboxStore.DEMO_READY))
+        .thenReturn(HubSpotOutboxStore.STATUS_SENT);
+
+    assertEquals(Outcome.Kind.SKIPPED, sender.send(renamed("Acme", "Acme Labs"), NOW).kind());
+    assertTrue(calls.isEmpty());
+  }
 }
