@@ -16,7 +16,9 @@
  */
 package com.etendoerp.go.schemaforge;
 
+import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
@@ -76,8 +78,7 @@ final class FiscalDispatchErrors {
     OBTL_Exception candidate = (OBTL_Exception) ExceptionUtils.getThrowables(error)[index];
     String message = StringUtils.defaultString(candidate.getMessage());
     boolean hasKey = MESSAGE_KEY.matcher(message).find();
-    boolean alreadyTranslated = StringUtils.isNoneBlank(message, candidate.getTitle())
-        && !candidate.getTitle().contains("@");
+    boolean alreadyTranslated = StringUtils.isNotBlank(message) && hasTranslatedTitle(candidate);
     return hasKey || alreadyTranslated ? candidate : null;
   }
 
@@ -86,6 +87,10 @@ final class FiscalDispatchErrors {
    * single line: the log collector keeps only the first line of an event, not the stack trace.
    * Our own {@link FiscalHandlerException} wrapper is skipped.
    *
+   * <p>Only the first line of each message is taken: the following ones (e.g. the detail of a
+   * database error) can carry the data of the record. The text of a report validation can carry it
+   * too, see {@link #loggableText}.
+   *
    * @param error the exception to describe
    * @return the one-line description
    */
@@ -93,11 +98,44 @@ final class FiscalDispatchErrors {
     Throwable cause = error instanceof FiscalHandlerException && error.getCause() != null
         ? error.getCause() : error;
     Throwable root = ExceptionUtils.getRootCause(cause);
-    String text = oneLine(cause);
-    return root == null || root == cause ? text : text + " | root cause: " + oneLine(root);
+    String text = firstLine(cause);
+    return root == null || root == cause ? text : text + " | root cause: " + firstLine(root);
   }
 
-  private static String oneLine(Throwable t) {
-    return StringUtils.normalizeSpace(t.getClass().getName() + ": " + t.getMessage());
+  private static String firstLine(Throwable t) {
+    String message = StringUtils.defaultString(t.getMessage());
+    // A wrapper built from its cause repeats the cause's message.
+    for (Throwable inChain : ExceptionUtils.getThrowables(t)) {
+      if (inChain instanceof OBTL_Exception) {
+        message = StringUtils.replace(message, inChain.getMessage(),
+            loggableText((OBTL_Exception) inChain));
+      }
+    }
+    String line = StringUtils.substringBefore(message.strip().replace('\r', '\n'), "\n").strip();
+    return t.getClass().getName() + (line.isEmpty() ? "" : ": " + line);
+  }
+
+  /**
+   * The part of a report validation that can go to the first line of the log. The reports append
+   * the record's data (a partner's name) to a message key, so only the keys are kept; a text under
+   * a raw title may have that data formatted in, so only the title's keys are. A text under an
+   * already translated title is kept.
+   */
+  private static String loggableText(OBTL_Exception e) {
+    String keys = keysOf(e.getMessage());
+    if (!keys.isEmpty()) {
+      return keys;
+    }
+    return hasTranslatedTitle(e) ? StringUtils.defaultString(e.getMessage())
+        : keysOf(e.getTitle());
+  }
+
+  private static String keysOf(String text) {
+    return MESSAGE_KEY.matcher(StringUtils.defaultString(text)).results().map(MatchResult::group)
+        .collect(Collectors.joining(" "));
+  }
+
+  private static boolean hasTranslatedTitle(OBTL_Exception e) {
+    return StringUtils.isNotBlank(e.getTitle()) && !e.getTitle().contains("@");
   }
 }

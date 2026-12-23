@@ -18,6 +18,8 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -47,6 +49,7 @@ import javax.servlet.WriteListener;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.hibernate.Session;
 import org.hibernate.query.Query;
 import org.mockito.MockedConstruction;
@@ -450,8 +453,43 @@ public class AbstractFiscalHandlerTest {
     Exception error = new FiscalHandlerException(new IllegalStateException("wrapped", root));
 
     assertEquals("java.lang.IllegalStateException: wrapped"
-        + " | root cause: java.lang.NumberFormatException: For input string: x",
+        + " | root cause: java.lang.NumberFormatException: For input",
         FiscalDispatchErrors.describe(error));
+  }
+
+  /**
+   * The data of the record never reaches the first line of the log: neither the detail lines of a
+   * database error, nor what a report appends to a message key or formats into a text under a raw
+   * title, even when a wrapper repeats it.
+   */
+  @Test
+  public void testFailureDescriptionLeavesOutTheRecordData() {
+    String type = OBTL_Exception.class.getName();
+    assertEquals("java.lang.IllegalStateException: ERROR: duplicate key",
+        FiscalDispatchErrors.describe(new IllegalStateException(
+            "ERROR: duplicate key\r\n  Detail: Key (taxid)=(B12345678) already exists.")));
+    assertEquals(type + ": @AEAT349_BP_Without_TaxID@", FiscalDispatchErrors.describe(
+        new OBTL_Exception("@Error@", "@AEAT349_BP_Without_TaxID@Acme SL")));
+
+    OBTL_Exception formatted = new OBTL_Exception("@Error@", "Acme SL has a long tax ID B12345678");
+    assertEquals(type + ": @Error@", FiscalDispatchErrors.describe(formatted));
+    String wrapped = FiscalDispatchErrors.describe(new OBException(formatted));
+    assertFalse(wrapped, wrapped.contains("Acme") || wrapped.contains("B12345678"));
+
+    assertEquals(type + ": Tax at 0% has no box", FiscalDispatchErrors.describe(
+        new OBTL_Exception("Modelo 390", "Tax at 0% has no box")));
+    assertEquals("java.lang.NullPointerException",
+        FiscalDispatchErrors.describe(new NullPointerException()));
+  }
+
+  /** A validation is logged with its stack trace, not only with its description. */
+  @Test
+  public void testRejectedValidationIsLoggedWithItsStackTrace() throws IOException {
+    OBTL_Exception validation = new OBTL_Exception("@Error@", AD_MESSAGE_KEY);
+    try (FiscalLogCapture logs = new FiscalLogCapture()) {
+      statusFor("T1", FiscalPeriodCodes.QUARTER_OR_MONTH, validation);
+      assertSame(validation, ExceptionUtils.getRootCause(logs.only("Rejected /").getThrown()));
+    }
   }
 
   // ── error message translation (ETP-5027) ──────────────────────────

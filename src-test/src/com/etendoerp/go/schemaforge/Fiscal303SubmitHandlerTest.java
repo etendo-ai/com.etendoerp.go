@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -2695,7 +2696,8 @@ public class Fiscal303SubmitHandlerTest {
     FiscalDecl decl = matchingDecl("client1", "org1");
 
     try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
-        MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+        MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        FiscalLogCapture logs = new FiscalLogCapture()) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
       stubNoSiblingDeclarations(obDal);
@@ -2707,6 +2709,15 @@ public class Fiscal303SubmitHandlerTest {
 
       new Fiscal303BoxesHandler(servlet).handle("generate", "GET", req, res);
       new Fiscal303BoxesHandler(servlet).handle("submit", "POST", req, res);
+      assertNotNull(logs.only("303 submission (decl=decl-1) rejected").getThrown());
+
+      // Any other failure of the generation: a 500 whose cause is on the first line of the log.
+      when(noPeriods.list()).thenThrow(new IllegalStateException("no connection\n  Detail: x"));
+      new Fiscal303BoxesHandler(servlet).handle("submit", "POST",
+          requestFor("2024", "T4", "decl-1", TEST_MODE_BODY),
+          responseCapturing(new StringWriter()));
+      String failure = logs.only("Could not generate the 303").getMessage().getFormattedMessage();
+      assertTrue(failure, failure.endsWith("java.lang.IllegalStateException: no connection"));
     }
 
     verify(servlet).sendError(eq(res), eq(422), argThat(text ->

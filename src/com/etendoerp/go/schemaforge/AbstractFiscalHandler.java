@@ -391,7 +391,7 @@ abstract class AbstractFiscalHandler {
     OBTL_Exception validation = FiscalDispatchErrors.findValidation(e);
     if (validation != null) {
       log.warn("Rejected /" + getModelKey() + "/" + entityName + ": "
-          + FiscalDispatchErrors.describe(validation));
+          + FiscalDispatchErrors.describe(validation), e);
       servlet.sendError(response, FiscalDispatchErrors.SC_VALIDATION, userMessage(validation));
       return;
     }

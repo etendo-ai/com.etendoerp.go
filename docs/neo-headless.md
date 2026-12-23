@@ -4118,6 +4118,14 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
   Serialized per client by a PostgreSQL advisory lock. Both methods are linked to the account with
   the setup Classic's `checkPMSetup` requires; links are never removed, only deactivated when the
   account leaves Bank (above).
+- **Writing the client setup in organization `0`** (ETP-6933). Many roles cannot write organization
+  `0`, and `setAdminMode(true)` keeps the organization/client check.
+  `RemittanceSepaProvisioning.writeClientSetup` is the only place allowed to write there without
+  that check; `ensureClient`, `ensureReturnPaymentMethod` and `RemittanceSepaFileSetup.ensure` go
+  through it. Lifting the check drops the client check too, so it refuses (`OBSecurityException`)
+  a client other than the current one when the caller was subject to it (a System context, as in
+  the onboarding, is not), and it first flushes what the caller left pending, still under the
+  caller's own checks. The account links keep the check: they live in the account's organization.
 - **Header** (`RemittanceHeaderHandler`, `@NeoExtension(spec = "remittance", entity =
   "remittance")`; its account rules and their seams live in the base class `RemittanceAccountRules`,
   the lazy provisioning in `RemittanceLazyProvisioning`): flag off is `403 feature_disabled` on every surface. A **remittance account** is a

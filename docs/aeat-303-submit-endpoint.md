@@ -497,6 +497,11 @@ the 390), and `422` with the translated text when the classic report rejects the
 missing IBAN on `generate`, or a quarter or month without periods in the fiscal calendar). `submit`
 answers these validations with `422` too, in its own error shape (`SUBMISSION_FAILED`). Anything else is a `500`.
 
+Known exception: the 349 validation of a partner tax ID that is too long
+(`AEAT349_BP_Length_TaxID`) still answers `500`. The report throws its text already translated under
+the raw title `@Error@`, which is also how the reports raise internal failures, so
+`findValidation` cannot tell it from one.
+
 Frontend consumer: `../../../schema_forge/tools/app-shell/src/windows/custom/fiscal-models/models/303/AeatSubmitFlow.jsx`,
 documented in `../../../schema_forge/docs/generated-custom-windows/fiscal-models.md`.
 

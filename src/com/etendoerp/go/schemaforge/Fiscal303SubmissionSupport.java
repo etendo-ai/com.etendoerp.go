@@ -514,14 +514,14 @@ class Fiscal303SubmissionSupport {
       OBTL_Exception validation = FiscalDispatchErrors.findValidation(e);
       if (validation != null) {
         AbstractFiscalHandler.log.warn("303 submission (decl=" + declId + ") rejected: "
-            + FiscalDispatchErrors.describe(validation));
+            + FiscalDispatchErrors.describe(validation), e);
         writeJson(response, FiscalDispatchErrors.SC_VALIDATION,
             owner.buildFailureJson(testMode, ERR_SUBMISSION_FAILED,
                 NeoMessageTranslator.safeParseTranslation(validation.getMessage())));
         return;
       }
       AbstractFiscalHandler.log.error("Could not generate the 303 electronic file for submission (decl=" + declId
-          + ")", e);
+          + "): " + FiscalDispatchErrors.describe(e), e);
       writeJson(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
           owner.buildFailureJson(testMode, ERR_SUBMISSION_FAILED,
               NeoMessageTranslator.safeParseTranslation(e.getMessage())));

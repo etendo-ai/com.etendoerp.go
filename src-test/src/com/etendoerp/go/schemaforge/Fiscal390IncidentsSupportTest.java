@@ -285,14 +285,22 @@ public class Fiscal390IncidentsSupportTest {
         .when(handler).computePayload(eq("org1"), eq(2026), anyMap());
     when(obDal.get(Organization.class, "org1")).thenReturn(null);
 
-    List<Fiscal390IncidentRules.Incident> noBox = Fiscal390IncidentRules.warnings(
-        support.loadFacts("org1", 2026, null, Map.of(), false)).stream()
-        .filter(i -> Fiscal390IncidentRules.NO_BOX.equals(i.code)).toList();
+    Fiscal390IncidentRules.Facts f = support.loadFacts("org1", 2026, null, Map.of(), false);
+    List<Fiscal390IncidentRules.Incident> blocking = noBox(Fiscal390IncidentRules.blocking(f));
+    List<Fiscal390IncidentRules.Incident> warnings = noBox(Fiscal390IncidentRules.warnings(f));
 
-    assertEquals(2, noBox.size());
-    assertEquals("Tax at 0%", noBox.get(0).params.get("taxes"));
-    assertEquals(Fiscal390IncidentRules.SEVERITY_WARN, noBox.get(0).severity);
-    assertFalse(noBox.get(1).params.containsKey("taxes"));
+    assertEquals("the file cannot be generated", 1, blocking.size());
+    assertTrue(blocking.get(0).isBlocking());
+    assertEquals("Tax at 0%", blocking.get(0).params.get("taxes"));
+    assertEquals("0.00", blocking.get(0).params.get("rate"));
+    assertEquals("without a rate the file is generated", 1, warnings.size());
+    assertFalse(warnings.get(0).isBlocking());
+    assertFalse(warnings.get(0).params.containsKey("taxes"));
+  }
+
+  private static List<Fiscal390IncidentRules.Incident> noBox(
+      List<Fiscal390IncidentRules.Incident> incidents) {
+    return incidents.stream().filter(i -> Fiscal390IncidentRules.NO_BOX.equals(i.code)).toList();
   }
 
   /** Box [112] of the boxes payload reaches the facts (the PAR016 hint); absent stays null. */

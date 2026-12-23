@@ -298,14 +298,15 @@ class Fiscal390SubmissionSupport {
     OBTL_Exception validation = FiscalDispatchErrors.findValidation(e);
     if (validation != null) {
       AbstractFiscalHandler.log.warn("390 submission (decl=" + declId + ") rejected: "
-          + FiscalDispatchErrors.describe(validation));
+          + FiscalDispatchErrors.describe(validation), e);
       FiscalAeatSubmissionSupport.writeJson(response, FiscalDispatchErrors.SC_VALIDATION,
           FiscalAeatSubmissionSupport.failureJson(testMode, ERR_SUBMISSION_FAILED,
               translatedMessage(validation)));
       return;
     }
     AbstractFiscalHandler.log.error(
-        "Could not generate the 390 electronic file for submission (decl=" + declId + ")", e);
+        "Could not generate the 390 electronic file for submission (decl=" + declId + "): "
+            + FiscalDispatchErrors.describe(e), e);
     FiscalAeatSubmissionSupport.writeJson(response,
         HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
         FiscalAeatSubmissionSupport.failureJson(testMode, ERR_SUBMISSION_FAILED,
