@@ -12665,16 +12665,22 @@ Term) — a role that may edit invoices but holds 141 read-only gets the standar
 
 A pre-hook that must tell an explicit value from a default cannot always use key presence in the
 body. REST single, REST `/batch` and `etendo_batch` run the pre-hook **before** the create-defaults
-pass, so there the body holds exactly what the caller sent. MCP `etendo_create` runs
-`injectMandatoryDefaults` **first**, so its body also carries every defaulted field.
+pass, so no defaulted field is in the body yet. On REST it holds exactly what the caller sent; on
+`etendo_batch` the MCP preprocessor has already added its own injections (the line `uOM`, the
+bill-to address, the line prices). MCP `etendo_create` runs `injectMandatoryDefaults` **first**, so
+its body also carries every defaulted field.
 
 `McpToolRouter#handleCreate` therefore sets `NeoContext.ATTR_CLIENT_PROVIDED_FIELDS`
 (`"neo.clientProvidedFields"`): a `Set<String>` of the DAL property names the agent itself sent,
-snapshotted before defaults. It is the only setter. A customization reads "explicit" as: attribute
-present → the set contains the key; attribute absent → `body.has(key)`. Readers:
+snapshotted before defaults. Since ETP-6177 `etendo_batch` sets it too
+(`McpToolRouter#preprocessBatchOperation`, snapshotted before the preprocessor's injections), but on
+a context that is **not** `NeoContext#isMcpOrigin()`, so a reader that also gates on MCP origin
+(`OrderLineCreateDiscount#agentSentKeys`) ignores it there. REST single and REST `/batch` never set
+it. A customization reads "explicit" as: attribute
+present → the set contains the key; attribute absent → `body.has(key)`. Readers include
 `ContactTypeRules#isExplicit` (contact types, below), `VerifactuInvTypeGuard` (ETP-6419: only a
 VERI\*FACTU type the caller sent is judged on a create, not the defaulted `F1`) and
-`PaymentTermHandler#isCallerValue`
+`PaymentTermCreateDefaults#isCallerValue`
 (ETP-5978, §5.3.5 — which also treats a key listed in `NeoContext#getFallbackDefaults()` as not
 sent, and drops the days-derived fields the MCP defaults pass filled). Updates never need it (no defaults pass runs on PATCH/PUT or on
 MCP `etendo_update`, so the body handed to the pre-hook is exactly what the caller sent).
@@ -16393,8 +16399,8 @@ steps below in this order — both customizations call the single entry point
    `discount` is not a key the agent sent, so the cascade may write it, and step 1's
    `applyClientListPrice` then applied the list price at 100 %. Before step 1 prices the line,
    `OrderLineCreateDiscount.resetCascadeDiscount` puts the discount back to 0. It reads the agent's
-   own keys (`NeoContext.ATTR_CLIENT_PROVIDED_FIELDS`, set only by `etendo_create`), so it never
-   fires on REST, REST batch, `etendo_batch` or the form, and abstains when the agent sent
+   own keys (`NeoContext.ATTR_CLIENT_PROVIDED_FIELDS`) on an MCP-origin context only, which among
+   the channels that set them is `etendo_create` alone (§5.3.6), so it never fires on REST, REST batch, `etendo_batch` or the form, and abstains when the agent sent
    `discount` (an explicit 100 % stays 100), a price (ETP-5852 still derives its discount), a zero
    list price, or when the body already holds a non-zero `unitPrice`
    (`qualifiesForCascadeDiscountReset`). Over MCP it also covers `purchase-order/lines`.
@@ -16748,7 +16754,8 @@ The three QA-reopen rules were checked against the same payloads (`useLineGrossA
   `listPrice` also carries the `unitPrice` computed from it (`computeUnitPriceForPost`), and the
   inline edit carries `discount` too; the rule needs neither key in the patch.
 - **The create-side lone list price reset never fires on the form.** It needs
-  `ATTR_CLIENT_PROVIDED_FIELDS`, which only `etendo_create` sets; the form creates through REST, and
+  `ATTR_CLIENT_PROVIDED_FIELDS` on an MCP-origin context, which only `etendo_create` provides
+  (§5.3.6); the form creates through REST, and
   its add-line POST carries `unitPrice` with `listPrice` anyway.
 - **The `listPrice` fill never fires on the form.** The form's add-line POST always carries a
   non-zero `listPrice` for such a product (the standard price, above), and a line the user priced
@@ -19115,7 +19122,8 @@ accepted, and the comparison is case-sensitive; a blank or `null` value is left 
 checked whenever the caller sent the field: MCP `etendo_create` fills the AD default `F1` before the
 pre-hook, so there `NeoContext.ATTR_CLIENT_PROVIDED_FIELDS` (§5.3.6) decides, and a rectificative
 created without `etvfacInvType` is accepted as on REST (QA CP-12) while an `F1`/`F3` the agent sent
-is still refused. `PUT`/`PATCH` are refused only when the value **differs** from the stored one, so a
+is still refused. `etendo_batch` provides that list too, with the same result as body presence: its
+preprocessor never adds `etvfacInvType`. `PUT`/`PATCH` are refused only when the value **differs** from the stored one, so a
 Classic draft that already holds `F3` stays editable and echoing it back passes — unless the same
 body also moves the invoice to another `transactionDocument`: then the echoed value is checked
 against the new type's set (echoing `R1` while switching a rectificative to an ordinary type is
