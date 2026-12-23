@@ -897,7 +897,9 @@ The register form asks for name, email and, optionally, a phone. No password.
   keyed on `getRemoteAddr` (the real client IP behind Tomcat's `RemoteIpValve`), is charged before
   any lookup or mail, on both `/session/register` and legacy `/register`: **5 per 15 min per IP**
   and **3 per hour per mailbox**, where the mailbox is the lower-cased address with the `+tag` of
-  its local part dropped (`victim+1@x` and `victim+2@x` share one budget). Over budget the answer
+  its local part dropped (`victim+1@x` and `victim+2@x` share one budget). A call refused by its IP
+  does not spend the mailbox budget, so a blocked IP cannot keep someone else from signing up. Over
+  budget the answer
   is `429` `{"error":{"code":"RATE_LIMITED",…}}` with `Retry-After`, identical whether or not the
   address exists. Aliases can still each become an account: follow-up: Decide trial eligibility for
   plus-alias email addresses. No CAPTCHA yet: follow-up: Add a CAPTCHA to the register form after a

@@ -65,14 +65,19 @@ public class SignupRateLimitsTest {
   }
 
   @Test
-  public void aRefusedIpCallStillChargesTheMailbox() {
+  public void aCallRefusedByItsIpDoesNotChargeTheMailbox() {
     for (int i = 1; i <= 5; i++) {
       limits.allowRegister("1.1.1.1", "u" + i + "@x.com");
     }
-    limits.allowRegister("1.1.1.1", "t@x.com"); // refused on the IP, charged on the mailbox
-    limits.allowRegister("1.1.1.2", "t@x.com");
-    limits.allowRegister("1.1.1.3", "t@x.com");
-    assertFalse(limits.allowRegister("1.1.1.4", "t@x.com").allowed());
+    for (int i = 1; i <= 3; i++) {
+      SignupRateLimits.Decision refused = limits.allowRegister("1.1.1.1", "t@x.com");
+      assertFalse("spent IP, call " + i, refused.allowed());
+      assertEquals(900L, refused.retryAfterSeconds());
+    }
+    for (int i = 2; i <= 4; i++) {
+      assertTrue("owner from IP " + i, limits.allowRegister("1.1.1." + i, "t@x.com").allowed());
+    }
+    assertFalse(limits.allowRegister("1.1.1.5", "t@x.com").allowed());
   }
 
   @Test

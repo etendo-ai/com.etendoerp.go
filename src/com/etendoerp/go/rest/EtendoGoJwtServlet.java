@@ -8898,7 +8898,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   /** ETP-6780: 429 {@code RATE_LIMITED} with a {@code Retry-After} of the refusing window. */
   private void writeRateLimited(HttpServletResponse response, long retryAfterSeconds)
       throws IOException {
-    response.setHeader("Retry-After", String.valueOf(retryAfterSeconds));
+    response.setHeader(HEADER_RETRY_AFTER, String.valueOf(retryAfterSeconds));
     writeError(response, HTTP_TOO_MANY_REQUESTS, CODE_RATE_LIMITED, RATE_LIMITED_MESSAGE,
         RATE_LIMITED_MESSAGE);
   }

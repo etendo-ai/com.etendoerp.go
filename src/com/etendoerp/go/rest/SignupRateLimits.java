@@ -87,11 +87,17 @@ final class SignupRateLimits {
     }
   }
 
-  /** Charges both the IP and the canonical mailbox budgets; neither short-circuits the other. */
+  /**
+   * Charges the IP budget and, only when the IP is within it, the canonical mailbox budget. A call
+   * refused by its IP must not spend the mailbox: one blocked IP could otherwise keep any address
+   * from signing up, or flood the mailbox table until it is cleared.
+   */
   Decision allowRegister(String remoteAddr, String email) {
-    boolean ipOk = registerPerIp.tryAcquire(addressKey(remoteAddr));
+    if (!registerPerIp.tryAcquire(addressKey(remoteAddr))) {
+      return new Decision(false, registerPerIp.windowSeconds());
+    }
     boolean mailboxOk = registerPerMailbox.tryAcquire(canonicalMailbox(email));
-    return decide(ipOk, registerPerIp, mailboxOk, registerPerMailbox);
+    return new Decision(mailboxOk, mailboxOk ? 0L : registerPerMailbox.windowSeconds());
   }
 
   /** Charges both the account and the IP resend budgets. */
