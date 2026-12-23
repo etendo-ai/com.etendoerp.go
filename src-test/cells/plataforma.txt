@@ -4,7 +4,7 @@
 # Una clase de test por línea (nombre completo). Las *IntegrationTest / *DbTest son de integración;
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=plataforma [-Pkind=mock|integration|all]
 
-# --- con mocks (731)
+# --- con mocks (733)
 com.etendoerp.go.attributes.CustomFieldsListContributorTest
 com.etendoerp.go.mcp.McpListSortCallSiteTest
 com.etendoerp.go.mcp.McpSortResolverTest
@@ -299,6 +299,7 @@ com.etendoerp.go.rest.AccountRegistrationServiceTest
 com.etendoerp.go.rest.CompanyInvitationDalHelperTest
 com.etendoerp.go.rest.CompanyInvitationEmailCorrectionTest
 com.etendoerp.go.rest.CompanyInvitationServiceTest
+com.etendoerp.go.rest.CompanyMembershipServiceTest
 com.etendoerp.go.rest.DebugInvitationBypassServiceTest
 com.etendoerp.go.rest.DevLifecycleToolServiceTest
 com.etendoerp.go.rest.DevProvisioningFailureFixtureServiceTest
@@ -339,6 +340,7 @@ com.etendoerp.go.rest.EtendoGoJwtServletTenantSessionCookieTest
 com.etendoerp.go.rest.EtendoGoJwtServletTest
 com.etendoerp.go.rest.EtendoGoJwtSupportTest
 com.etendoerp.go.rest.GoSessionEndpointsTest
+com.etendoerp.go.rest.LoginAttemptLimiterTest
 com.etendoerp.go.rest.OnboardingFieldLimitsTest
 com.etendoerp.go.rest.PaidProvisioningServiceTest
 com.etendoerp.go.rest.PaidReactivationServiceTest
@@ -653,6 +655,7 @@ com.etendoerp.go.schemaforge.webhooks.SFPromoteUserRoleTest
 com.etendoerp.go.schemaforge.webhooks.SFRefreshTokenSupportTest
 com.etendoerp.go.schemaforge.webhooks.SFRefreshTokenTest
 com.etendoerp.go.schemaforge.webhooks.SFResendInvitationTest
+com.etendoerp.go.schemaforge.webhooks.SFRevokeInvitationTest
 com.etendoerp.go.schemaforge.webhooks.SFRolesOverviewTest
 com.etendoerp.go.schemaforge.webhooks.SFSystemRoleTemplatesTest
 com.etendoerp.go.schemaforge.webhooks.SFUpsertEntityTest

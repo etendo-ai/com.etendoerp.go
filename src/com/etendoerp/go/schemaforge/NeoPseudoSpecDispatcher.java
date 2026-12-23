@@ -33,6 +33,7 @@ import com.etendoerp.go.schemaforge.webhooks.SFMyReportAccess;
 import com.etendoerp.go.schemaforge.webhooks.SFPromoteUserRole;
 import com.etendoerp.go.schemaforge.webhooks.SFRefreshToken;
 import com.etendoerp.go.schemaforge.webhooks.SFResendInvitation;
+import com.etendoerp.go.schemaforge.webhooks.SFRevokeInvitation;
 import com.etendoerp.go.schemaforge.webhooks.SFRolesOverview;
 import com.etendoerp.go.schemaforge.webhooks.SFSystemRoleTemplates;
 import com.etendoerp.go.schemaforge.webhooks.SFUserRoleAssignments;
@@ -175,8 +176,10 @@ class NeoPseudoSpecDispatcher {
 
       // ETP-4852: compose a user's access from 1+ system-level template roles. See
       // SFAssignUserRoles's class javadoc for the full mechanism and response shape.
+      // ETP-6777: POST-only so the session Origin/X-Go-CSRF check applies; a GET that writes
+      // would be reachable by a forged cross-site link carrying the SameSite=Lax cookie.
       case "assignuserroles":
-        return dispatchGoWebhook("Assignuserroles", method, request, response,
+        return dispatchGoWebhookWrite("Assignuserroles", method, request, response,
             new SFAssignUserRoles());
 
       // ETP-4906: read-path companion to assignuserroles — "which template roles does user X (or
@@ -196,10 +199,13 @@ class NeoPseudoSpecDispatcher {
       // ETP-5019: promote an invited user to the client's Admin role, or demote an Admin back
       // to their personal role. See SFPromoteUserRole's class javadoc for the full mechanism
       // and response shape.
+      // ETP-6777: POST-only, see assignuserroles above.
       case "promoteuserrole":
-        return dispatchGoWebhook("Promoteuserrole", method, request, response,
+        return dispatchGoWebhookWrite("Promoteuserrole", method, request, response,
             new SFPromoteUserRole());
 
+      // ETP-6777: stays GET on purpose: it writes no persistent state and its response (the
+      // caller's own token) is unreadable cross-site, so a forged link gains nothing.
       // ETP-5195: reissues the CALLER'S OWN NEO bearer JWT with their CURRENT
       // Default_Ad_Role_ID, closing the "stale role claim" gap a promote/demote (§8i) leaves
       // behind until the caller's next login. See SFRefreshToken's class javadoc for the full
@@ -211,6 +217,7 @@ class NeoPseudoSpecDispatcher {
       // ETGO_INVITATION.STATUS value, so the invite-email flow and the frontend's status pill can
       // be exercised without a real email round-trip. See SFDebugInvitationBypass's class javadoc
       // for the two actions. GATED OFF BY DEFAULT — see dispatchDebugInvitationBypass.
+      // follow-up: Move the remaining state-changing NEO bridge webhooks to POST
       case "debuginvitationbypass":
         return dispatchDebugInvitationBypass(method, request, response);
 
@@ -218,14 +225,23 @@ class NeoPseudoSpecDispatcher {
       // always-on production feature (no feature flag, unlike debuginvitationbypass above) — the
       // access boundary is SFResendInvitation's own admin/client-admin role check plus
       // CompanyInvitationService#resendInvitation scoping the target user to the caller's client.
+      // ETP-6777: POST-only, see assignuserroles above.
       case "resendinvitation":
-        return dispatchGoWebhook("Resendinvitation", method, request, response,
+        return dispatchGoWebhookWrite("Resendinvitation", method, request, response,
             new SFResendInvitation());
+
+      // ETP-6733 — admin "Revoke invitation" action on the user detail header: withdraws an
+      // unanswered invitation and switches the user off. Same access boundary as resendinvitation.
+      // POST-only (ETP-6777), see assignuserroles above.
+      case "revokeinvitation":
+        return dispatchGoWebhookWrite("Revokeinvitation", method, request, response,
+            new SFRevokeInvitation());
 
       // ETP-5269 — status/history of the accounting server process, plus an admin-only manual
       // trigger (?Action=trigger). The trigger schedules a SEPARATE one-shot AD_PROCESS_REQUEST and
       // never touches the recurring every-5-minutes one; see SFAcctProcessMonitor's class javadoc for
       // why that mechanism was chosen over the two alternatives.
+      // follow-up: Move the remaining state-changing NEO bridge webhooks to POST
       case "acctprocessmonitor":
         return dispatchGoWebhook("Acctprocessmonitor", method, request, response,
             new SFAcctProcessMonitor());
@@ -234,6 +250,7 @@ class NeoPseudoSpecDispatcher {
       // per client, firing every 30s, and RE-ARMS its Quartz trigger. It is a webhook rather than a
       // data-fix .sql because production does not restart Tomcat and an UPDATE to AD_PROCESS_REQUEST
       // is invisible to an already-armed trigger; see SFCostingCadence's class javadoc.
+      // follow-up: Move the remaining state-changing NEO bridge webhooks to POST
       case "costingcadence":
         return dispatchGoWebhook("Costingcadence", method, request, response,
             new SFCostingCadence());
@@ -328,9 +345,27 @@ class NeoPseudoSpecDispatcher {
    */
   private boolean dispatchGoWebhook(String endpointName, String method, HttpServletRequest request,
       HttpServletResponse response, BaseWebhookService webhook) throws IOException {
-    if (!"GET".equals(method)) {
+    return dispatchGoWebhook(endpointName, "GET", method, request, response, webhook);
+  }
+
+  /**
+   * ETP-6777: dispatches a bridged webhook that changes state. Only POST is accepted, so the
+   * request is an unsafe method for {@code GoSessionAuthenticator} and gets the Origin and
+   * {@code X-Go-CSRF} checks; a GET (which skips them) is refused before the webhook is built.
+   */
+  private boolean dispatchGoWebhookWrite(String endpointName, String method,
+      HttpServletRequest request, HttpServletResponse response, BaseWebhookService webhook)
+      throws IOException {
+    return dispatchGoWebhook(endpointName, "POST", method, request, response, webhook);
+  }
+
+  private boolean dispatchGoWebhook(String endpointName, String allowedMethod, String method,
+      HttpServletRequest request, HttpServletResponse response, BaseWebhookService webhook)
+      throws IOException {
+    if (!allowedMethod.equals(method)) {
+      response.setHeader("Allow", allowedMethod);
       servlet.sendError(response, HttpServletResponse.SC_METHOD_NOT_ALLOWED,
-          endpointName + " endpoint only supports GET");
+          endpointName + " endpoint only supports " + allowedMethod);
       return true;
     }
     servlet.writeResponse(response, goWebhookBridge.handle(request, webhook));

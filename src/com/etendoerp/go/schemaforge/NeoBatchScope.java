@@ -31,9 +31,6 @@ import org.hibernate.Session;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.service.OBDal;
 
-import com.etendoerp.go.featureflags.FeatureFlagContext;
-import com.etendoerp.go.featureflags.GoFeatureFlags;
-
 /**
  * State that lives for exactly one {@code /sws/neo/batch} (or MCP {@code etendo_batch}) request
  * and is shared by its operations (ETP-5676).
@@ -58,9 +55,8 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  * keys.</p>
  *
  * <p>The callout-discard memory exists only when the request opted in with
- * {@code _skipRedundantCallouts} <em>and</em> the {@link GoFeatureFlags#FLAG_BATCH_CALLOUT_SKIP_DISABLED}
- * kill switch is off. Otherwise {@link #currentCalloutDiscardMemory()} answers {@code null} and the
- * cascade runs every callout, exactly as outside a batch.</p>
+ * {@code _skipRedundantCallouts}. Otherwise {@link #currentCalloutDiscardMemory()} answers
+ * {@code null} and the cascade runs every callout, exactly as outside a batch.</p>
  */
 public final class NeoBatchScope {
 
@@ -73,10 +69,8 @@ public final class NeoBatchScope {
    * ({@code NeoWriteContributors}). Not a scope: the write keeps its own channel and rules.
    */
   private static final ThreadLocal<List<Runnable>> DEFERRED_AFTER_COMMIT = new ThreadLocal<>();
-  /** The kill switch is environment level: no targeting key, no attributes. */
-  private static final FeatureFlagContext ENVIRONMENT = FeatureFlagContext.environment();
 
-  /** {@code null} unless the request opted in and the kill switch is off. */
+  /** {@code null} unless the request opted in. */
   private final NeoCalloutDiscardMemory calloutDiscardMemory;
   private final boolean onlyReturnIds;
   private final Map<String, Object> memo = new HashMap<>();
@@ -101,15 +95,11 @@ public final class NeoBatchScope {
     this.onlyReturnIds = onlyReturnIds;
     JobCarry job = CURRENT_JOB.get();
     if (job == null) {
-      this.calloutDiscardMemory = skipRedundantCallouts && !calloutSkipKillSwitchOn()
-          ? new NeoCalloutDiscardMemory()
-          : null;
+      this.calloutDiscardMemory = skipRedundantCallouts ? new NeoCalloutDiscardMemory() : null;
       return;
     }
     // ETP-6540: a row of an async job starts from what the committed rows of the job learned.
-    this.calloutDiscardMemory = skipRedundantCallouts && !job.killSwitchOn()
-        ? job.discardMemoryForRow()
-        : null;
+    this.calloutDiscardMemory = skipRedundantCallouts ? job.discardMemoryForRow() : null;
     this.carriedMemo.putAll(job.memo);
     // DAL answers are valid only in the session that loaded them: memoize drops them on the first
     // call that sees another session (the previous row rolled back, or the job closed the session).
@@ -197,12 +187,10 @@ public final class NeoBatchScope {
    * What the committed rows of one async job share (ETP-6540), the lifetime extension of the state
    * a synchronous batch already shares across its rows: the callout-discard decisions, the memo
    * answers that do not depend on a DAL session, the memo answers of the DAL session the job keeps
-   * open across its committed rows (valid only while that session lives), the kill-switch answer
-   * (read once per job) and the summaries. A row that failed or rolled back contributes nothing but
-   * its counters.
+   * open across its committed rows (valid only while that session lives) and the summaries. A row
+   * that failed or rolled back contributes nothing but its counters.
    */
   static final class JobCarry {
-    private Boolean killSwitch;
     private NeoCalloutDiscardMemory discard;
     private final Map<String, Object> memo = new HashMap<>();
     /** The last committed row's memo, DAL objects included, and the session it was loaded in. */
@@ -211,13 +199,6 @@ public final class NeoBatchScope {
     private final Map<String, long[]> stats = new LinkedHashMap<>();
 
     private JobCarry() {
-    }
-
-    boolean killSwitchOn() {
-      if (killSwitch == null) {
-        killSwitch = calloutSkipKillSwitchOn();
-      }
-      return killSwitch;
     }
 
     NeoCalloutDiscardMemory discardMemoryForRow() {
@@ -254,15 +235,6 @@ public final class NeoBatchScope {
    */
   static boolean inJob() {
     return CURRENT_JOB.get() != null;
-  }
-
-  /**
-   * Toggle point of {@link GoFeatureFlags#FLAG_BATCH_CALLOUT_SKIP_DISABLED}. Evaluated once per
-   * batch, when the scope opens. A missing flag or an unreachable control plane resolves to
-   * {@code false}, which leaves the skip available to requests that ask for it.
-   */
-  static boolean calloutSkipKillSwitchOn() {
-    return GoFeatureFlags.isEnabled(GoFeatureFlags.FLAG_BATCH_CALLOUT_SKIP_DISABLED, ENVIRONMENT);
   }
 
   /**

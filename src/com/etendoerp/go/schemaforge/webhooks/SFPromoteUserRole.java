@@ -38,7 +38,7 @@ import com.etendoerp.webhookevents.services.BaseWebhookService;
  * mechanism lives in {@link UserRoleCompositionService#promoteToAdmin(String, Role, String)} /
  * {@link UserRoleCompositionService#demoteFromAdmin(String, Role, String)}.
  *
- * <p><b>Endpoint:</b> {@code GET /sws/neo/promoteuserrole?UserId=<id>&Mode=promote|demote}.</p>
+ * <p><b>Endpoint:</b> {@code POST /sws/neo/promoteuserrole?UserId=<id>&Mode=promote|demote}.</p>
  *
  * <p><b>Access gate:</b> admin/client-admin only ({@link
  * NeoAccessHelper#isAdminOrClientAdmin}) — same convention as {@code SFAssignUserRoles}. The

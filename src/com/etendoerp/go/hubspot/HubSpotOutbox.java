@@ -67,6 +67,8 @@ public final class HubSpotOutbox {
   static final String FIELD_COUNTRY_CODE = "countryCode";
   /** The booked demo's deal, in a {@code DEMO_READY} payload. */
   static final String FIELD_DEMO_DEAL = "hubspotDealId";
+  /** ETP-6733 — the name a renamed company had. */
+  static final String FIELD_PREVIOUS_NAME = "previousName";
 
   /**
    * The business sectors the register form offers: the internal values of the HubSpot contact's
@@ -150,6 +152,16 @@ public final class HubSpotOutbox {
       + " where lower(a.email) = lower(?) and a.isactive = 'Y'"
       + " and (a.signup_channel is null or d.hubspot_object_id is not null)";
 
+  /**
+   * ETP-6733 — an address someone invited into a company (the invitation still open, or accepted)
+   * that owns no company of its own: a member of a customer, not a lead.
+   */
+  static final String INVITEE_WITHOUT_COMPANY_SQL = "select 1 from etgo_invitation i"
+      + " where lower(i.email) = lower(?) and i.isactive = 'Y'"
+      + " and i.status in ('PENDING', 'SENT', 'DELIVERY_FAILED', 'ACCEPTED')"
+      + " and not exists (select 1 from ad_user u where lower(u.email) = lower(?)"
+      + " and u.em_etgo_is_owner = 'Y' and u.isactive = 'Y')";
+
   private static final String COUNTRY_NAME_SQL = "select name from c_country"
       + " where countrycode = ?";
 
@@ -185,6 +197,10 @@ public final class HubSpotOutbox {
    * is created by a single sign-on, whose provider already vouched for the address. Reporting it
    * twice adds nothing.
    *
+   * <p>ETP-6733 — an account opened to answer an invitation (a single sign-on from the invitation
+   * page) and that owns no company is not reported: it is a member of a customer, not a lead. If
+   * it later creates a company of its own, that demo's {@code DEMO_READY} creates its deal.
+   *
    * @param account the account
    */
   public static void accountCreated(Account account) {
@@ -192,11 +208,17 @@ public final class HubSpotOutbox {
       return;
     }
     String accountId = account.getId();
+    String email = StringUtils.defaultString(account.getEmail()).trim();
     // ETP-6363: the sign-up form goes first, with the lead attribution the sign-up kept, so
     // HubSpot creates the contact with its source; the account's event then waits for that
     // contact (HubSpotEventSender) instead of creating it without one.
     String signupContext = withMarketingConsent(signupContextOf(account), account);
     write("account " + accountId + " created", connection -> {
+      if (selectString(connection, INVITEE_WITHOUT_COMPANY_SQL, email, email) != null) {
+        log.info("Account {} joined by invitation and owns no company: not a HubSpot lead",
+            accountId);
+        return;
+      }
       enqueue(connection, accountId, HubSpotOutboxStore.SIGNUP_FORM, null, signupContext);
       enqueue(connection, accountId, HubSpotOutboxStore.ACCOUNT_CREATED, null, null);
     });
@@ -294,6 +316,35 @@ public final class HubSpotOutbox {
           demoPayload(companyName, countryName(connection, countryCode), countryCode,
               account[1]));
     });
+  }
+
+  /**
+   * ETP-6733 — reports that the owner renamed a company, in the caller's transaction: the rename
+   * and its event commit together.
+   *
+   * @param accountId    the owner's account
+   * @param clientId     the company's {@code AD_Client_ID}
+   * @param previousName the name it had
+   * @param newName      the name it has now
+   */
+  public static void companyRenamed(String accountId, String clientId, String previousName,
+      String newName) {
+    if (StringUtils.isAnyBlank(accountId, clientId, newName)) {
+      return;
+    }
+    String payload;
+    try {
+      payload = new JSONObject()
+          .put(FIELD_COMPANY_NAME, newName.trim())
+          .put(FIELD_PREVIOUS_NAME, StringUtils.trimToEmpty(previousName))
+          .toString();
+    } catch (JSONException e) {
+      return;
+    }
+    Instant now = Instant.now();
+    write("company " + clientId + " renamed", connection -> enqueue(connection, accountId,
+        HubSpotOutboxStore.COMPANY_RENAMED, clientId + "@" + now.toEpochMilli(), clientId,
+        payload, now));
   }
 
   /**

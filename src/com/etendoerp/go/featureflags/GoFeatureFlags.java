@@ -187,23 +187,6 @@ public final class GoFeatureFlags {
       "environment-access-enforcement-off";
 
   /**
-   * ETP-5676 — kill switch for the per-batch redundant-callout skip. <b>Inverted on purpose:</b>
-   * every flag resolves to {@code false} when it is missing or evaluation fails, so unset or
-   * {@code false} must be the normal state, in which a batch sent with
-   * {@code _skipRedundantCallouts: true} may skip a
-   * create-cascade callout whose outputs an earlier operation of the same batch proved discarded.
-   * {@code true} turns the skip off for every batch, whatever the request asks, so each callout
-   * runs as on a batch without the option. Live within one ConfigCat poll where
-   * {@value #CONFIGCAT_SDK_KEY_PROPERTY} is set; otherwise read from
-   * {@code etendo.go.flags.batch-callout-skip-disabled} and needs a restart.
-   *
-   * <p><b>Environment level and backend-only.</b> Evaluated with an empty context, once per batch,
-   * by {@code NeoBatchScope}, its only caller; nothing in the browser reads it. Retire it (keeping
-   * the skip) once the skip has run in production without a wrong default.
-   */
-  public static final String FLAG_BATCH_CALLOUT_SKIP_DISABLED = "batch-callout-skip-disabled";
-
-  /**
    * ETP-5791 — contact types driven by the contact category. On, a contact category
    * ({@code C_BP_Group}) must declare Customer and/or Vendor/Creditor, a new contact inherits
    * those types from its category unless the request sends them explicitly, a contact cannot be
@@ -271,8 +254,7 @@ public final class GoFeatureFlags {
    * request before it shipped (TTL 2026-11-15 — by then the feature must be live, or this flag is
    * reclassified as a permanent toggle).
    *
-   * <p><b>Positive polarity, not inverted</b> — unlike
-   * {@link #FLAG_BATCH_CALLOUT_SKIP_DISABLED}. {@code true} = feature visible/active; the default
+   * <p><b>Positive polarity, not inverted.</b> {@code true} = feature visible/active; the default
    * ({@code false}, every failure of this class) is "hidden", which is the required pre-launch
    * state.
    *
@@ -425,7 +407,7 @@ public final class GoFeatureFlags {
    * Epic ETP-3504 (11-26) — <b>unified help and support</b>: the Copilot (AI BFF) is the one help and
    * support window. It answers support questions through ValerIA (the BFF's {@code consult_support}
    * tool, one support case per Copilot chat, handed to the person once one takes it), "Ayuda y
-   * soporte" opens it, the floating support and page-help bubbles go away, and a closed case shows
+   * soporte" opens it, the floating support bubble goes away, and a closed case shows
    * its satisfaction survey inside the chat. It also turns on the app context sent with each support
    * message (screen, last actions, failed calls with their request id) and, through the ADK session
    * state, ValerIA's own diagnostics (server log, GitHub, known errors).
@@ -780,6 +762,26 @@ public final class GoFeatureFlags {
    * flag. TTL 2027-03-31 (placeholder).
    */
   public static final String FLAG_DYNAMIC_TAX_REPORT = "dynamic-tax-report";
+
+  /**
+   * ETP-6733 — answering invitations and acting on a company from the app. Positive polarity,
+   * <b>off by default</b>: unset, unreachable or not a boolean reads {@code false}, which is the
+   * product before ETP-6733 (an invitation is accepted from its email link only).
+   *
+   * <p><b>What it gates.</b> {@code POST /sws/go/company-invitations/mine/accept|decline},
+   * {@code POST /sws/go/companies/rename|leave}, the NEO {@code revokeinvitation} webhook and the
+   * resend of a {@code REVOKED} invitation; off, each answers {@code 403 feature_disabled} (the
+   * resend its usual {@code INVITATION_NOT_RESENDABLE}). Not gated, because they are fixes: an
+   * unaccepted invitee is not a member of the company, the user count follows the seat rule and an
+   * invitee without a company of its own is not a HubSpot lead.
+   *
+   * <p><b>One reader.</b> Only {@code CompanyActionsFlag} reads this key, per request and never
+   * cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the caller; no account,
+   * no email or a failed lookup reads off. Locally {@code etendo.go.flags.company-actions} /
+   * {@code ETGO_FLAG_COMPANY_ACTIONS}. The SPA evaluates the same key ({@code COMPANY_ACTIONS} in
+   * {@code flag-keys.js}) to show the actions. TTL 2027-03-31.
+   */
+  public static final String FLAG_COMPANY_ACTIONS = "company-actions";
 
   /**
    * ConfigCat SDK key. Set ⇒ flags come from ConfigCat and can be flipped without a restart; unset

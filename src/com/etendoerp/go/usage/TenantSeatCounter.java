@@ -46,8 +46,12 @@ public class TenantSeatCounter implements UsageResourceCounter {
 
   private static final String PARAM_CLIENT = "clientId";
   private static final String PARAM_USER = "userId";
-  /** What makes an active tenant user a seat; the one definition both queries share. */
-  private static final String SEAT_CONDITION = " and u.ad_client_id <> '0'"
+  /**
+   * What makes an active tenant user a seat, as a SQL condition on the {@code ad_user u} alias;
+   * the one definition every seat count shares (ETP-6733: also the "Usuarios" column of "Mis
+   * empresas", so the page never shows a number the plan's limit does not count).
+   */
+  public static final String SEAT_CONDITION = " and u.ad_client_id <> '0'"
       + " and (u.em_etgo_is_owner = 'Y' or exists (select 1 from etgo_invitation i"
       + "   where i.ad_user_id = u.ad_user_id and i.status <> 'REVOKED'))";
   private static final String SEATS_SQL = "select u.ad_client_id, count(*) from ad_user u"

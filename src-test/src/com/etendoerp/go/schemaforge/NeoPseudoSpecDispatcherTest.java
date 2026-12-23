@@ -44,6 +44,7 @@ import com.etendoerp.go.schemaforge.webhooks.SFListMenu;
 import com.etendoerp.go.schemaforge.webhooks.SFMyReportAccess;
 import com.etendoerp.go.schemaforge.webhooks.SFPromoteUserRole;
 import com.etendoerp.go.schemaforge.webhooks.SFResendInvitation;
+import com.etendoerp.go.schemaforge.webhooks.SFRevokeInvitation;
 import com.etendoerp.go.schemaforge.webhooks.SFRolesOverview;
 import com.etendoerp.go.schemaforge.webhooks.SFSystemRoleTemplates;
 import com.etendoerp.go.schemaforge.webhooks.SFUserRoleAssignments;
@@ -396,11 +397,11 @@ public class NeoPseudoSpecDispatcherTest {
   }
 
   @Test
-  public void assignUserRolesGetDispatchesThroughBridgeWithSFAssignUserRoles() throws Exception {
+  public void assignUserRolesPostDispatchesThroughBridgeWithSFAssignUserRoles() throws Exception {
     NeoResponse payload = NeoResponse.ok(new JSONObject());
     when(goWebhookBridge.handle(eq(request), any(BaseWebhookService.class))).thenReturn(payload);
 
-    boolean handled = dispatcher.handle(pathInfo("assignuserroles"), "GET", request, response);
+    boolean handled = dispatcher.handle(pathInfo("assignuserroles"), "POST", request, response);
 
     assertTrue(handled);
     ArgumentCaptor<BaseWebhookService> webhookCaptor = ArgumentCaptor.forClass(BaseWebhookService.class);
@@ -410,12 +411,15 @@ public class NeoPseudoSpecDispatcherTest {
   }
 
   @Test
-  public void assignUserRolesRejectsNonGetMethod() throws Exception {
-    boolean handled = dispatcher.handle(pathInfo("assignuserroles"), "POST", request, response);
+  public void assignUserRolesRefusesNonPostWithoutReachingTheWebhook() throws Exception {
+    for (String method : new String[] {"GET", "HEAD", "PUT", "DELETE"}) {
+      boolean handled = dispatcher.handle(pathInfo("assignuserroles"), method, request, response);
 
-    assertTrue(handled);
-    verify(servlet).sendError(eq(response), eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED),
-        eq("Assignuserroles endpoint only supports GET"));
+      assertTrue(handled);
+    }
+
+    verify(servlet, times(4)).sendError(eq(response), eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED),
+        eq("Assignuserroles endpoint only supports POST"));
     verify(goWebhookBridge, never()).handle(any(), any());
   }
 
@@ -472,11 +476,11 @@ public class NeoPseudoSpecDispatcherTest {
   // -------------------------------------------------------------------------
 
   @Test
-  public void promoteUserRoleGetDispatchesThroughBridgeWithSFPromoteUserRole() throws Exception {
+  public void promoteUserRolePostDispatchesThroughBridgeWithSFPromoteUserRole() throws Exception {
     NeoResponse payload = NeoResponse.ok(new JSONObject());
     when(goWebhookBridge.handle(eq(request), any(BaseWebhookService.class))).thenReturn(payload);
 
-    boolean handled = dispatcher.handle(pathInfo("promoteuserrole"), "GET", request, response);
+    boolean handled = dispatcher.handle(pathInfo("promoteuserrole"), "POST", request, response);
 
     assertTrue(handled);
     ArgumentCaptor<BaseWebhookService> webhookCaptor = ArgumentCaptor.forClass(BaseWebhookService.class);
@@ -486,12 +490,15 @@ public class NeoPseudoSpecDispatcherTest {
   }
 
   @Test
-  public void promoteUserRoleRejectsNonGetMethod() throws Exception {
-    boolean handled = dispatcher.handle(pathInfo("promoteuserrole"), "POST", request, response);
+  public void promoteUserRoleRefusesNonPostWithoutReachingTheWebhook() throws Exception {
+    for (String method : new String[] {"GET", "HEAD", "PUT", "DELETE"}) {
+      boolean handled = dispatcher.handle(pathInfo("promoteuserrole"), method, request, response);
 
-    assertTrue(handled);
-    verify(servlet).sendError(eq(response), eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED),
-        eq("Promoteuserrole endpoint only supports GET"));
+      assertTrue(handled);
+    }
+
+    verify(servlet, times(4)).sendError(eq(response), eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED),
+        eq("Promoteuserrole endpoint only supports POST"));
     verify(goWebhookBridge, never()).handle(any(), any());
   }
 
@@ -561,11 +568,11 @@ public class NeoPseudoSpecDispatcherTest {
   // -------------------------------------------------------------------------
 
   @Test
-  public void resendInvitationGetDispatchesThroughBridgeWithSFResendInvitation() throws Exception {
+  public void resendInvitationPostDispatchesThroughBridgeWithSFResendInvitation() throws Exception {
     NeoResponse payload = NeoResponse.ok(new JSONObject());
     when(goWebhookBridge.handle(eq(request), any(BaseWebhookService.class))).thenReturn(payload);
 
-    boolean handled = dispatcher.handle(pathInfo("resendinvitation"), "GET", request, response);
+    boolean handled = dispatcher.handle(pathInfo("resendinvitation"), "POST", request, response);
 
     assertTrue(handled);
     ArgumentCaptor<BaseWebhookService> webhookCaptor = ArgumentCaptor.forClass(BaseWebhookService.class);
@@ -575,12 +582,46 @@ public class NeoPseudoSpecDispatcherTest {
   }
 
   @Test
-  public void resendInvitationRejectsNonGetMethod() throws Exception {
-    boolean handled = dispatcher.handle(pathInfo("resendinvitation"), "POST", request, response);
+  public void resendInvitationRefusesNonPostWithoutReachingTheWebhook() throws Exception {
+    for (String method : new String[] {"GET", "HEAD", "PUT", "DELETE"}) {
+      boolean handled = dispatcher.handle(pathInfo("resendinvitation"), method, request, response);
+
+      assertTrue(handled);
+    }
+
+    verify(servlet, times(4)).sendError(eq(response), eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED),
+        eq("Resendinvitation endpoint only supports POST"));
+    verify(goWebhookBridge, never()).handle(any(), any());
+  }
+
+  // -------------------------------------------------------------------------
+  // revokeinvitation (ETP-6733) — admin withdraws an unanswered invitation
+  // -------------------------------------------------------------------------
+
+  @Test
+  public void revokeInvitationPostDispatchesThroughBridgeWithSFRevokeInvitation() throws Exception {
+    NeoResponse payload = NeoResponse.ok(new JSONObject());
+    when(goWebhookBridge.handle(eq(request), any(BaseWebhookService.class))).thenReturn(payload);
+
+    boolean handled = dispatcher.handle(pathInfo("revokeinvitation"), "POST", request, response);
 
     assertTrue(handled);
-    verify(servlet).sendError(eq(response), eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED),
-        eq("Resendinvitation endpoint only supports GET"));
+    ArgumentCaptor<BaseWebhookService> webhookCaptor = ArgumentCaptor.forClass(BaseWebhookService.class);
+    verify(goWebhookBridge).handle(eq(request), webhookCaptor.capture());
+    assertTrue(webhookCaptor.getValue() instanceof SFRevokeInvitation);
+    verify(servlet).writeResponse(response, payload);
+  }
+
+  @Test
+  public void revokeInvitationRefusesNonPostWithoutReachingTheWebhook() throws Exception {
+    for (String method : new String[] {"GET", "HEAD", "PUT", "DELETE"}) {
+      boolean handled = dispatcher.handle(pathInfo("revokeinvitation"), method, request, response);
+
+      assertTrue(handled);
+    }
+
+    verify(servlet, times(4)).sendError(eq(response), eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED),
+        eq("Revokeinvitation endpoint only supports POST"));
     verify(goWebhookBridge, never()).handle(any(), any());
   }
 

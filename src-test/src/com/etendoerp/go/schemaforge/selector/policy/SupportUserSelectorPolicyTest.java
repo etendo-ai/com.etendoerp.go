@@ -41,7 +41,11 @@ import com.etendoerp.go.supportaccess.SupportAccessGuard;
 /**
  * ETP-5351 (T6) — the tenant's "Soporte Etendo" user is never offered by an {@code AD_User}
  * selector: the HQL route ({@link SupportUserSelectorPolicy}, wired in {@link NeoSelectorPolicy})
- * and the SQL-rule combo route ({@link ComboRowSelectorPolicy}). No database.
+ * and the SQL-rule combo route ({@link ComboRowSelectorPolicy}). ETP-6787 (pentest M9): the HQL
+ * route also hides the platform (client 0) users from a tenant session. No database.
+ *
+ * @covers com.etendoerp.go.schemaforge.selector.policy.SupportUserSelectorPolicy
+ * @covers com.etendoerp.go.schemaforge.selector.policy.ComboRowSelectorPolicy
  */
 class SupportUserSelectorPolicyTest {
 
@@ -86,8 +90,20 @@ class SupportUserSelectorPolicyTest {
     String filter = new SupportUserSelectorPolicy()
         .resolveFilter(ENTITY_USER, Collections.emptyMap(), "u");
 
-    assertEquals("u.id <> :etgoSupportUserId", filter);
+    assertEquals("(u.id <> :etgoSupportUserId and u.client.id <> '0')", filter);
     assertFalse(filter.contains(SUPPORT_USER));
+  }
+
+  @Test
+  void filterKeepsPlatformUsersForAPlatformClientSession() {
+    Client system = mock(Client.class);
+    when(system.getId()).thenReturn("0");
+    OBContext context = mock(OBContext.class);
+    when(context.getCurrentClient()).thenReturn(system);
+    obContextMock.when(OBContext::getOBContext).thenReturn(context);
+
+    assertEquals("e.id <> :etgoSupportUserId", new SupportUserSelectorPolicy()
+        .resolveFilter(ENTITY_USER, Collections.emptyMap(), "e"));
   }
 
   @Test
@@ -100,7 +116,7 @@ class SupportUserSelectorPolicyTest {
 
   @Test
   void registryDispatchesUserSelectors() {
-    assertEquals("e.id <> :etgoSupportUserId",
+    assertEquals("(e.id <> :etgoSupportUserId and e.client.id <> '0')",
         NeoSelectorPolicy.resolveContextParamFilter(ENTITY_USER, Collections.emptyMap(), "e"));
   }
 

@@ -48,6 +48,11 @@ import com.etendoerp.webhookevents.services.BaseWebhookService;
  * {@code NeoAccessHelper.isAdminOrClientAdmin} in {@code SFListMenu}/{@code SFWindowAccessMap}/
  * {@code SFRolesOverview}), exactly as it does today when reached via {@code /webhooks/*}.</p>
  *
+ * <p><b>Verbs (ETP-6777):</b> the bridge itself is verb-agnostic; {@link NeoPseudoSpecDispatcher}
+ * decides per endpoint. Webhooks that change state are POST-only so the session Origin and
+ * {@code X-Go-CSRF} checks apply; their parameters still come from the request parameters (query
+ * string), so a POST with the same query string works unchanged.</p>
+ *
  * <p>Unlike {@link NeoSimSearchEndpoint} (which calls a bespoke static method because
  * {@code SimSearch} doesn't share its shape with anything else), every Etendo GO webhook bridged
  * through this class shares the exact same {@code BaseWebhookService.get(Map, Map)} contract —

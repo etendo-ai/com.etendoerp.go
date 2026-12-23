@@ -1381,4 +1381,41 @@ class InvoiceInboxConfirmWorkTest {
     assertEquals(0, old.matchingOrRead().length());
     verify(dal, never()).getConnection(org.mockito.ArgumentMatchers.anyBoolean());
   }
+
+  // ------------------------------------------------------------------ ETP-6843: UK alias on confirm
+
+  @Test
+  @DisplayName("ETP-6843: a new vendor that prints UK is created in Great Britain, not refused as vendor_address_missing")
+  void aNewVendorPrintingUkIsCreatedInGreatBritain() throws Exception {
+    live.when(InvoiceInboxLiveChecks::countries).thenReturn(List.of(
+        new InvoiceInboxConfirmSeeds.CountryRow("C_ES", "ES", "Spain"),
+        new InvoiceInboxConfirmSeeds.CountryRow("C_GB", "GB", "United Kingdom")));
+
+    try (MockedStatic<InvoiceInboxApplyVendorAddress> address =
+        mockStatic(InvoiceInboxApplyVendorAddress.class)) {
+      address.when(InvoiceInboxApplyVendorAddress::structuredEnabled).thenReturn(false);
+
+      run(document("{state:'new',extracted:{name:'Acme',taxId:'B1',address:'10 Downing Street',"
+          + "city:'London',country:'U.K.'}}", EXISTING_LINE));
+    }
+
+    assertEquals("C_GB", opAt(0, 1).getJSONObject("body").getString("country"));
+  }
+
+  @Test
+  @DisplayName("ETP-6843: UK with no Great Britain in the tenant list is still vendor_address_missing, nothing created")
+  void ukWithoutGreatBritainIsStillMissing() throws Exception {
+    try (MockedStatic<InvoiceInboxApplyVendorAddress> address =
+        mockStatic(InvoiceInboxApplyVendorAddress.class)) {
+      address.when(InvoiceInboxApplyVendorAddress::structuredEnabled).thenReturn(false);
+
+      InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+          () -> run(document("{state:'new',extracted:{name:'Acme',city:'London',country:'UK'}}",
+              EXISTING_LINE)));
+
+      assertEquals("vendor_address_missing",
+          stop.refusal().getBody().getJSONObject("error").getString("code"));
+    }
+    assertTrue(batches.isEmpty());
+  }
 }

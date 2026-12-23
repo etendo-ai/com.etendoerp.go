@@ -1016,4 +1016,297 @@ class InvoiceInboxConfirmSeedsTest {
       assertEquals("120", body.getString("buildingNumber"));
     }
   }
+
+  // ------------------------------------------------------------------ ETP-6843 CP-30b
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: overflowingAddressFields judges the structured lines the creation would send, in review key order")
+  void overflowingAddressFieldsNamesOnlyTheOverflowingOnes() throws Exception {
+    assertEquals(List.of(), InvoiceInboxConfirmSeeds.overflowingAddressFields(new JSONObject()
+        .put("address", "Calle Mayor 45")));
+    assertEquals(List.of(), InvoiceInboxConfirmSeeds.overflowingAddressFields(new JSONObject()));
+    assertEquals(List.of("address"), InvoiceInboxConfirmSeeds.overflowingAddressFields(
+        new JSONObject().put("address", "A".repeat(68))));
+    assertEquals(List.of("buildingNumber"), InvoiceInboxConfirmSeeds.overflowingAddressFields(
+        new JSONObject().put("address", "Calle Mayor").put("buildingNumber", "1".repeat(17))));
+    assertEquals(List.of("buildingName"), InvoiceInboxConfirmSeeds.overflowingAddressFields(
+        new JSONObject().put("address", "Calle Mayor").put("buildingNumber", "5")
+            .put("buildingName", "B".repeat(36))));
+    assertEquals(List.of("address", "buildingNumber", "buildingName"),
+        InvoiceInboxConfirmSeeds.overflowingAddressFields(new JSONObject().put("address", "A".repeat(68))
+            .put("buildingNumber", "1".repeat(17)).put("buildingName", "B".repeat(36))));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: an address that exactly fills its columns does not overflow")
+  void anAddressAtItsCapsDoesNotOverflow() throws Exception {
+    assertEquals(List.of(), InvoiceInboxConfirmSeeds.overflowingAddressFields(new JSONObject()
+        .put("address", "A".repeat(60)).put("buildingNumber", "1".repeat(16))
+        .put("buildingName", "B".repeat(35))));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: overflowingAddressFields uses the same split as the address body: the QA line fits, a cuttable one fits")
+  void overflowFollowsTheSameSplit() throws Exception {
+    JSONObject qa = new JSONObject().put("address", "Avenida de los Castros, número 41, Edificio "
+        + "Interfacultativo, planta 3, 39005 Santander").put("postalCode", "39005").put("city", "Santander");
+    assertEquals(List.of(), InvoiceInboxConfirmSeeds.overflowingAddressFields(qa));
+
+    // the raw line is 87 characters; only the split brings it within the columns
+    JSONObject cuttable = new JSONObject().put("address",
+        "Calle " + "x".repeat(47) + " Interfacultativo planta tres uno");
+    assertEquals(List.of(), InvoiceInboxConfirmSeeds.overflowingAddressFields(cuttable));
+
+    // an explicit number is never split again: the whole line is the street
+    JSONObject explicit = new JSONObject().put("address",
+        "Calle " + "x".repeat(47) + " Interfacultativo planta tres uno").put("buildingNumber", "7");
+    assertEquals(List.of("address"), InvoiceInboxConfirmSeeds.overflowingAddressFields(explicit));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: a typed building name wins over the split detail also for the overflow judgement")
+  void aTypedBuildingNameIsJudgedAsIs() throws Exception {
+    JSONObject typed = new JSONObject().put("address", "Calle Mayor 10, 2ºB")
+        .put("buildingName", "B".repeat(36));
+
+    assertEquals(List.of("buildingName"), InvoiceInboxConfirmSeeds.overflowingAddressFields(typed));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: addressFieldMaxLength gives the cap of each review key, street for anything else")
+  void addressFieldMaxLengthPerKey() {
+    assertEquals(60, InvoiceInboxConfirmSeeds.addressFieldMaxLength("address"));
+    assertEquals(16, InvoiceInboxConfirmSeeds.addressFieldMaxLength("buildingNumber"));
+    assertEquals(35, InvoiceInboxConfirmSeeds.addressFieldMaxLength("buildingName"));
+    assertEquals(60, InvoiceInboxConfirmSeeds.addressFieldMaxLength("streetName"));
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: flag ON, the QA address is created with street, number 41 and a 35-character building name")
+  void theQaAddressBody() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(true)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Avenida de los Castros, número 41, Edificio Interfacultativo, planta 3, "
+              + "39005 Santander").put("postalCode", "39005").put("city", "Santander"), "C_ES");
+
+      assertEquals("Avenida de los Castros", body.getString("streetName"));
+      assertEquals("41", body.getString("buildingNumber"));
+      assertEquals("Edificio Interfacultativo, planta 3", body.getString("buildingName"));
+      assertEquals("Santander", body.getString("cityName"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843 CP-30b: flag ON, the address body of ordinary inputs is unchanged by the shared helper")
+  void ordinaryAddressBodiesAreUnchanged() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(true)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject split = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor 10, 2ºB").put("city", "Madrid"), "C_ES");
+      JSONObject explicit = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor 10, 2ºB").put("buildingNumber", "7B").put("city", "Madrid"), "C_ES");
+      JSONObject typedName = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor 10, 2ºB").put("buildingName", "Torre Norte"), "C_ES");
+
+      assertEquals("Calle Mayor", split.getString("streetName"));
+      assertEquals("10", split.getString("buildingNumber"));
+      assertEquals("2ºB", split.getString("buildingName"));
+      assertEquals("Calle Mayor 10, 2ºB", explicit.getString("streetName"));
+      assertEquals("7B", explicit.getString("buildingNumber"));
+      assertEquals(false, explicit.has("buildingName"));
+      assertEquals("Torre Norte", typedName.getString("buildingName"));
+    }
+  }
+
+  // ------------------------------------------------------------------ ETP-6843: UK / EL aliases
+
+  private static List<CountryRow> withUkAndGreece() {
+    return List.of(new CountryRow("C_ES", "ES", "Spain"), new CountryRow("C_GB", "GB", "United Kingdom"),
+        new CountryRow("C_GB", "GB", "Reino Unido"), new CountryRow("C_GR", "GR", "Greece"),
+        new CountryRow("C_GR", "GR", "Grecia"), new CountryRow("C_FR", "FR", "France"));
+  }
+
+  @Test
+  @DisplayName("ETP-6843: the printed alias UK is Great Britain, in any case, with blanks or dots")
+  void ukIsGreatBritain() {
+    for (String printed : new String[] { "UK", "uk", "Uk", " UK ", "U.K.", "u.k.", "U.K", "UK." }) {
+      assertEquals("C_GB", InvoiceInboxConfirmSeeds.countryId(printed, withUkAndGreece()), printed);
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843: the printed alias EL is Greece")
+  void elIsGreece() {
+    for (String printed : new String[] { "EL", "el", " El ", "E.L." }) {
+      assertEquals("C_GR", InvoiceInboxConfirmSeeds.countryId(printed, withUkAndGreece()), printed);
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843: the names and codes that already resolved keep resolving the same")
+  void theOrdinaryMatchesAreUnchanged() {
+    assertEquals("C_GB", InvoiceInboxConfirmSeeds.countryId("Reino Unido", withUkAndGreece()));
+    assertEquals("C_GB", InvoiceInboxConfirmSeeds.countryId("United Kingdom", withUkAndGreece()));
+    assertEquals("C_GB", InvoiceInboxConfirmSeeds.countryId("GB", withUkAndGreece()));
+    assertEquals("C_GB", InvoiceInboxConfirmSeeds.countryId("gb", withUkAndGreece()));
+    assertEquals("C_GR", InvoiceInboxConfirmSeeds.countryId("GR", withUkAndGreece()));
+    assertEquals("C_GR", InvoiceInboxConfirmSeeds.countryId("Grecia", withUkAndGreece()));
+    assertEquals("C_ES", InvoiceInboxConfirmSeeds.countryId("", withUkAndGreece()), "blank is Spain");
+    assertEquals("C_ES", InvoiceInboxConfirmSeeds.countryId("  ", withUkAndGreece()));
+  }
+
+  @Test
+  @DisplayName("ETP-6843: an alias is the whole text: the end of a longer text, a longer code or an unknown code resolve nothing")
+  void anAliasIsTheWholeText() {
+    for (String printed : new String[] { "Buenos Aires, UK", "Madrid, EL", "UKR", "xx", "UK London",
+        "UKK", "U K", "id:UK" }) {
+      assertNull(InvoiceInboxConfirmSeeds.countryId(printed, withUkAndGreece()), printed);
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843: an alias needs the target country in the tenant's list, else it is unresolved")
+  void anAliasNeedsItsCountry() {
+    assertNull(InvoiceInboxConfirmSeeds.countryId("UK", spainAndFrance()));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("EL", spainAndFrance()));
+    List<CountryRow> onlyGb = List.of(new CountryRow("C_GB", "GB", "United Kingdom"));
+    assertEquals("C_GB", InvoiceInboxConfirmSeeds.countryId("UK", onlyGb));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("EL", onlyGb));
+  }
+
+  @Test
+  @DisplayName("ETP-6843: the target country is found whatever the case of its ISO code in the list")
+  void theTargetIsoIsCaseInsensitive() {
+    List<CountryRow> lower = List.of(new CountryRow("C_GB", "gb", "United Kingdom"));
+    assertEquals("C_GB", InvoiceInboxConfirmSeeds.countryId("UK", lower));
+  }
+
+  @Test
+  @DisplayName("ETP-6843: an exact ISO code or name \"UK\"/\"EL\" in the list wins over the alias")
+  void anExactMatchWinsOverTheAlias() {
+    List<CountryRow> byIso = List.of(new CountryRow("C_GB", "GB", "United Kingdom"),
+        new CountryRow("C_OTHER", "UK", "Ukraine test"));
+    List<CountryRow> byName = List.of(new CountryRow("C_GB", "GB", "United Kingdom"),
+        new CountryRow("C_NAMED", "XX", "UK"));
+    List<CountryRow> elByIso = List.of(new CountryRow("C_GR", "GR", "Greece"),
+        new CountryRow("C_EL", "EL", "El test"));
+
+    assertEquals("C_OTHER", InvoiceInboxConfirmSeeds.countryId("UK", byIso));
+    assertEquals("C_NAMED", InvoiceInboxConfirmSeeds.countryId("UK", byName));
+    assertEquals("C_EL", InvoiceInboxConfirmSeeds.countryId("EL", elByIso));
+  }
+
+  @Test
+  @DisplayName("ETP-6843: the address of a vendor printing UK is created in Great Britain, and the name still joins city and line")
+  void theAddressBodyCarriesTheAliasCountry() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(false)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+      String countryId = InvoiceInboxConfirmSeeds.countryId("UK", withUkAndGreece());
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "10 Downing Street").put("city", "London").put("country", "UK"), countryId);
+
+      assertEquals("C_GB", body.getString("country"));
+      assertEquals("London, 10 Downing Street", body.getString("name"));
+    }
+  }
+
+  // ------------------------------------------------------------------ ETP-6843: location name separators
+
+  /** The separators a cut must never leave at the end of a name (the TRAILING_SEPARATORS set). */
+  private static final String NAME_SEPARATORS = " ,;:.-\u2013\u2014\t\r\n\f";
+
+  @Test
+  @DisplayName("ETP-6843: a cut that leaves \" - \" at the end drops it: the Las Rozas case")
+  void aCutDropsTheDashItLeavesBehind() {
+    String name = InvoiceInboxConfirmSeeds.locationName("Las Rozas (Madrid)",
+        "Pol\u00edgono Industrial Las Rozas, Nave 4 - Calle Mayor");
+
+    assertEquals("Las Rozas (Madrid), Pol\u00edgono Industrial Las Rozas, Nave 4", name);
+    assertEquals(57, name.length());
+  }
+
+  @Test
+  @DisplayName("ETP-6843: a city of 57 characters followed by \"- Calle\" leaves the city alone")
+  void aCityThatLeavesOnlyADash() {
+    String city = "c".repeat(57);
+
+    assertEquals(city, InvoiceInboxConfirmSeeds.locationName(city, "- Calle"));
+  }
+
+  @Test
+  @DisplayName("ETP-6843: a name that fits exactly 60 characters is never touched")
+  void aNameOfExactly60IsKept() {
+    String line52 = "a".repeat(52);
+
+    String name = InvoiceInboxConfirmSeeds.locationName("Madrid", line52);
+
+    assertEquals("Madrid, " + line52, name);
+    assertEquals(60, name.length());
+  }
+
+  @Test
+  @DisplayName("ETP-6843: a name that fits keeps its trailing period, dash and the like (only a cut strips them)")
+  void aNameThatFitsIsNeverStripped() {
+    assertEquals("Calle Mayor 5.", InvoiceInboxConfirmSeeds.locationName("", "Calle Mayor 5."));
+    assertEquals("Madrid, Calle 5 -", InvoiceInboxConfirmSeeds.locationName("Madrid", "Calle 5 -"));
+    assertEquals("Calle 5 \u2013", InvoiceInboxConfirmSeeds.locationName("", "Calle 5 \u2013"));
+    assertEquals("Calle 5;", InvoiceInboxConfirmSeeds.locationName("", "Calle 5;"));
+  }
+
+  @Test
+  @DisplayName("ETP-6843: whatever separator the cut leaves at the end (period, colon, semicolon, hyphen, en and em dash) is dropped")
+  void everySeparatorIsDroppedAfterACut() {
+    for (String separator : new String[] { " - ", " \u2013 ", " \u2014 ", "; ", ": ", ". ", ", ", "-",
+        "\u2013", "\u2014", ";", ":", "." }) {
+      // the 60-character cut ends exactly with the separator
+      String head = "a".repeat(60 - separator.length());
+      String line = head + separator + "bbbbbbbb";
+
+      String name = InvoiceInboxConfirmSeeds.locationName("", line);
+
+      assertEquals(head, name, "separator [" + separator + "]");
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843: the name is never over 60 and never ends in a separator once cut, wherever the cut falls")
+  void theCutNeverEndsInASeparatorNorExceeds60() {
+    for (String separator : new String[] { " - ", " \u2013 ", " \u2014 ", ", ", "; ", ": ", ". ", " . - " }) {
+      for (int prefix = 40; prefix <= 62; prefix++) {
+        String line = "a".repeat(prefix) + separator + "b".repeat(20);
+        for (String city : new String[] { "", "Madrid", "Las Rozas (Madrid)", "c".repeat(55) }) {
+          String name = InvoiceInboxConfirmSeeds.locationName(city, line);
+
+          assertTrue(name.length() <= 60, name.length() + " [" + city + "] " + prefix + separator);
+          assertTrue(!name.isEmpty(), "never empty: there is a city or a line");
+          assertTrue(NAME_SEPARATORS.indexOf(name.charAt(name.length() - 1)) < 0,
+              "ends in a separator: [" + name + "] " + prefix + separator);
+        }
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843: a line of only separators with no city names nothing, and the address falls back to the vendor name")
+  void aLineOfSeparatorsFallsBackToTheVendorName() throws Exception {
+    assertEquals("", InvoiceInboxConfirmSeeds.locationName("", "- - -"));
+    assertEquals("", InvoiceInboxConfirmSeeds.locationName("", "\u2013 \u2014 ;"));
+    assertEquals("Madrid", InvoiceInboxConfirmSeeds.locationName("Madrid", "- - -"));
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(false)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("name", "Acme S.L.").put("address", "- - -").put("postalCode", "28001"), "C_ES");
+
+      assertEquals("Acme S.L.", body.getString("name"));
+    }
+  }
 }

@@ -45,7 +45,7 @@ import com.etendoerp.webhookevents.services.BaseWebhookService;
  * SMFWHE_DEFINEDWEBHOOK_ROLE} grant table, for the same reason {@code SFListMenu}/{@code
  * SFWindowAccessMap}/{@code SFRolesOverview} are.
  *
- * <p><b>Endpoint:</b> {@code GET /sws/neo/assignuserroles?UserId=<id>&TemplateRoleIds=<id1,id2,...>}
+ * <p><b>Endpoint:</b> {@code POST /sws/neo/assignuserroles?UserId=<id>&TemplateRoleIds=<id1,id2,...>}
  * (a write action reached as {@code GET} with query parameters — the same convention every other
  * Etendo-GO-authored configuration webhook already uses, e.g. {@code SFUpsertField}).</p>
  *

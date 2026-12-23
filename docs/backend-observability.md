@@ -1007,6 +1007,23 @@ telemetryService.emit(NeoTelemetryEvents.BACKEND_ASSET_CREATED, Map.of(
 Keep window-specific decisions inside the corresponding `NeoHandler`; do not
 add window-specific logic to generic services.
 
+## Sign-in throttling log (ETP-6781)
+
+`EtendoGoJwtServlet` writes one `WARN` line each time the password sign-in limiter starts a lock or
+a block (`POST /sws/go/session`, `POST /sws/go/login`):
+
+```
+Login throttled: scope=account key=r***@corp.com lockSeconds=30
+Login throttled: scope=ip key=203.0.113.7 lockSeconds=900
+```
+
+`scope=account` carries the masked email (`maskEmail`, never the full address); `scope=ip` the client
+address. It is written once per lock or block start (an IP block only when its 20th slot is kept as a failure or refusal), not per refused request, so a spike of these lines is
+the signal for the failed-login alert and it cannot flood the log. Behavior: `docs/onboarding-flow.md`,
+section "Sign-in throttling (ETP-6781)".
+
+follow-up: Alert on spikes of throttled GO sign-ins
+
 ## Current Sink
 
 The default sink writes redacted structured logs. A Mixpanel sink should be a

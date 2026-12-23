@@ -19,6 +19,11 @@ package com.etendoerp.go.payment;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -26,7 +31,9 @@ import static org.mockito.Mockito.when;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 import org.hibernate.Session;
 import org.hibernate.query.NativeQuery;
@@ -38,7 +45,8 @@ import org.openbravo.dal.service.OBDal;
 
 /**
  * Unit tests for reading an environment's extended access: the end instant of its latest grant,
- * and "no grant" whenever the row is missing or the read fails.
+ * which environments of a set still have one (ETP-6878), and "no grant" whenever the row is
+ * missing or the read fails.
  *
  * @covers com.etendoerp.go.payment.EnvironmentAccessGrants
  */
@@ -87,5 +95,36 @@ public class EnvironmentAccessGrantsTest {
     when(query.getResultList()).thenThrow(new IllegalStateException("db down"));
 
     assertNull(grants.findGrantedUntil(CLIENT_ID));
+  }
+
+  @Test
+  public void onlyTheEnvironmentsWhoseGrantStillLastsAreGranted() {
+    Instant now = Instant.parse("2026-12-21T15:00:00Z");
+    when(query.getResultList()).thenReturn(List.of(
+        new Object[] { "LIVE", AccountDemoExpiry.toStored(LocalDate.parse("2027-01-16")) },
+        new Object[] { "LAST_DAY", AccountDemoExpiry.toStored(LocalDate.parse("2026-12-21")) },
+        new Object[] { "ENDED", AccountDemoExpiry.toStored(LocalDate.parse("2026-12-20")) },
+        new Object[] { "NO_DATE", null }));
+
+    Set<String> granted = grants.findGrantedAmong(
+        List.of("LIVE", "LAST_DAY", "ENDED", "NO_DATE", "NONE"), now);
+
+    assertEquals(Set.of("LIVE", "LAST_DAY"), granted);
+    verify(query).setParameterList(eq("clientIds"), anyCollection());
+  }
+
+  @Test
+  public void noEnvironmentsAskNothing() {
+    assertTrue(grants.findGrantedAmong(Collections.emptyList(), Instant.now()).isEmpty());
+    assertTrue(grants.findGrantedAmong(null, Instant.now()).isEmpty());
+
+    verify(session, never()).createNativeQuery(anyString());
+  }
+
+  @Test
+  public void aFailedBatchReadGrantsNothing() {
+    when(query.getResultList()).thenThrow(new IllegalStateException("db down"));
+
+    assertTrue(grants.findGrantedAmong(List.of(CLIENT_ID), Instant.now()).isEmpty());
   }
 }
