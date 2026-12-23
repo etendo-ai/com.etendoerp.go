@@ -196,7 +196,7 @@ import com.smf.securewebservices.utils.SecureWebServicesUtils;
  *   POST /sws/go/login        — Authenticate and get session token (public, no auth)
  *   POST /sws/go/sso/{provider} — Exchange a provider credential for a session token (public)
  *   POST /sws/go/password-reset/request — Request neutral password reset email (public)
- *   POST /sws/go/password-reset/confirm — Confirm password reset token (public)
+ *   POST /sws/go/password-reset/confirm — Confirm password reset token (public); ends the account's sessions
  *   POST /sws/go/change-password — Change local password (requires session token)
  *   POST /sws/go/onboarding   — Create a new environment (requires session token, streams NDJSON)
  *   GET  /sws/go/onboarding/draft  — Get the saved onboarding wizard draft (requires session token)
@@ -3762,6 +3762,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   /**
    * POST /sws/go/password-reset/confirm
    * Body: { "token": "...", "password": "..." }
+   *
+   * <p>ETP-6789: revokes every cookie session of the account (so a session opened before the reset
+   * answers 401). follow-up: Revoke OAuth2 and MCP tokens on password reset and change
    */
   private void handlePasswordResetConfirm(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
@@ -3803,6 +3806,10 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
             PASSWORD_RESET_INVALID_MESSAGE, PASSWORD_RESET_INVALID_MESSAGE);
         return;
       }
+      // ETP-6789 (pentest M11): a reset ends every session opened before it, refresh tokens
+      // included. Not committed here: consumePasswordReset commits it with the new password, and
+      // the rollback below undoes both.
+      goSessionService.revokeAllForAccount(account.getId());
       EtendoGoJwtDalHelper.consumePasswordReset(account, hashPassword(password), new Date());
       // ETP-6781 — the owner proved control of the mailbox: do not keep them waiting out a lock.
       loginAttemptLimiter.clearAccount(account.getEmail());
@@ -4102,6 +4109,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       if (!enrolling && !currentPasswordAccepted(response, account, currentPassword)) {
         return;
       }
+      // ETP-6789 (pentest M11): every other session of the account ends; the caller's own is
+      // rotated below. Committed together with the password by changePassword.
+      goSessionService.revokeAllForAccountExcept(account.getId(), callerSessionId(authenticated));
       String sessionToken = generateToken();
       EtendoGoJwtDalHelper.changePassword(account, hashPassword(newPassword), sessionToken,
           new Date());
@@ -4281,6 +4291,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       }
     }
 
+    // follow-up: End other sessions when a sign-in method is removed
     String sessionToken = generateToken();
     if (removingPassword) {
       EtendoGoJwtDalHelper.removeLocalPassword(account, sessionToken, new Date());
@@ -4488,6 +4499,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       return null;
     }
     return new AuthenticatedAccount(account, null);
+  }
+
+  /** The caller's cookie-session id, or null for a legacy bearer (which has no session row). */
+  private static String callerSessionId(AuthenticatedAccount authenticated) {
+    return authenticated.sessionRecord == null ? null : authenticated.sessionRecord.getId();
   }
 
   private static final class AuthenticatedAccount {

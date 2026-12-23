@@ -1350,6 +1350,139 @@ public class GoSessionEndpointsTest {
     order.verify(resp.response).getWriter();
   }
 
+  /**
+   * ETP-6789 (pentest M11): a reset ends every session opened before it, and the revoke goes in
+   * and is committed with the password write. (Here, not in EtendoGoJwtServletTest, because this
+   * class holds the {@code goSessionService} mock wiring.)
+   */
+  @Test
+  public void passwordResetConfirmRevokesEverySessionOfTheAccount()
+      throws Exception {
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn("ACC1");
+
+    // A shared call log: the static DAL helper cannot join a Mockito InOrder with the service mock.
+    List<String> calls = new ArrayList<>();
+    doAnswer(inv -> {
+      calls.add("revoke");
+      return 1;
+    }).when(goSessionService).revokeAllForAccount("ACC1");
+
+    CapturedResponse resp = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByResetTokenHash(anyString(), any()))
+          .thenReturn(account);
+      dal.when(() -> EtendoGoJwtDalHelper.consumePasswordReset(eq(account), anyString(), any()))
+          .thenAnswer(inv -> {
+            calls.add("consume");
+            return null;
+          });
+
+      servlet.doPost(jsonPost("/password-reset/confirm",
+          new JSONObject().put("token", "reset-token").put("password", "Str0ng!Pass1")),
+          resp.response);
+    }
+
+    assertEquals(200, resp.status);
+    // The revoke is uncommitted until consumePasswordReset commits it: it must come first.
+    assertEquals(List.of("revoke", "consume"), calls);
+  }
+
+  @Test
+  public void passwordResetConfirmWithAnInvalidTokenRevokesNothing() throws Exception {
+    CapturedResponse resp = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByResetTokenHash(anyString(), any()))
+          .thenReturn(null);
+
+      servlet.doPost(jsonPost("/password-reset/confirm",
+          new JSONObject().put("token", "bad").put("password", "Str0ng!Pass1")), resp.response);
+    }
+
+    assertEquals(400, resp.status);
+    verify(goSessionService, never()).revokeAllForAccount(anyString());
+  }
+
+  /** ETP-6789: change-password ends the other sessions, keeps and rotates the caller's. */
+  @Test
+  public void changePasswordRevokesTheOtherSessionsAndKeepsTheCaller() throws Exception {
+    GoSessionRecord sessionRecord = new GoSessionRecord();
+    sessionRecord.setId("SESS-CALLER");
+    sessionRecord.setAccountId("ACC1");
+    sessionRecord.setCsrfToken(CSRF);
+    when(goSessionService.resolve("tok")).thenReturn(sessionRecord);
+    when(goSessionService.rotate(sessionRecord)).thenReturn(
+        new IssuedGoSession("newtok", "newref", "newcsrf", new GoSessionRecord()));
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn("ACC1");
+    when(account.getEmail()).thenReturn(EMAIL);
+    when(account.getName()).thenReturn("User");
+    OBDal obDal = mock(OBDal.class);
+    // Order is behaviour: a revoke after rotate would kill the caller's fresh successor.
+    List<String> calls = new ArrayList<>();
+    doAnswer(inv -> {
+      calls.add("revokeOthers");
+      return 1;
+    }).when(goSessionService)
+        .revokeAllForAccountExcept("ACC1", "SESS-CALLER");
+    doAnswer(inv -> {
+      calls.add("rotate");
+      return new IssuedGoSession("newtok", "newref", "newcsrf", new GoSessionRecord());
+    }).when(goSessionService).rotate(sessionRecord);
+
+    CapturedResponse resp = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class);
+        MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountById("ACC1")).thenReturn(account);
+      dal.when(() -> EtendoGoJwtDalHelper.hasLocalPassword(account)).thenReturn(false);
+      dal.when(() -> EtendoGoJwtDalHelper.changePassword(eq(account), anyString(), anyString(),
+          any())).thenAnswer(inv -> {
+        calls.add("changePassword");
+        return null;
+      });
+      obDalStatic.when(OBDal::getInstance).thenReturn(obDal);
+
+      servlet.doPost(cookiePost("/change-password",
+          new JSONObject().put("newPassword", "Str0ng!Pass1")), resp.response);
+    }
+
+    assertEquals(200, resp.status);
+    assertEquals(List.of("revokeOthers", "changePassword", "rotate"), calls);
+  }
+
+  @Test
+  public void changePasswordWithAWrongCurrentPasswordRevokesNothing() throws Exception {
+    GoSessionRecord sessionRecord = new GoSessionRecord();
+    sessionRecord.setId("SESS-CALLER");
+    sessionRecord.setAccountId("ACC1");
+    sessionRecord.setCsrfToken(CSRF);
+    when(goSessionService.resolve("tok")).thenReturn(sessionRecord);
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn("ACC1");
+    when(account.getEmail()).thenReturn(EMAIL);
+    when(account.getPasswordHash()).thenReturn(storedHash(PASSWORD));
+    OBDal obDal = mock(OBDal.class);
+
+    CapturedResponse resp = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class);
+        MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountById("ACC1")).thenReturn(account);
+      dal.when(() -> EtendoGoJwtDalHelper.hasLocalPassword(account)).thenReturn(true);
+      obDalStatic.when(OBDal::getInstance).thenReturn(obDal);
+
+      servlet.doPost(cookiePost("/change-password", new JSONObject()
+          .put("currentPassword", "Wrong!Pass123").put("newPassword", "Str0ng!Pass1")),
+          resp.response);
+    }
+
+    assertTrue(resp.status >= 400 && resp.status < 500);
+    verify(goSessionService, never()).revokeAllForAccountExcept(anyString(), any());
+  }
+
   private CapturedResponse postRefreshWith(OBDal obDal, String refreshCookie) {
     CapturedResponse resp = new CapturedResponse();
     try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);

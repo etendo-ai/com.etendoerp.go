@@ -929,8 +929,8 @@ The register form asks for name, email and, optionally, a phone. No password.
 
   A browser left waiting on another device (registered on a desktop, confirmed on a phone) lands on
   the login screen, from where "Forgot password?" is the way back. follow-up: Tell the waiting
-  browser the address was confirmed elsewhere. Password reset does not yet end sessions (ETP-6789);
-  it reuses `revokeAllForAccount`.
+  browser the address was confirmed elsewhere. A password reset ends the
+  account's sessions the same way (`revokeAllForAccount`, ETP-6789).
 - **No tenant before the address is proven (ETP-6778).** Environments are matched to an account by
   email only, and an `AD_User` can exist before its person registers (an employee a company admin
   invited). Without a gate, a pending sign-up session could enter that tenant and mint credentials

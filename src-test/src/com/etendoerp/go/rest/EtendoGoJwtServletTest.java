@@ -117,7 +117,11 @@ public class EtendoGoJwtServletTest {
   // issueEmailVerification swallows the resulting failure, so an unmocked call shows up as
   // "the welcome mail was never sent" rather than as an error.
 
-  private final EtendoGoJwtServlet servlet = new EtendoGoJwtServlet();
+  // ETP-6789: reset/change-password revoke sessions through this service; a mock keeps the tests
+  // off the database.
+  private final GoSessionService goSessionService = mock(GoSessionService.class);
+  private final EtendoGoJwtServlet servlet = new EtendoGoJwtServlet(
+      new TransactionalAuthEmailSender(), new EtendoGoSsoProviderRegistry(), goSessionService);
 
   @After
   public void clearProperties() {
@@ -1356,6 +1360,7 @@ public class EtendoGoJwtServletTest {
       dalMock.verify(() -> EtendoGoJwtDalHelper.consumePasswordReset(
           eq(account), anyString(), any(Date.class)));
     }
+    verify(goSessionService).revokeAllForAccount(account.getId());
 
     assertEquals(200, resp.status);
     JSONObject respBody = new JSONObject(resp.body());
@@ -1671,7 +1676,8 @@ public class EtendoGoJwtServletTest {
     ResponseCapture resp = mockResponse();
     HttpServletRequest req = mockRequest("/change-password");
     TransactionalAuthEmailSender emailSender = mock(TransactionalAuthEmailSender.class);
-    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender);
+    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender,
+        new EtendoGoSsoProviderRegistry(), goSessionService);
     when(req.getHeader("Authorization")).thenReturn("Bearer valid-token");
     when(req.getContentType()).thenReturn("application/json");
     when(req.getReader()).thenReturn(new BufferedReader(new StringReader(
@@ -1693,6 +1699,8 @@ public class EtendoGoJwtServletTest {
 
       dalMock.verify(() -> EtendoGoJwtDalHelper.changePassword(
           eq(account), anyString(), anyString(), any(Date.class)));
+      // ETP-6789: a legacy bearer has no session row to keep, so every cookie session ends.
+      verify(goSessionService).revokeAllForAccountExcept("acct-1", null);
     }
 
     assertEquals(200, resp.status);
