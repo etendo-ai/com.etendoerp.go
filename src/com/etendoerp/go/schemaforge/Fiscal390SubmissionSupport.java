@@ -34,6 +34,7 @@ import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionRequestBuilder;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionResult;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionService;
+import org.openbravo.module.taxreportlauncher.Exception.OBTL_Exception;
 
 import com.etendoerp.go.schemaforge.data.FiscalDecl;
 import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
@@ -294,8 +295,18 @@ class Fiscal390SubmissionSupport {
           failure);
       return;
     }
+    OBTL_Exception validation = FiscalDispatchErrors.findValidation(e);
+    if (validation != null) {
+      AbstractFiscalHandler.log.warn("390 submission (decl=" + declId + ") rejected: "
+          + FiscalDispatchErrors.describe(validation), e);
+      FiscalAeatSubmissionSupport.writeJson(response, FiscalDispatchErrors.SC_VALIDATION,
+          FiscalAeatSubmissionSupport.failureJson(testMode, ERR_SUBMISSION_FAILED,
+              translatedMessage(validation)));
+      return;
+    }
     AbstractFiscalHandler.log.error(
-        "Could not generate the 390 electronic file for submission (decl=" + declId + ")", e);
+        "Could not generate the 390 electronic file for submission (decl=" + declId + "): "
+            + FiscalDispatchErrors.describe(e), e);
     FiscalAeatSubmissionSupport.writeJson(response,
         HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
         FiscalAeatSubmissionSupport.failureJson(testMode, ERR_SUBMISSION_FAILED,

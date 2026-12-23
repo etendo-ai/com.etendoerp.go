@@ -220,8 +220,7 @@ class Fiscal349BoxesHandler extends AbstractFiscalHandler {
     List<Period> periods  = resolvePeriods(orgId, year, period);
 
     if (periods.isEmpty()) {
-      throw new OBException(
-          "No periods found for org=" + orgId + " year=" + year + " period=" + period);
+      throw FiscalDispatchErrors.noPeriods(orgId, year, period);
     }
 
     AEAT3492010ReportDao dao349 = new AEAT3492010ReportDao();
@@ -848,8 +847,7 @@ class Fiscal349BoxesHandler extends AbstractFiscalHandler {
     List<Period> periods    = resolvePeriods(orgId, year, period);
 
     if (periods.isEmpty()) {
-      throw new OBException(
-          "No fiscal periods found for org=" + orgId + " year=" + year + " period=" + period);
+      throw FiscalDispatchErrors.noPeriods(orgId, year, period);
     }
 
     String yearId    = periods.get(0).getYear().getId();

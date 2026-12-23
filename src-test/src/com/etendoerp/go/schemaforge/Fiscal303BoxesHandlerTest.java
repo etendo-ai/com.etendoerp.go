@@ -27,9 +27,11 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -56,6 +58,7 @@ import org.openbravo.dal.service.OBQuery;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.enterprise.Organization;
+import org.openbravo.model.financialmgmt.accounting.coa.AcctSchema;
 import org.openbravo.model.financialmgmt.calendar.Period;
 import org.openbravo.model.financialmgmt.tax.TaxRate;
 import org.openbravo.module.aeat303.es.api.InvoiceType;
@@ -442,6 +445,38 @@ public class Fiscal303BoxesHandlerTest {
     Fiscal303BoxesHandler h = new Fiscal303BoxesHandler(servlet);
     h.handle("generate", "GET", req, res);
     verify(servlet).sendError(eq(res), eq(HttpServletResponse.SC_BAD_REQUEST), anyString());
+  }
+
+  // ── period without fiscal periods → 422 ───────────────────────────────────
+
+  /**
+   * GET /fiscal303/boxes for a quarter the fiscal calendar has no periods for is a 422 naming the
+   * year and the period, never the organization id.
+   */
+  @Test
+  public void testBoxesWithoutFiscalPeriodsIs422() throws Exception {
+    NeoServlet servlet = mock(NeoServlet.class);
+    HttpServletRequest req = mock(HttpServletRequest.class);
+    HttpServletResponse res = mock(HttpServletResponse.class);
+    when(req.getParameter("year")).thenReturn("2026");
+    when(req.getParameter("period")).thenReturn("T1");
+    Fiscal303BoxesHandler h = spy(new Fiscal303BoxesHandler(servlet));
+    doReturn("ORG303").when(h).resolveEffectiveOrg();
+    doReturn(null).when(h).findSubmittedSnapshot(2026, "T1");
+    doReturn(mock(TaxReport.class)).when(h).resolveTaxReport("ORG303", "AEAT303_Q_2026", false);
+    doReturn(mock(AcctSchema.class)).when(h).resolveAcctSchema();
+    doReturn(Collections.emptyList()).when(h).resolvePeriods("ORG303", 2026, "T1");
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      h.handle("boxes", "GET", req, res);
+    }
+
+    verify(servlet).sendError(eq(res), eq(422), argThat(text -> text.contains("2026")
+        && text.contains("T1") && !text.contains("ORG303")));
   }
 
   // ── window-access gate (ETP-5546) ─────────────────────────────────────────

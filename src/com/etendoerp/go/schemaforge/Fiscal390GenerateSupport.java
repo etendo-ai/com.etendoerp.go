@@ -36,6 +36,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.openbravo.base.exception.OBException;
 import org.openbravo.model.financialmgmt.accounting.coa.AcctSchema;
 import org.openbravo.model.financialmgmt.calendar.Period;
+import org.openbravo.module.taxreportlauncher.Exception.OBTL_Exception;
 import org.openbravo.module.taxreportlauncher.erpCommon.ad_reports.OBTL_TaxReport_I;
 
 /**
@@ -101,9 +102,13 @@ class Fiscal390GenerateSupport {
    * Generates the Modelo 390 TXT content through the classic report class — the body of
    * {@link #handleGenerate}, also used by the telematic submission
    * ({@link Fiscal390SubmissionSupport}), which never trusts a client-supplied file.
+   *
+   * @throws OBTL_Exception a validation, before calling the report, when a tax with amounts has no
+   *     box in the 390
    */
   Generated generateContent(String orgId, int year, Map<String, String> inputs)
       throws Exception {
+    rejectTaxesWithoutBox(orgId, year, inputs);
     AbstractFiscalHandler.ResolvedTaxReport taxReport = owner.resolveTaxReport390(orgId, year);
     AcctSchema acctSchema = owner.resolveAcctSchema();
     List<Period> periods = owner.resolvePeriods(orgId, year, AbstractFiscalHandler.ANNUAL_PERIOD);
@@ -124,6 +129,22 @@ class Fiscal390GenerateSupport {
       deleteReturnedFiles(result);
     }
     return new Generated(content, taxReport);
+  }
+
+  /**
+   * ETP-6933 — refuses the file while a tax without box has amounts: the report would abort on it
+   * with a reflection error that names neither the tax nor what to do.
+   */
+  private void rejectTaxesWithoutBox(String orgId, int year, Map<String, String> inputs)
+      throws Exception {
+    Set<String> taxes = Fiscal390BoxesCalculator.taxesWithoutBox(
+        owner.computePayload(orgId, year, inputs).optJSONArray("warnings"));
+    if (!taxes.isEmpty()) {
+      // As Object: with a String the call would be text(key, language).
+      Object names = String.join(", ", taxes);
+      throw new OBTL_Exception("Modelo 390",
+          NeoMessageText.text("ETGO_Fiscal390TaxWithoutBox", names));
+    }
   }
 
   /** Instantiates the classic report class. Package-private so tests can replace it. */

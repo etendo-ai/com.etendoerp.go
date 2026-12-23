@@ -323,8 +323,7 @@ class Fiscal303BoxesHandler extends AbstractFiscalHandler {
 
     List<Period> periods = resolvePeriods(orgId, year, period);
     if (periods.isEmpty()) {
-      throw new OBException(
-          "No periods found for org=" + orgId + " year=" + year + " period=" + period);
+      throw FiscalDispatchErrors.noPeriods(orgId, year, period);
     }
 
     AEAT303CalculationsHelper helper =
