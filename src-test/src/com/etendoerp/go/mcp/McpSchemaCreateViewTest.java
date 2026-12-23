@@ -316,6 +316,12 @@ class McpSchemaCreateViewTest {
       // Never send the agent to an actions view that has nothing to run.
       assertEquals(withCreateActions || hasRunnableActions,
           response.getString("hint").contains("view:\"actions\""));
+      // With nothing to run, the prompt is the only guidance left; without one, never point at it.
+      assertEquals(!withCreateActions && !hasRunnableActions,
+          response.getString("hint").contains(McpSchemaCreateView.FOLLOW_PROMPT_HINT));
+      assertFalse(McpSchemaCreateView.buildNotCreatableResponse("a-spec", "anEntity", "  ",
+          declared, config, updatableFields, hasRunnableActions).getString("hint")
+          .contains(McpSchemaCreateView.FOLLOW_PROMPT_HINT));
       assertEquals(updatable, response.has("updateFields"));
       if (updatable) {
         assertEquals(2, response.getJSONArray("updateFields").length());
