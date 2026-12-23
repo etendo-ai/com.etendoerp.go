@@ -1792,7 +1792,9 @@ public class McpToolRouter {
       if (!McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_POST)) {
         return wrapAsTextContent(McpSchemaCreateView.buildNotCreatableResponse(specName,
             entityName, entityAgentPrompt, declaredActions, actionsConfig,
-            McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_PUT) ? fieldsArray : null));
+            McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_PUT) ? fieldsArray : null,
+            McpActionsView.offersRunnableAction(specName, entityName, fieldsArray, declaredActions,
+                actionsConfig, excludedActions)));
       }
       // ETP-5184: ask the scope, not the tab level. tabLevel > 0 also catches the entities that
       // share their parent's record (contacts/customer and friends are all C_BPartner, 1:1), where

@@ -169,6 +169,8 @@ final class McpSchemaCreateView {
   static final String NO_CREATE_ACTIONS_HINT =
       " etendo_schema with view:\"actions\" lists what can be run on this entity.";
 
+  static final String NO_ACTIONS_HINT = " It has no actions you can run either.";
+
   static final String UPDATE_FIELDS_HINT =
       " Existing records can still be updated: the fields under 'updateFields' are valid only in "
       + "etendo_update. Fields with hasSelector=true take a record id (etendo_selectors), and "
@@ -319,12 +321,15 @@ final class McpSchemaCreateView {
    * @param config      the entity's {@code MCP_CONFIG.actions}, or {@code null} for none
    * @param updatable   the full field array when {@code etendo_update} accepts the entity, else
    *                    {@code null}: then no field list is published
+   * @param hasRunnableActions whether {@code view:"actions"} offers the entity anything invokable
+   *                    ({@link McpActionsView#offersRunnableAction}); without create actions the hint
+   *                    points there only when it does
    * @return the response
    * @throws JSONException if the JSON cannot be built
    */
   static JSONObject buildNotCreatableResponse(String specName, String entityName,
       String agentPrompt, Map<String, NeoActionContract> declared, McpActionsSection.View config,
-      JSONArray updatable) throws JSONException {
+      JSONArray updatable, boolean hasRunnableActions) throws JSONException {
     JSONObject response = head(specName, entityName, agentPrompt);
     response.put(KEY_CREATABLE, false);
     StringBuilder hint = new StringBuilder(NOT_CREATABLE_HINT);
@@ -332,8 +337,10 @@ final class McpSchemaCreateView {
     if (createActions.length() > 0) {
       response.put(KEY_CREATE_ACTIONS, createActions);
       hint.append(CREATE_ACTIONS_HINT);
-    } else {
+    } else if (hasRunnableActions) {
       hint.append(NO_CREATE_ACTIONS_HINT);
+    } else {
+      hint.append(NO_ACTIONS_HINT);
     }
     JSONArray updateFields = suppliableFields(updatable);
     if (updateFields.length() > 0) {
