@@ -5314,7 +5314,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * @param account the account that drove the onboarding, may be null
    */
   private void clearOnboardingDraftBestEffort(Account account) {
-    if (account == null) {
+    // Every demo replacement is built from the draft. Any other account must lose it: a later
+    // purchase would take the demo's company data from it (PaidProvisioningService).
+    if (account == null || SignupAccountDalHelper.isDemoReplaceable(account)) {
       return;
     }
     try {
