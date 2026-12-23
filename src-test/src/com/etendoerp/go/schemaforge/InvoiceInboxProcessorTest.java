@@ -97,6 +97,8 @@ class InvoiceInboxProcessorTest {
   private static final int MAX_ATTEMPTS = 3;
 
   private MockedStatic<OBContext> context;
+  private com.etendoerp.go.schemaforge.ocr.PaymentMethodPoolFake methodPool;
+  private MockedStatic<InvoiceInboxHeaderTermDefault> headerDefaults;
   private MockedStatic<OBDal> dalStatic;
   private MockedStatic<NeoAttachmentsHelper> attachments;
   private MockedStatic<OcrLookupsRegistry> registry;
@@ -148,6 +150,11 @@ class InvoiceInboxProcessorTest {
       return null;
     });
 
+    // The purchase invoice header default of the payment method reads the session context: no
+    // default here, so a document that prints no method and has no history stays empty.
+    headerDefaults = mockStatic(InvoiceInboxHeaderTermDefault.class,
+        org.mockito.Mockito.CALLS_REAL_METHODS);
+    headerDefaults.when(() -> InvoiceInboxHeaderTermDefault.methodId(any())).thenReturn(null);
     dal = mock(OBDal.class);
     dalStatic = mockStatic(OBDal.class);
     dalStatic.when(OBDal::getInstance).thenReturn(dal);
@@ -163,8 +170,20 @@ class InvoiceInboxProcessorTest {
     // then the term row (id, name, days, due) read by InvoiceInboxPaymentTerms.lookup.
     org.hibernate.Session session = mock(org.hibernate.Session.class);
     when(dal.getSession()).thenReturn(session);
-    when(session.doReturningWork(any())).thenReturn("TERM1").thenReturn(
-        new InvoiceInboxPaymentTerms.Choice("TERM1", "30 Días", 30L, java.time.LocalDate.of(2026, 11, 29)));
+    // The payment method lookups (pool, history, card) run on the same session: they are answered
+    // from a scripted pool, the term lookups keep the sequence above.
+    methodPool = com.etendoerp.go.schemaforge.ocr.PaymentMethodPoolFake.detached()
+        .method("M1", "Efectivo").history("M1", "M1", "M1");
+    Object[] termAnswers = { "TERM1", new InvoiceInboxPaymentTerms.Choice("TERM1", "30 Días", 30L,
+        java.time.LocalDate.of(2026, 11, 29)) };
+    int[] termCalls = { 0 };
+    when(session.doReturningWork(any())).thenAnswer(invocation -> {
+      org.hibernate.jdbc.ReturningWork<?> work = invocation.getArgument(0);
+      if (com.etendoerp.go.schemaforge.ocr.PaymentMethodPoolFake.isResolverWork(work)) {
+        return methodPool.run(work);
+      }
+      return termAnswers[Math.min(termCalls[0]++, termAnswers.length - 1)];
+    });
     when(row.getId()).thenReturn(ID);
     when(row.getStatus()).thenReturn("PENDING_REVIEW");
     when(dal.get(IncomingDocument.class, ID)).thenReturn(row);
@@ -208,6 +227,7 @@ class InvoiceInboxProcessorTest {
   @AfterEach
   void tearDown() {
     registry.close();
+    headerDefaults.close();
     flags.close();
     accounts.close();
     attachments.close();
@@ -1245,5 +1265,29 @@ class InvoiceInboxProcessorTest {
 
     verify(row).setNewProducts(1L);
     verify(row).setTotalMismatch(true);
+  }
+
+  @Test
+  @DisplayName("the method printed by the NEW reading is already in the stored document: the extraction is saved before the payment initialization reads it")
+  void thePrintedPaymentMethodOfTheNewReadingIsStoredWithTheDocument() throws Exception {
+    readableOrganizations();
+    when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS))
+        .thenReturn(reprocessClaim());
+    String[] stored = { null };
+    doAnswer(invocation -> {
+      stored[0] = invocation.getArgument(0);
+      return null;
+    }).when(row).setExtractedData(anyString());
+    when(row.getExtractedData()).thenAnswer(invocation -> stored[0]);
+    JSONObject answer = answerWith(ORG_TAX_ID).put("payment_method_raw", "Pago en efectivo");
+    when(client.extract(any(File.class), any(OcrDocType.class)))
+        .thenReturn(new JSONObject().put("answer", answer));
+
+    processor.runOne(ID);
+
+    JSONObject header = storedDocument().getJSONObject("header");
+    assertEquals("M1", header.getJSONObject("paymentMethod").getString("id"));
+    assertEquals("printed", header.getString("paymentMethodSource"));
+    assertEquals("Pago en efectivo", header.getString("paymentMethodRaw"));
   }
 }

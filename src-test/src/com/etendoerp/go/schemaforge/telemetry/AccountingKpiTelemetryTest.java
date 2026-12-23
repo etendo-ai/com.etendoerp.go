@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge.telemetry;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -30,12 +31,19 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.Set;
+import java.util.concurrent.Delayed;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.RunnableScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -155,8 +163,7 @@ public class AccountingKpiTelemetryTest {
     AccountingKpiTelemetry.calendarReviewCompleted(client,
         AccountingKpiTelemetry.REVIEW_FIRST_STEPS, AccountingKpiTelemetry.TYPE_CONFIRM,
         AccountingKpiTelemetry.SOURCE_FIRST_STEPS);
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", "sales-invoice", "header",
-        "complete");
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     drain();
 
     assertTrue(events.toString(), events.isEmpty());
@@ -211,11 +218,9 @@ public class AccountingKpiTelemetryTest {
     db.reviewRequired = true;
     db.processedDocument = true;
 
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", "sales-invoice", "header",
-        "complete");
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     drain();
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", "sales-invoice", "header",
-        "complete");
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     drain();
 
     assertEquals(events.toString(), 1, events.size());
@@ -229,7 +234,7 @@ public class AccountingKpiTelemetryTest {
     db.processedDocument = true;
     db.markers.add(AccountingKpiTelemetry.MARKER_FIRST_DOC);
 
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", null, null, "complete");
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     drain();
 
     assertTrue(events.toString(), events.isEmpty());
@@ -240,7 +245,7 @@ public class AccountingKpiTelemetryTest {
     db.reviewRequired = true;
     db.processedDocument = false;
 
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", null, null, "complete");
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     drain();
 
     assertTrue(events.isEmpty());
@@ -257,7 +262,7 @@ public class AccountingKpiTelemetryTest {
 
     AccountingKpiTelemetry.calendarReviewCompleted(client,
         AccountingKpiTelemetry.REVIEW_FIRST_STEPS, AccountingKpiTelemetry.TYPE_CONFIRM, "mcp");
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", null, null, "complete");
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     AccountingKpiTelemetry.productiveEnvironmentCreated(client);
     AccountingKpiTelemetry.observeRefusal(client, "spa", null, null, null,
         new JSONObject().put("messageKeys", new JSONArray().put(PERIOD_KEY)), null);
@@ -295,7 +300,7 @@ public class AccountingKpiTelemetryTest {
   public void hooksIgnoreABlankTenant() throws Exception {
     AccountingKpiTelemetry.calendarReviewCompleted(" ", AccountingKpiTelemetry.REVIEW_FIRST_STEPS,
         AccountingKpiTelemetry.TYPE_CONFIRM, "mcp");
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(null, "spa", null, null, "complete");
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(null, "spa");
     AccountingKpiTelemetry.observeRefusal(null, "spa", null, null, null,
         new JSONObject().put("messageKeys", new JSONArray().put(PERIOD_KEY)), null);
     drain();
@@ -304,43 +309,84 @@ public class AccountingKpiTelemetryTest {
     assertEquals("no connection may be opened", 0, db.connectionsOpened);
   }
 
-  // ── Operation mapping ────────────────────────────────────────────────────────────────────────
+  // ── The event describes the document ─────────────────────────────────────────────────────────
 
   @Test
-  public void theProbeMapsPostToPostAndAnythingElseToComplete() throws Exception {
-    assertEquals("post", probeOperation("post"));
-    assertEquals("post", probeOperation("POST"));
-    assertEquals("complete", probeOperation("complete"));
-    assertEquals("complete", probeOperation("create"));
-    assertEquals("complete", probeOperation(null));
-  }
-
-  private String probeOperation(String hint) throws Exception {
-    events.clear();
-    client = "KPI-TEST-" + IDS.incrementAndGet();
+  public void theEventNamesTheTableOfTheDocumentAndPostWhenItIsPosted() throws Exception {
     db.reviewRequired = true;
-    db.processedDocument = true;
-    db.markers.clear();
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "mcp", "sales-invoice", "header",
-        hint);
+    Instant at = Instant.now().minus(2, ChronoUnit.HOURS).truncatedTo(ChronoUnit.MILLIS);
+    db.docs.put("c_invoice", new Object[] { Timestamp.from(at), "Y" });
+
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "mcp");
     drain();
+
     assertEquals(events.toString(), 1, events.size());
-    assertEquals("mcp", events.get(0).getProperties().get("source"));
-    return (String) events.get(0).getProperties().get("operation");
+    Map<String, Object> props = events.get(0).getProperties();
+    assertEquals("c_invoice", props.get("entity"));
+    assertEquals("post", props.get("operation"));
+    assertEquals("mcp", props.get("source"));
+    assertEquals(at.toString(), props.get("documentAt"));
+    assertFalse("the request's spec is no longer reported", props.containsKey("specName"));
   }
 
   @Test
-  public void aRestPostWithoutAnActionIsReportedAsComplete() throws Exception {
+  public void aProcessedButUnpostedDocumentIsReportedAsComplete() throws Exception {
     db.reviewRequired = true;
-    db.processedDocument = true;
-    try (MockedStatic<OBContext> ctx = clientContext()) {
-      AccountingKpiTelemetry.beginRestRequest("sales-invoice", "header", "POST", null);
-      AccountingKpiTelemetry.restWriteSucceeded(201);
-      drain();
-    }
+    db.docs.put("gl_journal", new Object[] { Timestamp.from(Instant.now()), "N" });
+
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
+    drain();
 
     assertEquals(events.toString(), 1, events.size());
+    assertEquals("gl_journal", events.get(0).getProperties().get("entity"));
     assertEquals("complete", events.get(0).getProperties().get("operation"));
+  }
+
+  @Test
+  public void theEarliestUpdatedDocumentAcrossTablesWins() throws Exception {
+    db.reviewRequired = true;
+    Instant early = Instant.now().minus(3, ChronoUnit.HOURS).truncatedTo(ChronoUnit.MILLIS);
+    db.docs.put("c_invoice", new Object[] { Timestamp.from(Instant.now()), "N" });
+    db.docs.put("fin_payment", new Object[] { Timestamp.from(early), "Y" });
+    db.docs.put("m_inout", new Object[] { Timestamp.from(early.plusSeconds(60)), "N" });
+
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
+    drain();
+
+    assertEquals(events.toString(), 1, events.size());
+    Map<String, Object> props = events.get(0).getProperties();
+    assertEquals("fin_payment", props.get("entity"));
+    assertEquals("post", props.get("operation"));
+    assertEquals(early.toString(), props.get("documentAt"));
+  }
+
+  @Test
+  public void theEventIsDatedAtTheDocumentNotAtTheMomentOfTheProbe() throws Exception {
+    db.reviewRequired = true;
+    Instant at = Instant.now().minus(2, ChronoUnit.DAYS).truncatedTo(ChronoUnit.MILLIS);
+    db.docs.put("c_invoice", new Object[] { Timestamp.from(at), "N" });
+
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
+    drain();
+
+    assertEquals(events.toString(), 1, events.size());
+    assertEquals(at, events.get(0).getTimestamp());
+  }
+
+  @Test
+  public void aDocumentOlderThanTheTrackWindowIsDatedNowButKeepsItsDocumentAt() throws Exception {
+    db.reviewRequired = true;
+    Instant at = Instant.now().minus(10, ChronoUnit.DAYS).truncatedTo(ChronoUnit.MILLIS);
+    db.docs.put("c_invoice", new Object[] { Timestamp.from(at), "N" });
+    Instant before = Instant.now();
+
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
+    drain();
+
+    assertEquals(events.toString(), 1, events.size());
+    Instant stamped = events.get(0).getTimestamp();
+    assertFalse("dated now, not 10 days ago", stamped.isBefore(before.minusSeconds(1)));
+    assertEquals(at.toString(), events.get(0).getProperties().get("documentAt"));
   }
 
   @Test
@@ -359,19 +405,78 @@ public class AccountingKpiTelemetryTest {
   // ── Throttle, negative cache and delay ───────────────────────────────────────────────────────
 
   @Test
-  public void aSecondProbeForTheSameTenantWithinTheIntervalIsNotRun() throws Exception {
+  public void aSecondProbeForTheSameTenantWithinTheIntervalIsNotRunNow() throws Exception {
     db.reviewRequired = true;
     db.processedDocument = false;
 
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", null, null, null);
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     drain();
     int afterFirst = db.connectionsOpened;
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", null, null, null);
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     drain();
 
     assertEquals(1, afterFirst);
-    assertEquals("the throttled probe must not open a connection", afterFirst,
+    assertEquals("the deferred probe must not open a connection yet", afterFirst,
         db.connectionsOpened);
+  }
+
+  @Test
+  public void aWriteInsideTheWindowIsScheduledForItsEndAndEmitsWhenItRuns() throws Exception {
+    db.reviewRequired = true;
+    db.processedDocument = false;
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
+    drain();
+    assertEquals(1, db.connectionsOpened);
+
+    db.processedDocument = true; // the document is completed by the write that lands in the window
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "mcp");
+    drain();
+
+    assertEquals("not lost, not run yet", 1, db.connectionsOpened);
+    assertTrue(events.isEmpty());
+    List<Runnable> queued = pendingProbes();
+    assertEquals(1, queued.size());
+    long delayMs = ((Delayed) queued.get(0)).getDelay(TimeUnit.MILLISECONDS);
+    assertTrue("scheduled at the end of the window, was " + delayMs + " ms",
+        delayMs > AccountingKpiTelemetry.PROBE_MIN_INTERVAL_MS - 10_000 && delayMs
+            <= AccountingKpiTelemetry.PROBE_MIN_INTERVAL_MS);
+
+    runPendingProbe(); // the window ends
+    drain();
+
+    assertEquals(events.toString(), 1, events.size());
+    assertEquals("mcp", events.get(0).getProperties().get("source"));
+    assertEquals(2, db.connectionsOpened);
+  }
+
+  @Test
+  public void severalWritesWhileAProbeIsPendingScheduleExactlyOneProbe() throws Exception {
+    db.reviewRequired = true;
+    db.processedDocument = false;
+    AccountingKpiTelemetry.setProbeDelayMillisForTests(60_000);
+
+    for (int i = 0; i < 5; i++) {
+      AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
+    }
+    drain();
+
+    assertEquals(1, pendingProbes().size());
+    runPendingProbe();
+    drain();
+    assertEquals("one probe for the whole burst", 1, db.connectionsOpened);
+    assertTrue(pendingProbes().isEmpty());
+  }
+
+  @Test
+  public void aWriteAfterThePendingProbeFiredSchedulesTheNextOne() throws Exception {
+    db.reviewRequired = true;
+    db.processedDocument = false;
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
+    drain();
+
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
+
+    assertEquals("pending was cleared when the first probe fired", 1, pendingProbes().size());
   }
 
   @Test
@@ -380,8 +485,8 @@ public class AccountingKpiTelemetryTest {
     db.processedDocument = false;
     String other = client + "-B";
 
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", null, null, null);
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(other, "spa", null, null, null);
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(other, "spa");
     drain();
 
     assertEquals(2, db.connectionsOpened);
@@ -391,12 +496,12 @@ public class AccountingKpiTelemetryTest {
   public void aProbeIsRunAgainOnceTheIntervalElapsed() throws Exception {
     db.reviewRequired = true;
     db.processedDocument = false;
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", null, null, null);
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     drain();
 
     Map<String, Long> last = staticField("PROBE_LAST");
     last.put(client, System.currentTimeMillis() - AccountingKpiTelemetry.PROBE_MIN_INTERVAL_MS - 1);
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", null, null, null);
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     drain();
 
     assertEquals(2, db.connectionsOpened);
@@ -405,12 +510,12 @@ public class AccountingKpiTelemetryTest {
   @Test
   public void aTenantNotRequiringReviewIsNotProbedAgainWithinTheTtl() throws Exception {
     db.reviewRequired = false;
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", null, null, null);
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     drain();
     Map<String, Long> last = staticField("PROBE_LAST");
     last.remove(client); // isolate the negative cache from the throttle
 
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", null, null, null);
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     drain();
 
     assertEquals(1, db.connectionsOpened);
@@ -419,7 +524,7 @@ public class AccountingKpiTelemetryTest {
   @Test
   public void aTenantNotRequiringReviewIsProbedAgainAfterTheTtl() throws Exception {
     db.reviewRequired = false;
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", null, null, null);
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     drain();
     Map<String, Long> last = staticField("PROBE_LAST");
     Map<String, Long> notRequired = staticField("NOT_REQUIRED_UNTIL");
@@ -428,7 +533,7 @@ public class AccountingKpiTelemetryTest {
 
     db.reviewRequired = true;
     db.processedDocument = true;
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", null, null, null);
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     drain();
 
     assertEquals(2, db.connectionsOpened);
@@ -438,14 +543,14 @@ public class AccountingKpiTelemetryTest {
   @Test
   public void theSystemClientIsProbedAtMostOncePer60sAndThenNegativelyCached() throws Exception {
     db.reviewRequired = false;
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe("0", "spa", null, null, null);
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe("0", "spa", null, null, null);
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe("0", "spa");
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe("0", "spa");
     drain();
     assertEquals("throttled within 60 s", 1, db.connectionsOpened);
 
     Map<String, Long> last = staticField("PROBE_LAST");
     last.remove("0");
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe("0", "spa", null, null, null);
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe("0", "spa");
     drain();
 
     assertEquals("negatively cached after the first probe", 1, db.connectionsOpened);
@@ -468,7 +573,7 @@ public class AccountingKpiTelemetryTest {
     db.processedDocument = true;
     AccountingKpiTelemetry.setProbeDelayMillisForTests(60_000);
 
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa", null, null, null);
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(client, "spa");
     delayer().submit(() -> { }).get(10, TimeUnit.SECONDS);
     drain();
     assertEquals("not run immediately", 0, db.connectionsOpened);
@@ -476,7 +581,7 @@ public class AccountingKpiTelemetryTest {
 
     AccountingKpiTelemetry.setProbeDelayMillisForTests(0);
     String other = client + "-B";
-    AccountingKpiTelemetry.enqueueFirstDocumentProbe(other, "spa", null, null, null);
+    AccountingKpiTelemetry.enqueueFirstDocumentProbe(other, "spa");
     drain();
     assertEquals("runs once the delay is 0", 1, db.connectionsOpened);
   }
@@ -551,7 +656,7 @@ public class AccountingKpiTelemetryTest {
   // ── REST hooks ───────────────────────────────────────────────────────────────────────────────
 
   @Test
-  public void aSuccessfulRestWriteQueuesTheProbeWithTheRequestCoordinates() throws Exception {
+  public void aSuccessfulRestWriteQueuesTheProbeWithTheChannelAndTheDocument() throws Exception {
     db.reviewRequired = true;
     db.processedDocument = true;
     try (MockedStatic<OBContext> ctx = clientContext()) {
@@ -563,13 +668,13 @@ public class AccountingKpiTelemetryTest {
     assertEquals(events.toString(), 1, events.size());
     Map<String, Object> props = events.get(0).getProperties();
     assertEquals("spa", props.get("source"));
-    assertEquals("post", props.get("operation"));
-    assertEquals("sales-invoice", props.get("specName"));
-    assertEquals("header", props.get("entity"));
+    assertEquals("complete", props.get("operation"));
+    assertEquals("c_invoice", props.get("entity"));
+    assertFalse(props.containsKey("specName"));
   }
 
   @Test
-  public void aBatchEndpointReportsSourceBatchWithoutEntityCoordinates() throws Exception {
+  public void aBatchEndpointReportsSourceBatch() throws Exception {
     db.reviewRequired = true;
     db.processedDocument = true;
     try (MockedStatic<OBContext> ctx = clientContext()) {
@@ -582,7 +687,6 @@ public class AccountingKpiTelemetryTest {
     Map<String, Object> props = events.get(0).getProperties();
     assertEquals("batch", props.get("source"));
     assertFalse(props.containsKey("specName"));
-    assertFalse(props.containsKey("entity"));
   }
 
   @Test
@@ -688,6 +792,17 @@ public class AccountingKpiTelemetryTest {
         new JSONObject().put("messageKeys", new JSONArray().put("Unrelated"))).isEmpty());
   }
 
+  @Test
+  public void probeQueriesReturnTheLeastRecentlyUpdatedProcessedRowPerTable() {
+    assertEquals(AccountingKpiTelemetry.PROBE_TABLES.size(),
+        AccountingKpiTelemetry.PROBE_QUERIES.size());
+    for (int i = 0; i < AccountingKpiTelemetry.PROBE_TABLES.size(); i++) {
+      String query = AccountingKpiTelemetry.PROBE_QUERIES.get(i);
+      assertTrue(query, query.contains(" FROM " + AccountingKpiTelemetry.PROBE_TABLES.get(i) + " "));
+      assertTrue(query, query.endsWith("ORDER BY updated LIMIT 1"));
+    }
+  }
+
   // ── Helpers ──────────────────────────────────────────────────────────────────────────────────
 
   private MockedStatic<OBContext> clientContext() {
@@ -718,6 +833,19 @@ public class AccountingKpiTelemetryTest {
     sender().submit(() -> { }).get(10, TimeUnit.SECONDS);
   }
 
+  /** The probes still waiting in the delayer. */
+  private static List<Runnable> pendingProbes() throws Exception {
+    return new java.util.ArrayList<>(delayer().getQueue());
+  }
+
+  /** Runs the one waiting probe now, as if its delay had elapsed. */
+  private static void runPendingProbe() throws Exception {
+    RunnableScheduledFuture<?> task = (RunnableScheduledFuture<?>) delayer().getQueue().peek();
+    assertNotNull("no probe is waiting", task);
+    delayer().getQueue().remove(task);
+    task.run();
+  }
+
   private static ScheduledThreadPoolExecutor delayer() throws Exception {
     Field field = AccountingKpiTelemetry.class.getDeclaredField("DELAYER");
     field.setAccessible(true);
@@ -739,6 +867,8 @@ public class AccountingKpiTelemetryTest {
   private static final class FakeDb {
     boolean reviewRequired;
     boolean processedDocument;
+    /** Per probe table: {updated Timestamp, posted 'Y'/'N'}; wins over {@link #processedDocument}. */
+    final Map<String, Object[]> docs = new java.util.concurrent.ConcurrentHashMap<>();
     String ownerEmail;
     boolean failConnection;
     boolean failMarkerInsert;
@@ -781,7 +911,17 @@ public class AccountingKpiTelemetryTest {
       } else if (sql.contains("FROM ad_preference")) {
         hit = markers.contains(params.get(1));
       } else {
-        hit = processedDocument;
+        Matcher table = Pattern.compile("FROM (\\w+) WHERE").matcher(sql);
+        String name = table.find() ? table.group(1) : "";
+        Object[] doc = docs.get(name);
+        if (doc == null && processedDocument && "c_invoice".equals(name)) {
+          doc = new Object[] { Timestamp.from(Instant.now()), "N" };
+        }
+        hit = doc != null;
+        if (hit) {
+          when(rs.getTimestamp(1)).thenReturn((Timestamp) doc[0]);
+          when(rs.getString(2)).thenReturn((String) doc[1]);
+        }
       }
       when(rs.next()).thenReturn(hit);
       return rs;

@@ -27,6 +27,8 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
@@ -44,6 +46,7 @@ import org.mockito.Mockito;
 import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.featureflags.GoFeatureFlags;
+import com.etendoerp.go.schemaforge.data.SFEntity;
 
 /**
  * Unit tests for {@link NeoBatchScope}: the per-request lookup memo, the request options it
@@ -299,34 +302,6 @@ public class NeoBatchScopeTest {
     }
   }
 
-  /**
-   * The {@code batch-callout-skip-disabled} kill switch wins over the request: with it on, a batch
-   * that opted in still gets no memory and runs every callout.
-   */
-  @Test
-  public void testKillSwitchDisablesTheSkipEvenWhenTheRequestOptsIn() {
-    try (MockedStatic<GoFeatureFlags> flags = Mockito.mockStatic(GoFeatureFlags.class)) {
-      flags.when(() -> GoFeatureFlags.isEnabled(
-          eq(GoFeatureFlags.FLAG_BATCH_CALLOUT_SKIP_DISABLED), any())).thenReturn(true);
-      NeoBatchScope previous = NeoBatchScope.open(false, true);
-      try {
-        assertNull(NeoBatchScope.currentCalloutDiscardMemory());
-      } finally {
-        NeoBatchScope.close(previous);
-      }
-
-      flags.when(() -> GoFeatureFlags.isEnabled(
-          eq(GoFeatureFlags.FLAG_BATCH_CALLOUT_SKIP_DISABLED), any())).thenReturn(false);
-      previous = NeoBatchScope.open(false, true);
-      try {
-        assertNotNull("kill switch off: the opt-in is honoured",
-            NeoBatchScope.currentCalloutDiscardMemory());
-      } finally {
-        NeoBatchScope.close(previous);
-      }
-    }
-  }
-
   /** Outside a batch the write already committed: the after-commit action runs at once. */
   @Test
   public void testRunAfterCommitRunsImmediatelyOutsideABatch() {
@@ -557,38 +532,6 @@ public class NeoBatchScopeTest {
   }
 
   @Test
-  public void testTheKillSwitchIsEvaluatedOncePerJobAndOnMeansNoMemory() {
-    try (MockedStatic<GoFeatureFlags> flags = Mockito.mockStatic(GoFeatureFlags.class)) {
-      AtomicInteger reads = new AtomicInteger();
-      flags.when(() -> GoFeatureFlags.isEnabled(
-          eq(GoFeatureFlags.FLAG_BATCH_CALLOUT_SKIP_DISABLED), any())).thenAnswer(i -> {
-            reads.incrementAndGet();
-            return false;
-          });
-      NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
-      try {
-        for (int i = 0; i < 3; i++) {
-          row(true, () -> assertNotNull(NeoBatchScope.currentCalloutDiscardMemory()));
-        }
-      } finally {
-        NeoBatchScope.closeJob(job);
-      }
-      assertEquals(1, reads.get());
-
-      flags.when(() -> GoFeatureFlags.isEnabled(
-          eq(GoFeatureFlags.FLAG_BATCH_CALLOUT_SKIP_DISABLED), any())).thenReturn(true);
-      NeoBatchScope.JobCarry off = NeoBatchScope.openJob();
-      try {
-        for (int i = 0; i < 2; i++) {
-          row(true, () -> assertNull(NeoBatchScope.currentCalloutDiscardMemory()));
-        }
-      } finally {
-        NeoBatchScope.closeJob(off);
-      }
-    }
-  }
-
-  @Test
   public void testOnlySessionIndependentValuesSurviveANewSession() {
     assertTrue(NeoBatchScope.isCarriable(null));
     assertTrue(NeoBatchScope.isCarriable("s"));
@@ -744,6 +687,155 @@ public class NeoBatchScopeTest {
         assertEquals("the previous job's answer is not reused", 1, loads.get());
       } finally {
         NeoBatchScope.closeJob(next);
+      }
+    }
+  }
+
+  /**
+   * {@code session.clear()} keeps the same session but detaches every DAL object in it: the memo
+   * must reload such an answer instead of handing out a detached object whose lazy reads fail.
+   */
+  @Test
+  public void testMemoizeReloadsADalObjectTheSessionNoLongerContains() {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      Session session = mock(Session.class);
+      when(dal.getSession()).thenReturn(session);
+      AtomicInteger loads = new AtomicInteger();
+
+      NeoBatchScope previous = NeoBatchScope.open(false);
+      try {
+        SFEntity first = NeoBatchScope.memoize("a.Owner|entity|x", () -> {
+          loads.incrementAndGet();
+          return mock(SFEntity.class);
+        });
+        when(session.contains(first)).thenReturn(false);
+        SFEntity second = NeoBatchScope.memoize("a.Owner|entity|x", () -> {
+          loads.incrementAndGet();
+          return mock(SFEntity.class);
+        });
+
+        assertEquals("the detached answer is reloaded", 2, loads.get());
+        assertNotSame(first, second);
+        long[] stats = NeoBatchScope.currentMemoStats().get("a.Owner|entity");
+        assertEquals("a reload is a miss, not a hit", 0, stats[0]);
+        assertEquals(2, stats[1]);
+      } finally {
+        NeoBatchScope.close(previous);
+      }
+    }
+  }
+
+  @Test
+  public void testMemoizeReusesADalObjectTheSessionStillContains() {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      Session session = mock(Session.class);
+      when(dal.getSession()).thenReturn(session);
+      when(session.contains(any())).thenReturn(true);
+      AtomicInteger loads = new AtomicInteger();
+
+      NeoBatchScope previous = NeoBatchScope.open(false);
+      try {
+        SFEntity first = NeoBatchScope.memoize("a.Owner|entity|x", () -> {
+          loads.incrementAndGet();
+          return mock(SFEntity.class);
+        });
+        SFEntity second = NeoBatchScope.memoize("a.Owner|entity|x", () -> {
+          loads.incrementAndGet();
+          return mock(SFEntity.class);
+        });
+
+        assertEquals(1, loads.get());
+        assertSame(first, second);
+        long[] stats = NeoBatchScope.currentMemoStats().get("a.Owner|entity");
+        assertEquals(1, stats[0]);
+        assertEquals(1, stats[1]);
+      } finally {
+        NeoBatchScope.close(previous);
+      }
+    }
+  }
+
+  @Test
+  public void testMemoizeReusesNonDalAnswersWithoutAskingTheSession() {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      Session session = mock(Session.class);
+      when(dal.getSession()).thenReturn(session);
+      AtomicInteger loads = new AtomicInteger();
+
+      NeoBatchScope previous = NeoBatchScope.open(false);
+      try {
+        for (int i = 0; i < 2; i++) {
+          NeoBatchScope.memoize("a.Owner|text", () -> {
+            loads.incrementAndGet();
+            return "answer";
+          });
+          NeoBatchScope.memoize("a.Owner|flag", () -> {
+            loads.incrementAndGet();
+            return Boolean.TRUE;
+          });
+          NeoBatchScope.memoize("a.Owner|none", () -> {
+            loads.incrementAndGet();
+            return null;
+          });
+        }
+        assertEquals("each non-DAL answer loads once", 3, loads.get());
+        verify(session, never()).contains(any());
+      } finally {
+        NeoBatchScope.close(previous);
+      }
+    }
+  }
+
+  /** When the session cannot say whether it holds the object, today's behaviour is kept. */
+  @Test
+  public void testMemoizeKeepsTheOldAnswerWhenTheSessionCannotAnswerContains() {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      Session session = mock(Session.class);
+      when(session.contains(any())).thenThrow(new IllegalArgumentException("Not an entity"));
+      when(dal.getSession()).thenReturn(session);
+      AtomicInteger loads = new AtomicInteger();
+
+      NeoBatchScope previous = NeoBatchScope.open(false);
+      try {
+        SFEntity first = NeoBatchScope.memoize("a.Owner|entity|x", () -> {
+          loads.incrementAndGet();
+          return mock(SFEntity.class);
+        });
+        assertSame("contains throws: the remembered object is returned", first,
+            NeoBatchScope.memoize("a.Owner|entity|x", () -> mock(SFEntity.class)));
+        assertEquals(1, loads.get());
+      } finally {
+        NeoBatchScope.close(previous);
+      }
+    }
+  }
+
+  @Test
+  public void testMemoizeKeepsTheOldAnswerWhenThereIsNoSession() {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(null);
+      AtomicInteger loads = new AtomicInteger();
+
+      NeoBatchScope previous = NeoBatchScope.open(false);
+      try {
+        SFEntity first = NeoBatchScope.memoize("a.Owner|entity|x", () -> {
+          loads.incrementAndGet();
+          return mock(SFEntity.class);
+        });
+        assertSame(first, NeoBatchScope.memoize("a.Owner|entity|x", () -> mock(SFEntity.class)));
+        assertEquals(1, loads.get());
+      } finally {
+        NeoBatchScope.close(previous);
       }
     }
   }

@@ -64,6 +64,7 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
+import org.openbravo.model.common.businesspartner.Location;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.enterprise.OrganizationInformation;
 import org.openbravo.model.common.invoice.Invoice;
@@ -266,6 +267,96 @@ class PurchaseInvoiceOcrLookupsTest {
       when(partner.isVendor()).thenReturn(vendor);
       when(partner.isActive()).thenReturn(active);
       return partner;
+    }
+  }
+
+  // ── the locations of a vendor ──────────────────────────────────────────────
+
+  @Nested
+  @DisplayName("the active locations of a vendor")
+  class VendorLocations {
+
+    @SuppressWarnings("unchecked")
+    private OBQuery<Location> query(Location... found) {
+      OBQuery<Location> query = mock(OBQuery.class);
+      when(query.list()).thenReturn(List.of(found));
+      when(dal.createQuery(eq(Location.class), anyString())).thenReturn(query);
+      OBContext context = mock(OBContext.class);
+      when(context.getReadableClients()).thenReturn(new String[] { "CLIENT1" });
+      when(context.getReadableOrganizations()).thenReturn(new String[] { "ORG1", "ORG2" });
+      contextMock.when(OBContext::getOBContext).thenReturn(context);
+      return query;
+    }
+
+    @Test
+    @DisplayName("a vendor with an active location in a readable client and organization has one")
+    void aVisibleLocationCounts() {
+      OBQuery<Location> query = query(mock(Location.class));
+
+      assertTrue(lookups.vendorHasActiveLocation("V1"));
+
+      verify(query).setNamedParameter("vendor", "V1");
+      verify(query).setMaxResult(1);
+    }
+
+    @Test
+    @DisplayName("only the readable organizations and * are asked: a location anywhere else is not counted")
+    void onlyReadableOrganizationsAndTheStarAreAsked() {
+      OBQuery<Location> query = query();
+
+      assertFalse(lookups.vendorHasActiveLocation("V1"), "nothing visible: no location");
+
+      ArgumentCaptor<String> hql = ArgumentCaptor.forClass(String.class);
+      verify(dal).createQuery(eq(Location.class), hql.capture());
+      assertTrue(hql.getValue().contains("l.active = true"), hql.getValue());
+      assertTrue(hql.getValue().contains("l.organization.id in (:orgs)"), hql.getValue());
+      assertTrue(hql.getValue().contains("l.client.id in (:clients)"), hql.getValue());
+      ArgumentCaptor<Object> orgs = ArgumentCaptor.forClass(Object.class);
+      verify(query).setNamedParameter(eq("orgs"), orgs.capture());
+      assertEquals(java.util.Set.of("ORG1", "ORG2", "0"), new java.util.HashSet<>(
+          (java.util.Collection<?>) orgs.getValue()));
+      verify(query).setNamedParameter("clients", List.of("CLIENT1"));
+    }
+
+    @Test
+    @DisplayName("a blank vendor or a failing query answers true: a lookup that cannot ask never lets an address be created")
+    void blankOrFailingNeverAllowsCreation() {
+      assertTrue(lookups.vendorHasActiveLocation(null));
+      assertTrue(lookups.vendorHasActiveLocation("  "));
+
+      when(dal.createQuery(eq(Location.class), anyString())).thenThrow(new IllegalStateException("db"));
+      OBContext context = mock(OBContext.class);
+      contextMock.when(OBContext::getOBContext).thenReturn(context);
+
+      assertTrue(lookups.vendorHasActiveLocation("V1"));
+    }
+  }
+
+  // ── the facts of a printed country ─────────────────────────────────────────
+
+  @Nested
+  @DisplayName("the facts of a printed country")
+  class CountryFacts {
+
+    @Test
+    @DisplayName("the ISO code and EU flag of the country the printed text resolves to, none when it resolves to nothing or the lookup fails")
+    void isoAndEuFlag() {
+      try (MockedStatic<InvoiceInboxLiveChecks> live = mockStatic(InvoiceInboxLiveChecks.class)) {
+        live.when(InvoiceInboxLiveChecks::countries).thenReturn(List.of(
+            new InvoiceInboxConfirmSeeds.CountryRow("119", "AR", "Argentina"),
+            new InvoiceInboxConfirmSeeds.CountryRow("102", "FR", "France")));
+        live.when(() -> InvoiceInboxLiveChecks.isEuCountry("102")).thenReturn(true);
+        live.when(() -> InvoiceInboxLiveChecks.isEuCountry("119")).thenReturn(false);
+
+        assertEquals(new OcrLookups.CountryFacts("AR", false),
+            lookups.countryFactsByPrinted("Rep\u00fablica Argentina").orElseThrow());
+        assertEquals(new OcrLookups.CountryFacts("FR", true),
+            lookups.countryFactsByPrinted("fr").orElseThrow());
+        assertTrue(lookups.countryFactsByPrinted("Narnia").isEmpty());
+
+        live.when(InvoiceInboxLiveChecks::countries).thenThrow(new IllegalStateException("db"));
+        assertTrue(lookups.countryFactsByPrinted("France").isEmpty());
+      }
     }
   }
 

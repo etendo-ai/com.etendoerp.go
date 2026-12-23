@@ -35,6 +35,7 @@ import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_EXTRACTED;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_ID;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_INDEX;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_INVOICE_DATE;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_ADDRESS_DRAFT;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_LOCATION_ID;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_MANUAL;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_MATCHED_BY;
@@ -69,6 +70,7 @@ import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 import org.openbravo.model.common.currency.Currency;
 
 import com.etendoerp.go.schemaforge.ocr.InboxNewProductDefaults;
+import com.etendoerp.go.schemaforge.ocr.InboxTaxIdKey;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Address;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Party;
@@ -104,6 +106,8 @@ final class InvoiceInboxApplyResolution {
     boolean alreadyLinked = S_LINKED.equals(vendor.optString(K_STATE)) && id.equals(
         vendor.optString(K_ID));
     if (alreadyLinked) {
+      // ETP-6843: picking the vendor again asks for its address again (it may have been added since)
+      InvoiceInboxVendorAddressRefresh.refresh(edit);
       return;
     }
     Optional<Party> found = edit.lookups == null ? Optional.empty() : edit.lookups.vendorById(id);
@@ -120,8 +124,63 @@ final class InvoiceInboxApplyResolution {
     vendor.remove("details");
     vendor.remove(K_SIMILARITY);
     vendor.remove(USER_CREATED);
+    // ETP-6843 CP-01: the draft belongs to the vendor it was offered for; the new one gets its own
+    vendor.remove(K_ADDRESS_DRAFT);
+    InvoiceInboxVendorAddressRefresh.sync(vendor, Optional.of(edit.lookups));
     edit.vendorChanged = true;
     edit.changed(InvoiceInboxAdjustedPolicy.selection(false));
+  }
+
+  /**
+   * Edits the address a LINKED vendor with no location at all is created with at confirm (ETP-6843
+   * CP-01), mirroring {@code newVendor.fields} on the vendor's {@code addressDraft}: same keys, same
+   * lengths (60 / 60 / 10, building number 16 and name 35 only while the structured-address flag is
+   * on), same region rules (it must exist, be active and belong to the country the draft resolves to).
+   * Marks the document {@code ADJUSTED} when a value differs from the stored draft, as {@code newVendor}
+   * does when a field differs from the extracted value; a patch that changes nothing is a no-op.
+   *
+   * @param edit the working copy
+   * @param op   the operation, {@code fields} required
+   * @throws JSONException when the draft cannot be written
+   */
+  static void linkedVendorAddress(InvoiceInboxApply.Edit edit, JSONObject op)
+      throws JSONException {
+    JSONObject vendor = vendorOf(edit);
+    InvoiceInboxVendorAddressRefresh.refresh(edit);
+    JSONObject draft = S_LINKED.equals(vendor.optString(K_STATE))
+        ? vendor.optJSONObject(K_ADDRESS_DRAFT) : null;
+    if (draft == null) {
+      throw new InvoiceInboxApply.Refusal(InvoiceInboxEditGate.refuse(422,
+          InvoiceInboxApply.CODE_ADDRESS_NOT_EDITABLE, InvoiceInboxMessages.ADDRESS_NOT_EDITABLE,
+          null));
+    }
+    JSONObject fields = op.optJSONObject(KEY_FIELDS);
+    JSONObject merged = new JSONObject(draft.toString());
+    boolean differs = InvoiceInboxApplyVendorAddress.mergeFields(fields, draft, merged);
+    differs |= InvoiceInboxApplyVendorAddress.applyRegion(edit, fields, draft, merged);
+    if (differs) {
+      vendor.put(K_ADDRESS_DRAFT, merged);
+      edit.changed(InvoiceInboxAdjustedPolicy.valueEdit(true));
+    }
+  }
+
+  /**
+   * ETP-6843: a patch that changes the country or the tax id and does not send the tax id key moves the
+   * key with them, but only while the stored key is still the suggestion of the OLD values: a key the
+   * person set (any other value) is never overridden, and a key sent in the patch is the person's.
+   */
+  private static void reseedTaxIdKey(InvoiceInboxApply.Edit edit, JSONObject fields,
+      JSONObject extracted, JSONObject merged) throws JSONException {
+    if (fields != null && fields.has(InboxTaxIdKey.KEY)) {
+      return;
+    }
+    boolean moved = !InvoiceInboxConfirmSeeds.printedCountry(extracted)
+        .equals(InvoiceInboxConfirmSeeds.printedCountry(merged))
+        || !extracted.optString("taxId", "").equals(merged.optString("taxId", ""));
+    if (moved && extracted.optString(InboxTaxIdKey.KEY, "").equals(
+        InboxTaxIdKey.suggested(edit.lookups, extracted))) {
+      merged.put(InboxTaxIdKey.KEY, InboxTaxIdKey.suggested(edit.lookups, merged));
+    }
   }
 
   static void newVendor(InvoiceInboxApply.Edit edit, JSONObject op) throws JSONException {
@@ -134,8 +193,14 @@ final class InvoiceInboxApplyResolution {
     boolean wasNew = S_NEW.equals(vendor.optString(K_STATE));
     JSONObject fields = op.optJSONObject(KEY_FIELDS);
     JSONObject merged = new JSONObject(extracted.toString());
+    if (!extracted.has(InboxTaxIdKey.KEY)) {
+      // a document stored before the key existed: compared (and sent) as the suggestion
+      InboxTaxIdKey.seed(edit.lookups, extracted);
+      InboxTaxIdKey.seed(edit.lookups, merged);
+    }
     boolean anyDiffers = InvoiceInboxApplyVendorAddress.mergeFields(fields, extracted, merged);
     anyDiffers |= InvoiceInboxApplyVendorAddress.applyRegion(edit, fields, extracted, merged);
+    reseedTaxIdKey(edit, fields, extracted, merged);
     if (wasNew && !anyDiffers) {
       return;
     }
@@ -144,6 +209,7 @@ final class InvoiceInboxApplyResolution {
     vendor.remove(K_MATCHED_BY);
     vendor.remove(K_SIMILARITY);
     vendor.remove("details");
+    vendor.remove(K_ADDRESS_DRAFT);
     vendor.put(K_STATE, S_NEW).put(K_EXTRACTED, merged).put(K_ADDRESS_STATE, A_UNKNOWN)
         .put(K_LOCATION_ID, JSONObject.NULL).put(USER_CREATED, true);
     if (vendor.optJSONArray(K_CANDIDATES) == null) {

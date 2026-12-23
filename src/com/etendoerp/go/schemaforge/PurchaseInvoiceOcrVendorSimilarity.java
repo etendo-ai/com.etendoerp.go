@@ -31,6 +31,7 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.geography.Region;
 
+import com.etendoerp.go.schemaforge.ocr.OcrLookups;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Party;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.RegionRef;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.ScoredParty;
@@ -144,6 +145,20 @@ final class PurchaseInvoiceOcrVendorSimilarity {
           region.getCountry().getId()));
     } catch (RuntimeException e) {
       log.warn("OCR region lookup by id failed: {}", e.getClass().getSimpleName());
+      return Optional.empty();
+    }
+  }
+
+  /** The ISO code and EU flag of the country {@link #countryIdByPrinted} resolves (ETP-6843 tax id key). */
+  static Optional<OcrLookups.CountryFacts> countryFactsByPrinted(String printed) {
+    try {
+      List<InvoiceInboxConfirmSeeds.CountryRow> countries = InvoiceInboxLiveChecks.countries();
+      String id = InvoiceInboxConfirmSeeds.countryId(printed, countries);
+      String iso = InvoiceInboxConfirmSeeds.isoOf(id, countries);
+      return iso == null ? Optional.empty()
+          : Optional.of(new OcrLookups.CountryFacts(iso, InvoiceInboxLiveChecks.isEuCountry(id)));
+    } catch (RuntimeException e) {
+      log.warn("OCR country facts lookup failed: {}", e.getClass().getSimpleName());
       return Optional.empty();
     }
   }

@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge.email;
 
 import org.apache.commons.lang3.StringUtils;
+import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.exception.OBException;
 
 /**
@@ -35,9 +36,11 @@ public final class EmailRecipientResolution {
   private final String message;
   private final boolean noRecipient;
   private final EmailRecipientSet recipientSet;
+  private final JSONObject extra;
 
   private EmailRecipientResolution(boolean resolved, String recipient, String source,
-      int httpStatus, String message, boolean noRecipient, EmailRecipientSet recipientSet) {
+      int httpStatus, String message, boolean noRecipient, EmailRecipientSet recipientSet,
+      JSONObject extra) {
     this.resolved = resolved;
     this.recipient = StringUtils.trimToNull(recipient);
     this.source = source;
@@ -45,6 +48,7 @@ public final class EmailRecipientResolution {
     this.message = message;
     this.noRecipient = noRecipient;
     this.recipientSet = recipientSet;
+    this.extra = extra;
   }
 
   /**
@@ -56,7 +60,7 @@ public final class EmailRecipientResolution {
   public static EmailRecipientResolution serverResolved(String recipient) {
     String normalized = requireRecipient(recipient);
     return new EmailRecipientResolution(true, normalized, SOURCE_SERVER, 200, null, false,
-        EmailRecipientSet.singleTo(normalized));
+        EmailRecipientSet.singleTo(normalized), null);
   }
 
   /**
@@ -70,7 +74,7 @@ public final class EmailRecipientResolution {
       throw new OBException("Recipient set must contain at least one to recipient");
     }
     return new EmailRecipientResolution(true, recipients.getTo().get(0), SOURCE_SERVER, 200, null,
-        false, recipients);
+        false, recipients, null);
   }
 
   /**
@@ -82,7 +86,7 @@ public final class EmailRecipientResolution {
   public static EmailRecipientResolution callerProvided(String recipient) {
     String normalized = requireRecipient(recipient);
     return new EmailRecipientResolution(true, normalized, SOURCE_CALLER, 200, null, false,
-        EmailRecipientSet.singleTo(normalized));
+        EmailRecipientSet.singleTo(normalized), null);
   }
 
   /**
@@ -93,7 +97,22 @@ public final class EmailRecipientResolution {
    * @return rejected recipient resolution
    */
   public static EmailRecipientResolution rejected(int httpStatus, String message) {
-    return new EmailRecipientResolution(false, null, null, httpStatus, message, false, null);
+    return rejected(httpStatus, message, null);
+  }
+
+  /**
+   * Creates a failed recipient resolution that carries extra response fields, such as a
+   * {@code reasonCode} the client maps to a translated message.
+   *
+   * @param httpStatus HTTP status for the rejection
+   * @param message client-visible rejection message
+   * @param extra fields merged into the response body, or {@code null} for none
+   * @return rejected recipient resolution
+   */
+  public static EmailRecipientResolution rejected(int httpStatus, String message,
+      JSONObject extra) {
+    return new EmailRecipientResolution(false, null, null, httpStatus, message, false, null,
+        extra);
   }
 
   /**
@@ -103,7 +122,7 @@ public final class EmailRecipientResolution {
    * @return no-recipient resolution mapped by the service to {@code NO_RECIPIENT}
    */
   public static EmailRecipientResolution noRecipient(String message) {
-    return new EmailRecipientResolution(false, null, null, 422, message, true, null);
+    return new EmailRecipientResolution(false, null, null, 422, message, true, null, null);
   }
 
   private static String requireRecipient(String recipient) {
@@ -184,5 +203,14 @@ public final class EmailRecipientResolution {
    */
   public String getMessage() {
     return message;
+  }
+
+  /**
+   * Returns the extra response fields of a rejection.
+   *
+   * @return fields merged into the response body, or {@code null} when there are none
+   */
+  public JSONObject getExtra() {
+    return extra;
   }
 }

@@ -213,19 +213,22 @@ included, plus the read predicate), see "NEO contract".
   query for the same DAL params the normal list uses (`NeoListAggregateQuery.sortedOf`): `criteria`, `_sortBy`, the
   header-tab where clause and read predicate (`whereAndFilterClause`), the readable client/organization filters and
   the active filter are all core's. On top of it the attribute part adds only the attribute `exists` clauses (AND)
-  and, with `attrSortDef`, a left join on the sort definition's value row. The page therefore holds exactly the rows
-  a normal list with the same parameters returns, filtered further by the attributes. With an attribute sort the
-  order is `attribute value [asc|desc] nulls last`, then the list's own `_sortBy` order, then the id; the count uses
-  the same where (without the sort join, which never changes the number of rows: one value per record and
-  definition). Every request value is a bind parameter (`attr*` names, never core's `alias_N` nor OBQuery's
-  `_dal_*`). The page reads as many rows as `_endRow` asks, up to 10000 (the SPA's `MAX_REPORT_ROWS`), above the
-  export default (`importConfig.limit.maxRows`, 5000); the ceiling only bounds the id list spliced into the row read.
-  A file export of the list (`export=csv|xlsx`) is this same GET streamed to a file (`NeoCsvExportService`), so it
-  honours the attribute filter and sort. The SPA's list print does not send the list query at all (debt item
-  `server-export-attr-filters-unverified` of the custom-fields flag, `flags-registry.json`).
-- The sort value is `numberValue` for a number, `dateValue` for a date and `textValue` for text **and list**: a list
-  attribute sorts by the option **key** it stores, not by the label the grid shows (recorded debt,
-  `list-attribute-sorts-by-key`).
+  and, with `attrSortDef`, a left join on the sort definition's value row (and, for a list, on the value's option).
+  The page therefore holds exactly the rows a normal list with the same parameters returns, filtered further by the
+  attributes. With an attribute sort the order is `attribute value [asc|desc] nulls last`, then the list's own
+  `_sortBy` order, then the id; the count uses the same where (without the sort joins, which never change the number
+  of rows: one value per record and definition, one option per definition and key). Every request value is a bind
+  parameter (`attr*` names, never core's `alias_N` nor OBQuery's `_dal_*`). The page reads as many rows as `_endRow`
+  asks, up to 10000 (the SPA's `MAX_REPORT_ROWS`), above the export default (`importConfig.limit.maxRows`, 5000); the
+  ceiling only bounds the id list spliced into the row read. A file export of the list (`export=csv|xlsx`) is this
+  same GET streamed to a file (`NeoCsvExportService`), so it honours the attribute filter and sort. The SPA's list
+  print does not send the list query at all (debt item `server-export-attr-filters-unverified` of the custom-fields
+  flag, `flags-registry.json`).
+- The sort value is `numberValue` for a number, `dateValue` for a date and `textValue` for text. A **list**
+  sorts by what the grid shows (ETP-6835): the option **label** (`name`, not translated), or the stored key when no
+  readable active option has it; options with the same label tie. Its filters still match the key. The order is the
+  database collation, as for text. The public API sort uses the same order although its responses carry the option
+  code.
 - Attribute filter/sort parameters on a read by id answer 400 `custom_fields_with_record_id`
   (`messageKeys: [ETGO_CustomFieldsWithRecordId]`), for a query-string `id` and for the path id
   (`GET /<spec>/<entity>/<id>?attrFilters=…`) alike (ETP-6591; the path id used to answer 200 and ignore them): a read
@@ -269,12 +272,21 @@ included, plus the read predicate), see "NEO contract".
     refusal as is; a list page that throws a plain `IllegalArgumentException` still answers an unkeyed 400.
 - `attrGrid` and the filter/sort parameters are accepted only on the header list of an allowed window; anywhere else
   (another spec, a child tab) the request answers 400 `custom_fields_window_not_allowed`.
-- `_summary` with any custom-field parameter answers 400 `custom_fields_with_list_criteria`
-  (`messageKeys: [ETGO_CustomFieldsWithListCriteria]`): the summary never reads them, so its totals would ignore the
-  filter (accepted debt of the flag, `attr-filters-not-in-aggregates`).
+- The list's whole-set totals apply the custom-field filter (ETP-6833): the footer `listTotals` (sales quotation,
+  sales order, purchase order, sales invoice, purchase invoice) and the sidebar `summary` (payment in, payment out,
+  financial account) come from `NeoListAggregateQuery#groupBy`, which ANDs every `NeoListContributor#listNarrowing`
+  onto the list's remembered filters, so a total covers exactly the rows the filtered list returns. They travel in
+  the same list GET, so the client sends nothing extra.
+- `_summary` (the grid summary row) applies the custom-field filter too (ETP-6833; it used to answer 400
+  `custom_fields_with_list_criteria`, now removed): when a list contributor narrows the request,
+  `NeoReadPredicates#fetchRead` answers it with `NeoListAggregateQuery#summaryResponse` (core's summary functions,
+  core's joins and where clause, plus the attribute predicate with its values bound) in the same shape core gives. The
+  attribute sort does not apply to a summary. Without a custom-field parameter core answers `_summary` unchanged.
+  A blank `_summary=` sent with custom-field parameters is not a summary: it answers 400
+  `custom_fields_invalid_parameter` (`messageKeys: [ETGO_CustomFieldsListReadOnly]`).
 - `?_distinct=<field>` (the filter dropdown values) applies the custom-field filter (`attrFilters` or the
-  single-filter form) as the list does (ETP-6832): `CustomFieldsListContributor#distinctNarrowing` ANDs the same
-  `exists` predicate (`AttributeListQuery#distinctNarrowing`, built by `AttributeListHql`, values bound as parameters)
+  single-filter form) as the list does (ETP-6832): `CustomFieldsListContributor#listNarrowing` ANDs the same
+  `exists` predicate (`AttributeListQuery#narrowing`, built by `AttributeListHql`, values bound as parameters)
   onto the values query, so a dropdown offers only values present in the filtered list. The attribute sort does not
   apply (the values have their own order). The fetch skips the hook pipeline, so the contributor runs the toggle point
   itself: flag off, a window outside the allowlist, a read by id, an orphan or a malformed parameter answer the same
@@ -504,8 +516,8 @@ custom-field operation n. The rollback is still the whole batch; only the operat
 `id`, `client` and `organization` properties; HQL entity names are obtained from `ModelProvider`, never from request
 text. Shared NEO code reaches the feature only through the generic, CDI-discovered `NeoListContributor` hook:
 `CustomFieldsListContributor` answers the list page when attribute filter/sort parameters are present (an entity's own
-`NeoHandler#listPage` wins), narrows a `_distinct` value fetch by the same attribute filter
-(`NeoListContributor#distinctNarrowing`, ETP-6832) and enriches the list response only for an explicit `attrGrid=true`
+`NeoHandler#listPage` wins), narrows a `_distinct` value fetch (ETP-6832), a `_summary` fetch and the whole-set
+list aggregates (ETP-6833) by the same attribute filter (`NeoListContributor#listNarrowing`) and enriches the list response only for an explicit `attrGrid=true`
 request. Only the
 REST list `GET` reaches it: the batch endpoint carries writes and deletes, never a list, so there is no batch path to
 diverge. The completion check reaches shared code the same way, through the CDI-discovered `NeoRecordProcessGuard`

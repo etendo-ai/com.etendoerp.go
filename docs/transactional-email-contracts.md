@@ -33,6 +33,19 @@ Rejected provider passthrough shape:
 }
 ```
 
+### Server-only contracts
+
+This endpoint accepts only the document-send contracts (the subclasses of
+`DefaultDocumentSendEmailContract`). Every other registered contract, `login-alert` and
+`organization-joined` included, answers 403 `UNAUTHORIZED` here (ETP-6784) and can only be sent by
+server code through `TransactionalEmailService.send`. A new contract is server-only unless it
+extends that class.
+
+In addition, `company-invitation`, `reset-password`, `set-password`, `new-account`,
+`verify-email` and `new-account-invitee` take their link from the command, so
+`TransactionalEmailService.send` also refuses them outside `ServerEmailScope`, which
+`TransactionalAuthEmailSender` sets after building the link server side.
+
 ## Runtime Components
 
 | Component | Responsibility |
@@ -192,8 +205,9 @@ the hour — indistinguishable, from the operator's side, from the email system 
 | `etendo.go.email.throttle.maxPerUser` | `ETGO_EMAIL_THROTTLE_MAX_PER_USER` | 50 | sending operator |
 | `etendo.go.email.throttle.maxPerTenant` | `ETGO_EMAIL_THROTTLE_MAX_PER_TENANT` | 100 | client |
 | `etendo.go.email.throttle.maxPerDomain` | `ETGO_EMAIL_THROTTLE_MAX_PER_DOMAIN` | 200 | recipient domain |
+| `etendo.go.email.throttle.maxPerTenantFreeDaily` | `ETGO_EMAIL_THROTTLE_MAX_PER_TENANT_FREE_DAILY` | 30 | client, **trial tenants only**, per 24 h (ETP-6784) |
 
-All windows are one rolling hour. Set them in the Etendo root `gradle.properties`; the defaults are
+All windows are one rolling hour, except the trial daily ceiling, which is 24 hours. Set them in the Etendo root `gradle.properties`; the defaults are
 the production values, so an environment that configures nothing behaves exactly as before this
 existed.
 
@@ -209,6 +223,37 @@ Two behaviours worth knowing:
 - **A malformed override is ignored**, with a warning logged. This is deliberate: `EmailThrottleRule`
   clamps with `Math.max(1, maxAttempts)`, so a typo parsing as `0` would silently mean *one* email
   per hour — a far worse failure than the limit staying where it was.
+
+### Trial tenants: recipients restricted to the document's contacts (ETP-6784)
+
+A trial tenant is one whose `TenantPlanService.resolvePlan` is `free`. Its document emails leave
+Etendo's sender, so the document-send family limits where they can go and how many can go:
+
+- **Recipients.** An address added in `recipientEdits` (`to.add` or `cc.add`) must be one of: the
+  business partner's own email (`C_BPartner.EM_ETGO_EMAIL`), the email of one of its active contact
+  persons, the address the document would go to anyway, or the operator's own login address
+  (`AD_User.USERNAME` when it is an email, not `AD_User.EMAIL`, which the user can edit). Stored
+  fields holding several addresses count each one, trimmed and case-insensitive
+  (`BusinessPartnerContactEmails`, shared with the portal link renewal rule of ETP-6209).
+- **Refusal.** One address outside the set refuses the whole send: HTTP 400, `VALIDATION_FAILED`,
+  `reasonCode: RECIPIENT_NOT_CONTACT`. Nothing is sent, and the response and the WARN log name no
+  address, so they cannot be used to find out which addresses are contacts. Removing recipients is
+  never refused. The rule runs in `DefaultDocumentSendEmailContract.resolveRecipient`, so the SPA,
+  the MCP tool `etendo_send_document_email` and direct API calls all meet it.
+- **Daily ceiling.** On top of the hourly rules, a trial tenant has 30 sends per 24 hours
+  (`etendo.go.email.throttle.maxPerTenantFreeDaily`). Over it the usual `THROTTLED` (429) answer
+  applies.
+- **Fail closed.** `resolvePlan` degrades to `free` when the plan cannot be read, and unreadable
+  contacts leave only the base and operator addresses. Paying tenants are unchanged.
+
+Not covered here, marked in code and tracked in `follow-ups.md`:
+
+- follow-up: Verify non-contact recipient addresses for trial tenants. A trial user can still create
+  a business partner or contact with any address and send to it, within the daily ceiling.
+- follow-up: Alert on document email abuse signals. Each refusal logs one WARN line and each
+  over-limit send leaves a `THROTTLED` audit row, but no monitor alerts on them yet.
+- follow-up: Rate-limit invalid document download tokens. The `document-download` links are signed
+  and work without a session by design; failed attempts are not counted.
 
 `EmailSafetyStore` is the persistence boundary for:
 
@@ -294,7 +339,11 @@ Email delivery failure is audited and must not roll back registration, onboardin
 ### Email ownership confirmation and its fail-open rule (ETP-4798)
 
 `/sws/go/register` still returns a usable session token — the account exists and can call `/me`,
-`/verify-email/resend` and `/logout`. What an unconfirmed address blocks is entering onboarding at
+`/verify-email/resend` and `/logout`. That session, the legacy token and any password set before the
+confirmation live only until the address is first proven: confirming (`/session/link`,
+`/verify-email` or an SSO sign-in) revokes every session of the account and drops those credentials
+(ETP-6778), so whoever registered somebody else's address does not keep access when its owner
+confirms. What an unconfirmed address blocks is entering onboarding at
 all: the web client lands on a confirm-your-email wall instead of step 1, and the backend
 independently refuses the one irreversible, costly step (creating the tenant) with
 `403 EMAIL_NOT_VERIFIED`. The wall is UX; the 403 is the gate, and it stands on its own for a
@@ -338,6 +387,14 @@ tampering, just an impatient user waiting on a slow mail. Regression-tested by
 SSO accounts are born confirmed, and signing in through the identity provider clears any
 confirmation still pending on that address — the assertion is stronger proof of ownership than a
 link we mailed.
+
+**Second gate: entering a tenant (ETP-6778).** Environments are matched to an account by email, so
+an `AD_User` that exists before its person registers can be entered by whoever typed that address,
+and the Etendo JWT, OAuth2 tokens and API keys minted there outlive any session revocation. While
+the address is pending (same predicate as above), `GET /environments` lists nothing and
+`POST /session/environment` and `GET /login` answer `403 EMAIL_NOT_VERIFIED`. Unlike the onboarding
+gate this one **fails closed**: an error while reading the state answers 500, never entry, because
+what it guards hands out credentials rather than starting a costly step.
 
 ## Built-In v1 Contracts
 

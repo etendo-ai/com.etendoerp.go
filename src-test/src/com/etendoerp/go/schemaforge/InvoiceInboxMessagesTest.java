@@ -174,6 +174,70 @@ class InvoiceInboxMessagesTest {
     }
   }
 
+  // ---------------------------------------------------------------- ETP-6843 exists keys
+
+  @Test
+  void theVendorAndProductExistsMessagesAnswerWithTheirEnglishDefaultsAndNoPlaceholder() {
+    try (MockedStatic<OBMessageUtils> utils = mockStatic(OBMessageUtils.class)) {
+      String vendor = InvoiceInboxMessages.text(InvoiceInboxMessages.VENDOR_EXISTS);
+      String product = InvoiceInboxMessages.text(InvoiceInboxMessages.PRODUCT_EXISTS);
+
+      assertEquals("ETGO_InvoiceInboxVendorExists", InvoiceInboxMessages.VENDOR_EXISTS);
+      assertEquals("ETGO_InvoiceInboxProductExists", InvoiceInboxMessages.PRODUCT_EXISTS);
+      assertTrue(vendor.contains("vendor") && vendor.contains("confirm again"), vendor);
+      assertTrue(product.contains("product") && product.contains("confirm again"), product);
+      assertFalse(vendor.contains("@") || product.contains("@"));
+    }
+  }
+
+  @Test
+  void theLinkedVendorAddressMessagesAnswerWithTheirEnglishDefaultsAndNoPlaceholder() {
+    try (MockedStatic<OBMessageUtils> utils = mockStatic(OBMessageUtils.class)) {
+      String notBillTo = InvoiceInboxMessages.text(InvoiceInboxMessages.VENDOR_ADDRESS_NOT_BILL_TO);
+      String notEditable = InvoiceInboxMessages.text(InvoiceInboxMessages.ADDRESS_NOT_EDITABLE);
+
+      assertEquals("ETGO_InvoiceInboxVendorAddressNotBillTo",
+          InvoiceInboxMessages.VENDOR_ADDRESS_NOT_BILL_TO);
+      assertEquals("ETGO_InvoiceInboxAddressNotEditable", InvoiceInboxMessages.ADDRESS_NOT_EDITABLE);
+      assertTrue(notBillTo.contains("invoice address") && notBillTo.contains("confirm again"), notBillTo);
+      assertTrue(notEditable.contains("linked vendor"), notEditable);
+      assertFalse(notBillTo.contains("@") || notEditable.contains("@"));
+    }
+  }
+
+  @Test
+  void theMessagesOfThisTicketHaveASpanishHint() throws Exception {
+    // the source file: the copy on the classpath is only refreshed by a build of the module
+    java.nio.file.Path source = java.nio.file.Path.of("modules/com.etendoerp.go/src/com/etendoerp/go"
+        + "/schemaforge/messages/neo_hints_es.properties");
+    org.junit.jupiter.api.Assumptions.assumeTrue(java.nio.file.Files.exists(source),
+        "run from the Etendo root");
+    java.util.Properties hints = new java.util.Properties();
+    try (java.io.Reader in = java.nio.file.Files.newBufferedReader(source,
+        java.nio.charset.StandardCharsets.UTF_8)) {
+      hints.load(in);
+    }
+    for (String key : new String[] { InvoiceInboxMessages.VENDOR_EXISTS,
+        InvoiceInboxMessages.PRODUCT_EXISTS, InvoiceInboxMessages.VENDOR_ADDRESS_NOT_BILL_TO,
+        InvoiceInboxMessages.ADDRESS_NOT_EDITABLE, InvoiceInboxMessages.VENDOR_ADDRESS_TOO_LONG }) {
+      String text = hints.getProperty(key);
+      assertTrue(text != null && !text.isBlank(), key + " has a Spanish hint");
+      assertFalse(text.contains("@") || text.contains("{"), key + " has no placeholder: " + text);
+    }
+  }
+
+  @Test
+  void theAddressTooLongMessageNamesTheFieldsToShorten() {
+    try (MockedStatic<OBMessageUtils> utils = mockStatic(OBMessageUtils.class)) {
+      String text = InvoiceInboxMessages.text(InvoiceInboxMessages.VENDOR_ADDRESS_TOO_LONG);
+
+      assertEquals("ETGO_InvoiceInboxVendorAddressTooLong", InvoiceInboxMessages.VENDOR_ADDRESS_TOO_LONG);
+      assertTrue(text.contains("too long") && text.contains("street") && text.contains("building name")
+          && text.contains("confirm again"), text);
+      assertFalse(text.contains("@"), text);
+    }
+  }
+
   @Test
   void notDiscardableCarriesTheCurrentStatus() {
     try (MockedStatic<OBMessageUtils> utils = mockStatic(OBMessageUtils.class)) {
@@ -202,8 +266,8 @@ class InvoiceInboxMessagesTest {
       }
     }
 
-    assertEquals(58, defaults.size());
-    assertEquals(58, keys.size());
+    assertEquals(64, defaults.size());
+    assertEquals(64, keys.size());
     assertEquals(keys, defaults.keySet());
   }
 

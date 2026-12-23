@@ -81,6 +81,12 @@ interface HubSpotOutboxStore {
    * account (ETP-6082). Written already sent: the record that the account is a demo's.
    */
   String DEMO_DEAL = "DEMO_DEAL";
+  /**
+   * ETP-6733 — the owner renamed a company: its deal, and its HubSpot company when that one still
+   * bears the old name, take the new one. Keyed by the environment and the instant, since a
+   * company can be renamed more than once.
+   */
+  String COMPANY_RENAMED = "COMPANY_RENAMED";
 
   /** The key of an event that happens at most once per account. */
   String ONCE = "-";
@@ -162,6 +168,17 @@ interface HubSpotOutboxStore {
    * @return the deal, or empty while it is not decided
    */
   Optional<EnvironmentDeal> findEnvironmentDeal(String accountId, String environmentId);
+
+  /**
+   * ETP-6733 — the deal an environment's events land on: its productive deal, else the deal its
+   * demo created.
+   *
+   * @param accountId     the account
+   * @param environmentId the environment
+   * @return the deal, {@code owned} when the sync created it (a booked demo's deal is
+   *     marketing's), or empty while the environment has none
+   */
+  Optional<EnvironmentDeal> findDealOfEnvironment(String accountId, String environmentId);
 
   /**
    * Counts the productive environments of an account that already have a deal.

@@ -27,7 +27,7 @@ import com.etendoerp.go.oauth2.OAuth2Utils;
 
 /**
  * Lifecycle of the backend-managed opaque session (ETP-4575): create, resolve, rotate, refresh
- * (with replay detection) and revoke.
+ * (with replay detection) and revoke, one session or every session of an account.
  *
  * <p>Only credential <b>hashes</b> are persisted; the plaintext session/refresh tokens are returned
  * once via {@link IssuedGoSession} for the cookie and never stored. Expiry is enforced on both an
@@ -289,6 +289,25 @@ public class GoSessionService {
     }
     sessionRecord.setRevoked(true);
     store.update(sessionRecord);
+  }
+
+  /**
+   * Revoke every active session of an account (ETP-6778). Used when the address of the account is
+   * first proven, so a session opened before that proof (for example the sign-up session of whoever
+   * typed the address) cannot outlive it.
+   *
+   * <p>It runs in the caller's transaction and does not commit: the caller commits it together
+   * with the change that triggered it. Once revoked, {@link #resolve} treats the session as absent
+   * and {@link #refresh} answers null and revokes the rotation family.
+   *
+   * @param accountId the {@code ETGO_ACCOUNT} id; blank revokes nothing
+   * @return how many sessions were revoked
+   */
+  public int revokeAllForAccount(String accountId) {
+    if (accountId == null || accountId.isBlank()) {
+      return 0;
+    }
+    return store.revokeAllActiveForAccount(accountId);
   }
 
   private void revokeFamily(GoSessionRecord sessionRecord) {

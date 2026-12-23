@@ -35,6 +35,7 @@ import com.etendoerp.go.payment.SubscriptionService;
 import com.etendoerp.go.schemaforge.data.Plan;
 import com.etendoerp.go.schemaforge.data.Subscription;
 import com.etendoerp.go.schemaforge.util.OwnerSupport;
+import com.etendoerp.go.usage.TenantSeatCounter;
 
 /**
  * ETP-5734 — the per-company details the "Mis empresas" page shows, appended to a
@@ -75,15 +76,14 @@ final class EnvironmentDetails {
   static final String FIELD_PLAN_BILLING_INTERVAL = "planBillingInterval";
 
   /**
-   * Counts the users the Users window lists for the client: active users that are either the
-   * tenant owner or were created through an invitation. The same structural rule as
-   * {@code UserRoleAssignmentHandler#buildContactOnlyExclusion} (ETP-5411), so a business-partner
-   * contact row never counts as a user.
+   * Counts the client's seats, with the plan's own rule ({@link TenantSeatCounter#SEAT_CONDITION}):
+   * active users that are the tenant owner or hold an invitation that was not revoked. A
+   * business-partner contact never counts (ETP-5411), and since ETP-6733 neither does a user whose
+   * invitations were all revoked, so the column matches what the user limit counts.
    */
   private static final String SQL_COUNT_USERS = "SELECT count(*) FROM ad_user u "
-      + "WHERE u.ad_client_id = :clientId AND u.isactive = 'Y' "
-      + "AND (u.em_etgo_is_owner = 'Y' "
-      + "OR EXISTS (SELECT 1 FROM etgo_invitation i WHERE i.ad_user_id = u.ad_user_id))";
+      + "WHERE u.ad_client_id = :clientId AND u.isactive = 'Y'"
+      + TenantSeatCounter.SEAT_CONDITION;
 
   private EnvironmentDetails() {
   }

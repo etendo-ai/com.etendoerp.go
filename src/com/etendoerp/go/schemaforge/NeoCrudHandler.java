@@ -19,7 +19,6 @@ package com.etendoerp.go.schemaforge;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -132,18 +131,6 @@ class NeoCrudHandler {
   static final String KEY_FIELD = "field";
   static final String KEY_HINT = "hint";
   static final String KEY_SEE_ALSO = "seeAlso";
-  private static final Set<String> CONTACTS_PRECREATE_BILLING_FIELDS = new HashSet<>(
-      Arrays.asList(
-          "priceList",
-          "paymentMethod",
-          "paymentTerms",
-          "account",
-          "customerBlocking",
-          "purchasePricelist",
-          "pOPaymentMethod",
-          "pOPaymentTerms",
-          "pOFinancialAccount",
-          "vendorBlocking"));
 
   private final NeoServlet servlet;
   private final NeoTelemetryService telemetryService;
@@ -1035,10 +1022,10 @@ class NeoCrudHandler {
     NeoCommercialLinePolicy.injectCommercialAmounts(filteredBody,
         NeoCurrencyPrecision.forWrite(adTab, filteredBody, null));
     // ETP-6481: the customization's last word on the filtered body (see the hook's javadoc).
+    // ETP-6822: the contacts pre-create billing strip moved there (BusinessPartnerHandler).
     if (handler != null) {
       handler.completeFilteredWrite(context, filteredBody);
     }
-    stripContactsPreCreateBillingDefaults(filteredBody, context, adTab);
     // Coerce String primitives injected by injectMandatoryDefaults to their correct Java types.
     // Utility.getDefault() always returns String; JsonToDataConverter has no String→BigDecimal/
     // Integer/Boolean path and falls through to return value, causing OBDal type mismatches.
@@ -1147,27 +1134,6 @@ class NeoCrudHandler {
       }
     }
   }
-
-  // Pending: move to the @NeoExtension of each entity that needs it (contacts/businessPartner)
-  // through a NeoHandler hook to strip after default injection; kept here until that hook exists
-  // (ETP-6206, skill neo-extension-migration).
-  private void stripContactsPreCreateBillingDefaults(JSONObject body, NeoContext context, Tab adTab) {
-    if (body == null || context == null || adTab == null) {
-      return;
-    }
-    if (!("contacts".equalsIgnoreCase(context.getSpecName())
-        && "businessPartner".equals(context.getEntityName())
-        && adTab.getTabLevel() != null
-        && adTab.getTabLevel() == 0)) {
-      return;
-    }
-
-    for (String key : CONTACTS_PRECREATE_BILLING_FIELDS) {
-      body.remove(key);
-      body.remove(key + "$_identifier");
-    }
-  }
-
 
   /**
    * Executes the PUT/PATCH (update) JSON service operation and returns the raw result string.
@@ -1319,7 +1285,7 @@ class NeoCrudHandler {
    * view. The caller drops the filtered field's own condition to keep its alternatives listed.
    *
    * <p>ETP-6832: the {@link NeoListContributor}s narrow it as they narrow the list page
-   * ({@link NeoListContributor#distinctNarrowing}), so a custom-field filter narrows the values too.
+   * ({@link NeoListContributor#listNarrowing}), so a custom-field filter narrows the values too.
    *
    * @param context the request context, from which the params and the customization are resolved
    */
@@ -1392,7 +1358,7 @@ class NeoCrudHandler {
       // ETP-6832: a list contributor that narrows the list page by its own parameters (custom-field
       // filters) narrows the values too; a parameter it refuses is answered below as is.
       NeoListNarrowing narrowing = NeoListNarrowing.of(searchPredicate, searchParams)
-          .and(NeoListContributors.distinctNarrowing(context));
+          .and(NeoListContributors.listNarrowing(context));
       // fetch one extra row to detect hasMore
       List<Object> results = NeoListAggregateQuery.forParams(params)
           .distinctValues(projection, narrowing.getPredicate(),

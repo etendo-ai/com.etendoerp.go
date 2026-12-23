@@ -424,6 +424,8 @@ are the contract: never rename one.
   "Enter Etendo" button.
 - **What the click does.** It calls `POST /sws/go/session/link {token}`, which:
   - spends the link (`LOGIN_LINK_INVALID` on reuse or after expiry);
+  - when the link is the token of the welcome/resend mail, also spends its email-verification copy,
+    so `POST /sws/go/verify-email` refuses it afterwards (`EMAIL_VERIFY_INVALID`, ETP-6791);
   - confirms the address, because receiving the link proved it;
   - opens a cookie session with `AUTH_METHOD = 'link'`;
   - answers like `POST /session`, plus `environment.userId`.
