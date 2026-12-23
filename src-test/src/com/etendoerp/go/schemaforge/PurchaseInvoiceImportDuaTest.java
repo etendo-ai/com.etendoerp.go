@@ -42,8 +42,12 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.openbravo.base.model.Entity;
+import org.openbravo.base.model.Property;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.datamodel.Table;
+import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.module.sii.data.AEATSIIConfig;
@@ -813,5 +817,71 @@ public class PurchaseInvoiceImportDuaTest {
     when(dal.getConnection()).thenThrow(new IllegalStateException("no connection"));
 
     assertNull(PurchaseInvoiceImportDua.checkCompletion(complete(INVOICE_ID)));
+  }
+
+  /** A DocAction button call whose record stores {@code storedAction}, as the process reads it. */
+  private NeoContext button(String name, JSONObject body, String storedAction) {
+    Tab tab = mock(Tab.class);
+    Table table = mock(Table.class);
+    when(tab.getId()).thenReturn("tab-pinv");
+    when(tab.getTable()).thenReturn(table);
+    when(table.getName()).thenReturn(Invoice.ENTITY_NAME);
+    when(dal.get(Tab.class, "tab-pinv")).thenReturn(tab);
+    when(dal.get(Invoice.ENTITY_NAME, INVOICE_ID)).thenReturn(stored);
+    Entity entity = mock(Entity.class);
+    when(stored.getEntity()).thenReturn(entity);
+    when(entity.hasProperty(DocActionResolution.PROPERTY_DOCUMENT_ACTION)).thenReturn(true);
+    when(entity.getProperty(DocActionResolution.PROPERTY_DOCUMENT_ACTION))
+        .thenReturn(mock(Property.class));
+    when(stored.get(DocActionResolution.PROPERTY_DOCUMENT_ACTION)).thenReturn(storedAction);
+    return NeoContext.builder().specName("purchase-invoice").entityName("header")
+        .httpMethod("POST").endpointType(NeoEndpointType.ACTION).fieldName(name)
+        .recordId(INVOICE_ID).adTab(tab).requestBody(body).build();
+  }
+
+  @Test
+  public void aButtonCallWithoutDocActionRunsTheStoredCompletionAndIsRefused() throws Exception {
+    storedImportDraft("F5");
+
+    assertNoImportTax(completionOf(button("documentAction", new JSONObject(), "CO"), false));
+    assertNoImportTax(completionOf(button("documentAction", null, "CO"), false));
+    assertNull(completionOf(button("documentAction", new JSONObject(), "CO"), true));
+  }
+
+  @Test
+  public void theButtonNamedByItsColumnIsRefusedToo() throws Exception {
+    storedImportDraft("F5");
+
+    assertNoImportTax(completionOf(
+        button("DocAction", new JSONObject().put("docAction", "CO"), "RE"), false));
+    assertNoImportTax(completionOf(button("DocAction", new JSONObject(), "CO"), false));
+  }
+
+  @Test
+  public void aButtonCallThatReactivatesIsNotRefused() throws Exception {
+    storedImportDraft("F5");
+
+    assertNull(completionOf(button("documentAction", new JSONObject(), "RE"), false));
+    assertNull(completionOf(
+        button("DocAction", new JSONObject().put("docAction", "RE"), "CO"), false));
+  }
+
+  @Test
+  public void theDetailConfirmFormIsRefused() throws Exception {
+    storedImportDraft("F5");
+    JSONObject body = new JSONObject().put("fieldValues",
+        new JSONObject().put("documentAction", "CO"));
+
+    assertNoImportTax(completionOf(button("documentAction", body, "CO"), false));
+  }
+
+  /** Same as the exchange-rate guard: an action that cannot be resolved is not a completion. */
+  @Test
+  public void aButtonCallWhoseActionCannotBeResolvedIsNotRefused() throws Exception {
+    storedImportDraft("F5");
+    NeoContext context = button("documentAction", new JSONObject(), "CO");
+    when(dal.get(Tab.class, "tab-pinv")).thenReturn(null);
+
+    assertNull(completionOf(context, false));
   }
 }

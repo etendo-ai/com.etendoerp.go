@@ -167,7 +167,7 @@ final class PurchaseInvoiceImportDua {
    * @return the 422 refusal, or {@code null}
    */
   static NeoResponse checkCompletion(NeoContext context) {
-    if (context == null || !InvoiceCalloutHelper.isInvoiceCompleteAction(context)) {
+    if (context == null || !completes(context)) {
       return null;
     }
     Invoice stored = readInvoice(context.getRecordId());
@@ -185,6 +185,18 @@ final class PurchaseInvoiceImportDua {
       log.debug("[ETP-6284] Could not attach the hint: {}", e.getMessage());
     }
     return refusal;
+  }
+
+  /**
+   * Whether the request ends up completing the invoice: the forms the header completes itself
+   * ({@link InvoiceCalloutHelper#isInvoiceCompleteAction}), or the DocAction button, under its
+   * field or its column name, when the action that will really run is CO — a call without
+   * {@code docAction} runs the stored one. The predicate is the one of the exchange-rate guard,
+   * structural despite its name; an action it cannot resolve reads as not completing.
+   */
+  private static boolean completes(NeoContext context) {
+    return InvoiceCalloutHelper.isInvoiceCompleteAction(context)
+        || DocumentRateGuards.orderCompletesThroughAction(context);
   }
 
   /**
