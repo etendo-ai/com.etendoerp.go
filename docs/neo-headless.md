@@ -12672,7 +12672,9 @@ pass, so there the body holds exactly what the caller sent. MCP `etendo_create` 
 (`"neo.clientProvidedFields"`): a `Set<String>` of the DAL property names the agent itself sent,
 snapshotted before defaults. It is the only setter. A customization reads "explicit" as: attribute
 present → the set contains the key; attribute absent → `body.has(key)`. Readers:
-`ContactTypeRules#isExplicit` (contact types, below) and `PaymentTermHandler#isCallerValue`
+`ContactTypeRules#isExplicit` (contact types, below), `VerifactuInvTypeGuard` (ETP-6419: only a
+VERI\*FACTU type the caller sent is judged on a create, not the defaulted `F1`) and
+`PaymentTermHandler#isCallerValue`
 (ETP-5978, §5.3.5 — which also treats a key listed in `NeoContext#getFallbackDefaults()` as not
 sent, and drops the days-derived fields the MCP defaults pass filled). Updates never need it (no defaults pass runs on PATCH/PUT or on
 MCP `etendo_update`, so the body handed to the pre-hook is exactly what the caller sent).
@@ -19110,7 +19112,10 @@ neither set. A code outside the set answers 422 and nothing is stored:
 messageParams:{field, value, allowed:[...]}}`, where `allowed` (and the English `message`) list the
 set for that invoice's document type. The sent value is trimmed, a `{id}` reference object is
 accepted, and the comparison is case-sensitive; a blank or `null` value is left alone. `POST` is
-always checked; `PUT`/`PATCH` are refused only when the value **differs** from the stored one, so a
+checked whenever the caller sent the field: MCP `etendo_create` fills the AD default `F1` before the
+pre-hook, so there `NeoContext.ATTR_CLIENT_PROVIDED_FIELDS` (§5.3.6) decides, and a rectificative
+created without `etvfacInvType` is accepted as on REST (QA CP-12) while an `F1`/`F3` the agent sent
+is still refused. `PUT`/`PATCH` are refused only when the value **differs** from the stored one, so a
 Classic draft that already holds `F3` stays editable and echoing it back passes — unless the same
 body also moves the invoice to another `transactionDocument`: then the echoed value is checked
 against the new type's set (echoing `R1` while switching a rectificative to an ordinary type is
