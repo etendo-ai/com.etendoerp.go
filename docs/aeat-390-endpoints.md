@@ -165,7 +165,8 @@ A `NO_BOX` with a `rate` means that the file cannot be generated. That only hold
 design on, whose beans the layout describes: the 2012 and 2013 beans have setters for rates it does
 not know (8 %, 18 %), so for a `layoutYear` before 2014 the payload carries the `NO_BOX` without
 `rate` and `taxes`, once per parameter (`Fiscal390BoxesCalculator.warningsFor`), and the file is
-neither blocked nor refused up front.
+neither blocked nor refused up front. A rate those beans have no setter for either (such as 0 %)
+still makes the classic report abort, and the answer is a `500`.
 
 ### Computed boxes (`Fiscal390DerivedBoxes`, the single place)
 
@@ -701,7 +702,7 @@ file, or the AEAT rejects it; otherwise it is a **warning**.
 | `INACTIVE_TAX_WITH_OPERATIONS` `{tax, invoices}` | warn | an inactive `C_Tax` linked to this report by `OBTL_Tax_Parameter` with posted invoices in the exercise: classic `get390TaxesOrderByRate` reads active taxes only, so they are silently left out | — |
 | `NAME_TRUNCATED` `{field, limit, label?}` | warn | `AEAT390String` cuts: razón social 37, first name / each surname 15, natural-person representative 37 (only with a NIF), legal representative 36 (first 3 by line, `label` = NIF). Measured on what the file keeps (upper case, accents folded, `[^A-Z0-9. ]` dropped) | organization `identity` / `modelo390` |
 | `BOX98_WITH_96_97` | warn | AEAT instructions: [98] empty when [96] or [97] has an amount | box [98] |
-| `NO_BOX` `{parameter, rate, taxes?}` | block with a `rate`, warn without one | calculator warning: a figure the form has no box for (kept in the totals). With a `rate` classic aborts, as with `UNSUPPORTED_RATE`; `taxes` = the names of the taxes. Without one classic still generates the file. Before the 2014 design there is never a `rate` | — |
+| `NO_BOX` `{parameter, rate, taxes?}` | block with a `rate`, warn without one | calculator warning: a figure the form has no box for (kept in the totals). With a `rate` classic aborts, as with `UNSUPPORTED_RATE`; `taxes` = the names of the taxes. Without one classic still generates the file. Before the 2014 design the `rate` is dropped, so it only warns, but a rate the classic beans have no setter for (such as 0 %) still aborts with a `500` | — |
 
 The SII-active warning stays on the catalog activation (not repeated as an incident).
 
