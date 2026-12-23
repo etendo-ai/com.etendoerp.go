@@ -163,6 +163,11 @@ public final class RoleAccessMatrix {
    *   Shipment" / "Return Receipt") show instead.</li>
    * </ul>
    *
+   * <p>ETP-6950 — "Attribute Definition" ({@code E11131F8352E47E9826C396673C9C337}): the internal
+   * window behind the {@code attribute-definition} spec, never opened as a page of its own; its
+   * definitions are managed in Settings &gt; Custom fields. Excluded here instead of revoking its
+   * access because that spec is authorized through the window's {@code AD_Window_Access}.
+   *
    * <p>Note {@code Set.of(...)} rejects {@code contains(null)} with an NPE rather than returning
    * {@code false}, so callers must guard the id before probing this set.
    */
@@ -177,7 +182,8 @@ public final class RoleAccessMatrix {
       "121",
       "82922976BB524D1BAA3CF8462B9219FE",
       "C50A8AEE6F044825B5EF54FAAE76826F",
-      "FF808081330213E60133021822E40007");
+      "FF808081330213E60133021822E40007",
+      "E11131F8352E47E9826C396673C9C337");
 
   /**
    * ETP-5071 — proxy {@code AD_Window_ID} standing in for "Monitor Fiscal" in the {@code matrix}.

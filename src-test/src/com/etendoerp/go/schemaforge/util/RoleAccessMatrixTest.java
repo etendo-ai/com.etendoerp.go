@@ -244,10 +244,16 @@ class RoleAccessMatrixTest {
   }
 
   @Test
-  @DisplayName("ETP-5592: the Calendar's Open/Close Period Control tab window is UI-hidden (11 ids)")
+  @DisplayName("ETP-5592: the Calendar's Open/Close Period Control tab window is UI-hidden")
   void testPeriodControlWindowIsUiExcluded() {
     assertTrue(RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS.contains("E66E701CCBA14B8BA480CBDE37C50D7A"));
-    assertEquals(11, RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS.size());
+  }
+
+  @Test
+  @DisplayName("ETP-6950: the internal Attribute Definition window is UI-hidden (12 ids)")
+  void testAttributeDefinitionWindowIsUiExcluded() {
+    assertTrue(RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS.contains("E11131F8352E47E9826C396673C9C337"));
+    assertEquals(12, RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS.size());
   }
 
   @Test
