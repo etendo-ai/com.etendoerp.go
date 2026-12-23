@@ -1606,7 +1606,9 @@ public class McpToolRouter {
     if (McpDefaultsView.isGroupingView(view) && neoResponse.getHttpStatus() < 400
         && neoResponse.getBody() != null) {
       java.util.Set<String> editable =
-          McpQuerySupport.editablePropertyNames(sfEntity, adTab);
+          McpQuerySupport.propertyNames(sfEntity, adTab, McpFieldView::isEditable);
+      McpDefaultsView.blankMissing(neoResponse.getBody(),
+          McpQuerySupport.propertyNames(sfEntity, adTab, McpFieldView::isCallerRequired));
       neoResponse = NeoResponse.ok(
           McpDefaultsView.apply(neoResponse.getBody(), editable, view));
     }

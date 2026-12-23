@@ -7836,7 +7836,10 @@ metadata.
   It changes the advice, never the contract: the raw `required` (AD NOT NULL) is left as it is and
   no write-side check is relaxed. Ignored on buttons. Applied before the precondition overlay
   (`ETGO_SF_ENTITY.preconditions`), which can still force `userRequired:true`. An absent key leaves
-  the derived flag standing. Meant for the field level — at entity/spec level it would set the flag
+  the derived flag standing. `true` is for the opposite case, a mandatory field whose AD default
+  resolves to nothing over the API: `manual-journals/gLJournal.description` (default `@DESCRIPTION0@`,
+  ETP-6110). `etendo_defaults` with `view:"grouped"` or `"minimal"` then lists the field in
+  `metadata.unresolvedFields` when it has no value for it. Meant for the field level — at entity/spec level it would set the flag
   on every field of the scope.
 - `reason` — **mandatory** whenever the section is present, and non-blank. Every row of this section
   asserts that the shared curation is wrong for agent use; that claim has to be auditable on the row
@@ -7869,7 +7872,7 @@ low-risk path: MCP-only, blast radius of one entity. Only `bpLocation` carries i
 single source of `visibility` / `included` / `readOnly` / `businessCritical` / `isEditable` for the
 places
 that previously derived them independently — `McpSchemaFieldBuilder.loadFieldMetadata`
-(`etendo_schema`), `McpQuerySupport.editablePropertyNames` (`etendo_selectors`, which computed its own
+(`etendo_schema`), `McpQuerySupport.propertyNames` (`etendo_selectors`, which computed its own
 `isIncluded && !isReadOnly`) and `McpResourceProvider`. Without it an override honoured by only the
 first reader would have `etendo_schema` and `etendo_selectors` contradicting each other about the same
 field. A field that neither the row nor the override classifies still reports **no** `visibility`

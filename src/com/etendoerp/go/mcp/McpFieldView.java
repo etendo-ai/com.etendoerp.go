@@ -34,7 +34,7 @@ import com.etendoerp.go.schemaforge.data.SFField;
  *   <li>{@link McpSchemaFieldBuilder#loadFieldMetadata} read {@code getVisibility()},
  *       {@code isBusinessCritical()} and {@code isReadOnly()} — this is what {@code etendo_schema}
  *       reports and what {@code McpToolRouter}'s method gate reads;</li>
- *   <li>{@link McpQuerySupport#editablePropertyNames} ignored {@code visibility} entirely and
+ *   <li>{@link McpQuerySupport#propertyNames} ignored {@code visibility} entirely and
  *       computed {@code isIncluded && !isReadOnly} instead — {@code etendo_selectors}' notion of
  *       editable;</li>
  *   <li>{@link McpResourceProvider} read {@code isReadOnly()} for the resource field list.</li>
@@ -202,6 +202,14 @@ final class McpFieldView {
   }
 
   /**
+   * @return whether the field is editable and its override states {@code userRequired:true}: the
+   *         caller must send it although AD has a default for it (ETP-6110)
+   */
+  boolean isCallerRequired() {
+    return isEditable() && Boolean.TRUE.equals(userRequired);
+  }
+
+  /**
    * Whether the agent may supply this field.
    *
    * <p><b>{@code ISINCLUDED} and {@code VISIBILITY} are different axes, and this section may only
@@ -219,7 +227,7 @@ final class McpFieldView {
    * the instance already carry {@code ISINCLUDED = 'Y'}, and no row exists in either combination
    * where the visibility branch and the fallback disagree.</p>
    *
-   * <p><b>Scope.</b> The one consumer of this is {@link McpQuerySupport#editablePropertyNames},
+   * <p><b>Scope.</b> The one consumer of this is {@link McpQuerySupport#propertyNames},
    * read by {@code McpToolRouter} for {@link McpDefaultsView#apply} — the {@code etendo_defaults}
    * grouped/minimal split between {@code confirm} and {@code systemManaged}. It is purely
    * presentational and gates no write; {@link #isIncluded()} is what gates the write, since

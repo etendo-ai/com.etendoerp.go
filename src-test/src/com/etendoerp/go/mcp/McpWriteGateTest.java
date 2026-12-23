@@ -1684,4 +1684,33 @@ class McpWriteGateTest {
         Arguments.of("lastShipment", true, null, "{\"lastShipment\":\"SH-1\"}",
             proxy + "lastShipment.id='SH-1'"));
   }
+
+  // ── caller-required names (ETP-6110) ──────────────────────────────────
+
+  @Nested
+  @DisplayName("caller-required property names (ETP-6110)")
+  class CallerRequiredNames {
+
+    /** A curated row carrying its own {@code MCP_CONFIG}, or none when {@code null}. */
+    private void row(String property, Boolean readOnly, String fieldConfig) {
+      declareProperty(property, property);
+      curate(property, Boolean.TRUE, readOnly, null, null);
+      SFField row = curatedRows.get(curatedRows.size() - 1);
+      when(row.get(McpEntityConfig.PROPERTY_MCP_CONFIG)).thenReturn(fieldConfig);
+    }
+
+    @Test
+    @DisplayName("only an editable field whose MCP_CONFIG states userRequired:true")
+    void onlyEditableAndExplicitlyRequired() {
+      String required = "{\"fields\":{\"userRequired\":true,\"reason\":\"fixture\"}}";
+      row("description", Boolean.FALSE, required);
+      row("notRequired", Boolean.FALSE,
+          "{\"fields\":{\"userRequired\":false,\"reason\":\"fixture\"}}");
+      row("unconfigured", Boolean.FALSE, null);
+      row("locked", Boolean.TRUE, required);
+
+      assertEquals(Set.of("description"),
+          McpQuerySupport.propertyNames(specEntity(), adTab, McpFieldView::isCallerRequired));
+    }
+  }
 }
