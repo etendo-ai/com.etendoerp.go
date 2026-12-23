@@ -77,6 +77,7 @@ final class InvoiceInboxMessages {
   static final String MISSING_EXCHANGE_RATE = "ETGO_InvoiceInboxMissingExchangeRate";
   static final String VENDOR_ADDRESS_MISSING = "ETGO_InvoiceInboxVendorAddressMissing";
   static final String VENDOR_ADDRESS_INCOMPLETE = "ETGO_InvoiceInboxVendorAddressIncomplete";
+  static final String VENDOR_ADDRESS_TOO_LONG = "ETGO_InvoiceInboxVendorAddressTooLong";
   static final String VENDOR_EXISTS = "ETGO_InvoiceInboxVendorExists";
   static final String PRODUCT_EXISTS = "ETGO_InvoiceInboxProductExists";
   static final String CONFIRM_FAILED = "ETGO_InvoiceInboxConfirmFailed";
@@ -166,6 +167,9 @@ final class InvoiceInboxMessages {
           + "confirm again."),
       Map.entry(VENDOR_ADDRESS_INCOMPLETE, "The address of the new vendor is incomplete. Fill in the "
           + "missing address fields of the vendor and confirm again."),
+      Map.entry(VENDOR_ADDRESS_TOO_LONG, "The address of the new vendor is too long for the "
+          + "address fields. Shorten the street, number or building name of the vendor and confirm "
+          + "again."),
       Map.entry(CONFIRM_FAILED, "The invoice could not be created: @reason@"),
       Map.entry(CONFIRM_ATTACH_FAILED, "The original file could not be attached to the invoice."),
       Map.entry(CONFIRM_TOTAL_MISMATCH, "Internal totals divergence: the invoice total (@invoice@) "
