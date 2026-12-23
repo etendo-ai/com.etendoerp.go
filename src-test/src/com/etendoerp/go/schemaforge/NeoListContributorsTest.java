@@ -30,6 +30,7 @@ import static org.mockito.Mockito.when;
 import java.util.List;
 import java.util.Map;
 
+import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
 import org.mockito.InOrder;
 
@@ -206,6 +207,14 @@ public class NeoListContributorsTest {
   @Test
   public void theDefaultListNarrowingIsNone() {
     assertSame(NeoListNarrowing.none(), new NeoListContributor() { }.listNarrowing(CONTEXT));
+  }
+
+  @Test
+  public void byDefaultAContributorServesNoCriteriaConditions() {
+    NeoListContributor plain = new NeoListContributor() { };
+
+    assertNull(plain.criteriaKey());
+    thrown(UnsupportedOperationException.class, () -> plain.criteriaPredicate(CONTEXT, new JSONObject(), 0));
   }
 
   private static <T extends Throwable> T thrown(Class<T> type, Runnable action) {
