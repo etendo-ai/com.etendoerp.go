@@ -45,6 +45,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -1808,12 +1810,14 @@ class McpToolRouterSupportTest {
       assertEquals("Business Partner", result.getString("label"));
     }
 
-    @Test
-    void nonForeignKeyFieldHasOtherType() throws Exception {
+    /** ETP-6110: the 422 names the type the schema names, not "other". */
+    @ParameterizedTest(name = "reference {0} is {1}")
+    @CsvSource({ "10, string", "22, number", "12, number", "20, boolean" })
+    void nonForeignKeyFieldHasTheSchemaType(String referenceId, String type) throws Exception {
       org.openbravo.model.ad.datamodel.Column col = mock(org.openbravo.model.ad.datamodel.Column.class);
       org.openbravo.model.ad.domain.Reference ref = mock(org.openbravo.model.ad.domain.Reference.class);
       when(col.getReference()).thenReturn(ref);
-      when(ref.getId()).thenReturn("10"); // String
+      when(ref.getId()).thenReturn(referenceId);
       when(col.getDBColumnName()).thenReturn("Name");
       when(col.getName()).thenReturn("Name");
 
@@ -1821,7 +1825,7 @@ class McpToolRouterSupportTest {
 
       JSONObject result = McpToolRouterSupport.buildMissingFieldInfo(col, "name", selectorRefs);
 
-      assertEquals("other", result.getString("type"));
+      assertEquals(type, result.getString("type"));
       assertFalse(result.has("hasSelector"));
     }
   }

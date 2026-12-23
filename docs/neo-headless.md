@@ -7746,6 +7746,18 @@ no-op, no failing test and no log line. `ALWAYS_READABLE_PROPS` therefore holds 
 only — deliberately not merged into `apiKeyToPropName`, or `remapApiKeys` would turn a client-sent
 `created` into a writable `creationDate` on the write path.
 
+**In MCP (ETP-6105).** `etendo_schema` with `view:"full"` publishes `created` and `updated` as
+read-only `datetime` fields on every traceable entity; `view:"create"` does not. `etendo_list` and
+`etendo_get` also take `creationDate` in `fields` and answer it under that name, as filters and
+`orderBy` already did. A date without time means 00:00 in a filter, so `lte` or `between` leave out
+that day's records: use `lt` with the next day. Rows a customization serves itself may not carry the
+dates (`product/price` and `product/stock` have only `updated`; `financial-account/accountingConfiguration`
+and `general-ledger-configuration/General` have neither): there the name comes back in
+`unknownFields`, and a filter or sort on it is refused with 422 and the available names. A write that sends `created`, `creationDate`,
+`createdBy` or `updatedBy` is refused with 422 `read_only_field` (`McpQuerySupport.writeGate`);
+before, `etendo_create` stored the creation date it was sent. `updated` is still accepted: it is the
+concurrency token of `etendo_update`.
+
 **Keys a customization injects are declared by it (ETP-5576).** A key added to every GET record by a
 handler's `afterHandle()` — not an `ETGO_SF_FIELD`, so `NeoFieldFilter` does not know it — hit the
 same self-contradiction: `fields:["followUp"]` on an invoice returned the value **and** listed it in
@@ -7830,8 +7842,11 @@ metadata.
   It changes the advice, never the contract: the raw `required` (AD NOT NULL) is left as it is and
   no write-side check is relaxed. Ignored on buttons. Applied before the precondition overlay
   (`ETGO_SF_ENTITY.preconditions`), which can still force `userRequired:true`. An absent key leaves
-  the derived flag standing. Meant for the field level — at entity/spec level it would set the flag
-  on every field of the scope.
+  the derived flag standing. `true` is for the opposite case, a mandatory field whose AD default
+  resolves to nothing over the API: `manual-journals/gLJournal.description` (default `@DESCRIPTION0@`,
+  ETP-6110). `etendo_defaults` with `view:"grouped"` or `"minimal"` then lists the field in
+  `metadata.unresolvedFields` when it has no value for it. Meant for the field level — at entity/spec
+  level it would set the flag on every field of the scope.
 - `reason` — **mandatory** whenever the section is present, and non-blank. Every row of this section
   asserts that the shared curation is wrong for agent use; that claim has to be auditable on the row
   that makes it.
@@ -7863,7 +7878,7 @@ low-risk path: MCP-only, blast radius of one entity. Only `bpLocation` carries i
 single source of `visibility` / `included` / `readOnly` / `businessCritical` / `isEditable` for the
 places
 that previously derived them independently — `McpSchemaFieldBuilder.loadFieldMetadata`
-(`etendo_schema`), `McpQuerySupport.editablePropertyNames` (`etendo_selectors`, which computed its own
+(`etendo_schema`), `McpQuerySupport.propertyNames` (`etendo_selectors`, which computed its own
 `isIncluded && !isReadOnly`) and `McpResourceProvider`. Without it an override honoured by only the
 first reader would have `etendo_schema` and `etendo_selectors` contradicting each other about the same
 field. A field that neither the row nor the override classifies still reports **no** `visibility`
@@ -14098,7 +14113,9 @@ period's flag overwrites the main one. Totals are identical either way.
 `document_type`, `docbasetype`, `isreturn`, `doc_window`, `doc_record_id`, `doc_query_key`,
 `doc_query_value`, `record_id`, `ad_table_id`, and `entry_description` when `showEntryDescription`
 is true) and a `lines` array (`account_no`, `account_name`, `amtacctdr`, `amtacctcr`, plus
-`bpname`/`productname`/`projectname`/`costcentername` when `showDimensions` is true). `doc_window`
+`bpname`/`productname`/`projectname`/`costcentername` when `showDimensions` is true). `lines` lists
+the debit lines first, then the credit lines, each group in posting order, as in the SPA (ETP-6164);
+a negative debit stays with the debits. `doc_window`
 is the NEO spec name of the entry's source document, so an MCP caller reads it with
 `etendo_get(spec: doc_window, id: doc_record_id)`.
 
