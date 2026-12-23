@@ -14104,7 +14104,9 @@ period's flag overwrites the main one. Totals are identical either way.
 `document_type`, `docbasetype`, `isreturn`, `doc_window`, `doc_record_id`, `doc_query_key`,
 `doc_query_value`, `record_id`, `ad_table_id`, and `entry_description` when `showEntryDescription`
 is true) and a `lines` array (`account_no`, `account_name`, `amtacctdr`, `amtacctcr`, plus
-`bpname`/`productname`/`projectname`/`costcentername` when `showDimensions` is true). `doc_window`
+`bpname`/`productname`/`projectname`/`costcentername` when `showDimensions` is true). `lines` lists
+the debit lines first, then the credit lines, each group in posting order, as in the SPA (ETP-6164);
+a negative debit stays with the debits. `doc_window`
 is the NEO spec name of the entry's source document, so an MCP caller reads it with
 `etendo_get(spec: doc_window, id: doc_record_id)`.
 
