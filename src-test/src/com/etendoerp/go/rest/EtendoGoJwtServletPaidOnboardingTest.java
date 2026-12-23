@@ -31,6 +31,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -65,6 +66,7 @@ import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.enterprise.Organization;
 
+import com.etendoerp.go.accounts.AccessGrantService;
 import com.etendoerp.go.onboarding.OnboardingForceTestModeService;
 import com.etendoerp.go.payment.CheckoutRequestStore;
 import com.etendoerp.go.payment.ProvisioningFailureReason;
@@ -294,6 +296,45 @@ public class EtendoGoJwtServletPaidOnboardingTest extends EtendoGoJwtServletTest
 
       transactions.verify(() -> EtendoGoDalHelper.rollbackDalChanges(eq(DRAFT_CLEAR_STEP),
           eq(refused), any()));
+    }
+  }
+
+  /**
+   * An internal signup account's demo can be replaced any number of times, and each replacement is
+   * built from the draft: the onboarding that creates its environment must leave it in place.
+   */
+  @Test
+  public void aReplaceableSignupAccountKeepsItsDraft() throws Exception {
+    assertDraftCleared("agent", true, false);
+  }
+
+  /** A customer's demo is never replaced, and a later purchase must not read the demo's data. */
+  @Test
+  public void aCustomersSignupAccountHasItsDraftCleared() throws Exception {
+    assertDraftCleared("web", false, true);
+  }
+
+  /** An internal account registered by the app cannot be replaced through the API either. */
+  @Test
+  public void anInternalAppAccountHasItsDraftCleared() throws Exception {
+    assertDraftCleared(null, true, true);
+  }
+
+  private void assertDraftCleared(String channel, boolean internal, boolean cleared)
+      throws Exception {
+    Account account = mock(Account.class);
+    when(account.get(SignupAccountDalHelper.PROPERTY_SIGNUP_CHANNEL)).thenReturn(channel);
+    when(account.getEmail()).thenReturn("owner@example.com");
+    try (var context = mockStatic(OBContext.class);
+         var grants = mockStatic(AccessGrantService.class);
+         var dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      grants.when(() -> AccessGrantService.isAllowedEmail("owner@example.com"))
+          .thenReturn(internal);
+
+      invokeClearOnboardingDraft(account);
+
+      dal.verify(() -> EtendoGoJwtDalHelper.updateOnboardingDraft(account, null),
+          cleared ? times(1) : never());
     }
   }
 
