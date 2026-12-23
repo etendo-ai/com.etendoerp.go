@@ -71,7 +71,7 @@ runs:
       shell: bash
       env:
         BITBUCKET_SSH_KEY: ${{ inputs.bitbucket_ssh_key }}
-        ETENDOBOT_TOKEN: ${{ inputs.etendobot_token }}
+        ETENDO_AI_BOT_TOKEN: ${{ inputs.etendobot_token }}
         CORE_BRANCH: ${{ inputs.core_branch }}
         MODULE_BRANCH: ${{ inputs.module_branch }}
       run: |
@@ -93,7 +93,7 @@ runs:
           base="$(sed -n "s/^${name}=//p" com.etendoerp.go/jenkinsExtraModulesBranches.txt 2>/dev/null | head -1)"
           base="${base:-$CORE_BRANCH}"
           case "$url" in
-            git@github.com:*) url="https://x-access-token:${ETENDOBOT_TOKEN}@github.com/${url#git@github.com:}" ;;
+            git@github.com:*) url="https://x-access-token:${ETENDO_AI_BOT_TOKEN}@github.com/${url#git@github.com:}" ;;
           esac
           if [ -n "$try_branch" ] && git clone -q --depth 1 --branch "$try_branch" "$url" "$name" 2>/dev/null; then
             echo "$name: $try_branch"
@@ -110,11 +110,11 @@ runs:
       id: sf
       shell: bash
       env:
-        ETENDOBOT_TOKEN: ${{ inputs.etendobot_token }}
+        ETENDO_AI_BOT_TOKEN: ${{ inputs.etendobot_token }}
         MODULE_BRANCH: ${{ inputs.module_branch }}
         BASE_REF: ${{ inputs.base_ref }}
       run: |
-        repo="https://x-access-token:${ETENDOBOT_TOKEN}@github.com/etendo-ai/etendo_schema_forge.git"
+        repo="https://x-access-token:${ETENDO_AI_BOT_TOKEN}@github.com/etendo-ai/etendo_schema_forge.git"
         case "$BASE_REF:$MODULE_BRANCH" in
           main:*|*:main|*:hotfix/*) fallback=main ;;
           *) fallback=develop ;;
@@ -217,7 +217,7 @@ runs:
       env:
         NEXUS_USER: ${{ inputs.nexus_user }}
         NEXUS_PASSWORD: ${{ inputs.nexus_password }}
-        ETENDOBOT_TOKEN: ${{ inputs.etendobot_token }}
+        ETENDO_AI_BOT_TOKEN: ${{ inputs.etendobot_token }}
       run: |
         cat > gradle.properties <<EOF
         context.name=etendo
@@ -229,8 +229,8 @@ runs:
         bbdd.password=tad
         nexusUser=${NEXUS_USER}
         nexusPassword=${NEXUS_PASSWORD}
-        githubUser=etendobot
-        githubToken=${ETENDOBOT_TOKEN}
+        githubUser=EtendoAI-bot
+        githubToken=${ETENDO_AI_BOT_TOKEN}
         ETENDO_HOST=http://localhost:8080/etendo
         docker_com.etendoerp.go=true
         etendo.go.email.provider.enabled=true
