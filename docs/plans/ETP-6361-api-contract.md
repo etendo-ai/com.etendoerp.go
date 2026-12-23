@@ -204,9 +204,9 @@ without the flag. Errors: 422 `invalid_value` (too long), 422 `unknown_region`, 
 `region_country_mismatch` (`error.field = region`). They are stored in `vendor.extracted` together with
 `regionName` and echoed in the document read. On confirm, with the flag ON and an explicit `buildingNumber`,
 the contact address uses it instead of splitting the address line (a `buildingName` alone still splits the
-line into street and number and is sent as typed; the address is also sent with `name` = `"<city>, <address line 1>"` as the app's editor does, so it is never stored as `.`, ETP-6843 CP-30; capped at 60 characters, the `C_BPartner_Location.NAME` length: when the joined text is longer, the city is kept and the line is cut to `60 - len(city) - 2` characters, trailing spaces and commas removed, the line is dropped with its separator when nothing is left, a city of 58+ characters is cut to 60, no city: the line cut to 60. `InvoiceInboxConfirmSeeds.locationName`; the SPA mirror is `purchaseInvoiceDescriptor.js`); `region` is always seeded when it is
+line into street and number and is sent as typed; the address is also sent with `name` = `"<city>, <address line 1>"` as the app's editor does, so it is never stored as `.`, ETP-6843 CP-30; capped at 60 characters, the `C_BPartner_Location.NAME` length: when the joined text is longer, the city is kept and the line is cut to `60 - len(city) - 2` characters, trailing blanks, commas, semicolons, colons, periods, hyphens and dashes removed (ETP-6843), the line is dropped with its separator when nothing is left, a city of 58+ characters is cut to 60, no city: the line cut to 60. `InvoiceInboxConfirmSeeds.locationName`; the SPA mirror is `purchaseInvoiceDescriptor.js`); `region` is always seeded when it is
 still valid for the country (a stale one is left out). The country is the typed `countryName` (else the
-read `country`). `countryName` accepts, exactly: the ISO code, the (translated) name or label as before, or the explicit
+read `country`). `countryName` accepts, exactly: the ISO code, the printed aliases `UK` (-> `GB`) and `EL` (-> `GR`) (ETP-6843: case-insensitive, trimmed, dots ignored; the code alone; the twin of the SPA's `CODE_ALIASES`), the (translated) name or label as before, or the explicit
 marker `id:<c_country_id>` with the exact id of an ACTIVE country (what the SPA stores for a country whose
 label maps to no ISO code, locale independent; e.g. `id:105`). The marker is case-sensitive, trimmed as a
 whole, with nothing between `id:` and the id. A BARE id (`106`, `100`, a postal fragment) is NOT a country:
@@ -289,6 +289,11 @@ OFF. If creating the address still fails with the flag ON, the row gets `ERROR_D
 `{"code":"vendor_address_incomplete","params":{"fields":[..],"require":"all"}}` (`confirm_failed` envelope:
 `error.detailCode` / `error.detailParams`) instead of `step_failed` with the raw
 `Missing required field(s): streetName` text.
+
+ETP-6843: with the flag ON, an address whose street, number or building name exceed 60 / 16 / 35 characters is
+refused at confirm, before anything is created and without moving the row: 422 `vendor_address_too_long` (message key
+`ETGO_InvoiceInboxVendorAddressTooLong`), `error.fields = [{"field": "address"|"buildingNumber"|"buildingName", "max": n}]`,
+for a new vendor and for the draft of a linked vendor without a location. Flag OFF: not checked.
 
 **Listed status (flag ON).** The stored `validation` of a row is frozen at processing time and computed with
 the uploader's account: with the flag ON, a new vendor whose OCR printed only postal code + city ends as

@@ -23,14 +23,18 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -47,8 +51,52 @@ import org.openbravo.model.common.enterprise.Organization;
 
 import com.etendoerp.go.schemaforge.InvoiceInboxFlag;
 
-/** @covers com.etendoerp.go.inboundmail.InvoiceMailSettingsEndpoint */
+/**
+ * @covers com.etendoerp.go.inboundmail.InvoiceMailSettingsEndpoint
+ * @covers com.etendoerp.go.inboundmail.InvoiceMailIdentity
+ */
 class InvoiceMailSettingsEndpointTest {
+
+  @Test
+  void activationRequiresAnAliasAndRespectsAnExistingIdentity() throws SQLException {
+    var scope = new InboundMailStore.Organization("tenant", "org");
+    Connection db = mock(Connection.class);
+    PreparedStatement settings = mock(PreparedStatement.class);
+    ResultSet rows = mock(ResultSet.class);
+    when(db.prepareStatement(anyString())).thenReturn(settings);
+    when(settings.executeQuery()).thenReturn(rows);
+    when(rows.next()).thenReturn(false, true);
+    when(rows.getString(1)).thenReturn("suspended-user");
+
+    InvoiceMailSettingsEndpoint.updateSettings(db, scope, "admin", false, "[]");
+    assertThrows(SQLException.class,
+        () -> InvoiceMailSettingsEndpoint.updateSettings(db, scope, "admin", true, "[]"));
+    InvoiceMailSettingsEndpoint.updateSettings(db, scope, "admin", true, "[]");
+    verify(settings, never()).executeUpdate();
+  }
+
+  @Test
+  void aLostAssignmentFailsTheWholeActivationBeforeCommit() throws SQLException {
+    var scope = new InboundMailStore.Organization("tenant", "org");
+    Connection db = mock(Connection.class);
+    PreparedStatement settings = mock(PreparedStatement.class);
+    PreparedStatement create = mock(PreparedStatement.class);
+    PreparedStatement assign = mock(PreparedStatement.class);
+    ResultSet rows = mock(ResultSet.class);
+    when(db.prepareStatement(anyString())).thenReturn(settings);
+    when(db.prepareStatement(startsWith("INSERT INTO"))).thenReturn(create);
+    when(db.prepareStatement(contains("SET invoice_user_id"))).thenReturn(assign);
+    when(settings.executeQuery()).thenReturn(rows);
+    when(rows.next()).thenReturn(true);
+    when(create.executeUpdate()).thenReturn(1);
+    when(assign.executeUpdate()).thenReturn(0);
+
+    assertThrows(SQLException.class,
+        () -> InvoiceMailSettingsEndpoint.updateSettings(db, scope, "admin", true, "[]"));
+    verify(assign).setString(2, scope.clientId());
+    verify(assign).setString(3, scope.orgId());
+    verify(db, never()).commit();
+  }
 
   @Test
   void historyUsesOneLookaheadRowWithoutReturningIt() throws Exception {

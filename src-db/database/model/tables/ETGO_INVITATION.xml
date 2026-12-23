@@ -94,6 +94,6 @@
         <unique-column name="TOKEN_HASH"/>
       </unique>
       <check name="ETGO_INVITATION_ACTIVE_CHK"><![CDATA[ISACTIVE IN ('Y', 'N')]]></check>
-      <check name="ETGO_INVITATION_STATUS_CHK"><![CDATA[STATUS IN ('PENDING', 'SENT', 'ACCEPTED', 'EXPIRED', 'REVOKED', 'DELIVERY_FAILED')]]></check>
+      <check name="ETGO_INVITATION_STATUS_CHK"><![CDATA[STATUS IN ('PENDING', 'SENT', 'ACCEPTED', 'EXPIRED', 'REVOKED', 'DELIVERY_FAILED', 'DECLINED', 'LEFT')]]></check>
     </table>
   </database>

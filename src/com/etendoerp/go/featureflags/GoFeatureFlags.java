@@ -782,6 +782,26 @@ public final class GoFeatureFlags {
   public static final String FLAG_DYNAMIC_TAX_REPORT = "dynamic-tax-report";
 
   /**
+   * ETP-6733 — answering invitations and acting on a company from the app. Positive polarity,
+   * <b>off by default</b>: unset, unreachable or not a boolean reads {@code false}, which is the
+   * product before ETP-6733 (an invitation is accepted from its email link only).
+   *
+   * <p><b>What it gates.</b> {@code POST /sws/go/company-invitations/mine/accept|decline},
+   * {@code POST /sws/go/companies/rename|leave}, the NEO {@code revokeinvitation} webhook and the
+   * resend of a {@code REVOKED} invitation; off, each answers {@code 403 feature_disabled} (the
+   * resend its usual {@code INVITATION_NOT_RESENDABLE}). Not gated, because they are fixes: an
+   * unaccepted invitee is not a member of the company, the user count follows the seat rule and an
+   * invitee without a company of its own is not a HubSpot lead.
+   *
+   * <p><b>One reader.</b> Only {@code CompanyActionsFlag} reads this key, per request and never
+   * cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the caller; no account,
+   * no email or a failed lookup reads off. Locally {@code etendo.go.flags.company-actions} /
+   * {@code ETGO_FLAG_COMPANY_ACTIONS}. The SPA evaluates the same key ({@code COMPANY_ACTIONS} in
+   * {@code flag-keys.js}) to show the actions. TTL 2027-03-31.
+   */
+  public static final String FLAG_COMPANY_ACTIONS = "company-actions";
+
+  /**
    * ConfigCat SDK key. Set ⇒ flags come from ConfigCat and can be flipped without a restart; unset
    * ⇒ {@link PropertiesFeatureProvider} resolves them from local configuration.
    */
