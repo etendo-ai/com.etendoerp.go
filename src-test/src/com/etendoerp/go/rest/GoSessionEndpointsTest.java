@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -52,6 +53,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicLong;
 
 import javax.servlet.http.Cookie;
@@ -768,9 +770,6 @@ public class GoSessionEndpointsTest {
     when(account.getId()).thenReturn("ACC-" + email);
     when(account.getEmail()).thenReturn(email);
     when(account.getName()).thenReturn("User");
-    IssuedGoSession issued = new IssuedGoSession(
-        "session-register", "refresh-register", "csrf-register", new GoSessionRecord());
-    when(goSessionService.create(any(), any(), any(), any())).thenReturn(issued);
     CapturedResponse resp = new CapturedResponse();
     try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
         MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
@@ -788,31 +787,27 @@ public class GoSessionEndpointsTest {
 
   @Test
   public void registrationsBeyondTheIpBudgetAreRefusedWith429() throws Exception {
-    // ETP-6780 (pentest PR291026.1 M2): 8 registrations in a row were all 201.
+    // ETP-6780 (pentest PR291026.1 M2): 8 registrations in a row were all accepted.
     for (int i = 1; i <= SignupRateLimits.REGISTER_PER_IP_LIMIT; i++) {
-      assertEquals(201, registerFrom("10.0.0.1", "user" + i + "@example.com").status);
+      assertEquals(202, registerFrom("10.0.0.1", "user" + i + "@example.com").status);
     }
-    verify(goSessionService, times(SignupRateLimits.REGISTER_PER_IP_LIMIT))
-        .create(any(), any(), any(), any());
-
     CapturedResponse refused = registerFrom("10.0.0.1", "user6@example.com");
 
     assertEquals(429, refused.status);
     assertEquals("RATE_LIMITED",
         new JSONObject(refused.body.toString()).getJSONObject("error").getString("code"));
     assertEquals("900", refused.headers.get("Retry-After"));
-    verify(goSessionService, times(SignupRateLimits.REGISTER_PER_IP_LIMIT))
-        .create(any(), any(), any(), any());
+    verify(goSessionService, never()).create(any(), any(), any(), any());
   }
 
   @Test
   public void plusAliasesOfOneMailboxShareOneBudget() throws Exception {
-    assertEquals(201, registerFrom("10.0.0.1", "victim+1@example.com").status);
-    assertEquals(201, registerFrom("10.0.0.2", "Victim+2@example.com").status);
-    assertEquals(201, registerFrom("10.0.0.3", "victim+3@example.com").status);
+    assertEquals(202, registerFrom("10.0.0.1", "victim+1@example.com").status);
+    assertEquals(202, registerFrom("10.0.0.2", "Victim+2@example.com").status);
+    assertEquals(202, registerFrom("10.0.0.3", "victim+3@example.com").status);
 
     assertEquals(429, registerFrom("10.0.0.4", "victim+4@example.com").status);
-    assertEquals(201, registerFrom("10.0.0.5", "other@example.com").status);
+    assertEquals(202, registerFrom("10.0.0.5", "other@example.com").status);
   }
 
   @Test
@@ -854,7 +849,7 @@ public class GoSessionEndpointsTest {
         MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
       links.when(() -> EtendoGoAuthLinkBuilder.loginLink(anyString())).thenReturn(LOGIN_LINK);
       dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail(EMAIL)).thenReturn(null);
-      dal.when(() -> EtendoGoJwtDalHelper.createAccount(eq(EMAIL), anyString(), eq("User"),
+      dal.when(() -> EtendoGoJwtDalHelper.createAccount(eq(EMAIL), isNull(), eq("User"),
           anyString())).thenReturn(account);
 
       servlet.doPost(jsonPost("/session/register", new JSONObject()
@@ -927,6 +922,80 @@ public class GoSessionEndpointsTest {
     assertEquals(newResp.headers, takenUpperResp.headers);
     assertEquals(newResp.setCookies, takenResp.setCookies);
     assertTrue("no cookie of any kind: " + takenResp.setCookies, takenResp.setCookies.isEmpty());
+    verify(goSessionService, never()).create(anyString(), anyString(), any(), any());
+  }
+
+  /**
+   * ETP-6782 (pentest PR291026.1 M4): registering with a password and then signing in with it must
+   * answer the same for a new address and for a taken one. The new account keeps whatever hash
+   * {@code createAccount} received, so a stored password would make its sign-in succeed.
+   */
+  @Test
+  public void signingInAfterRegisteringAnswersTheSameForANewAndATakenAddress() throws Exception {
+    Account existing = mock(Account.class);
+    when(existing.getId()).thenReturn("ACC-EXISTING");
+    when(existing.getEmail()).thenReturn("taken@example.test");
+    when(existing.getPasswordHash()).thenReturn(PasswordHasher.hash("Another-Passw0rd!"));
+    AtomicReference<String> newHash = new AtomicReference<>();
+    AtomicReference<Account> stored = new AtomicReference<>();
+    Account created = mock(Account.class);
+    when(created.getId()).thenReturn("ACC-NEW");
+    when(created.getEmail()).thenReturn("fresh@example.test");
+    when(created.getPasswordHash()).thenAnswer(call -> newHash.get());
+
+    CapturedResponse takenRegister = new CapturedResponse();
+    CapturedResponse newRegister = new CapturedResponse();
+    CapturedResponse takenLogin = new CapturedResponse();
+    CapturedResponse newLogin = new CapturedResponse();
+    CapturedResponse takenSession = new CapturedResponse();
+    CapturedResponse newSession = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoAuthLinkBuilder> links = mockStatic(EtendoGoAuthLinkBuilder.class);
+        MockedStatic<EmailVerificationDalHelper> verify =
+            mockStatic(EmailVerificationDalHelper.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      links.when(() -> EtendoGoAuthLinkBuilder.loginLink(anyString())).thenReturn(LOGIN_LINK);
+      dal.when(() -> EtendoGoJwtDalHelper.hasLocalPassword(any())).thenAnswer(
+          call -> ((Account) call.getArgument(0)).getPasswordHash() != null);
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("taken@example.test"))
+          .thenReturn(existing);
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("fresh@example.test"))
+          .thenAnswer(call -> stored.get());
+      dal.when(() -> EtendoGoJwtDalHelper.createAccount(eq("fresh@example.test"), any(),
+          anyString(), anyString())).thenAnswer(call -> {
+            newHash.set(call.getArgument(1));
+            stored.set(created);
+            return created;
+          });
+
+      servlet.doPost(jsonPost("/session/register", new JSONObject()
+          .put("email", "taken@example.test").put("name", "M4 check")
+          .put("password", PASSWORD)), takenRegister.response);
+      servlet.doPost(jsonPost("/session/register", new JSONObject()
+          .put("email", "fresh@example.test").put("name", "M4 check")
+          .put("password", PASSWORD)), newRegister.response);
+      servlet.doPost(jsonPost("/login", new JSONObject()
+          .put("email", "taken@example.test").put("password", PASSWORD)), takenLogin.response);
+      servlet.doPost(jsonPost("/login", new JSONObject()
+          .put("email", "fresh@example.test").put("password", PASSWORD)), newLogin.response);
+      servlet.doPost(jsonPost("/session", new JSONObject()
+          .put("email", "taken@example.test").put("password", PASSWORD)), takenSession.response);
+      servlet.doPost(jsonPost("/session", new JSONObject()
+          .put("email", "fresh@example.test").put("password", PASSWORD)), newSession.response);
+    }
+
+    assertEquals(202, newRegister.status);
+    assertEquals(newRegister.status, takenRegister.status);
+    assertEquals(newRegister.body.toString(), takenRegister.body.toString());
+    assertEquals(401, newLogin.status);
+    assertEquals(newLogin.status, takenLogin.status);
+    assertEquals(newLogin.body.toString(), takenLogin.body.toString());
+    assertEquals(newLogin.headers, takenLogin.headers);
+    assertEquals(401, newSession.status);
+    assertEquals(newSession.status, takenSession.status);
+    assertEquals(newSession.body.toString(), takenSession.body.toString());
+    assertEquals(newSession.headers, takenSession.headers);
+    assertTrue(newSession.setCookies.isEmpty());
     verify(goSessionService, never()).create(anyString(), anyString(), any(), any());
   }
 

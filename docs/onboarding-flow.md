@@ -899,11 +899,14 @@ verification fields or login gates are added.
 The register form asks for name, email and, optionally, a phone. No password.
 
 - **The account.** `POST /sws/go/session/register` (and legacy `/register`) treats `password` as
-  optional. Without one the account is created with no local password, like a signup API account;
-  a password that is sent is still checked against the policy and stored, so a client that asks
-  for one keeps working. Registering opens no session (ETP-6782): every well-formed request answers
-  `202 {"status":"check_email"}`, and the mailed link opens the session
-  (`AUTH_METHOD = 'link'` for a passwordless account). The register screen shows "Check your inbox".
+  optional and **never stored** (ETP-6782): every account registered here has no local password,
+  like a signup API account. A password that is sent is still checked against the policy, so the
+  `400` answers are unchanged, and it is then discarded. A stored one would let a sign-in right
+  after registering tell a new address from a taken one; both now answer `401`. Registering opens
+  no session: every well-formed request answers `202 {"status":"check_email"}`, and the mailed link
+  opens the session (`AUTH_METHOD = 'link'`). The password is created later with "Forgot
+  password?". The register screen shows "Check your inbox". The company invitation
+  (`/company-invitations/register-and-accept`) is a different endpoint and still stores one.
 - **Rate limits (ETP-6780, pentest PR291026.1 M2).** `SignupRateLimits`, in memory per node and
   keyed on `getRemoteAddr` (the real client IP behind Tomcat's `RemoteIpValve`), is charged before
   any lookup or mail, on both `/session/register` and legacy `/register`: **5 per 15 min per IP**

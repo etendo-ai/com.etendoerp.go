@@ -166,7 +166,7 @@ re-read the live proof and revoked the other account's session.
 | Method + path | Replaces | Request | Response to JS | Effect |
 |---|---|---|---|---|
 | `POST /sws/go/session` | `/login` | `{email,password}` | `{account, csrfToken}` + `Set-Cookie` ×2 | create session (password); **no token in body**; throttled: `429 LOGIN_RATE_LIMITED` + `Retry-After` after repeated failures (ETP-6781, see onboarding-flow.md) |
-| `POST /sws/go/session/register` | `/register` | `{email,password?,name,language?}` | `202 {status:"check_email"}` | register; **no session** (ETP-6782); `429 RATE_LIMITED` over the per-IP / per-mailbox budget (ETP-6780) |
+| `POST /sws/go/session/register` | `/register` | `{email,password?,name,language?}` | `202 {status:"check_email"}` | register; **no session**, password not stored (ETP-6782); `429 RATE_LIMITED` over the per-IP / per-mailbox budget (ETP-6780) |
 | `POST /sws/go/session/sso/{provider}` | `/sso/{provider}` | provider raw body (e.g. `{credential}`) | `{account, csrfToken}` + `Set-Cookie` ×2 | create session (SSO); **no token in body** |
 | `GET /sws/go/session` | client-side restore from `sf_auth_*` | — (cookie) | `{account, environment, roleList, csrfToken}` | restore context after reload |
 | `POST /sws/go/session/environment` | `GET /login?userId=` | `{userId,roleId?,orgId?}` | `{environment, roleList, csrfToken}` + rotated cookies | validate context, select environment/role/org + **rotate** session |
@@ -189,7 +189,8 @@ for a new address, and answered `400 EMAIL_ALREADY_REGISTERED` for a taken one. 
 be given to a new address, so the response differed by account existence and anyone could ask
 whether a person or company uses Etendo (pentest PR291026.1, M4). `session/register` and the legacy
 `register` now answer `202 {status:"check_email"}` for every well-formed request, with no cookie and
-no account in the body. A new address's session comes from the one-time login link in the welcome mail
+no account in the body. A password that is sent is not stored, so a sign-in right after registering
+answers `401` for a new address and for a taken one. A new address's session comes from the one-time login link in the welcome mail
 (`POST /sws/go/session/link`, ETP-6081); the owner of a taken address gets an `account-exists` mail
 instead. See `onboarding-flow.md`, "Sign-up without a password".
 

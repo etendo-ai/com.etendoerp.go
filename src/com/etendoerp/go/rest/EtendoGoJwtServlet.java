@@ -3152,10 +3152,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * notice; the support address gets nothing. Every send is best-effort and never changes the
    * answer.
    *
-   * <p>ETP-6081: {@code password} is optional. Without it the account is created with no local
-   * password, like an account of the signup API: the welcome mail carries the one-time login link
-   * that signs in, and "forgot password" lets it create one later. A password that is sent is
-   * still validated and stored, so a client that still asks for one keeps working.
+   * <p>ETP-6782: {@code password} is optional and never stored. A stored one would let a later
+   * sign-in tell a new address (accepted) from a taken one (refused), so every account registered
+   * here has no local password, like an account of the signup API: the welcome mail carries the
+   * one-time login link that signs in, and "forgot password" creates a password later. A password
+   * that is sent is still validated, so the {@code 400} answers do not change.
    */
   private void handleRegister(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
@@ -3235,9 +3236,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         return;
       }
 
-      String passwordHash = registerPasswordHash(password);
       String legacySessionToken = generateToken();
-      Account account = EtendoGoJwtDalHelper.createAccount(email, passwordHash, name,
+      // ETP-6782: no password hash, whatever the body carried (see the method comment).
+      Account account = EtendoGoJwtDalHelper.createAccount(email, null, name,
           legacySessionToken);
       recordSignupMarketingData(account, body);
       // ETP-6081: the consent to promotional mail is a choice of its own; a body without it (an
@@ -3255,9 +3256,10 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       // opens no session (see writeRegisterAccepted), that link is how the account gets in. What
       // the unconfirmed address blocks is the one irreversible, costly step — creating the tenant
       // in handleOnboarding.
-      // ETP-6778: the legacy token, any password and any session held before the address is
-      // confirmed only live until then; confirming revokes them all (endPreConfirmationAccess), so
-      // whoever typed somebody else's address does not keep access once its owner confirms.
+      // ETP-6778: the legacy token, and any password or session the account holds before the
+      // address is confirmed, only live until then; confirming revokes them all
+      // (endPreConfirmationAccess), so whoever typed somebody else's address does not keep access
+      // once its owner confirms.
       issueEmailVerification(account, normalizedLanguage, true);
       writeRegisterAccepted(response);
     } catch (RuntimeException e) {
@@ -3292,11 +3294,6 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     JSONObject result = new JSONObject();
     result.put(FIELD_STATUS, STATUS_CHECK_EMAIL);
     writeResponse(response, HttpServletResponse.SC_ACCEPTED, result);
-  }
-
-  /** The stored hash of the sign-up password, or {@code null} for a passwordless account. */
-  private static String registerPasswordHash(String password) {
-    return password == null ? null : PasswordHasher.hash(password);
   }
 
   /** Work done for an authenticated login/session-create request, still in admin mode. */

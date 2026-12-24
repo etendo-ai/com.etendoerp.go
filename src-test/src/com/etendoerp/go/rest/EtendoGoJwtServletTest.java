@@ -443,7 +443,7 @@ public class EtendoGoJwtServletTest {
       dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("dberror@test.com"))
           .thenReturn(null);
       dalMock.when(() -> EtendoGoJwtDalHelper.createAccount(
-          anyString(), anyString(), anyString(), anyString()))
+          anyString(), isNull(), anyString(), anyString()))
           .thenThrow(new RuntimeException("db connection lost"));
 
       servlet.doPost(req, resp.response);
@@ -489,7 +489,7 @@ public class EtendoGoJwtServletTest {
       dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("new@test.com"))
           .thenReturn(null);
       dalMock.when(() -> EtendoGoJwtDalHelper.createAccount(
-          anyString(), anyString(), anyString(), anyString()))
+          anyString(), isNull(), anyString(), anyString()))
           .thenReturn(account);
       hubSpot.when(() -> HubSpotOutbox.countryCode("ar")).thenReturn("AR");
       hubSpot.when(() -> HubSpotOutbox.signupContext(any(JSONObject.class)))
@@ -660,7 +660,7 @@ public class EtendoGoJwtServletTest {
       dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("nolink@test.com"))
           .thenReturn(null);
       dalMock.when(() -> EtendoGoJwtDalHelper.createAccount(
-          anyString(), anyString(), anyString(), anyString()))
+          anyString(), isNull(), anyString(), anyString()))
           .thenReturn(account);
 
       servletWithEmailSender.doPost(req, resp.response);
@@ -702,7 +702,7 @@ public class EtendoGoJwtServletTest {
       dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("localized@test.com"))
           .thenReturn(null);
       dalMock.when(() -> EtendoGoJwtDalHelper.createAccount(
-          anyString(), anyString(), anyString(), anyString()))
+          anyString(), isNull(), anyString(), anyString()))
           .thenReturn(account);
 
       servletWithEmailSender.doPost(req, resp.response);
@@ -748,7 +748,7 @@ public class EtendoGoJwtServletTest {
       dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("new@test.com"))
           .thenReturn(null);
       dalMock.when(() -> EtendoGoJwtDalHelper.createAccount(
-          anyString(), anyString(), anyString(), anyString()))
+          anyString(), isNull(), anyString(), anyString()))
           .thenReturn(account);
 
       servletWithEmailSender.doPost(req, resp.response);
@@ -1646,7 +1646,7 @@ public class EtendoGoJwtServletTest {
       dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("undeliverable@test.com"))
           .thenReturn(null);
       dalMock.when(() -> EtendoGoJwtDalHelper.createAccount(
-          anyString(), anyString(), anyString(), anyString()))
+          anyString(), isNull(), anyString(), anyString()))
           .thenReturn(account);
       // Nothing was pending before this first issue.
       verifyMock.when(() -> EmailVerificationDalHelper.captureEmailVerifyToken(account))
