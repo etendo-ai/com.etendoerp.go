@@ -360,15 +360,14 @@ public final class GoFeatureFlags {
   public static final String FLAG_INVOICE_INBOX = "invoice-inbox";
 
   /**
-   * ETP-6587 — whether custom fields (etendo-ai/etendo-ai#12) are switched on for an account: the
+   * ETP-6587 — whether custom fields (etendo-ai/etendo-ai#12) are switched on for a tenant: the
    * {@code attribute-definition} spec and the {@code customFields} capability of
    * {@code SFWindowAccessMap}. Gates behaviour only: the {@code ETGO_ATTR_*} tables ship
    * unconditionally.
    *
-   * <p><b>Targeted per account</b>, as {@link #FLAG_INVOICE_INBOX}: the context carries the account
-   * email and {@code clientId}. <b>On the public API it is per tenant</b> (ETP-6831): a request
-   * carrying a public API caller is targeted on the email of the tenant's owner account, never on
-   * the key's own user, so every key of a tenant sees the same contract (see
+   * <p><b>Targeted per tenant on every channel</b> (ETP-6831, ETP-6882): the context carries the
+   * email of the tenant owner's account and {@code clientId}, never the request user's email, so
+   * every user and API key of a tenant gets the same answer (see
    * {@code CustomFieldsFlag#isEnabled()}). The local arm is {@code etendo.go.flags.custom-fields} /
    * {@code ETGO_FLAG_CUSTOM_FIELDS}. Backend-only; TTL 2027-03-31, a placeholder until the alpha
    * rollout (ETP-6592) is planned with product.
@@ -519,8 +518,8 @@ public final class GoFeatureFlags {
    * Epic ETP-3504 (12-15) — <b>the product features the user already has</b>, for the Copilot's native support.
    * The roadmap says "in progress" or "beta" for features that are already switched on for the account, and the
    * agent cannot see product flags. On: {@code POST /sws/support/features} (AI BFF only) answers the state of every
-   * product flag for the caller's account ({@code SupportUserFeatures}), and {@code POST /sws/support/roadmap} adds
-   * to each item the flag it matches and whether it is enabled for the user. Only meaningful on top of
+   * product flag for the caller's account, {@code custom-fields} for its tenant ({@code SupportUserFeatures}), and
+   * {@code POST /sws/support/roadmap} adds to each item the flag it matches and whether it is enabled for the user. Only meaningful on top of
    * {@link #FLAG_COPILOT_NATIVE_SUPPORT}; off, the endpoint answers 404 and the roadmap answer is unchanged.
    *
    * <p><b>Backend-only.</b> Published as {@code supportUserFeatures} by {@code GET /sws/support/capabilities}.
