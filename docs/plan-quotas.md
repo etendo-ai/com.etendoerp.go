@@ -462,6 +462,16 @@ What follows:
   `QUOTA_EXCEEDED`, and so does switching an inactive invited user back to active (an inactive
   contact without invitation can always be switched back on: it takes no seat). Deactivating a user
   frees its seat at once; the next create is accepted.
+- ETP-6733, answering in the app: accepting an invitation takes no new seat (the invitation
+  already held it, so it is never refused for the quota); declining it, or leaving a company, makes
+  the user inactive and frees the seat. Inviting that user again means switching it back to active
+  first, which passes the seat check above.
+- An invitation the user never answers holds its seat while the user is active, expired or not.
+  The owner frees it with "Anular invitación" in the Users window (`revokeinvitation`): the
+  invitation becomes `REVOKED` and the user inactive. Inviting that user again (switch on, then
+  resend) checks the seat on the resend, since a revoked-only user takes no seat when switched on.
+- The "Usuarios" column of "Mis empresas" (`EnvironmentDetails.userCount`) counts with the same
+  rule (`TenantSeatCounter.SEAT_CONDITION`), so it never shows a number the limit does not count.
 - `/account` shows 5 of 5 users with "Limit reached"; the environment list reports DENY, so the
   red banner shows.
 - `Included Qty` `1` lets the owner work alone: every other user is refused.

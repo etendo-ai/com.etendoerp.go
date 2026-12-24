@@ -37,6 +37,9 @@ import com.etendoerp.go.supportaccess.SupportAccessGuard;
 /**
  * ETP-5351 (Vigia H1) — the tenant's "Soporte Etendo" user is never paired with a GO account,
  * even when its email or username is changed to the account's. No database: the DAL is mocked.
+ *
+ * @covers com.etendoerp.go.rest.EtendoGoJwtSupport
+ * @covers com.etendoerp.go.rest.EtendoGoJwtDalHelper
  */
 class SupportUserNeverPairedTest {
 
@@ -62,7 +65,8 @@ class SupportUserNeverPairedTest {
     OBDal obDal = mock(OBDal.class);
     when(obDal.get(User.class, support.getId())).thenReturn(support);
     when(obDal.get(User.class, regular.getId())).thenReturn(regular);
-    try (MockedStatic<OBDal> dal = mockStatic(OBDal.class)) {
+    try (MockedStatic<OBDal> dal = mockStatic(OBDal.class);
+        MockedStatic<EtendoGoJwtDalHelper> dalHelper = mockStatic(EtendoGoJwtDalHelper.class)) {
       dal.when(OBDal::getInstance).thenReturn(obDal);
       assertFalse(EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(EMAIL, support.getId()));
       assertTrue(EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(EMAIL, regular.getId()));

@@ -111,6 +111,14 @@ public class JournalEntriesReportHandler extends AbstractSqlReportHandler {
       + " WHEN fa.description ~ '^\\S* # ' OR fa.description ~ ' # [0-9]+$' THEN ''"
       + " ELSE fa.description END)";
 
+  /**
+   * ETP-6164: order of a line inside its entry: debit (1, or 2 when negative), then credit (3, or 4 when negative).
+   * Same expression as {@code dc_priority} in the Journal Entries report contract.
+   */
+  static final String DC_PRIORITY_SQL = "(CASE fa.amtacctdr"
+      + " WHEN 0 THEN (CASE SIGN(fa.amtacctcr) WHEN -1 THEN 4 ELSE 3 END)"
+      + " ELSE (CASE SIGN(fa.amtacctdr) WHEN -1 THEN 2 ELSE 1 END) END)";
+
   private static final String PARAM_FACT_ACCT_GROUP_ID = "factAcctGroupId";
   private static final String PARAM_SHOW_REGULAR = "showRegularEntries";
   private static final String PARAM_SHOW_PL_CLOSING = "showPlClosingEntries";
@@ -442,7 +450,7 @@ public class JournalEntriesReportHandler extends AbstractSqlReportHandler {
             + "    fa.fact_acct_group_id, fa.record_id, fa.ad_table_id, "
             + "    fa.acctvalue AS account_no, fa.acctdescription AS account_name, "
             + "    SUM(fa.amtacctdr) AS amtacctdr, SUM(fa.amtacctcr) AS amtacctcr, "
-            + "    MIN(fa.seqno) AS min_seqno "
+            + "    " + DC_PRIORITY_SQL + " AS dc_priority, MIN(fa.seqno) AS min_seqno "
             + "  FROM fact_acct fa "
             + "  LEFT JOIN c_doctype dt ON dt.c_doctype_id = fa.c_doctype_id "
             + "  LEFT JOIN c_bpartner bp ON bp.c_bpartner_id = fa.c_bpartner_id "
@@ -466,8 +474,7 @@ public class JournalEntriesReportHandler extends AbstractSqlReportHandler {
     sql.append(
         "  GROUP BY fa.fact_acct_group_id, fa.dateacct, fa.acctvalue, fa.acctdescription, "
             + "    fa.record_id, fa.ad_table_id, fa.account_id, fa.factaccttype, "
-            + "    (CASE fa.amtacctdr WHEN 0 THEN (CASE SIGN(fa.amtacctcr) WHEN -1 THEN 1 ELSE 2 END) "
-            + "      ELSE (CASE SIGN(fa.amtacctdr) WHEN -1 THEN 3 ELSE 4 END) END) "
+            + "    " + DC_PRIORITY_SQL + " "
             + "  HAVING (SUM(fa.amtacctdr) <> 0 OR SUM(fa.amtacctcr) <> 0) "
             + ") "
             + "SELECT dateacct, entry_no, document_type, docbasetype, isreturn, doc_window, "
@@ -476,7 +483,7 @@ public class JournalEntriesReportHandler extends AbstractSqlReportHandler {
             + "  ad_table_id, account_no, account_name, amtacctdr, amtacctcr "
             + "FROM je "
             + "WHERE entry_no <= :limit "
-            + "ORDER BY dateacct, fact_acct_group_id, min_seqno");
+            + "ORDER BY dateacct, fact_acct_group_id, dc_priority, min_seqno");
 
     NativeQuery<Object[]> query = OBDal.getInstance().getSession().createNativeQuery(sql.toString());
     bindCommonParams(query, f, language);

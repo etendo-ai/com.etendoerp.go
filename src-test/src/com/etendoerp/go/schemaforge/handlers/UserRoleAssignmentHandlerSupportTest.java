@@ -49,6 +49,10 @@ import com.etendoerp.go.supportaccess.SupportAccessGuard;
  * deactivate or change the role of the owner or another admin. ETP-5351 (T6) — the support user
  * is invisible to the tenant: never in a user list, never counted as one of its admins. No
  * database: the DAL and {@link OwnerSupport} are mocked.
+ *
+ * @covers com.etendoerp.go.schemaforge.handlers.UserRoleAssignmentHandler
+ * @covers com.etendoerp.go.schemaforge.handlers.ContactHandler
+ * @covers com.etendoerp.go.supportaccess.SupportUserExclusion
  */
 public class UserRoleAssignmentHandlerSupportTest {
 
@@ -58,6 +62,8 @@ public class UserRoleAssignmentHandlerSupportTest {
   private static final String TENANT_ADMIN = "ADMIN000000000000000000000000002";
   private static final String METHOD_GET = "GET";
   private static final String EXPECTED_PREDICATE = "e.id <> '" + SUPPORT_USER + "'";
+  /** ETP-6787 — the platform (client 0) users are hidden from a tenant as well. */
+  private static final String SYSTEM_PREDICATE = "e.client.id <> '0'";
 
   private static OBContext supportContext() {
     User acting = mock(User.class);
@@ -208,9 +214,11 @@ public class UserRoleAssignmentHandlerSupportTest {
       predicates = new UserRoleAssignmentHandler().readPredicates(context);
     }
 
-    // ETP-5568 contributes the contact-only exclusion first; the support exclusion is ANDed after.
-    assertEquals(2, predicates.size());
+    // ETP-5568 contributes the contact-only exclusion first; the support and platform-user
+    // exclusions are ANDed after.
+    assertEquals(3, predicates.size());
     assertEquals(EXPECTED_PREDICATE, predicates.get(1));
+    assertEquals(SYSTEM_PREDICATE, predicates.get(2));
   }
 
   @Test
@@ -237,7 +245,7 @@ public class UserRoleAssignmentHandlerSupportTest {
         .obContext(tenantAdminContext())
         .build();
 
-    assertEquals(List.of(EXPECTED_PREDICATE),
+    assertEquals(List.of(EXPECTED_PREDICATE, SYSTEM_PREDICATE),
         new ContactHandler().readPredicates(context));
   }
 }

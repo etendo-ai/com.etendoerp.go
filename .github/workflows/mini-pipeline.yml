@@ -19,7 +19,7 @@ name: Mini Pipeline
 # stood at 0 % and the comparison could never fail. A push also fills the Gradle cache that the
 # next PRs restore; PRs only read that cache, never save one of their own (ETP-6069).
 #
-# Secrets: ETENDOBOT_TOKEN reads etendo_core and the GitHub modules; NEXUS_USER/NEXUS_PASSWORD
+# Secrets: ETENDO_AI_BOT_TOKEN reads etendo_core and the GitHub modules; NEXUS_USER/NEXUS_PASSWORD
 # resolve dependencies; BITBUCKET_SSH_KEY (read access to bitbucket.org/koodu_software) clones the
 # Bitbucket modules listed in jenkinsExtraModules.txt, which this module's code imports;
 # SONAR_TOKEN/SONAR_HOST_URL publish the analysis, and SONAR_READ_TOKEN (Browse permission on the
@@ -46,7 +46,7 @@ on:
     branches: [develop]
   workflow_dispatch:
 
-# The checkouts of other repos use ETENDOBOT_TOKEN; the workflow's own token only reads this one.
+# The checkouts of other repos use ETENDO_AI_BOT_TOKEN; the workflow's own token only reads this one.
 permissions:
   contents: read
 
@@ -90,7 +90,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: etendo-ai/etendo_core
-          token: ${{ secrets.ETENDOBOT_TOKEN }}
+          token: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           ref: ${{ env.CORE_BRANCH }}
           path: etendo_core
 
@@ -108,7 +108,7 @@ jobs:
       - name: Clone the extra modules
         env:
           BITBUCKET_SSH_KEY: ${{ secrets.BITBUCKET_SSH_KEY }}
-          ETENDOBOT_TOKEN: ${{ secrets.ETENDOBOT_TOKEN }}
+          ETENDO_AI_BOT_TOKEN: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
         run: |
           if [ -z "$BITBUCKET_SSH_KEY" ]; then
             echo "::error::BITBUCKET_SSH_KEY is not set: the modules on bitbucket.org/koodu_software cannot be cloned."
@@ -135,7 +135,7 @@ jobs:
             base="$(sed -n "s/^${name}=//p" com.etendoerp.go/jenkinsExtraModulesBranches.txt 2>/dev/null | head -1)"
             base="${base:-$CORE_BRANCH}"
             case "$url" in
-              git@github.com:*) url="https://x-access-token:${ETENDOBOT_TOKEN}@github.com/${url#git@github.com:}" ;;
+              git@github.com:*) url="https://x-access-token:${ETENDO_AI_BOT_TOKEN}@github.com/${url#git@github.com:}" ;;
             esac
             if [ -n "$try_branch" ] && git clone -q --depth 1 --branch "$try_branch" "$url" "$name" 2>/dev/null; then
               echo "$name: $try_branch"
@@ -192,8 +192,8 @@ jobs:
           bbdd.password=tad
           nexusUser=${{ secrets.NEXUS_USER }}
           nexusPassword=${{ secrets.NEXUS_PASSWORD }}
-          githubUser=etendobot
-          githubToken=${{ secrets.ETENDOBOT_TOKEN }}
+          githubUser=EtendoAI-bot
+          githubToken=${{ secrets.ETENDO_AI_BOT_TOKEN }}
           etendo.go.runtime.environment=local
           allow.root=true
           org.gradle.daemon=false

@@ -64,13 +64,14 @@ class EnvironmentDetailsTest {
   private SubscriptionService subscriptions;
   private OBDal dal;
   private NativeQuery<Object> countQuery;
+  private Session session;
   private User environmentUser;
 
   @BeforeEach
   @SuppressWarnings("unchecked")
   void setUp() {
     dal = mock(OBDal.class);
-    Session session = mock(Session.class);
+    session = mock(Session.class);
     countQuery = mock(NativeQuery.class);
     when(dal.getSession()).thenReturn(session);
     when(session.createNativeQuery(anyString())).thenReturn(countQuery);
@@ -105,6 +106,17 @@ class EnvironmentDetailsTest {
     assertFalse(details.has(EnvironmentDetails.FIELD_ROLE_NAME));
     assertFalse(details.has(EnvironmentDetails.FIELD_PLAN_NAME));
     verify(countQuery).setParameter("clientId", CLIENT_ID);
+  }
+
+  @Test
+  @DisplayName("counts users with the plan's seat rule, so revoked invitees are left out (ETP-6733)")
+  void userCountUsesTheSeatRule() throws Exception {
+    when(countQuery.uniqueResult()).thenReturn(1L);
+
+    EnvironmentDetails.resolve(CLIENT_ID, environmentUser, true, subscriptions);
+
+    verify(session).createNativeQuery(org.mockito.ArgumentMatchers.contains(
+        com.etendoerp.go.usage.TenantSeatCounter.SEAT_CONDITION));
   }
 
   @Test

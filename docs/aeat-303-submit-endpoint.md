@@ -22,7 +22,7 @@ handler) — both green.
 ### Request
 
 ```
-POST /neo/fiscal303/submit?year=<YYYY>&period=<1T..4T|01..12>&tipo=<C|D|I|U|V|X|G|N>&id=<declId>
+POST /neo/fiscal303/submit?year=<YYYY>&period=<T1..T4|01..12>&tipo=<C|D|I|U|V|X|G|N>&id=<declId>
 Content-Type: application/json
 ```
 
@@ -124,7 +124,7 @@ shape minus `declarationData`/`csv`/etc:
 | `SNAPSHOT_FAILED` | `500` | Production, file generated, but the submission snapshot (the `GET /fiscal303/boxes` figures) could not be computed or would not fit the column | Checked **before** the AEAT call — the declaration is never sent to Hacienda without its frozen figures (ETP-5438). See "Submission snapshot" below |
 | `NOT_VALIDATED` | `200` | Test mode (`testMode=true`) and the validator answered with its own service failure (`EV0` with an AEAT-side marker: "No existe información del modelo", "jdbc/… no disponible", "Error al generar el PDF"…, ETP-5716) — see "Validation before a real presentation" below | Body `{ "status": "ERROR", "testMode": true, "errorCode": "NOT_VALIDATED", "errors": [<the AEAT text>] }`; no AEAT incident is stored (the previous ones are kept). The one `errorCode` that reached the AEAT: it says the file could not be validated, not that it is wrong |
 | `VALIDATION_UNAVAILABLE` | `502` | Production, the pre-presentation validation got no answer and `PRESENT_WHEN_VALIDATOR_UNANSWERED` is `false` (it ships `true`, so this does not fire) | `stage: "validation"`; see "Validation before a real presentation" below |
-| `SUBMISSION_FAILED` | `500` (file-generation failure) or `502` (AEAT call itself threw `OBException`) | File regeneration threw, or `AEAT303SubmissionService.submitProduction`/`submitValidation` threw `OBException` (e.g. connection error, unsupported-charset gate, non-JSON response) | The one case where a raised exception maps to this code; a non-`OBException` runtime exception is a known, accepted gap (see "Known gaps") |
+| `SUBMISSION_FAILED` | `422` (the file is refused by a validation), `500` (file-generation failure) or `502` (AEAT call itself threw `OBException`) | File regeneration threw, or `AEAT303SubmissionService.submitProduction`/`submitValidation` threw `OBException` (e.g. connection error, unsupported-charset gate, non-JSON response) | The one case where a raised exception maps to this code; a non-`OBException` runtime exception is a known, accepted gap (see "Known gaps") |
 | `AEAT_UNAVAILABLE` | `200` (the filing service answered with its own outage) or `502` (it could not be connected to) | Production (`testMode=false`): PresBasicaDos answered only `EV0` errors with an AEAT-side service-failure marker (`FiscalAeatSubmissionSupport.isFilingServiceFailure`, same rule as the validator's `isAeatServiceFailure`), or `submitProduction` failed in the **connect phase** — the request certainly never reached the AEAT (`classifyFilingNoAnswer` → `NOT_SENT`, see below) — ETP-5716 | Nothing presented, nothing judged: the declaration stays a draft, **no AEAT incident is written** (the previous ones are kept), the attempt row is `not_validated` (code `EV0`) or `connection_failure`. `errors` carries the AEAT text (empty when it did not answer); `preValidation` still applies. The front end shows `fm.aeat.error.aeatUnavailable` ("…try again later") in an amber banner. A non-connection `OBException` stays `SUBMISSION_FAILED`; a genuine rejection stays `200 ERROR` with incidents |
 | `AEAT_UNCONFIRMED` | `502` | Production: `submitProduction` failed **after the request may have been sent** — read timeout, reset/EOF after sending, or any transport failure that cannot be placed in the connect phase (`classifyFilingNoAnswer` → `UNCONFIRMED`) — ETP-5716 review W1 | The AEAT may have received and registered the filing, so it is never presented as "try again": the declaration stays a draft, **no AEAT incident is written**, the attempt row is `connection_failure` (the closest existing outcome: no answer came back). `errors` is empty; `preValidation` still applies. The front end shows an amber "Presentación sin confirmar" banner telling the user to check the AEAT Sede and, if it appears as filed, register it through `fm.present.register_section.title` ("Registrar presentación"); otherwise send it again |
 
@@ -489,6 +489,18 @@ note.
 | `GET` | `/fiscal303/incidents?id=` | `FiscalDeclCrudHandler.handleIncidents` — persisted AEAT errors (ETP-4456) |
 | `GET` | `/fiscal303/modified?year=&period=&since=` | `Fiscal303BoxesHandler.handleModified` |
 | `POST` | `/certificate` | `NeoCertificateHelper` — certificate storage used by this endpoint's production path |
+
+Every `/fiscal303/*`, `/fiscal349/*` and `/fiscal390/*` route that takes a `period` answers `400`
+when the code is not one the model accepts (`FiscalPeriodCodes`: `T1`–`T4` and `01`–`12`; `0A` for
+the 390), and `422` with the translated text when the classic report rejects the data with an
+`OBTL_Exception` whose text comes from `AD_Message` (`FiscalDispatchErrors.findValidation`, e.g. a
+missing IBAN on `generate`, or a quarter or month without periods in the fiscal calendar). `submit`
+answers these validations with `422` too, in its own error shape (`SUBMISSION_FAILED`). Anything else is a `500`.
+
+Known exception: the 349 validation of a partner tax ID that is too long
+(`AEAT349_BP_Length_TaxID`) still answers `500`. The report throws its text already translated under
+the raw title `@Error@`, which is also how the reports raise internal failures, so
+`findValidation` cannot tell it from one.
 
 Frontend consumer: `../../../schema_forge/tools/app-shell/src/windows/custom/fiscal-models/models/303/AeatSubmitFlow.jsx`,
 documented in `../../../schema_forge/docs/generated-custom-windows/fiscal-models.md`.

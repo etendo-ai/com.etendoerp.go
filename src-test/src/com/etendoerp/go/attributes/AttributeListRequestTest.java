@@ -196,6 +196,40 @@ public class AttributeListRequestTest {
     assertTrue(hql.getCountBinds().containsKey("attrV0"));
   }
 
+  /** ETP-6835: the grid shows the option label, so that is what a list sorts by; the key when no option matches. */
+  @Test
+  public void aListSortOrdersByTheOptionLabelElseTheKeyWithNullsLast() {
+    for (String direction : new String[] { "asc", "desc" }) {
+      AttributeListHql hql = AttributeListHql.build(parse("attrSortDef", LST, "attrSortDir", direction), List.of("O"));
+      assertEquals("coalesce(attro.name, attrv.textValue) " + direction + " nulls last", hql.getLeadingOrder());
+      assertTrue(hql.getJoin(), hql.getJoin().contains(
+          " left join ETGO_Attr_Def_Option attro with attro.attributeDefinition.id = :attrSortDef"
+              + " and attro.value = attrv.textValue and attro.client.id = e.client.id"
+              + " and attro.organization.id in (:attrOrgs) and attro.active = true"));
+      assertNull(hql.getPredicate());
+      assertTrue("the count has no join, so no binds", hql.getCountBinds().isEmpty());
+    }
+  }
+
+  @Test
+  public void textNumberAndDateSortsOrderByTheValueWithoutJoiningTheOption() {
+    String[][] cases = { { TXT, "attrv.textValue" }, { NUM, "attrv.numberValue" }, { DAT, "attrv.dateValue" } };
+    for (String[] c : cases) {
+      AttributeListHql hql = AttributeListHql.build(parse("attrSortDef", c[0], "attrSortDir", "desc"), List.of("O"));
+      assertEquals(c[1] + " desc nulls last", hql.getLeadingOrder());
+      assertFalse(hql.getJoin(), hql.getJoin().contains("ETGO_Attr_Def_Option"));
+    }
+  }
+
+  @Test
+  public void aFilterOnASortedListFieldStillComparesTheKey() {
+    AttributeListHql hql = AttributeListHql.build(
+        parse("attrFilters", "[" + op(LST, "equals", ",\"value\":\"K\"") + "]", "attrSortDef", LST), List.of("O"));
+    assertTrue(hql.getPredicate(), hql.getPredicate().endsWith(" and attrf0.textValue = :attrV0)"));
+    assertFalse(hql.getPredicate(), hql.getPredicate().contains("ETGO_Attr_Def_Option"));
+    assertEquals("K", hql.getCountBinds().get("attrV0"));
+  }
+
   /**
    * The value column is a {@code java.util.Date}: a {@code LocalDate} bind failed with a ClassCastException (500).
    * Every date bound is the local midnight the writer stores, and equals/max cover the whole day.
@@ -472,11 +506,12 @@ public class AttributeListRequestTest {
     AttributeListRequest request = AttributeListRequest.parse(params("attrFilters", "["
         + op(TXT, "iContains", ",\"value\":\"a\"") + "," + op(NUM, "between", ",\"start\":1,\"end\":2") + ","
         + op(DAT, "between", ",\"start\":\"2026-01-01\",\"end\":\"2026-01-02\"") + ","
-        + op(LST, "equals", ",\"value\":[\"K\"]") + "," + op(NUM, "isNull", "") + "]", "attrSortDef", NUM),
+        + op(LST, "equals", ",\"value\":[\"K\"]") + "," + op(NUM, "isNull", "") + "]", "attrSortDef", LST),
         AttributeListRequestTest::stub);
     AttributeListHql hql = AttributeListHql.build(request, List.of("O"));
 
     assertTrue(hql.getPredicate(), hql.getPredicate().contains("attrf4"));
+    assertTrue("a list sort joins the option", hql.getJoin().contains("ETGO_Attr_Def_Option"));
     for (String name : hql.getIdsBinds().keySet()) {
       assertTrue(name, name.startsWith("attr"));
       assertFalse(name, name.startsWith("alias_") || name.contains("_dal_"));
@@ -637,6 +672,42 @@ public class AttributeListRequestTest {
       for (String key : keys) {
         assertTrue(language + " lacks " + key, bundle.containsKey(key));
       }
+    }
+  }
+
+  // ---- ETP-6828: a condition inside criteria ----
+
+  @Test
+  public void aCriteriaMemberNamedAttrFilterMakesTheRequestAnAttributeRequest() {
+    String leaf = "{\"operator\":\"or\",\"criteria\":[{\"attrFilter\":{}}]}";
+
+    assertTrue(AttributeListRequest.applies(params("criteria", leaf)));
+    assertTrue(AttributeListRequest.applies(params("criteria", "[{\"attrFilter\" : {}}]")));
+  }
+
+  @Test
+  public void aCriteriaValueThatMerelyNamesAttrFilterDoesNot() throws Exception {
+    String value = new JSONObject().put("fieldName", "name").put("operator", "equals")
+        .put("value", "\"attrFilter\": attrFilter").toString();
+
+    assertFalse(AttributeListRequest.applies(params("criteria", value)));
+    assertFalse(AttributeListRequest.applies(params("criteria", "{\"fieldName\":\"attrFilter\"}")));
+  }
+
+  @Test
+  public void theKeyIsDetectedHoweverItIsSpelledAndWhereverAClauseCarriesIt() {
+    for (String criteria : new String[] { "{\"attr\\u0046ilter\":{}}", "{attrFilter:{}}", "{'attrFilter':{}}",
+        "{\"fieldName\":\"name\",\"value\":\"a\",\"criteria\":[{\"attrFilter\":{}}]}",
+        "{\"attrFilter\":\"not an object\",\"operator\":\"or\"}" }) {
+      assertTrue(criteria, AttributeListRequest.applies(params("criteria", criteria)));
+    }
+  }
+
+  @Test
+  public void theKeyAsAValueOrOutsideAClauseIsNotACondition() {
+    for (String criteria : new String[] { "{\"fieldName\":\"name\",\"operator\":\"equals\",\"value\":\"attrFilter\"}",
+        "{\"fieldName\":\"name\",\"value\":{\"attrFilter\":{}}}", "not json attrFilter", "" }) {
+      assertFalse(criteria, AttributeListRequest.applies(params("criteria", criteria)));
     }
   }
 }

@@ -18,6 +18,7 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
@@ -74,6 +75,7 @@ import org.openbravo.model.ad.utility.Attachment;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionResult;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionService;
+import org.openbravo.module.taxreportlauncher.Exception.OBTL_Exception;
 
 import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.schemaforge.FiscalAeatValidationOutcome.Outcome;
@@ -384,6 +386,42 @@ public class Fiscal390SubmissionSupportTest {
         java.util.Collections.emptyList());
     verify(obDal).commitAndClose();
     verify(attachManager, never()).upload(any(), anyString(), anyString(), anyString(), any());
+  }
+
+  /** ETP-6933: a file refused by a validation is a 422 with its text, and nothing reaches the AEAT. */
+  @Test
+  public void testRefusedFileIsAnswered422AndNeverSent() throws Exception {
+    when(generateSupport.generateContent(eq("org1"), eq(2026), anyMap()))
+        .thenThrow(new OBTL_Exception("Modelo 390", "Tax at 0% has no box"));
+    StringWriter out = new StringWriter();
+    HttpServletResponse resp = response(out);
+
+    JSONObject json;
+    try (FiscalLogCapture logs = new FiscalLogCapture()) {
+      json = submit(PRODUCTION_BODY, resp, out);
+      assertNotNull(logs.only("390 submission (decl=").getThrown());
+    }
+
+    verify(resp).setStatus(422);
+    assertEquals("Tax at 0% has no box", json.getJSONArray("errors").getString(0));
+    verify(service, never()).submitProduction(any());
+  }
+
+  /** Any other generation failure is a 500, logged with its cause on the first line. */
+  @Test
+  public void testFailedFileGenerationIsLoggedWithItsCause() throws Exception {
+    when(generateSupport.generateContent(eq("org1"), eq(2026), anyMap()))
+        .thenThrow(new IllegalStateException("no connection"));
+    StringWriter out = new StringWriter();
+    HttpServletResponse resp = response(out);
+
+    try (FiscalLogCapture logs = new FiscalLogCapture()) {
+      submit(PRODUCTION_BODY, resp, out);
+      String line = logs.only("Could not generate the 390").getMessage().getFormattedMessage();
+      assertTrue(line, line.endsWith("java.lang.IllegalStateException: no connection"));
+    }
+    verify(resp).setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+    verify(service, never()).submitProduction(any());
   }
 
   /** A transport failure is a 502 SUBMISSION_FAILED and the declaration is untouched. */

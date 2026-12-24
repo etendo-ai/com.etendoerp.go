@@ -213,19 +213,26 @@ included, plus the read predicate), see "NEO contract".
   query for the same DAL params the normal list uses (`NeoListAggregateQuery.sortedOf`): `criteria`, `_sortBy`, the
   header-tab where clause and read predicate (`whereAndFilterClause`), the readable client/organization filters and
   the active filter are all core's. On top of it the attribute part adds only the attribute `exists` clauses (AND)
-  and, with `attrSortDef`, a left join on the sort definition's value row. The page therefore holds exactly the rows
-  a normal list with the same parameters returns, filtered further by the attributes. With an attribute sort the
-  order is `attribute value [asc|desc] nulls last`, then the list's own `_sortBy` order, then the id; the count uses
-  the same where (without the sort join, which never changes the number of rows: one value per record and
-  definition). Every request value is a bind parameter (`attr*` names, never core's `alias_N` nor OBQuery's
-  `_dal_*`). The page reads as many rows as `_endRow` asks, up to 10000 (the SPA's `MAX_REPORT_ROWS`), above the
-  export default (`importConfig.limit.maxRows`, 5000); the ceiling only bounds the id list spliced into the row read.
-  A file export of the list (`export=csv|xlsx`) is this same GET streamed to a file (`NeoCsvExportService`), so it
-  honours the attribute filter and sort. The SPA's list print does not send the list query at all (debt item
-  `server-export-attr-filters-unverified` of the custom-fields flag, `flags-registry.json`).
-- The sort value is `numberValue` for a number, `dateValue` for a date and `textValue` for text **and list**: a list
-  attribute sorts by the option **key** it stores, not by the label the grid shows (recorded debt,
-  `list-attribute-sorts-by-key`).
+  and, with `attrSortDef`, a left join on the sort definition's value row (and, for a list, on the value's option).
+  The page therefore holds exactly the rows a normal list with the same parameters returns, filtered further by the
+  attributes. With an attribute sort the order is `attribute value [asc|desc] nulls last`, then the list's own
+  `_sortBy` order, then the id; the count uses the same where (without the sort joins, which never change the number
+  of rows: one value per record and definition, one option per definition and key). Every request value is a bind
+  parameter (`attr*` names, never core's `alias_N` nor OBQuery's `_dal_*`). The page reads as many rows as `_endRow`
+  asks, up to 10000 (the SPA's `MAX_REPORT_ROWS`), above the export default (`importConfig.limit.maxRows`, 5000); the
+  ceiling only bounds the id list spliced into the row read. A file export of the list (`export=csv|xlsx`) is this
+  same GET streamed to a file (`NeoCsvExportService`), so it honours the attribute filter and sort. The SPA's list
+  print (`ReportDrawer`) sends the list's own query since ETP-6745, so it honours the native and the custom-field
+  filters, joined with AND (`attrFilters`) or OR (`attrFilter` leaves inside `criteria`); client-side narrowing, such as
+  a `rowFilter` subset, does not reach it. It drops `_sortBy`, `attrGrid`, `attrSortDef` and `attrSortDir` and sends its
+  own `_sortBy`: a native sort is kept, but a list sorted by a custom field prints in the window's default order. That
+  difference is accepted (ETP-6834; debt item `print-ignores-custom-field-sort` of the custom-fields flag,
+  `flags-registry.json`).
+- The sort value is `numberValue` for a number, `dateValue` for a date and `textValue` for text. A **list**
+  sorts by what the grid shows (ETP-6835): the option **label** (`name`, not translated), or the stored key when no
+  readable active option has it; options with the same label tie. Its filters still match the key. The order is the
+  database collation, as for text. The public API sort uses the same order although its responses carry the option
+  code.
 - Attribute filter/sort parameters on a read by id answer 400 `custom_fields_with_record_id`
   (`messageKeys: [ETGO_CustomFieldsWithRecordId]`), for a query-string `id` and for the path id
   (`GET /<spec>/<entity>/<id>?attrFilters=…`) alike (ETP-6591; the path id used to answer 200 and ignore them): a read
@@ -244,6 +251,23 @@ included, plus the read predicate), see "NEO contract".
     | List (`L`) | `equals`, `notEqual`, `isNull`, `isNotNull`; `value` is one option key or an array of 1-100 keys (any of / none of) |
 
   - **Legacy form**: `min`, `max` (number or date, inclusive), `prefix` (text, case-sensitive) and `equals` (exact).
+- **An attribute condition can be ORed with native ones (ETP-6828).** `attrFilters` entries are always ANDed with the
+  rest of the filter. To combine one any other way, send it inside `criteria` as the leaf `{"attrFilter": {...}}`, at
+  any depth, with the content of an `attrFilters` entry (either form, same validation, refusals and semantics):
+
+  ```json
+  {"_constructor": "AdvancedCriteria", "operator": "or", "criteria": [
+    {"fieldName": "documentStatus", "operator": "equals", "value": "CO"},
+    {"attrFilter": {"definitionId": "<id>", "operator": "iContains", "value": "x"}}]}
+  ```
+
+  It applies to the list, its count and export, `_distinct`, `_summary` and the whole-set totals, under the same flag,
+  window and read-by-id checks as `attrFilters`. At most 20 such leaves per request (`…TooManyFilters`), besides the 20
+  of `attrFilters`. The leaf holds only its `attrFilter` key: next to any other key, or
+  inside a clause that is not a group, the request answers 400 `query_parameter_refused`. How it reaches the query: `docs/neo-headless.md`, *List parameters core reads as query
+  text*. The app sends it only for an advanced filter joined with OR; the public API has no OR and never sends it.
+  Performance: with 100k records and 300k values, the slowest OR request took about 0.7 s over HTTP. No index serves a
+  "contains" search; if it becomes slow, a trigram index on `upper(value_text)` is the first option.
 - Semantics shared by both forms:
   - Only an **active** value row counts. `isNull` = the record has no active value row for the definition
     (`not exists`); `isNotNull` = it has one.

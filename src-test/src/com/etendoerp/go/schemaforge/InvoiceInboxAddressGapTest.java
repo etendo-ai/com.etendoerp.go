@@ -139,4 +139,41 @@ class InvoiceInboxAddressGapTest {
     assertEquals("vendor_address_incomplete", detail.code());
     assertEquals(List.of("address", "city", "countryName", "other"), detail.params().get("fields"));
   }
+
+  // ------------------------------------------------------------------ ETP-6843: UK / EL aliases
+
+  private static final List<InvoiceInboxConfirmSeeds.CountryRow> WITH_UK = List.of(
+      new InvoiceInboxConfirmSeeds.CountryRow("C_ES", "ES", "Spain"),
+      new InvoiceInboxConfirmSeeds.CountryRow("C_GB", "GB", "United Kingdom"),
+      new InvoiceInboxConfirmSeeds.CountryRow("C_GR", "GR", "Greece"));
+
+  private static InvoiceInboxAddressGap gapWith(List<InvoiceInboxConfirmSeeds.CountryRow> countries,
+      String extracted, boolean structured) throws Exception {
+    return InvoiceInboxAddressGap.of(new JSONObject(extracted), structured, () -> countries);
+  }
+
+  @Test
+  @DisplayName("ETP-6843: a printed or typed UK / EL is no longer reported as a missing countryName (both rules)")
+  void aliasCountriesAreResolved() throws Exception {
+    for (String printed : new String[] { "UK", "uk", "U.K.", " UK ", "EL" }) {
+      assertNull(gapWith(WITH_UK, "{address:'Calle 1',city:'London',country:'" + printed + "'}", true),
+          printed);
+      assertNull(gapWith(WITH_UK, "{address:'Calle 1',city:'London',countryName:'" + printed + "'}", true),
+          printed);
+      assertNull(gapWith(WITH_UK, "{city:'London',country:'" + printed + "'}", false), printed);
+      assertNull(gapWith(WITH_UK, "{city:'London',countryName:'" + printed + "'}", false), printed);
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843: UK stays missing when the tenant has no Great Britain, and a longer text ending in UK stays missing")
+  void aliasStillMissingWhenUnresolvable() throws Exception {
+    assertEquals(List.of("countryName"),
+        gap("{address:'Calle 1',city:'London',country:'UK'}", true).fields());
+    assertEquals(List.of("countryName"), gap("{city:'London',country:'UK'}", false).fields());
+    assertEquals(List.of("countryName"),
+        gapWith(WITH_UK, "{address:'Calle 1',city:'London',country:'Buenos Aires, UK'}", true).fields());
+    assertEquals(List.of("countryName"),
+        gapWith(WITH_UK, "{address:'Calle 1',city:'London',country:'UKR'}", true).fields());
+  }
 }

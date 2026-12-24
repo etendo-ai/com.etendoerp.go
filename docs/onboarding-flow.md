@@ -904,6 +904,18 @@ The register form asks for name, email and, optionally, a phone. No password.
   for one keeps working. Registering opens no session (ETP-6782): every well-formed request answers
   `202 {"status":"check_email"}`, and the mailed link opens the session
   (`AUTH_METHOD = 'link'` for a passwordless account). The register screen shows "Check your inbox".
+- **Rate limits (ETP-6780, pentest PR291026.1 M2).** `SignupRateLimits`, in memory per node and
+  keyed on `getRemoteAddr` (the real client IP behind Tomcat's `RemoteIpValve`), is charged before
+  any lookup or mail, on both `/session/register` and legacy `/register`: **5 per 15 min per IP**
+  and **3 per hour per mailbox**, where the mailbox is the lower-cased address with the `+tag` of
+  its local part dropped (`victim+1@x` and `victim+2@x` share one budget). A call refused by its IP
+  does not spend the mailbox budget, so a blocked IP cannot keep someone else from signing up. Over
+  budget the answer
+  is `429` `{"error":{"code":"RATE_LIMITED",…}}` with `Retry-After`, identical whether or not the
+  address exists. Aliases can still each become an account: follow-up: Decide trial eligibility for
+  plus-alias email addresses. No CAPTCHA yet: follow-up: Add a CAPTCHA to the register form after a
+  threshold. The SPA shows its generic error for the 429: follow-up: Translate the RATE_LIMITED
+  error on the register and verify-email screens.
 - **The welcome mail.** `new-account` carries the **one-time login link**
   (`/onboarding?loginToken=`), valid 7 days, instead of the confirmation-only link.
   `AccountRegistrationService.issueEmailVerification` stores one token as both the confirmation
@@ -912,10 +924,17 @@ The register form asks for name, email and, optionally, a phone. No password.
     (`isEmailVerificationPending`, ETP-4798);
   - following the link (`POST /sws/go/session/link`) spends it, confirms the address and opens a
     session in any browser;
-  - an old `?verifyToken=` link keeps working, because the confirmation columns are unchanged.
+  - an old confirmation-only `?verifyToken=` link (from before ETP-6081) keeps working: its hash
+    differs from the login link, so spending the link leaves it alone.
+  - the token is single-use for **both** purposes (ETP-6791): whichever of `/session/link` and
+    `/verify-email` takes it first clears the login link and the confirmation token together, so
+    the other one then answers `LOGIN_LINK_INVALID` / `EMAIL_VERIFY_INVALID`. Only an old
+    confirmation-only `?verifyToken=` link (a token that is not also a login link) can still be
+    re-clicked and answer 200.
 - **Resend.** "Send the link again" (`/verify-email/resend`) mails a fresh login link in the
   `verify-email` message; a send that fails puts back the previous token and link, so the one
-  already in the inbox keeps working.
+  already in the inbox keeps working. Limited to **3 per 15 min per account** and **10 per 15 min
+  per IP**: beyond that, `429 RATE_LIMITED` with `Retry-After` and no new token (ETP-6780).
 - **Confirming ends the sign-up sessions (ETP-6778).** The session `register` opens carries no
   proof of who typed the address, so the first confirmation ends it, along with everything else
   issued before the proof. Whoever registered somebody else's address therefore does not keep
@@ -934,8 +953,8 @@ The register form asks for name, email and, optionally, a phone. No password.
 
   A browser left waiting on another device (registered on a desktop, confirmed on a phone) lands on
   the login screen, from where "Forgot password?" is the way back. follow-up: Tell the waiting
-  browser the address was confirmed elsewhere. Password reset does not yet end sessions (ETP-6789);
-  it reuses `revokeAllForAccount`.
+  browser the address was confirmed elsewhere. A password reset ends the
+  account's sessions the same way (`revokeAllForAccount`, ETP-6789).
 - **No tenant before the address is proven (ETP-6778).** Environments are matched to an account by
   email only, and an `AD_User` can exist before its person registers (an employee a company admin
   invited). Without a gate, a pending sign-up session could enter that tenant and mint credentials
@@ -987,6 +1006,43 @@ The register form asks for name, email and, optionally, a phone. No password.
     writes an account and a taken one only sends a mail, so the response time may still differ.
 - **Company invitations are unchanged.** The invitation's register screen still asks for a password
   (`RegisterStep askPassword`), because `register-and-accept` requires one.
+
+## Sign-in throttling (ETP-6781)
+
+`POST /sws/go/session` and the legacy `POST /sws/go/login` share one limiter
+(`LoginAttemptLimiter`, called from `handleCredentialLogin`) against online password guessing and
+credential stuffing (pentest PR291026.1, M3).
+
+- **Per account** (the email, trimmed and lower-cased as the account lookup does): the first 4 wrong
+  passwords answer the usual `401 INVALID_CREDENTIALS`; the 5th also starts a lock of 30 s. Each
+  failure after a lock has expired doubles it (30 s, 1 min, 2 min ... capped at 15 min). An account
+  with no failure for 1 h is forgotten; a correct password outside a lock resets the counter.
+- **Per client IP** (`getRemoteAddr()`): 20 failed or refused attempts across any accounts within
+  15 min block that IP for the rest of the window. A successful sign-in gives its slot back, so many
+  users signing in correctly behind one NAT are never blocked.
+- **Answer while locked or blocked:** `429` with code `LOGIN_RATE_LIMITED` and a `Retry-After`
+  header (seconds). The check runs before the account lookup and the password check, so the correct
+  password is refused too and no session is created. The lock ends by itself; no admin action.
+  Completing a password reset also clears the account lock (not the per-IP block).
+- **Parallel requests:** each attempt is reserved atomically before the password is checked, and
+  attempts still being verified count. A burst gets at most 5 password checks per account per lock
+  cycle and at most 20 per IP. A request refused during a lock never extends it.
+- **No account enumeration:** unknown emails and accounts without a password are counted and locked
+  exactly like real ones, so the `401`/`429` sequence does not reveal which addresses exist.
+- **Memory:** accounts are tracked under a fixed-size digest of the email, and expired entries are
+  purged during sign-ins, at most once per minute.
+- **Single node:** counters live in the JVM (same basis as the portal limiter): production runs one
+  `etendo-core` task, a restart clears them, and scaling out would make each task count on its own.
+- **Trusted proxies:** the IP limit relies on production's Tomcat `RemoteIpValve` trusting **only**
+  the known proxy addresses (CloudFront/ALB). A valve that trusted any proxy would let an attacker
+  send a new `X-Forwarded-For` on each request and dodge the IP limit; without the valve every client
+  shares the proxy address.
+- **Log:** one `WARN` line `Login throttled: scope=<account|ip> ...` each time a lock or block
+  starts (see [backend-observability.md](backend-observability.md)). Refused requests inside a lock
+  do not log.
+- **Not covered:** the sign-in screen has no message for `LOGIN_RATE_LIMITED` yet and shows its
+  generic connection error (it must ship with this change's deploy); no multi-factor authentication
+  is offered. follow-up: Offer multi-factor authentication for GO accounts
 
 ## Onboarding Draft (resume support)
 

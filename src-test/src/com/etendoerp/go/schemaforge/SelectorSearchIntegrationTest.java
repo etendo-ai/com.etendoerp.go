@@ -23,6 +23,7 @@ import static org.junit.Assert.assertTrue;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Optional;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -35,6 +36,7 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
+import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.datamodel.Column;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.uom.UOM;
@@ -53,11 +55,14 @@ import org.openbravo.test.base.TestConstants.Users;
  *
  * @covers com.etendoerp.go.schemaforge.SelectorOrgFilter
  * @covers com.etendoerp.go.schemaforge.SelectorQueryExecutor
+ * @covers com.etendoerp.go.schemaforge.selector.policy.SupportUserSelectorPolicy
  */
 public class SelectorSearchIntegrationTest extends OBBaseTest {
   /** M_Product.C_UOM_ID: a plain TableDir over C_UOM, which has C_UOM_Trl. */
   private static final String PRODUCT_UOM_COLUMN = "1760";
   private static final String BP = "BusinessPartner";
+  /** AD_User.Supervisor_ID: an OBUISEL selector over AD_User with no where clause. */
+  private static final String USER_SUPERVISOR_COLUMN = "5397";
 
   @Before
   public void setUpAdminContext() {
@@ -144,6 +149,58 @@ public class SelectorSearchIntegrationTest extends OBBaseTest {
         .setParameter("loose", SelectorOrgFilter.searchLoosePattern(search))
         .setParameter("exact", SelectorOrgFilter.searchPattern(search)).uniqueResult();
     assertTrue("two-part predicate matches under C collation", (Boolean) fixed);
+  }
+
+  /**
+   * ETP-6787 (pentest M9): a tenant admin's AD_User selector must not offer the platform
+   * (client 0) users that the readable clients {tenant, '0'} let through.
+   */
+  @Test
+  public void supervisorSelectorOffersNoPlatformUser() throws Exception {
+    List<String> platformUserIds = platformUserIds();
+    Assume.assumeFalse("the database has platform users", platformUserIds.isEmpty());
+    Column column = OBDal.getInstance().get(Column.class, USER_SUPERVISOR_COLUMN);
+
+    NeoResponse response = NeoSelectorService.querySelectorByColumn(column,
+        column.getDBColumnName(), null, 500, 0, new HashMap<>());
+
+    assertEquals("selector must answer: " + response.getBody(), 200, response.getHttpStatus());
+    JSONArray items = response.getBody().getJSONArray("items");
+    assertTrue("the tenant's own users are still offered", items.length() > 0);
+    for (int i = 0; i < items.length(); i++) {
+      String id = items.getJSONObject(i).getString("id");
+      assertFalse("platform user " + id + " must not be offered",
+          platformUserIds.contains(id));
+    }
+  }
+
+  /** The write check refuses a platform user as a supervisor, as the selector does not offer it. */
+  @Test
+  public void supervisorWriteOfAPlatformUserIsNotOffered() {
+    List<String> platformUserIds = platformUserIds();
+    Assume.assumeTrue("the admin user (100) exists as a platform user",
+        platformUserIds.contains("100"));
+    Column column = OBDal.getInstance().get(Column.class, USER_SUPERVISOR_COLUMN);
+
+    assertEquals(Optional.of(Boolean.FALSE), NeoSelectorService.offersValue(null,
+        column, column.getDBColumnName(), "100", new HashMap<>()));
+  }
+
+  /** The ids of every client-0 user, read with the readable-clients filter off. */
+  private static List<String> platformUserIds() {
+    OBContext.setAdminMode(false);
+    try {
+      OBQuery<User> query = OBDal.getInstance().createQuery(User.class, "client.id = '0'");
+      query.setFilterOnReadableClients(false);
+      query.setFilterOnReadableOrganization(false);
+      List<String> ids = new ArrayList<>();
+      for (User user : query.list()) {
+        ids.add(user.getId());
+      }
+      return ids;
+    } finally {
+      OBContext.restorePreviousMode();
+    }
   }
 
   private static String spanishName(UOM uom) {

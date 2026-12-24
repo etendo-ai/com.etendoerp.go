@@ -19,7 +19,6 @@ package com.etendoerp.go.schemaforge;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -132,18 +131,6 @@ class NeoCrudHandler {
   static final String KEY_FIELD = "field";
   static final String KEY_HINT = "hint";
   static final String KEY_SEE_ALSO = "seeAlso";
-  private static final Set<String> CONTACTS_PRECREATE_BILLING_FIELDS = new HashSet<>(
-      Arrays.asList(
-          "priceList",
-          "paymentMethod",
-          "paymentTerms",
-          "account",
-          "customerBlocking",
-          "purchasePricelist",
-          "pOPaymentMethod",
-          "pOPaymentTerms",
-          "pOFinancialAccount",
-          "vendorBlocking"));
 
   private final NeoServlet servlet;
   private final NeoTelemetryService telemetryService;
@@ -217,6 +204,10 @@ class NeoCrudHandler {
         return;
       }
       warnOnClientReadOnlyFields(neoContext);
+      if (!"POST".equals(method)) {
+        // ETP-6929: before any customization edits the body; read back by executeUpdate.
+        NeoMandatoryFieldValidator.rememberFieldsSentEmpty(neoContext);
+      }
     }
     NeoResponse neoResponse;
     try {
@@ -559,6 +550,10 @@ class NeoCrudHandler {
     }
 
     normalizeBooleanCriteria(params, dalEntityName);
+    if ("GET".equals(context.getHttpMethod())) {
+      // ETP-6828: before the guard below, which refuses a contributed leaf that is still there.
+      NeoContributedCriteria.rewrite(context, params);
+    }
     // ETP-6712: NeoServlet already refused these for every REST request; checked again here, on
     // the map core reads, for the callers that reach this without one. Before the server's own
     // where clause and default sort are added: those are not the client's. Writes are checked too:
@@ -1035,10 +1030,10 @@ class NeoCrudHandler {
     NeoCommercialLinePolicy.injectCommercialAmounts(filteredBody,
         NeoCurrencyPrecision.forWrite(adTab, filteredBody, null));
     // ETP-6481: the customization's last word on the filtered body (see the hook's javadoc).
+    // ETP-6822: the contacts pre-create billing strip moved there (BusinessPartnerHandler).
     if (handler != null) {
       handler.completeFilteredWrite(context, filteredBody);
     }
-    stripContactsPreCreateBillingDefaults(filteredBody, context, adTab);
     // Coerce String primitives injected by injectMandatoryDefaults to their correct Java types.
     // Utility.getDefault() always returns String; JsonToDataConverter has no String→BigDecimal/
     // Integer/Boolean path and falls through to return value, causing OBDal type mismatches.
@@ -1148,27 +1143,6 @@ class NeoCrudHandler {
     }
   }
 
-  // Pending: move to the @NeoExtension of each entity that needs it (contacts/businessPartner)
-  // through a NeoHandler hook to strip after default injection; kept here until that hook exists
-  // (ETP-6206, skill neo-extension-migration).
-  private void stripContactsPreCreateBillingDefaults(JSONObject body, NeoContext context, Tab adTab) {
-    if (body == null || context == null || adTab == null) {
-      return;
-    }
-    if (!("contacts".equalsIgnoreCase(context.getSpecName())
-        && "businessPartner".equals(context.getEntityName())
-        && adTab.getTabLevel() != null
-        && adTab.getTabLevel() == 0)) {
-      return;
-    }
-
-    for (String key : CONTACTS_PRECREATE_BILLING_FIELDS) {
-      body.remove(key);
-      body.remove(key + "$_identifier");
-    }
-  }
-
-
   /**
    * Executes the PUT/PATCH (update) JSON service operation and returns the raw result string.
    */
@@ -1232,6 +1206,15 @@ class NeoCrudHandler {
         NeoServletSupport::lookupHandler);
     if (handler != null) {
       handler.completeFilteredWrite(context, filteredBody);
+    }
+    // ETP-6929: a mandatory field that holds a value cannot be cleared, whether or not the table
+    // allows NULL. Last, so a value the customization or a callout filled in is accepted.
+    List<String> cleared = NeoMandatoryFieldValidator.findClearedMandatoryFields(context,
+        filteredBody, fieldFilter);
+    if (!cleared.isEmpty()) {
+      // Nothing the pre-hook changed may outlive a refused update.
+      NeoErrorResponses.rollbackUnlessBatchOwned();
+      throw new MissingRequiredFieldsException(cleared);
     }
     // ETP-4531: re-apply accountingDate now that filtering (which stripped it, correctly, as a
     // read-only field the CLIENT should never write directly) has run. Each header handler's
@@ -1394,7 +1377,7 @@ class NeoCrudHandler {
       NeoListNarrowing narrowing = NeoListNarrowing.of(searchPredicate, searchParams)
           .and(NeoListContributors.listNarrowing(context));
       // fetch one extra row to detect hasMore
-      List<Object> results = NeoListAggregateQuery.forParams(params)
+      List<Object> results = NeoListAggregateQuery.forParams(params, context)
           .distinctValues(projection, narrowing.getPredicate(),
               narrowing.getPredicate() == null ? null : narrowing.getParams(), startRow, pageSize + 1);
       boolean hasMore = results.size() > pageSize;

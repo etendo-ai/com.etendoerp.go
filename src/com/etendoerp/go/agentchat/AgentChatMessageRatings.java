@@ -44,7 +44,7 @@ import com.etendoerp.go.usageevents.UsageEventTypes;
  * ETP-6557 — thumbs up/down on an assistant reply of the agent chat.
  *
  * <p>{@code POST /sws/agent-chat/conversations/{conversationId}/messages/{messageId}/rating} with
- * {@code {"rating":"up"|"down","comment":string|null,"target":"agent-chat"|"page-help"}}:</p>
+ * {@code {"rating":"up"|"down","comment":string|null,"target":"agent-chat"}}:</p>
  * <ul>
  *   <li>the conversation must be the caller's (404 otherwise, like every agent-chat route), and the
  *       message an {@code ASSISTANT} message of it, addressed by its {@code EXTERNAL_ID} (404);</li>
@@ -72,7 +72,6 @@ final class AgentChatMessageRatings {
   static final String UP = "up";
   static final String DOWN = "down";
   static final String TARGET_AGENT_CHAT = "agent-chat";
-  static final String TARGET_PAGE_HELP = "page-help";
 
   private static final String KEY_RATING = "rating";
   private static final String KEY_COMMENT = "comment";
@@ -92,7 +91,7 @@ final class AgentChatMessageRatings {
    *
    * @param value   {@value #UP} or {@value #DOWN}
    * @param comment the comment of a thumbs down, or null
-   * @param target  {@value #TARGET_AGENT_CHAT} or {@value #TARGET_PAGE_HELP}
+   * @param target  always {@value #TARGET_AGENT_CHAT}
    */
   record Rating(String value, String comment, String target) {
   }
@@ -131,8 +130,8 @@ final class AgentChatMessageRatings {
       throw new OBException("rating must be 'up' or 'down'");
     }
     String target = text(body, KEY_TARGET);
-    if (!TARGET_AGENT_CHAT.equals(target) && !TARGET_PAGE_HELP.equals(target)) {
-      throw new OBException("target must be 'agent-chat' or 'page-help'");
+    if (!TARGET_AGENT_CHAT.equals(target)) {
+      throw new OBException("target must be 'agent-chat'");
     }
     String comment = StringUtils.trimToNull(text(body, KEY_COMMENT));
     if (comment != null && !DOWN.equals(value)) {

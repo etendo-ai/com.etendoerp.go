@@ -165,8 +165,8 @@ re-read the live proof and revoked the other account's session.
 
 | Method + path | Replaces | Request | Response to JS | Effect |
 |---|---|---|---|---|
-| `POST /sws/go/session` | `/login` | `{email,password}` | `{account, csrfToken}` + `Set-Cookie` ×2 | create session (password); **no token in body** |
-| `POST /sws/go/session/register` | `/register` | `{email,password?,name,language?}` | `202 {status:"check_email"}` | register; **no session** (ETP-6782) |
+| `POST /sws/go/session` | `/login` | `{email,password}` | `{account, csrfToken}` + `Set-Cookie` ×2 | create session (password); **no token in body**; throttled: `429 LOGIN_RATE_LIMITED` + `Retry-After` after repeated failures (ETP-6781, see onboarding-flow.md) |
+| `POST /sws/go/session/register` | `/register` | `{email,password?,name,language?}` | `202 {status:"check_email"}` | register; **no session** (ETP-6782); `429 RATE_LIMITED` over the per-IP / per-mailbox budget (ETP-6780) |
 | `POST /sws/go/session/sso/{provider}` | `/sso/{provider}` | provider raw body (e.g. `{credential}`) | `{account, csrfToken}` + `Set-Cookie` ×2 | create session (SSO); **no token in body** |
 | `GET /sws/go/session` | client-side restore from `sf_auth_*` | — (cookie) | `{account, environment, roleList, csrfToken}` | restore context after reload |
 | `POST /sws/go/session/environment` | `GET /login?userId=` | `{userId,roleId?,orgId?}` | `{environment, roleList, csrfToken}` + rotated cookies | validate context, select environment/role/org + **rotate** session |
@@ -199,6 +199,22 @@ instead. See `onboarding-flow.md`, "Sign-up without a password".
 - Refresh is **one-time**: a used `REFRESH_TOKEN_HASH` that is presented again ⇒ treat as replay ⇒
   revoke the whole rotation family (follow `ROTATED_FROM_ID` lineage) and force re-login.
 - Expiry is enforced on both `EXPIRES_AT` (idle) and `ABSOLUTE_EXPIRES_AT` (hard cap).
+
+**Amendment (ETP-6789, pentest M11) — password reset and change end the other sessions.** A session
+opened before a password reset used to keep working (the reset only cleared the legacy bearer), and
+a password change rotated only the caller's row. `POST /password-reset/confirm` now revokes **every**
+active `ETGO_GO_SESSION` row of the account (`GoSessionService.revokeAllForAccount`), and
+`POST /change-password` revokes every row **except the caller's**, which is then rotated as before
+(`revokeAllForAccountExcept`). Refresh tokens are columns of the same row, so they die with it
+(`refresh` on a revoked row answers `401`). The revoke is one set-based `UPDATE ... WHERE
+etgo_account_id = ?` run in the caller's transaction and committed with the password write, so a
+failure leaves both unchanged. Under READ COMMITTED a refresh that commits a successor row at the
+same instant can still escape the statement's snapshot (a narrow window, not covered here). Nothing
+is revoked on an invalid reset token or a refused change. Not covered: OAuth2/MCP tokens, API keys
+and already-issued Etendo JWTs (follow-up: Revoke OAuth2 and MCP tokens on password reset and
+change); no "sign out everywhere" yet (follow-up: Offer sign out everywhere in GO); removing a
+sign-in method still ends no session (follow-up: End other sessions when a sign-in method is
+removed).
 
 **Amendment (ETP-5395) — role revoked by an admin: rebind, do not rotate.** "Privilege change"
 above means one the *session owner* initiates (environment entry, role switch). When an *admin*
@@ -336,6 +352,7 @@ Module idiom: JUnit 4 + Mockito, `mockStatic(OBContext.class)`, mocked `HttpServ
 - Refresh replay ⇒ family revoked, second use `401`.
 - Rotation after login and after environment switch (old hash invalid).
 - Logout ⇒ `IS_REVOKED='Y'` + expired cookie; later request `401`.
+- Password reset ⇒ every earlier session of the account `401` (refresh too); change-password ⇒ other sessions `401`, caller keeps a rotated one.
 - Idle and absolute expiry ⇒ `401`.
 - Legacy Bearer flag ON authenticates + increments counter; OFF ⇒ `401`; reject cookie+query together.
 - Regression: password login, Google SSO, onboarding (NDJSON), environment switch, change-password.

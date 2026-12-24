@@ -48,6 +48,7 @@ import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.access.WindowAccess;
 import org.openbravo.model.ad.ui.Window;
 
+import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.common.GoAccountResolver;
 import com.etendoerp.go.featureflags.FeatureFlagContext;
 import com.etendoerp.go.featureflags.GoFeatureFlags;
@@ -78,6 +79,9 @@ import com.etendoerp.go.schemaforge.util.OwnerSupport;
  * <p>Also the {@code invoiceInbox} capability (ETP-6049): per account, same value in both branches.
  * Likewise {@code sepaRemittances} (ETP-6148), from {@link SepaRemittancesFlag}: present in both
  * branches, {@code true} or {@code false}, never folded into the admin's blanket trues.
+ *
+ * <p>And {@code customFields} (ETP-6882): per tenant, so it follows {@link CustomFieldsFlag#isEnabled()} in both
+ * branches and never the request account, which the per-account capabilities keep receiving.
  *
  * @covers com.etendoerp.go.schemaforge.webhooks.SFWindowAccessMap
  */
@@ -855,6 +859,60 @@ class SFWindowAccessMapTest {
         JSONObject capabilities = capabilitiesWithSepaRemittances(null, false);
 
         assertFalse(capabilities.getBoolean("sepaRemittances"));
+    }
+
+    // ── customFields capability (ETP-6882) ──────────────────────────────────
+
+    /**
+     * Runs the webhook with the tenant's custom-fields answer stubbed to {@code on}, next to a per-account flag
+     * (sepaRemittances) answering the opposite for the request account, and returns {@code capabilities}.
+     */
+    private JSONObject capabilitiesWithCustomFields(boolean on) throws Exception {
+        try (MockedStatic<CustomFieldsFlag> customFields = mockStatic(CustomFieldsFlag.class);
+             MockedStatic<SepaRemittancesFlag> remittances = mockStatic(SepaRemittancesFlag.class);
+             MockedStatic<GoAccountResolver> resolver = mockStatic(GoAccountResolver.class)) {
+            resolver.when(GoAccountResolver::currentAccountEmail).thenReturn("employee@example.com");
+            customFields.when(CustomFieldsFlag::isEnabled).thenReturn(on);
+            remittances.when(() -> SepaRemittancesFlag.isEnabledFor("employee@example.com")).thenReturn(!on);
+
+            webhook.get(parameters, responseVars);
+
+            assertNull(responseVars.get(ERROR));
+            customFields.verify(CustomFieldsFlag::isEnabled);
+            remittances.verify(() -> SepaRemittancesFlag.isEnabledFor("employee@example.com"));
+            return new JSONObject(responseVars.get(RESULT)).getJSONObject("capabilities");
+        }
+    }
+
+    @Test
+    @DisplayName("Restricted role resolves customFields from the tenant evaluation, other flags stay per account")
+    void testCustomFieldsFollowsTheTenantEvaluationForRestrictedRole() throws Exception {
+        for (boolean on : new boolean[] {true, false}) {
+            givenRestrictedRole("role-custom-fields-" + on);
+            stubWindowAccessRows(Collections.emptyList());
+            stubShowAcctFieldsQuery(Collections.singletonList("N"));
+
+            JSONObject capabilities = capabilitiesWithCustomFields(on);
+
+            assertEquals(on, capabilities.getBoolean("customFields"));
+            assertEquals(!on, capabilities.getBoolean("sepaRemittances"));
+        }
+    }
+
+    @Test
+    @DisplayName("Admin bypass resolves customFields from the tenant evaluation, not a fixed true")
+    void testCustomFieldsFollowsTheTenantEvaluationForAdminBypass() throws Exception {
+        for (boolean on : new boolean[] {true, false}) {
+            givenSystemAdminRole();
+            stubSpecRows(Collections.emptyList());
+            stubWindowAccessRows(Collections.emptyList());
+
+            JSONObject capabilities = capabilitiesWithCustomFields(on);
+
+            assertEquals(on, capabilities.getBoolean("customFields"));
+            assertEquals(!on, capabilities.getBoolean("sepaRemittances"));
+            assertTrue(capabilities.getBoolean("isAdminOrClientAdmin"));
+        }
     }
 
     // ── structuredAddressForSepa capability (ETP-5806) ──────────────────────

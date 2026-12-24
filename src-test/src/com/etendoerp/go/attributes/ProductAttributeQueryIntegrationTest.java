@@ -20,6 +20,7 @@ package com.etendoerp.go.attributes;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -85,9 +86,11 @@ import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoRefusalException;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.NeoServlet;
+import com.etendoerp.go.schemaforge.data.ETGOAttrDefOption;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.NeoListAggregateQuery;
 import com.etendoerp.go.schemaforge.NeoListPage;
+import com.etendoerp.go.schemaforge.NeoQueryParamGuard;
 import com.etendoerp.go.schemaforge.NeoExtensionChannel;
 import com.etendoerp.go.schemaforge.NeoReadPredicates;
 import com.etendoerp.go.schemaforge.data.SFEntity;
@@ -109,6 +112,8 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
   private static final String CLIENT_A = "23C59575B9CF467C9620760EB255B389";
   /** QA Testing sample client: another tenant, never readable from client A. */
   private static final String CLIENT_B = "4028E6C72959682B01295A070852010D";
+  /** An organization of client B (QA Testing sample data), so client A's session cannot read it. */
+  private static final String ORG_B = "43D590B4814049C6B85C6545E8264E37";
   private static final Path OUT = Path.of("build", "poc");
   private static final int PAGE = 50;
   private static final int MATCHING_PRODUCTS = PAGE * 4;
@@ -474,6 +479,127 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     assertEquals(AttributeListRequest.MSG_OPERATOR_NOT_FOR_TYPE, error.getJSONArray("messageKeys").getString(0));
   }
 
+  // ---- ETP-6835: a list sorts by the option label ----
+
+  /**
+   * Keys run against labels (k3 = apple, k1 = cherry), so a sort by key fails. An inactive or missing option, or one of
+   * an organization the session cannot read, sorts by its key (the DAL refuses these states, hence SQL), records
+   * without a value are last in both directions, a relabel moves its records, and a filter on the same field still
+   * matches keys.
+   */
+  @Test
+  public void aListSortFollowsTheOptionLabelWhileItsFilterMatchesTheKey() {
+    String definition = newDefinition("ls", "L", 96);
+    String appleOption = newOption(definition, "k3", "apple");
+    newOption(definition, "k2", "banana");
+    newOption(definition, "k1", "cherry");
+    String inactiveOption = newOption(definition, "blueberry", "zulu");
+    String missingOption = newOption(definition, "avocado", "yankee");
+    String unreadableOption = newOption(definition, "apricot", "xigua");
+    String apple = newListProduct("LS_APPLE", definition, "k3");
+    String banana = newListProduct("LS_BANANA", definition, "k2");
+    String cherry = newListProduct("LS_CHERRY", definition, "k1");
+    String inactive = newListProduct("LS_INACTIVE", definition, "blueberry");
+    String missing = newListProduct("LS_MISSING", definition, "avocado");
+    String unreadable = newListProduct("LS_UNREADABLE", definition, "apricot");
+    List<String> empty = new ArrayList<>(List.of(newProduct("LS_EMPTY_1"), newProduct("LS_EMPTY_2")));
+    // Records without a value tie, so they follow the list's own order: id descending.
+    empty.sort(Collections.reverseOrder());
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    exec("update etgo_attr_def_option set isactive = 'N' where etgo_attr_def_option_id = '" + inactiveOption + "'");
+    exec("delete from etgo_attr_def_option where etgo_attr_def_option_id = '" + missingOption + "'");
+    exec("update etgo_attr_def_option set ad_org_id = '" + ORG_B + "' where etgo_attr_def_option_id = '"
+        + unreadableOption + "'");
+    asClientA();
+    assertFalse("the option's organization must be unreadable",
+        Arrays.asList(OBContext.getOBContext().getReadableOrganizations()).contains(ORG_B));
+
+    assertEquals(concat(List.of(apple, unreadable, missing, banana, inactive, cherry), empty),
+        sortedIds(definition, "asc", "LS_", 0, 49));
+    assertEquals(concat(List.of(cherry, inactive, banana, missing, unreadable, apple), empty),
+        sortedIds(definition, "desc", "LS_", 0, 49));
+
+    Map<String, String> filtered = sortParams(definition, "asc", "LS_", 0, 49);
+    filtered.put("attrFilters", "[{\"definitionId\":\"" + definition
+        + "\",\"operator\":\"equals\",\"value\":[\"k1\",\"k3\"]}]");
+    NeoListPage page = listPageOf(filtered);
+    assertEquals(List.of(apple, cherry), page.getIds());
+    assertEquals(2, page.getTotalRows());
+
+    OBDal.getInstance().get(ETGOAttrDefOption.class, appleOption).setName("damson");
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+
+    assertEquals(concat(List.of(unreadable, missing, banana, inactive, cherry, apple), empty),
+        sortedIds(definition, "asc", "LS_", 0, 49));
+  }
+
+  /** Two keys share one label: their records tie, so pages follow the list's own order (id descending). */
+  @Test
+  public void optionsWithTheSameLabelTieAndPagingNeitherRepeatsNorLosesRows() {
+    String definition = newDefinition("tie", "L", 97);
+    newOption(definition, "k1", "same");
+    newOption(definition, "k2", "same");
+    List<String> products = new ArrayList<>();
+    for (int i = 0; i < 6; i++) {
+      products.add(newProduct("TIE_" + i));
+    }
+    products.sort(Collections.reverseOrder());
+    // Keys alternate along the expected order, so an order by key would differ from it.
+    for (int i = 0; i < products.size(); i++) {
+      newValue(products.get(i), definition, i % 2 == 0 ? "k1" : "k2", null);
+    }
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+
+    for (String direction : new String[] { "asc", "desc" }) {
+      List<String> walked = new ArrayList<>();
+      for (int start = 0; start < products.size(); start += 2) {
+        walked.addAll(sortedIds(definition, direction, "TIE_", start, start + 1));
+      }
+      assertEquals(direction, products, walked);
+    }
+  }
+
+  /** The page params of an attribute sort, narrowed by a core criterion to this test's products named by prefix. */
+  private Map<String, String> sortParams(String definition, String direction, String namePrefix, int start, int end) {
+    return new HashMap<>(Map.of("attrSortDef", definition, "attrSortDir", direction,
+        "criteria", "{\"_constructor\":\"AdvancedCriteria\",\"operator\":\"and\",\"criteria\":"
+            + "[{\"fieldName\":\"name\",\"operator\":\"startsWith\",\"value\":\"" + marker + "_" + namePrefix + "\"}]}",
+        "_startRow", String.valueOf(start), "_endRow", String.valueOf(end), "_noCount", "false"));
+  }
+
+  private List<String> sortedIds(String definition, String direction, String namePrefix, int start, int end) {
+    return listPageOf(sortParams(definition, direction, namePrefix, start, end)).getIds();
+  }
+
+  private static List<String> concat(List<String> first, List<String> second) {
+    List<String> all = new ArrayList<>(first);
+    all.addAll(second);
+    return all;
+  }
+
+  private String newOption(String definitionId, String key, String label) {
+    ETGOAttrDefOption option = OBProvider.getInstance().get(ETGOAttrDefOption.class);
+    option.setAttributeDefinition(OBDal.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class, definitionId));
+    option.setValue(key);
+    option.setName(label);
+    OBDal.getInstance().save(option);
+    // The value handler looks the key up with a query, and the DAL session never auto-flushes.
+    OBDal.getInstance().flush();
+    return option.getId();
+  }
+
+  private String newListProduct(String suffix, String definitionId, String key) {
+    String product = newProduct(suffix);
+    newValue(product, definitionId, key, null);
+    return product;
+  }
+
   // ---- ETP-6591: through the real REST list path (NeoCrudHandler builds the DAL params) ----
 
   /**
@@ -672,6 +798,292 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     assertEquals(call.body(), 400, call.response.getHttpStatus());
     JSONObject error = call.response.getBody().getJSONObject("error");
     assertEquals(call.body(), AttributeListQuery.MSG_DEFINITION_NOT_USABLE, error.getJSONArray("messageKeys").getString(0));
+  }
+
+  // ---- ETP-6828: an attribute condition ORed with native ones, through the real REST list path ----
+
+  /**
+   * A native condition OR an attribute one, ANDed with a subset filter: the list, its exact count, {@code _distinct}
+   * and {@code _summary} cover the rows either branch matches, and no row outside the subset.
+   */
+  @Test
+  public void aNativeConditionOrAnAttributeConditionCoversBothBranchesInsideTheSubset() throws Exception {
+    String byName = newProduct("OR_NATIVE");
+    String byValue = newProduct("OR_ATTR");
+    String both = newProduct("OR_BOTH");
+    String neither = newProduct("OR_NEITHER");
+    String outside = newProduct("OUT_ATTR");
+    newValue(byValue, defText, "or-hit", null);
+    newValue(both, defText, "or-hit", null);
+    newValue(neither, defText, "or-miss", null);
+    newValue(outside, defText, "or-hit", null);
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+    String criteria = group("and", nameStartsWith("OR_"), group("or",
+        anyOf("name", marker + "_OR_NATIVE", marker + "_OR_BOTH"),
+        leaf(defText, "iEquals", "or-hit"))).toString();
+
+    RestCall list = restList(listQuery(criteria));
+
+    assertEquals(list.body(), 200, list.response.getHttpStatus());
+    assertEquals(list.body(), Set.of(byName, byValue, both), new HashSet<>(list.ids()));
+    assertEquals(list.body(), 3, list.page().getInt("totalRows"));
+
+    Map<String, String> distinct = new HashMap<>(Map.of("_distinct", "searchKey", "criteria", criteria));
+    RestCall values = restList(distinct);
+    assertEquals(values.body(), 200, values.response.getHttpStatus());
+    JSONArray data = values.page().getJSONArray("data");
+    assertEquals(data.toString(), 3, data.length());
+    for (String suffix : new String[] { "_OR_NATIVE", "_OR_ATTR", "_OR_BOTH" }) {
+      assertTrue(data.toString(), data.toString().contains(marker + suffix + "\""));
+    }
+
+    assertEquals(3L, summaryCount(criteria));
+    assertFalse(list.ids().contains(neither));
+    assertFalse(list.ids().contains(outside));
+  }
+
+  /**
+   * Core inner joins a reference used in a nested OR, which would drop a row whose reference is empty although the
+   * attribute branch matches it (the products have no brand).
+   */
+  @Test
+  public void aRowWithAnEmptyReferenceIsNotLostWhenTheAttributeBranchMatchesIt() throws Exception {
+    String noBrand = newProduct("REF_EMPTY");
+    newProduct("REF_OTHER");
+    newValue(noBrand, defText, "ref-hit", null);
+    OBDal.getInstance().get(Product.class, noBrand).setBrand(null);
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+    assertNull("the fixture product must have no brand",
+        OBDal.getInstance().get(Product.class, noBrand).getBrand());
+    String criteria = group("and", nameStartsWith("REF_"), group("or",
+        clause("brand$name", "equals", marker + "_NO_SUCH_BRAND"),
+        leaf(defText, "iEquals", "ref-hit"))).toString();
+
+    RestCall list = restList(listQuery(criteria));
+
+    assertEquals(list.body(), 200, list.response.getHttpStatus());
+    assertEquals(list.body(), List.of(noBrand), list.ids());
+    assertEquals(list.body(), 1, list.page().getInt("totalRows"));
+    assertEquals(1L, summaryCount(criteria));
+  }
+
+  /**
+   * {@code isNull} and a negated attribute condition inside the OR, together with an {@code attrFilters} entry and an
+   * attribute sort.
+   */
+  @Test
+  public void isNullAndANegationInsideTheOrCombineWithAttrFiltersAndAnAttributeSort() throws Exception {
+    String defOther = sampleDefinitions.get(1);
+    String byNegation = newMixProduct("MIX_NOT", "other", "v", 1);
+    String byNull = newMixProduct("MIX_NULL", "keep", null, 2);
+    String neitherBranch = newMixProduct("MIX_NONE", "keep", "v", 3);
+    String filteredOut = newMixProduct("MIX_FILTERED", "other", null, 500);
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+    String criteria = group("and", nameStartsWith("MIX_"), group("or",
+        leaf(defOther, "isNull", null),
+        group("not", leaf(defText, "iEquals", "keep")))).toString();
+    Map<String, String> query = listQuery(criteria);
+    query.put("attrFilters", "[{\"definitionId\":\"" + defNumber
+        + "\",\"operator\":\"between\",\"start\":1,\"end\":10}]");
+    query.put("attrSortDef", defNumber);
+    query.put("attrSortDir", "desc");
+
+    RestCall list = restList(query);
+
+    assertEquals(list.body(), 200, list.response.getHttpStatus());
+    assertEquals(list.body(), List.of(byNull, byNegation), list.ids());
+    assertEquals(list.body(), 2, list.page().getInt("totalRows"));
+    assertFalse(list.ids().contains(neitherBranch));
+    assertFalse(list.ids().contains(filteredOut));
+  }
+
+  /**
+   * A value row of another client, of an organization the session cannot read, or an inactive one, matches no
+   * condition: the record is as one without a value.
+   */
+  @Test
+  public void hiddenValueRowsNeverMatchACriteriaCondition() throws Exception {
+    String definition = newDefinition("hid", "T", 98);
+    String visible = newProduct("HID_VISIBLE");
+    String otherClient = newProduct("HID_CLIENT");
+    String unreadable = newProduct("HID_ORG");
+    String inactive = newProduct("HID_INACTIVE");
+    for (String product : new String[] { visible, otherClient, unreadable, inactive }) {
+      newValue(product, definition, "hid-hit", null);
+    }
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    exec("update etgo_attr_record_value set ad_client_id = '" + CLIENT_B + "', ad_org_id = '" + ORG_B
+        + "' where record_id = '" + otherClient + "' and etgo_attr_def_id = '" + definition + "'");
+    exec("update etgo_attr_record_value set ad_org_id = '" + ORG_B + "' where record_id = '" + unreadable
+        + "' and etgo_attr_def_id = '" + definition + "'");
+    exec("update etgo_attr_record_value set isactive = 'N' where record_id = '" + inactive
+        + "' and etgo_attr_def_id = '" + definition + "'");
+    asClientA();
+    JSONObject never = clause("name", "equals", marker + "_NO_SUCH_NAME");
+
+    RestCall matching = restList(listQuery(group("and", nameStartsWith("HID_"),
+        group("or", never, leaf(definition, "iEquals", "hid-hit"))).toString()));
+    RestCall empty = restList(listQuery(group("and", nameStartsWith("HID_"),
+        group("or", never, leaf(definition, "isNull", null))).toString()));
+
+    assertEquals(matching.body(), 200, matching.response.getHttpStatus());
+    assertEquals(matching.body(), List.of(visible), matching.ids());
+    assertEquals(empty.body(), 200, empty.response.getHttpStatus());
+    assertEquals(empty.body(), Set.of(otherClient, unreadable, inactive), new HashSet<>(empty.ids()));
+  }
+
+  /**
+   * The whole-set totals ({@code groupBy}, through {@code listTotals}) of a Sales Order list cover the rows of both
+   * branches. The native branch is an {@code id equals} clause, the same form as the marker.
+   */
+  @Test
+  public void theSalesOrderTotalsCoverBothBranchesOfTheOr() throws Exception {
+    String definition = newDefinitionForSpec("sales-order", "so_or", "T");
+    OBDal.getInstance().flush();
+    String orgIso = restList("sales-order", new HashMap<>(), null).page().getJSONObject("listTotals")
+        .getString("orgCurrencyIso");
+    OBQuery<Order> completedOrders = OBDal.getInstance().createQuery(Order.class,
+        "as o where o.salesTransaction = true and o.documentStatus = 'CO' and o.processed = true"
+            + " and o.currency.iSOCode = :iso and o.grandTotalAmount > 0 order by o.id");
+    completedOrders.setNamedParameter("iso", orgIso);
+    completedOrders.setMaxResult(2);
+    List<Order> orders = completedOrders.list();
+    assertEquals("client A needs two completed sales orders in the organization currency", 2, orders.size());
+    String byId = orders.get(0).getId();
+    String byValue = orders.get(1).getId();
+    insertValueNatively(orders.get(1), definition, marker + "_KEEP");
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+    BigDecimal expected = OBDal.getInstance().get(Order.class, byId).getGrandTotalAmount()
+        .add(OBDal.getInstance().get(Order.class, byValue).getGrandTotalAmount());
+    Map<String, String> query = listQuery(group("or", clause("id", "equals", byId),
+        leaf(definition, "iEquals", marker + "_KEEP")).toString());
+
+    RestCall call = restList("sales-order", query, null);
+
+    assertEquals(call.body(), 200, call.response.getHttpStatus());
+    assertEquals(call.body(), Set.of(byId, byValue), new HashSet<>(call.ids()));
+    JSONObject totals = call.page().getJSONObject("listTotals");
+    assertEquals(call.body(), 2L, totals.getLong("rowCount"));
+    assertEquals(0, expected.compareTo(
+        new BigDecimal(totals.getJSONObject("columns").getJSONObject("grandTotalAmount").get("amount").toString())));
+  }
+
+  /**
+   * The leaf key spelled another way is the same condition: it filters the list and {@code _distinct} as the plain one
+   * does, and a read by id ({@code ?id=} or the path id), with or without {@code _summary}, is refused.
+   */
+  @Test
+  public void everySpellingOfTheLeafKeyFiltersTheListAndIsRefusedOnAReadById() throws Exception {
+    String hit = newProduct("SPELL_HIT");
+    newProduct("SPELL_MISS");
+    newValue(hit, defText, "spell-hit", null);
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+    String plain = leaf(defText, "iEquals", "spell-hit").toString();
+
+    for (String spelled : new String[] { plain, plain.replace("attrFilter", "attr\\u0046ilter"),
+        plain.replace("\"attrFilter\"", "attrFilter"), plain.replace("\"attrFilter\"", "'attrFilter'") }) {
+      RestCall list = restList(listQuery(spelled));
+      assertEquals(spelled + list.body(), 200, list.response.getHttpStatus());
+      assertEquals(spelled, List.of(hit), list.ids());
+      RestCall distinct = restList(new HashMap<>(Map.of("_distinct", "searchKey", "criteria", spelled)));
+      assertEquals(spelled + distinct.body(), 200, distinct.response.getHttpStatus());
+      assertEquals(spelled, 1, distinct.page().getJSONArray("data").length());
+
+      for (String parameter : new String[] { null, "_summary", "_distinct" }) {
+        Map<String, String> byQueryId = listQuery(spelled);
+        if (parameter != null) {
+          byQueryId.put(parameter, "_summary".equals(parameter) ? "{\"name\":\"count\"}" : "searchKey");
+        }
+        assertRefused(restList(new HashMap<>(byQueryId), hit), AttributeListRequest.CODE_WITH_RECORD_ID);
+        byQueryId.put("id", hit);
+        assertRefused(restList(byQueryId), AttributeListRequest.CODE_WITH_RECORD_ID);
+      }
+    }
+  }
+
+  /**
+   * A leaf core never compiles (under a clause that compares a field) and a leaf key next to other members are a 400
+   * on the list, {@code _summary} and {@code _distinct}: never a 500, never an unfiltered answer.
+   */
+  @Test
+  public void aLeafCoreDoesNotCompileOrThatIsNotAloneIsA400() throws Exception {
+    JSONObject leaf = leaf(defText, "isNotNull", null);
+    JSONObject underAField = clause("name", "equals", marker + "_SAMPLE").put("criteria", new JSONArray().put(leaf));
+    JSONObject notAlone = leaf(defText, "isNotNull", null).put("fieldName", "name").put("operator", "equals")
+        .put("value", marker + "_SAMPLE");
+
+    for (JSONObject criteria : new JSONObject[] { underAField, group("and", underAField), notAlone }) {
+      assertRefused(restList(listQuery(criteria.toString())), NeoQueryParamGuard.CODE_REFUSED);
+      for (String[] parameter : new String[][] { { "_summary", "{\"name\":\"count\"}" }, { "_distinct", "searchKey" } }) {
+        assertRefused(restList(new HashMap<>(Map.of(parameter[0], parameter[1], "criteria", criteria.toString()))),
+            NeoQueryParamGuard.CODE_REFUSED);
+      }
+    }
+  }
+
+  private static void assertRefused(RestCall call, String code) throws Exception {
+    assertEquals(call.body(), 400, call.response.getHttpStatus());
+    assertEquals(call.body(), code, call.response.getBody().getJSONObject("error").getString("code"));
+  }
+
+  /** A product with a text value, an optional value of a second text definition, and a number. */
+  private String newMixProduct(String suffix, String text, String other, int number) {
+    String product = newProduct(suffix);
+    newValue(product, defText, text, null);
+    if (other != null) {
+      newValue(product, sampleDefinitions.get(1), other, null);
+    }
+    newValue(product, defNumber, null, BigDecimal.valueOf(number));
+    return product;
+  }
+
+  private static Map<String, String> listQuery(String criteria) {
+    return new HashMap<>(Map.of("criteria", criteria, "_startRow", "0", "_endRow", "49", "_noCount", "false"));
+  }
+
+  private static long summaryCount(String criteria) throws Exception {
+    RestCall call = restList(new HashMap<>(Map.of("criteria", criteria, "_summary", "{\"name\":\"count\"}")));
+    assertEquals(call.body(), 200, call.response.getHttpStatus());
+    return call.page().getJSONArray("data").getJSONObject(0).getLong("name");
+  }
+
+  private static JSONObject clause(String field, String operator, String value) throws Exception {
+    return new JSONObject().put("fieldName", field).put("operator", operator).put("value", value);
+  }
+
+  private static JSONObject anyOf(String field, String first, String second) throws Exception {
+    return group("or", clause(field, "equals", first), clause(field, "equals", second));
+  }
+
+  private JSONObject nameStartsWith(String suffix) throws Exception {
+    return clause("name", "startsWith", marker + "_" + suffix);
+  }
+
+  private static JSONObject group(String operator, JSONObject... clauses) throws Exception {
+    JSONArray array = new JSONArray();
+    for (JSONObject clause : clauses) {
+      array.put(clause);
+    }
+    return new JSONObject().put("_constructor", "AdvancedCriteria").put("operator", operator).put("criteria", array);
+  }
+
+  /** The leaf the list's {@code criteria} carries for one attribute condition; a null value sends none. */
+  private static JSONObject leaf(String definition, String operator, String value) throws Exception {
+    JSONObject filter = new JSONObject().put("definitionId", definition).put("operator", operator);
+    if (value != null) {
+      filter.put("value", value);
+    }
+    return new JSONObject().put("attrFilter", filter);
   }
 
   private String textFilter(String operator, String value) throws Exception {

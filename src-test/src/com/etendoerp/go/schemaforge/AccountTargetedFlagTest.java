@@ -52,6 +52,7 @@ import com.etendoerp.go.common.GoAccountResolver;
 import com.etendoerp.go.featureflags.FeatureFlagContext;
 import com.etendoerp.go.featureflags.GoFeatureFlags;
 import com.etendoerp.go.featureflags.PropertiesFeatureProvider;
+import com.etendoerp.go.rest.CompanyActionsFlag;
 import com.etendoerp.go.schemaforge.data.Account;
 
 import dev.openfeature.sdk.EvaluationContext;
@@ -64,8 +65,9 @@ import dev.openfeature.sdk.Value;
 /**
  * The per-account flag readers {@link BankBounceSuggestionsFlag} ({@code bank-bounce-suggestions}),
  * {@link Psd2ImportSettingsFlag} ({@code psd2-statement-import-settings}),
- * {@link CurrencyConversionV2Flag} ({@code currency-conversion-v2}) and
- * {@link Psd2SyncRefreshFlag} ({@code psd2-sync-refresh}): the
+ * {@link CurrencyConversionV2Flag} ({@code currency-conversion-v2}),
+ * {@link Psd2SyncRefreshFlag} ({@code psd2-sync-refresh}) and {@link CompanyActionsFlag}
+ * ({@code company-actions}, ETP-6733): the
  * {@code ETGO_ACCOUNT} email of the request user reaches the provider as targeting key and as both
  * email attributes, a targeted account reads on and any other account off, and every way of not
  * knowing the account — no {@link OBContext}, no account behind the user, an account without email,
@@ -82,6 +84,7 @@ import dev.openfeature.sdk.Value;
  * @covers com.etendoerp.go.schemaforge.Psd2ImportSettingsFlag
  * @covers com.etendoerp.go.schemaforge.CurrencyConversionV2Flag
  * @covers com.etendoerp.go.schemaforge.Psd2SyncRefreshFlag
+ * @covers com.etendoerp.go.rest.CompanyActionsFlag
  */
 class AccountTargetedFlagTest {
 
@@ -117,7 +120,9 @@ class AccountTargetedFlagTest {
         new Flag("currency-conversion-v2", GoFeatureFlags.FLAG_CURRENCY_CONVERSION_V2,
             CurrencyConversionV2Flag::isEnabled),
         new Flag("psd2-sync-refresh", GoFeatureFlags.FLAG_PSD2_SYNC_REFRESH,
-            Psd2SyncRefreshFlag::isEnabled));
+            Psd2SyncRefreshFlag::isEnabled),
+        new Flag("company-actions", GoFeatureFlags.FLAG_COMPANY_ACTIONS,
+            CompanyActionsFlag::isEnabledForCurrentUser));
   }
 
   static Stream<Arguments> flagsAndNonBooleanValues() {
