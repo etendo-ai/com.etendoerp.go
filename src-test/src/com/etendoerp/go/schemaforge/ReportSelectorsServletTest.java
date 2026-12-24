@@ -38,7 +38,9 @@ import java.io.StringWriter;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -65,6 +67,7 @@ import org.mockito.quality.Strictness;
 import org.openbravo.base.exception.OBException;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.access.Role;
 import org.openbravo.model.ad.system.Client;
 import com.etendoerp.go.auth.AuthScheme;
 import com.etendoerp.go.auth.EnvironmentAuthOutcome;
@@ -73,6 +76,7 @@ import com.etendoerp.go.payment.EnvironmentAccessEnforcementFlag;
 import com.etendoerp.go.payment.EnvironmentAccessGuard;
 import com.etendoerp.go.payment.EnvironmentAccessPolicy.Decision;
 import com.etendoerp.go.payment.TenantEnvironmentLifecycleService;
+import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
 
 /**
  * Unit tests for {@link ReportSelectorsServlet}.
@@ -140,6 +144,10 @@ class ReportSelectorsServletTest {
 
     when(obContext.getCurrentClient()).thenReturn(client);
     when(client.getId()).thenReturn(TEST_CLIENT_ID);
+    // ETP-6786: the selector tests below run as an admin role, which bypasses the access catalog.
+    Role adminRole = org.mockito.Mockito.mock(Role.class);
+    when(adminRole.getId()).thenReturn("0");
+    when(obContext.getRole()).thenReturn(adminRole);
     when(obContext.getReadableOrganizations()).thenReturn(new String[]{ "org1", "org2" });
 
     when(obDal.getSession()).thenReturn(session);
@@ -318,6 +326,151 @@ class ReportSelectorsServletTest {
 
       verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
       assertTrue(getResponseBody().contains("Unknown selector type"));
+    }
+  }
+
+  // ===========================================================================
+  // doGet - role access (ETP-6786)
+  // ===========================================================================
+
+  @Nested
+  @DisplayName("doGet - role access")
+  class RoleAccessTests {
+
+    private static final String FIN = "balance-sheet profit-loss report-general-ledger"
+        + " report-journal-entries report-trial-balance";
+    private static final String LEDGER = "report-general-ledger report-journal-entries"
+        + " report-trial-balance";
+    private static final String STOCK = "inventory-stock-report";
+    private static final String ALL = "tax-report aging-receivable aging-payable " + FIN + " " + STOCK;
+
+    /** Every selector type and the reports that use it. */
+    private static final String[] SELECTOR_REPORTS = {
+        "bpartner|" + FIN + " tax-report",
+        "bpartner-customer|aging-receivable",
+        "bpartner-vendor|aging-payable",
+        "product|" + STOCK,
+        "product-all|" + FIN,
+        "product-stockable|" + STOCK,
+        "warehouse|" + STOCK,
+        "product-category|" + STOCK,
+        "org|" + ALL,
+        "accounting|" + ALL,
+        "acctschema|" + ALL,
+        "year|" + ALL,
+        "account|" + LEDGER,
+        "project|" + LEDGER,
+        "costcenter|" + LEDGER,
+        "currency|tax-report",
+        "tax|tax-report",
+        "tax-category|tax-report" };
+
+    private MockedStatic<ReportAccessCatalog> catalog;
+    private Role role;
+    /** What the access catalog answers for {@link #role}; null makes the lookup fail. */
+    private Map<String, String> roleTiers;
+
+    @BeforeEach
+    void restrictedRole() {
+      role = org.mockito.Mockito.mock(Role.class);
+      when(role.getId()).thenReturn("restricted-role");
+      when(obContext.getRole()).thenReturn(role);
+      // Only the database lookup is replaced; an answer (not when(...)) so it never runs for real.
+      catalog = mockStatic(ReportAccessCatalog.class, invocation -> {
+        if (!"resolveTierMap".equals(invocation.getMethod().getName())) {
+          return invocation.callRealMethod();
+        }
+        if (roleTiers == null) {
+          throw new OBException("lookup failed");
+        }
+        return roleTiers;
+      });
+    }
+
+    @AfterEach
+    void closeCatalog() {
+      catalog.close();
+    }
+
+    private void grant(List<String> reports, String tier) {
+      Map<String, String> tiers = new LinkedHashMap<>();
+      for (String report : ALL.split(" ")) {
+        tiers.put(report, reports.contains(report) ? tier : ReportAccessCatalog.NONE);
+      }
+      roleTiers = tiers;
+    }
+
+    private void assertRefused() {
+      verify(response).setStatus(HttpServletResponse.SC_FORBIDDEN);
+      verify(session, never()).createNativeQuery(anyString());
+    }
+
+    @Test
+    @DisplayName("a user without a role gets 403 on every selector, known or not")
+    void noRole() throws Exception {
+      when(obContext.getRole()).thenReturn(null);
+      for (String row : SELECTOR_REPORTS) {
+        clearInvocations(response);
+        configureAuthenticatedGet(row.split("\\|")[0]);
+        servlet.doGet(request, response);
+        assertRefused();
+      }
+      clearInvocations(response);
+      configureAuthenticatedGet("unknowntype");
+      servlet.doGet(request, response);
+      assertRefused();
+    }
+
+    @Test
+    @DisplayName("a role that can open every report but the ones using the selector gets 403")
+    void roleWithoutAccess() throws Exception {
+      for (String row : SELECTOR_REPORTS) {
+        String[] parts = row.split("\\|");
+        List<String> using = Arrays.asList(parts[1].split(" "));
+        List<String> others = new java.util.ArrayList<>(Arrays.asList(ALL.split(" ")));
+        others.removeAll(using);
+        grant(others, ReportAccessCatalog.FULL);
+        clearInvocations(response);
+        configureAuthenticatedGet(parts[0]);
+        servlet.doGet(request, response);
+        verify(response).setStatus(HttpServletResponse.SC_FORBIDDEN);
+      }
+      verify(session, never()).createNativeQuery(anyString());
+    }
+
+    @Test
+    @DisplayName("any one report that uses the selector, even read-only, opens it")
+    void roleWithAccess() throws Exception {
+      for (String row : SELECTOR_REPORTS) {
+        String[] parts = row.split("\\|");
+        for (String report : parts[1].split(" ")) {
+          grant(List.of(report), ReportAccessCatalog.READ_ONLY);
+          when(session.createNativeQuery(anyString())).thenReturn(countQuery, dataQuery);
+          clearInvocations(response);
+          configureAuthenticatedGet(parts[0]);
+          servlet.doGet(request, response);
+          verify(response).setStatus(HttpServletResponse.SC_OK);
+        }
+      }
+    }
+
+    @Test
+    @DisplayName("an unknown selector stays a 400 for a user with a role")
+    void unknownTypeWithRole() throws Exception {
+      grant(List.of(ALL.split(" ")), ReportAccessCatalog.FULL);
+      configureAuthenticatedGet("unknowntype");
+      servlet.doGet(request, response);
+      verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    }
+
+    @Test
+    @DisplayName("a failing access lookup returns no rows")
+    void lookupFailureFailsClosed() throws Exception {
+      roleTiers = null;
+      configureAuthenticatedGet("bpartner");
+      servlet.doGet(request, response);
+      verify(response).setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+      verify(session, never()).createNativeQuery(anyString());
     }
   }
 

@@ -253,4 +253,46 @@ class SFMyReportAccessTest {
       }
     }
   }
+
+  // ── ETP-6786: the report selectors the caller may read ─────────────────────────────
+
+  private String selectors() throws Exception {
+    return parseResult().getJSONArray("selectors").join(",").replace("\"", "");
+  }
+
+  @Test
+  @DisplayName("No role assigned lists no report selector")
+  void testNoRoleListsNoSelector() throws Exception {
+    givenNoRole();
+
+    webhook.get(parameters, responseVars);
+
+    assertEquals("", selectors());
+  }
+
+  @Test
+  @DisplayName("Admin lists every report selector")
+  void testAdminListsEverySelector() throws Exception {
+    givenSystemAdminRole();
+
+    webhook.get(parameters, responseVars);
+
+    assertEquals("account,accounting,acctschema,bpartner,bpartner-customer,bpartner-vendor,"
+        + "costcenter,currency,org,product,product-all,product-category,product-stockable,project,"
+        + "tax,tax-category,warehouse,year", selectors());
+  }
+
+  @Test
+  @DisplayName("A role with one report lists only the selectors that report uses")
+  void testOneReportListsOnlyItsSelectors() throws Exception {
+    givenRestrictedRole("role-go-stock");
+    stubAllAccessEmpty();
+    goFeatureAccessMock.when(() -> GoFeatureAccess.grantedTiers(any()))
+        .thenReturn(Map.of(GoFeature.INVENTORY_STOCK_REPORT.id, "read-only"));
+
+    webhook.get(parameters, responseVars);
+
+    assertEquals("accounting,acctschema,org,product,product-category,product-stockable,warehouse,year",
+        selectors());
+  }
 }

@@ -17,7 +17,6 @@
 
 package com.etendoerp.go.schemaforge.webhooks;
 
-import java.util.LinkedHashMap;
 import java.util.Map;
 
 import org.apache.logging.log4j.LogManager;
@@ -83,6 +82,8 @@ public class SFMyReportAccess extends BaseWebhookService {
    * missing from {@code reportAccess}; a report outside this list is open to every role.
    */
   private static final String GOVERNED = "governed";
+  /** ETP-6786: the report selector types the caller can read; the Node report engines refuse the rest. */
+  private static final String SELECTORS = "selectors";
 
   @Override
   public void get(Map<String, String> parameter, Map<String, String> responseVars) {
@@ -117,6 +118,7 @@ public class SFMyReportAccess extends BaseWebhookService {
       JSONObject result = new JSONObject();
       result.put(REPORT_ACCESS, new JSONObject());
       result.put(GOVERNED, governedIds());
+      result.put(SELECTORS, new JSONArray());
       return result;
     } catch (JSONException e) {
       // JSONObject#put never throws for a non-null key; unreachable in practice.
@@ -129,15 +131,7 @@ public class SFMyReportAccess extends BaseWebhookService {
    * bypass first (see class javadoc for the full resolution order).
    */
   private JSONObject buildResult(Role role) throws JSONException {
-    Map<String, String> reportTiers;
-    if (NeoAccessHelper.isAdminOrClientAdmin(role)) {
-      reportTiers = new LinkedHashMap<>();
-      for (ReportAccessCatalog.Row row : ReportAccessCatalog.ROWS) {
-        reportTiers.put(row.id, ReportAccessCatalog.FULL);
-      }
-    } else {
-      reportTiers = ReportAccessCatalog.resolveTierMap(role);
-    }
+    Map<String, String> reportTiers = ReportAccessCatalog.resolveCallerTierMap(role);
 
     JSONObject reportAccess = new JSONObject();
     for (Map.Entry<String, String> entry : reportTiers.entrySet()) {
@@ -149,6 +143,7 @@ public class SFMyReportAccess extends BaseWebhookService {
     JSONObject result = new JSONObject();
     result.put(REPORT_ACCESS, reportAccess);
     result.put(GOVERNED, governedIds());
+    result.put(SELECTORS, new JSONArray(ReportAccessCatalog.readableSelectors(reportTiers)));
     return result;
   }
 

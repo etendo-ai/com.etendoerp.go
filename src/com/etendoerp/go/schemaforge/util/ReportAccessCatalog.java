@@ -18,10 +18,13 @@
 package com.etendoerp.go.schemaforge.util;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.stream.Collectors;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -193,6 +196,78 @@ public final class ReportAccessCatalog {
           Kind.WINDOW, FINANCIAL_REPORTS_WINDOW_ID, FINANCE_CATEGORY),
       new Row("inventory-stock-report", "Stock Report",
           Kind.WINDOW, INVENTORY_STOCK_REPORT_WINDOW_ID, INVENTORY_CATEGORY));
+
+  private static final List<String> FINANCIAL_REPORT_IDS = List.of("balance-sheet", "profit-loss",
+      "report-general-ledger", "report-journal-entries", "report-trial-balance");
+  private static final List<String> LEDGER_REPORT_IDS = List.of("report-general-ledger",
+      "report-journal-entries", "report-trial-balance");
+  private static final List<String> STOCK_REPORT_IDS = List.of("inventory-stock-report");
+  private static final List<String> TAX_REPORT_IDS = List.of("tax-report");
+
+  /**
+   * ETP-6786: each report selector type and the {@link #ROWS} ids of the reports that use it. A
+   * selector is readable only by a role that can open one of them; a type missing here is refused.
+   */
+  public static final Map<String, List<String>> SELECTOR_REPORTS = selectorReports();
+
+  private static Map<String, List<String>> selectorReports() {
+    List<String> all = ROWS.stream().map(row -> row.id).collect(Collectors.toList());
+    List<String> contactReports = new ArrayList<>(FINANCIAL_REPORT_IDS);
+    contactReports.addAll(TAX_REPORT_IDS);
+    Map<String, List<String>> map = new LinkedHashMap<>();
+    map.put("bpartner", contactReports);
+    map.put("bpartner-customer", List.of("aging-receivable"));
+    map.put("bpartner-vendor", List.of("aging-payable"));
+    map.put("product", STOCK_REPORT_IDS);
+    map.put("product-all", FINANCIAL_REPORT_IDS);
+    map.put("product-stockable", STOCK_REPORT_IDS);
+    map.put("warehouse", STOCK_REPORT_IDS);
+    map.put("product-category", STOCK_REPORT_IDS);
+    map.put("org", all);
+    map.put("accounting", all);
+    map.put("acctschema", all);
+    map.put("year", all);
+    map.put("account", LEDGER_REPORT_IDS);
+    map.put("project", LEDGER_REPORT_IDS);
+    map.put("costcenter", LEDGER_REPORT_IDS);
+    map.put("currency", TAX_REPORT_IDS);
+    map.put("tax", TAX_REPORT_IDS);
+    map.put("tax-category", TAX_REPORT_IDS);
+    return Collections.unmodifiableMap(map);
+  }
+
+  /**
+   * The report tiers {@code role} really has: every row {@link #FULL} for an admin/client-admin,
+   * otherwise {@link #resolveTierMap(Role)}.
+   *
+   * @param role the caller's role (never {@code null})
+   * @return report id → tier
+   */
+  public static Map<String, String> resolveCallerTierMap(Role role) {
+    if (!NeoAccessHelper.isAdminOrClientAdmin(role)) {
+      return resolveTierMap(role);
+    }
+    Map<String, String> tiers = new LinkedHashMap<>();
+    for (Row row : ROWS) {
+      tiers.put(row.id, FULL);
+    }
+    return tiers;
+  }
+
+  /**
+   * The selector types readable with {@code reportTiers}: those used by at least one report whose
+   * tier is not {@link #NONE} (selectors only read, so read-only is enough).
+   *
+   * @param reportTiers report id → tier, as returned by {@link #resolveCallerTierMap(Role)}
+   * @return the readable selector types, sorted
+   */
+  public static Set<String> readableSelectors(Map<String, String> reportTiers) {
+    return SELECTOR_REPORTS.entrySet().stream()
+        .filter(entry -> entry.getValue().stream()
+            .anyMatch(id -> !NONE.equals(reportTiers.getOrDefault(id, NONE))))
+        .map(Map.Entry::getKey)
+        .collect(Collectors.toCollection(TreeSet::new));
+  }
 
   /**
    * Resolves the 9-row Informes tier map for {@code role}, one entry per {@link #ROWS} id,

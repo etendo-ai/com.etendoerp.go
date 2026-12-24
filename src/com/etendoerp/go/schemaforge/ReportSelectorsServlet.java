@@ -40,10 +40,13 @@ import org.hibernate.query.NativeQuery;
 import org.openbravo.base.HttpBaseServlet;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.access.Role;
 
 import com.etendoerp.go.auth.EnvironmentAuthOutcome;
 import com.etendoerp.go.auth.SurfacePolicy;
 import com.etendoerp.go.common.CorsUtils;
+import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
+import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
 
 /**
  * Report Selectors Servlet.
@@ -55,6 +58,9 @@ import com.etendoerp.go.common.CorsUtils;
  *
  * URL:
  *   GET /sws/report-selectors/{type}?q=&limit=20&offset=0
+ *
+ * Access (ETP-6786): 403 unless the role can open a report that uses the selector
+ * ({@link ReportAccessCatalog#SELECTOR_REPORTS}); a user without a role gets 403 on all of them.
  *
  * Optional query params (type-specific):
  *   selectedOrgId         — filter warehouse/product/year by org
@@ -80,6 +86,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
 
   /** The label of this surface in the commercial-access guard's log line (ETP-5047). */
   static final String ENTRY_POINT = "report-selectors";
+  private static final String ACCESS_DENIED = "The role has no access to this selector";
   private static final int DEFAULT_LIMIT = 20;
   private static final int MAX_LIMIT = 1000;
   private static final String ORDER_BY_NAME = "ORDER BY name";
@@ -245,11 +252,27 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       return;
     }
 
+    // ETP-6786 — the role of this request, captured before admin mode. No role, no selector.
+    Role role = NeoAccessHelper.resolveCurrentRole();
+    if (role == null) {
+      sendError(response, HttpServletResponse.SC_FORBIDDEN, ACCESS_DENIED);
+      return;
+    }
+
     String clientId = OBContext.getOBContext().getCurrentClient().getId();
     SelectorRequest req = new SelectorRequest(request, clientId);
 
     try {
       OBContext.setAdminMode();
+      // A type with no report mapping is never queried, so a new selector cannot be left open.
+      if (!ReportAccessCatalog.SELECTOR_REPORTS.containsKey(type)) {
+        throw new IllegalArgumentException("Unknown selector type: " + type);
+      }
+      if (!ReportAccessCatalog.readableSelectors(ReportAccessCatalog.resolveCallerTierMap(role))
+          .contains(type)) {
+        sendError(response, HttpServletResponse.SC_FORBIDDEN, ACCESS_DENIED);
+        return;
+      }
       JSONObject result = executeSelector(type, req);
       response.setStatus(HttpServletResponse.SC_OK);
       response.setContentType(ContentType.APPLICATION_JSON.getMimeType());
