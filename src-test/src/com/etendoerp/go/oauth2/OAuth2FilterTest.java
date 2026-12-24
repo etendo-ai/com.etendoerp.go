@@ -40,6 +40,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Timestamp;
+import java.util.Locale;
 import java.util.Map;
 
 import javax.servlet.FilterChain;
@@ -49,6 +50,7 @@ import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
 import org.apache.logging.log4j.Level;
+import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.Session;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -56,6 +58,10 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -859,6 +865,10 @@ class OAuth2FilterTest {
 
   // ── ETP-6057: public API key attribution of the token lookup ──────────────
 
+  /** Columns of {@link #mockRow} that only some specs change. */
+  private String rowIdentityActive = "Y";
+  private Timestamp rowExpiresAt;
+
   /** Mocks the token lookup to answer one row with the given columns; no refusal unless set. */
   private void mockRow(String clientScopes, String tokenScopes, String isRevoked,
       String clientActive, String clientIdentifier, String roleClientId, String orgClientId) {
@@ -871,10 +881,11 @@ class OAuth2FilterTest {
       when(ps.executeQuery()).thenReturn(rs);
       when(rs.next()).thenReturn(true);
       when(rs.getString("is_revoked")).thenReturn(isRevoked);
-      when(rs.getTimestamp("expires_at")).thenReturn(null);
-      oAuth2UtilsMock.when(() -> OAuth2Utils.isTokenExpired(any())).thenReturn(false);
+      when(rs.getTimestamp("expires_at")).thenReturn(rowExpiresAt);
+      oAuth2UtilsMock.when(() -> OAuth2Utils.isTokenExpired(any()))
+          .thenReturn(rowExpiresAt != null);
       when(rs.getString("client_active")).thenReturn(clientActive);
-      when(rs.getString("identity_active")).thenReturn("Y");
+      when(rs.getString("identity_active")).thenReturn(rowIdentityActive);
       when(rs.getString("token_scopes")).thenReturn(tokenScopes);
       when(rs.getString("client_scopes")).thenReturn(clientScopes);
       when(rs.getString("ad_user_id")).thenReturn("u1");
@@ -1112,6 +1123,61 @@ class OAuth2FilterTest {
 
       assertEquals("key-public", OAuth2Filter.validateToken("tok").get(OAuth2Filter.ATTR_KEY_ID));
       assertOneLookup();
+    }
+  }
+
+  @Nested
+  @DisplayName("inactive identity")
+  class InactiveIdentity {
+
+    @BeforeEach
+    void bearer() {
+      when(httpRequest.getMethod()).thenReturn("POST");
+      when(httpRequest.getHeader("Authorization")).thenReturn("Bearer tok");
+      oAuth2UtilsMock.when(() -> OAuth2Utils.hashToken("tok")).thenReturn("hashed-tok");
+    }
+
+    @ParameterizedTest(name = "identity column {0}")
+    @NullSource
+    @ValueSource(strings = "N")
+    @DisplayName("anything but Y is a 401 invalid_token that names no part, with no chain")
+    void isRefused(String column) throws Exception {
+      rowIdentityActive = column;
+      mockRow("neo:read", null, "N", "Y", "key-x", "ROLECLI", "ORGCLI");
+
+      filter.doFilter(httpRequest, httpResponse, filterChain);
+
+      verify(httpResponse).setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+      verify(filterChain, never()).doFilter(any(), any());
+      printWriter.flush();
+      JSONObject body = new JSONObject(responseBody.toString());
+      assertEquals("invalid_token", body.getString("error"));
+      String description = body.getString("error_description");
+      assertEquals(OAuth2ActiveIdentity.MSG_INACTIVE, description);
+      assertFalse(description.toLowerCase(Locale.ROOT)
+          .matches(".*(user|role|organization|tenant).*"), description);
+      assertEquals("key-x",
+          OAuth2Filter.checkToken("tok").refusedIdentity().get(OAuth2Filter.ATTR_KEY_ID));
+    }
+
+    @ParameterizedTest(name = "{3}")
+    @CsvSource({
+        "Y, Y, false, Token has been revoked",
+        "N, Y, true, Token expired",
+        "N, N, false, OAuth2 client is inactive"
+    })
+    @DisplayName("an earlier reason for refusal is the one answered")
+    void earlierRefusalsWin(String revoked, String clientActive, boolean expired,
+        String description) throws Exception {
+      rowIdentityActive = "N";
+      rowExpiresAt = expired ? new Timestamp(1L) : null;
+      mockRow("neo:read", null, revoked, clientActive, "key-x", "ROLECLI", "ORGCLI");
+
+      filter.doFilter(httpRequest, httpResponse, filterChain);
+
+      printWriter.flush();
+      assertEquals(description,
+          new JSONObject(responseBody.toString()).getString("error_description"));
     }
   }
 

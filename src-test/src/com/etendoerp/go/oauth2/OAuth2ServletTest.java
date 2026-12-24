@@ -355,6 +355,8 @@ public class OAuth2ServletTest {
   // ETP-6057 — a wrong-secret exchange for a public key is recorded as oauth2.token / POST / 401.
 
   private OBDal lastObDal;
+  private PreparedStatement lastStatement;
+  private ResponseCapture lastResponse;
 
   private PublicApiUsageCounter runWrongSecretExchange(boolean knownClient, String keyScopes)
       throws Exception {
@@ -363,15 +365,23 @@ public class OAuth2ServletTest {
 
   private PublicApiUsageCounter runWrongSecretExchange(boolean knownClient, String keyScopes,
       String ownerOrgClientId, String roleClientId) throws Exception {
+    return runRefusedExchange(knownClient, keyScopes, ownerOrgClientId, roleClientId,
+        "wrong-secret", "Y");
+  }
+
+  private PublicApiUsageCounter runRefusedExchange(boolean knownClient, String keyScopes,
+      String ownerOrgClientId, String roleClientId, String secret, String identityActive)
+      throws Exception {
     ResponseCapture resp = mockResponse();
     HttpServletRequest req = mockRequest("POST", "/token");
     when(req.getContentType()).thenReturn("application/x-www-form-urlencoded");
     when(req.getParameter("grant_type")).thenReturn("client_credentials");
     when(req.getParameter("client_id")).thenReturn(TEST_CLIENT_ID);
-    when(req.getParameter("client_secret")).thenReturn("wrong-secret");
+    when(req.getParameter("client_secret")).thenReturn(secret);
 
     ResultSet rs = mock(ResultSet.class);
     when(rs.next()).thenReturn(knownClient);
+    when(rs.getString("identity_active")).thenReturn(identityActive);
     when(rs.getString("client_secret_hash")).thenReturn(OAuth2Utils.hashSecret("correct-secret"));
     when(rs.getString("scopes")).thenReturn(keyScopes);
     when(rs.getString("redirect_uris")).thenReturn("[]");
@@ -389,6 +399,8 @@ public class OAuth2ServletTest {
     OBDal obDal = mock(OBDal.class);
     when(obDal.getConnection()).thenReturn(conn);
     lastObDal = obDal;
+    lastStatement = ps;
+    lastResponse = resp;
     PublicApiUsageCounter counter = mock(PublicApiUsageCounter.class);
 
     try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
@@ -420,6 +432,27 @@ public class OAuth2ServletTest {
     assertEquals(TEST_CLIENT_ID, caller.getValue().keyId());
     assertEquals(PublicApiCall.TARGET_TOKEN, call.getValue().target());
     assertEquals("POST", call.getValue().method());
+    assertEquals(401, call.getValue().status());
+    assertEquals(PublicApiCall.KIND_TOKEN_EXCHANGE, call.getValue().kind());
+  }
+
+  @Test
+  public void anInactiveIdentityIsAnsweredLikeAWrongSecretAndIssuesNoToken() throws Exception {
+    runWrongSecretExchange(true, "neo:public-api-key");
+    int wrongSecretStatus = lastResponse.status;
+    String wrongSecretBody = lastResponse.body();
+
+    PublicApiUsageCounter counter = runRefusedExchange(true, "neo:public-api-key", "TENANT7",
+        "ROLECLI", "correct-secret", "N");
+
+    assertEquals(401, wrongSecretStatus);
+    assertEquals(wrongSecretStatus, lastResponse.status);
+    assertEquals(wrongSecretBody, lastResponse.body());
+    // Only the client lookup ran: nothing was written.
+    verify(lastStatement, never()).executeUpdate();
+    org.mockito.ArgumentCaptor<PublicApiCall> call =
+        org.mockito.ArgumentCaptor.forClass(PublicApiCall.class);
+    verify(counter).count(any(), call.capture());
     assertEquals(401, call.getValue().status());
     assertEquals(PublicApiCall.KIND_TOKEN_EXCHANGE, call.getValue().kind());
   }
@@ -918,6 +951,42 @@ public class OAuth2ServletTest {
     JSONObject body = new JSONObject(resp.body());
     assertEquals("invalid_grant", body.getString("error"));
     assertTrue(body.getString("error_description").contains("inactive"));
+  }
+
+  @Test
+  public void tokenRefreshOfAnInactiveIdentityIsRefusedAndRotatesNothing() throws Exception {
+    ResponseCapture resp = mockResponse();
+    HttpServletRequest req = mockRequest("POST", "/token");
+    when(req.getContentType()).thenReturn("application/x-www-form-urlencoded");
+    when(req.getParameter("grant_type")).thenReturn("refresh_token");
+    when(req.getParameter("refresh_token")).thenReturn("some-token");
+
+    ResultSet rs = mock(ResultSet.class);
+    when(rs.next()).thenReturn(true);
+    when(rs.getString("is_revoked")).thenReturn("N");
+    when(rs.getString("client_active")).thenReturn("Y");
+    when(rs.getString("identity_active")).thenReturn("N");
+
+    PreparedStatement ps = mock(PreparedStatement.class);
+    when(ps.executeQuery()).thenReturn(rs);
+
+    Connection conn = mock(Connection.class);
+    when(conn.prepareStatement(anyString())).thenReturn(ps);
+
+    OBDal obDal = mock(OBDal.class);
+    when(obDal.getConnection()).thenReturn(conn);
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+
+      servlet.doPost(req, resp.response);
+    }
+
+    assertEquals(401, resp.status);
+    assertEquals("invalid_grant", new JSONObject(resp.body()).getString("error"));
+    // Only the lookup was prepared: no revoke of the old pair, no insert of a new one.
+    verify(conn).prepareStatement(anyString());
+    verify(ps, never()).executeUpdate();
   }
 
   @Test
@@ -2678,6 +2747,10 @@ public class OAuth2ServletTest {
     verify(reconciler).reconcile(session);
   }
 
+  /**
+   * Also pins that /authorize does not require the identity stored on the client to be active: the
+   * code is issued for the signed-in principal, not for whoever the client row names.
+   */
   @Test
   public void authorizePostAcceptsCookieSessionWithoutJwtInBrowserPayload() throws Exception {
     GoSessionService sessionService = mock(GoSessionService.class);
@@ -2707,6 +2780,7 @@ public class OAuth2ServletTest {
     when(clientRs.getString("etgo_oauth2_client_id")).thenReturn(TEST_CLIENT_DB_ID);
     when(clientRs.getString("scopes")).thenReturn("neo:read");
     when(clientRs.getString("redirect_uris")).thenReturn("[\"" + redirectUri + "\"]");
+    when(clientRs.getString("identity_active")).thenReturn("N");
     PreparedStatement findClientPs = mock(PreparedStatement.class);
     when(findClientPs.executeQuery()).thenReturn(clientRs);
     Connection conn = mock(Connection.class);
