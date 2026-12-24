@@ -216,19 +216,25 @@ public class OAuth2Servlet extends HttpBaseServlet {
 
   // --- SQL constants ---
 
+  // Anchored on a whole scope ((?:^| ) is non-capturing, so substring() answers the org id):
+  // "xneo:public-api-owner-org:…" inside another scope is not an owner marker.
+  // The prefix is PublicApiKeyPolicy.OWNER_ORG_SCOPE_PREFIX, kept literal so the SQL is a
+  // plain constant (Sonar S2077).
+  private static final String SQL_OWNER_ORG_OF_CLIENT =
+      "FROM ad_org o WHERE o.ad_org_id = COALESCE(substring(c.scopes "
+      + "from '(?:^| )neo:public-api-owner-org:([^ ]+)'), c.ad_org_id)";
+
   private static final String SQL_FIND_CLIENT =
       "SELECT c.etgo_oauth2_client_id, c.client_secret_hash, c.scopes, c.redirect_uris, "
       + "c.ad_client_id, c.ad_org_id, c.ad_user_id, c.ad_role_id, "
       // ETP-6057: the key's tenant, read in the same query so a refused exchange can be counted
       // with no I/O of its own: the client of the owner organization named in the key's scopes
       // (else of the row's organization), and the client of the key's role.
-      // Anchored on a whole scope ((?:^| ) is non-capturing, so substring() answers the org id):
-      // "xneo:public-api-owner-org:…" inside another scope is not an owner marker.
-      // The prefix is PublicApiKeyPolicy.OWNER_ORG_SCOPE_PREFIX, kept literal so the SQL is a
-      // plain constant (Sonar S2077).
-      + "(SELECT o.ad_client_id FROM ad_org o WHERE o.ad_org_id = COALESCE(substring(c.scopes "
-      + "from '(?:^| )neo:public-api-owner-org:([^ ]+)'), c.ad_org_id)) "
-      + "AS owner_org_client_id, "
+      + "(SELECT o.ad_client_id " + SQL_OWNER_ORG_OF_CLIENT + ") AS owner_org_client_id, "
+      // Selected, not filtered: /authorize reads the same row and must accept a client whose
+      // current user is not active.
+      + "(SELECT " + OAuth2ActiveIdentity.SQL_CONDITION + " " + SQL_OWNER_ORG_OF_CLIENT + ") AS "
+      + OAuth2ActiveIdentity.COLUMN + ", "
       + "(SELECT r.ad_client_id FROM ad_role r WHERE r.ad_role_id = c.ad_role_id) "
       + "AS role_client_id "
       + "FROM etgo_oauth2_client c WHERE c.client_identifier = ? AND c.isactive = 'Y'";
@@ -244,7 +250,8 @@ public class OAuth2Servlet extends HttpBaseServlet {
   private static final String SQL_FIND_BY_REFRESH_TOKEN =
       "SELECT t.etgo_oauth2_token_id, t.etgo_oauth2_client_id, t.scopes, t.is_revoked, t.validity_seconds, "
       + "c.ad_user_id, c.ad_role_id, COALESCE(o.ad_client_id, c.ad_client_id) AS etendo_client_id, "
-      + "c.isactive AS client_active, t.ad_org_id AS token_org_id "
+      + "c.isactive AS client_active, t.ad_org_id AS token_org_id, "
+      + OAuth2ActiveIdentity.SQL_CONDITION + " AS " + OAuth2ActiveIdentity.COLUMN + " "
       + "FROM etgo_oauth2_token t "
       + "JOIN etgo_oauth2_client c ON t.etgo_oauth2_client_id = c.etgo_oauth2_client_id "
       + "LEFT JOIN ad_org o ON t.ad_org_id = o.ad_org_id "
@@ -509,8 +516,11 @@ public class OAuth2Servlet extends HttpBaseServlet {
       return;
     }
 
-    if (!OAuth2Utils.verifySecret(clientSecret, client.secretHash)) {
-      log.warn("OAuth2 token request with invalid secret for client_id: {}", clientId);
+    boolean secretValid = OAuth2Utils.verifySecret(clientSecret, client.secretHash);
+    if (!secretValid || !client.identityActive) {
+      // One answer for both, so the caller cannot tell them apart; only the log does.
+      log.warn("OAuth2 token request with {} for client_id: {}",
+          secretValid ? "an inactive identity" : "invalid secret", clientId);
       writeError(response, HttpServletResponse.SC_UNAUTHORIZED, ERROR_INVALID_CLIENT,
           "Client authentication failed");
       PublicApiKeyAttribution.countRefusedKeyExchange(clientId, client.scopes, client.ownerOrgId,
@@ -1664,6 +1674,7 @@ public class OAuth2Servlet extends HttpBaseServlet {
       String adOrgId = null;
       boolean revoked = false;
       boolean clientActive = false;
+      boolean identityActive = false;
       long validitySeconds = OAuth2ValidityPolicy.DEFAULT_AUTHORIZE_VALIDITY_SECONDS;
 
       try (PreparedStatement ps = conn.prepareStatement(SQL_FIND_BY_REFRESH_TOKEN)) {
@@ -1683,6 +1694,7 @@ public class OAuth2Servlet extends HttpBaseServlet {
           adClientId = rs.getString("etendo_client_id");
           adOrgId = rs.getString("token_org_id");
           clientActive = "Y".equals(rs.getString("client_active"));
+          identityActive = OAuth2ActiveIdentity.isActive(rs);
           long storedValiditySeconds = rs.getLong("validity_seconds");
           // Legacy rows predating this feature store NULL; getLong() returns 0 for NULL,
           // which is indistinguishable from the "no expiration" sentinel, so check wasNull().
@@ -1699,6 +1711,14 @@ public class OAuth2Servlet extends HttpBaseServlet {
       if (!clientActive) {
         writeError(response, HttpServletResponse.SC_UNAUTHORIZED, ERROR_INVALID_GRANT,
             "OAuth2 client is inactive");
+        return;
+      }
+
+      if (!identityActive) {
+        log.warn("OAuth2 refresh request with an inactive identity for client_id={}",
+            oauth2ClientId);
+        writeError(response, HttpServletResponse.SC_UNAUTHORIZED, ERROR_INVALID_GRANT,
+            OAuth2ActiveIdentity.MSG_INACTIVE);
         return;
       }
 
@@ -2012,6 +2032,7 @@ public class OAuth2Servlet extends HttpBaseServlet {
         client.adRoleId = rs.getString(FIELD_DB_AD_ROLE_ID);
         client.ownerOrgClientId = rs.getString("owner_org_client_id");
         client.roleClientId = rs.getString("role_client_id");
+        client.identityActive = OAuth2ActiveIdentity.isActive(rs);
         return client;
       }
     }
@@ -2192,6 +2213,8 @@ public class OAuth2Servlet extends HttpBaseServlet {
     String ownerOrgClientId;
     /** ETP-6057 — client of the key's role; read by {@code findClient} only. */
     String roleClientId;
+    /** Whether the client's identity is active; read by {@code findClient} only. */
+    boolean identityActive;
   }
 
   /** The identity an API key request runs as, always derived from the authenticated request. */
