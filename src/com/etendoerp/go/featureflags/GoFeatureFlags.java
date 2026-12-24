@@ -542,6 +542,20 @@ public final class GoFeatureFlags {
    */
   public static final String FLAG_SUPPORT_TICKET_FOLLOWUP = "support-ticket-followup";
   /**
+   * Epic ETP-3504 — <b>the assistant stays quiet while the user talks to a person</b>, for the Copilot's native
+   * support. A support person replying to the ticket of a suggestion or a failure report left the chat with the
+   * agent, so the AI answered what was meant for that person and the message never reached the ticket. On: such a
+   * reply puts the open chat under human takeover (evaluated for the account that owns the chat), the assignee
+   * check no longer gives it back while a person has replied on the current ticket, and a new suggestion or report
+   * from that chat still gets its own ticket. The AI BFF decides, turn by turn, whether a message is for the
+   * person or for the assistant. Only meaningful on top of {@link #FLAG_COPILOT_NATIVE_SUPPORT}.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportHumanTurns} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-human-turns} / {@code ETGO_FLAG_SUPPORT_HUMAN_TURNS}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_HUMAN_TURNS = "support-human-turns";
+  /**
    * Epic ETP-3504 (12-15) — <b>verified ticket creation</b> of the support escalation. Jira sometimes creates
    * the ticket but the answer does not arrive in time (the 8 s create timeout), and the user was told the
    * escalation failed. On: the create call waits longer, carries a unique reference in the ticket description

@@ -46,6 +46,8 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.model.ad.access.User;
 
 import com.etendoerp.go.common.BoundedJsonParser;
+import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.schemaforge.data.Account;
 import com.etendoerp.go.schemaforge.data.SupportConversation;
 import com.etendoerp.go.schemaforge.data.SupportMessage;
 
@@ -240,7 +242,7 @@ final class SupportJiraWebhookHandler {
       return;
     }
 
-    String externalId = "jira:" + comment.jiraKey + ":" + comment.commentId;
+    String externalId = externalIdPrefix(comment.jiraKey) + comment.commentId;
     store.enterAdminMode();
     try {
       SupportConversation conv = store.findConversationByJiraKey(comment.jiraKey);
@@ -264,7 +266,7 @@ final class SupportJiraWebhookHandler {
       // from Jira Cloud webhook payloads — see storeJiraWebhookComment's earlier bot check).
       boolean isReporterReply = !comment.authorAccountId.isEmpty()
           && comment.authorAccountId.equals(conv.getJiraReporterAccountId());
-      String sender = isReporterReply ? "user" : "human";
+      String sender = isReporterReply ? "user" : SupportConversationsServlet.SENDER_HUMAN;
       if (store.findMessageByExternalId(externalId) != null) {
         // Already stored (Jira retry) — ack without duplicating.
         SupportConversationsServlet.writeJson(store, response, 200,
@@ -275,12 +277,58 @@ final class SupportJiraWebhookHandler {
       insertJiraMessage(store, conv, sender, comment, text, ts, externalId);
       SupportConversationsServlet.updateConvSummary(store, conv.getId(), text, ts);
       conv.setUnread(true);
+      if (personTakesOver(conv, sender)) {
+        conv.setHumanTakeover(true);
+      }
       store.saveConversation(conv);
       log.info("Jira comment {} ({}) stored in conversation {}", comment.commentId, comment.authorName, conv.getId());
       SupportConversationsServlet.writeJson(store, response, 200,
           new JSONObject().put(FIELD_STATUS, "ok").put(FIELD_CONVERSATION_ID, conv.getId()));
     } finally {
       store.restorePreviousMode();
+    }
+  }
+
+  /** The start of the external id of every message stored from a comment of {@code jiraKey}. */
+  static String externalIdPrefix(String jiraKey) {
+    return "jira:" + jiraKey + ":";
+  }
+
+  /**
+   * Flag {@code support-human-turns}: whether a support person has replied on the case's current ticket. The ticket
+   * of a suggestion or a failure report stays on the bot, so its assignee does not say that nobody is on it. A
+   * reopened case lets go of its ticket, so the replies from before the reopen do not count. False with the flag off.
+   */
+  static boolean personHasReplied(SupportConversationStore store, SupportConversation conv, String accountEmail,
+      String clientId) {
+    if (!SupportFeatureFlags.supportHumanTurns(accountEmail, clientId)) {
+      return false;
+    }
+    String currentTicket = externalIdPrefix(conv.getJiraTicketKey());
+    return store.listMessages(conv.getId()).stream()
+        .anyMatch(msg -> SupportConversationsServlet.SENDER_HUMAN.equals(msg.getSender()) && msg.getExternalId() != null
+            && msg.getExternalId().startsWith(currentTicket));
+  }
+
+  /**
+   * Flag {@code support-human-turns}: whether this comment puts the chat under human takeover: a support person's,
+   * on an open chat that is not under it yet. The webhook has no logged-in user, so the flag is evaluated for the
+   * account that owns the conversation. False (as without the flag) when it cannot be evaluated: the comment is
+   * stored all the same.
+   */
+  private static boolean personTakesOver(SupportConversation conv, String sender) {
+    if (!SupportConversationsServlet.SENDER_HUMAN.equals(sender)
+        || !SupportConversationsServlet.STATUS_OPEN.equals(conv.getStatus())
+        || Boolean.TRUE.equals(conv.isHumanTakeover())) {
+      return false;
+    }
+    try {
+      String ownerEmail = GoAccountResolver.findAccountByUsername(conv.getUser().getUsername())
+          .map(Account::getEmail).orElse(null);
+      return SupportFeatureFlags.supportHumanTurns(ownerEmail, conv.getClient().getId());
+    } catch (RuntimeException e) {
+      log.warn("Human turns flag not evaluated for conversation {}: {}", conv.getId(), e.toString());
+      return false;
     }
   }
 
