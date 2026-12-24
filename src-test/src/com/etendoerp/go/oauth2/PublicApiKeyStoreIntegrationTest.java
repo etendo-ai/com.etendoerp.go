@@ -172,6 +172,30 @@ public class PublicApiKeyStoreIntegrationTest extends OBBaseTest {
   }
 
   /**
+   * A token follows the state of the user its key runs as: it is refused while that user is
+   * inactive and resolves again once the user is reactivated, because deactivating a user never
+   * revokes the tokens.
+   */
+  @Test
+  public void aTokenOfAnInactiveUserIsRefusedUntilTheUserIsReactivated() throws Exception {
+    String plainToken = "plain-" + UUID.randomUUID();
+    insertToken(keyId, OAuth2Utils.hashToken(plainToken), "refresh-" + UUID.randomUUID());
+    setOwnerActive(true);
+    assertNotNull("a valid token of an active user must resolve",
+        OAuth2Filter.validateToken(plainToken));
+
+    setOwnerActive(false);
+    assertNull("a token of an inactive user must not resolve",
+        OAuth2Filter.validateToken(plainToken));
+    assertEquals("deactivating the user must not revoke the tokens", 0,
+        countTokens("is_revoked = 'Y'"));
+
+    setOwnerActive(true);
+    assertNotNull("the token must resolve again once the user is reactivated",
+        OAuth2Filter.validateToken(plainToken));
+  }
+
+  /**
    * The rotate sequence on a key that has tokens: save() of the new secret flushes (the key is a
    * client-0 row, unlike its tokens), and when the request then fails the servlet's
    * rollbackAndClose() restores both the old secret and the still-valid tokens.
@@ -250,6 +274,16 @@ public class PublicApiKeyStoreIntegrationTest extends OBBaseTest {
       ps.setString(5, accessHash);
       ps.setString(6, refreshHash);
       ps.executeUpdate();
+    }
+  }
+
+  /** Runs on the DAL connection the token lookup uses and is discarded by {@link #rollBack()}. */
+  private static void setOwnerActive(boolean active) throws Exception {
+    try (PreparedStatement ps = connection().prepareStatement(
+        "UPDATE ad_user SET isactive = ? WHERE ad_user_id = ?")) {
+      ps.setString(1, active ? "Y" : "N");
+      ps.setString(2, OWNER_USER_ID);
+      assertEquals("the owner user must exist", 1, ps.executeUpdate());
     }
   }
 
