@@ -1153,7 +1153,7 @@ class OAuth2FilterTest {
       JSONObject body = new JSONObject(responseBody.toString());
       assertEquals("invalid_token", body.getString("error"));
       String description = body.getString("error_description");
-      assertEquals(OAuth2ActiveIdentity.MSG_INACTIVE, description);
+      assertEquals("Invalid or expired token", description);
       assertFalse(description.toLowerCase(Locale.ROOT)
           .matches(".*(user|role|organization|tenant).*"), description);
       assertEquals("key-x",

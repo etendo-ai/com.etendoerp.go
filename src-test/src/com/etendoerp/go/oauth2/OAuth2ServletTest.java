@@ -72,7 +72,6 @@ import com.etendoerp.go.auth.EnvironmentRequestAuthenticator;
 import com.etendoerp.go.auth.SurfacePolicy;
 import com.etendoerp.go.common.BoundedJsonParserTest;
 import com.etendoerp.go.common.MalformedJsonException;
-import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.schemaforge.data.com.etendoerp.go.schemaforge.data.OAuth2Client;
 import com.etendoerp.go.payment.TenantEnvironmentLifecycleService;
 import com.etendoerp.go.session.GoSessionAuthenticator;
@@ -983,7 +982,9 @@ public class OAuth2ServletTest {
     }
 
     assertEquals(401, resp.status);
-    assertEquals("invalid_grant", new JSONObject(resp.body()).getString("error"));
+    JSONObject body = new JSONObject(resp.body());
+    assertEquals("invalid_grant", body.getString("error"));
+    assertEquals("Invalid or expired token", body.getString("error_description"));
     // Only the lookup was prepared: no revoke of the old pair, no insert of a new one.
     verify(conn).prepareStatement(anyString());
     verify(ps, never()).executeUpdate();
