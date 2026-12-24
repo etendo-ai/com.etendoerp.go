@@ -1715,6 +1715,8 @@ public class OAuth2Servlet extends HttpBaseServlet {
       }
 
       if (!identityActive) {
+        log.warn("OAuth2 refresh request with an inactive identity for client_id={}",
+            oauth2ClientId);
         writeError(response, HttpServletResponse.SC_UNAUTHORIZED, ERROR_INVALID_GRANT,
             OAuth2ActiveIdentity.MSG_INACTIVE);
         return;

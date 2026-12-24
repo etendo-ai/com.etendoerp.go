@@ -22,8 +22,10 @@ import java.sql.SQLException;
 
 /**
  * The one definition of an active identity for every OAuth2 token, public API keys and MCP clients
- * alike: a token resolves, is issued and is refreshed only while the user, the role, the user's
- * assignment to that role, the organization and the tenant are all active.
+ * alike. Active means that the user, the role, the user's assignment to that role, the organization
+ * and the tenant are all active. Token lookup, the {@code client_credentials} grant and the
+ * {@code refresh_token} grant require it. The {@code authorization_code} exchange does not evaluate
+ * it: a token issued there for an inactive identity is refused when it is used.
  *
  * <p>It is evaluated on each lookup and never writes: deactivating any part refuses the token from
  * the next request on, and reactivating it makes the same token usable again.</p>
@@ -49,8 +51,11 @@ final class OAuth2ActiveIdentity {
   /** Column under which each query selects {@link #SQL_CONDITION}. */
   static final String COLUMN = "identity_active";
 
-  /** Deliberately does not say which part of the identity is inactive. */
-  static final String MSG_INACTIVE = "The identity of this token is not active";
+  /**
+   * What the caller is told. Generic on purpose, the same text NEO answers for any unusable token:
+   * the actual cause goes to the server log only.
+   */
+  static final String MSG_INACTIVE = "Invalid or expired token";
 
   private OAuth2ActiveIdentity() {
   }
