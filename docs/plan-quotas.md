@@ -519,7 +519,7 @@ The requests a tenant makes through the public API, per day, are counted by the 
 `publicApiRequests` (`PublicApiRequestCounter`, ETP-6057): the sum of `properties.count` over the
 tenant's `publicapi.request` rows of `ETGO_USAGE_EVENT`. Every request NEO answered for one of the
 tenant's API keys counts, whatever its status, and each operation of a `/sws/neo/batch` call counts
-as one request. A key presented with a wrong secret at the token exchange is recorded
+as one request. A key the token exchange refuses (wrong secret or inactive identity) is recorded
 (`properties.kind = 'tokenExchange'`) but **not billed**: a key's `client_identifier` is not secret,
 so counting it would let anyone inflate a tenant's figure. Refusals the gateway answers on
 its own (429, a malformed key, 400/406/415/428) never reach Etendo and are not in the figure.
