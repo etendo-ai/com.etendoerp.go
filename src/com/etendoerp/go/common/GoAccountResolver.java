@@ -145,8 +145,8 @@ public final class GoAccountResolver {
    * {@code AD_User} of the client flagged {@code EM_ETGO_IS_OWNER} ({@link
    * OwnerSupport#findOwnerUserId(String)}), mapped to its account like
    * {@link #currentAccountEmail()} maps the request user. It is the identity a per-account flag
-   * targets when the decision belongs to the tenant rather than to the person calling, such as a
-   * public API key, so that every key of the tenant gets the same answer whoever its user is.
+   * targets when the decision belongs to the tenant rather than to the person calling (the
+   * {@code custom-fields} flag), so that every user and API key of the tenant gets the same answer.
    *
    * <p>Runs in admin mode: the owner is another user of the caller's tenant and
    * {@code ETGO_ACCOUNT} is a platform table. A blank client, a tenant with no owner, an inactive

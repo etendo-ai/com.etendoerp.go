@@ -21,6 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -34,13 +38,20 @@ import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 
+import com.etendoerp.go.attributes.CustomFieldsFlag;
+import com.etendoerp.go.featureflags.FeatureFlagContext;
 import com.etendoerp.go.featureflags.GoFeatureFlags;
 
 /**
  * The product features of the user (flag {@code support-user-features}): the catalogue (which flags are product
  * flags and which never leave), the state per account, and the link between roadmap items and flags (by Jira key,
- * then by a strict name match).
+ * then by a strict name match). The real evaluator reads {@code custom-fields} from {@link CustomFieldsFlag} (per
+ * tenant) and every other flag from {@link GoFeatureFlags} (per account).
+ *
+ * @covers com.etendoerp.go.support.SupportUserFeatures
  */
 class SupportUserFeaturesTest {
 
@@ -195,6 +206,54 @@ class SupportUserFeaturesTest {
     assertFalse(items.getJSONObject(1).getBoolean("enabledForUser"));
     assertEquals(untouched, items.getJSONObject(2).toString());
     SupportUserFeatures.annotate(null, only());
+  }
+
+  private static boolean listedState(JSONArray list, String key) throws Exception {
+    for (int i = 0; i < list.length(); i++) {
+      if (key.equals(list.getJSONObject(i).getString("key"))) {
+        return list.getJSONObject(i).getBoolean("enabled");
+      }
+    }
+    throw new AssertionError(key + " is not listed");
+  }
+
+  @Test
+  @DisplayName("Real evaluator: custom-fields is the tenant answer of CustomFieldsFlag in list and annotate, never asked to GoFeatureFlags")
+  void customFieldsFollowsTheTenantAnswer() throws Exception {
+    for (boolean on : new boolean[] {true, false}) {
+      try (MockedStatic<CustomFieldsFlag> customFields = mockStatic(CustomFieldsFlag.class);
+          MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+        customFields.when(CustomFieldsFlag::isEnabled).thenReturn(on);
+        flags.when(() -> GoFeatureFlags.isEnabled(any(), any())).thenReturn(!on);
+        SupportUserFeatures.Evaluator evaluator = SupportUserFeatures.forAccount("employee@example.com", "CLIENT-9");
+        JSONArray items = new JSONArray().put(item("Campos personalizados", null));
+
+        boolean listed = listedState(SupportUserFeatures.list(evaluator), GoFeatureFlags.FLAG_CUSTOM_FIELDS);
+        SupportUserFeatures.annotate(items, evaluator);
+
+        assertEquals(on, listed);
+        assertEquals(GoFeatureFlags.FLAG_CUSTOM_FIELDS, items.getJSONObject(0).getString("flag"));
+        assertEquals(on, items.getJSONObject(0).getBoolean("enabledForUser"));
+        flags.verify(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_CUSTOM_FIELDS), any()), never());
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("Real evaluator: any other flag is asked to GoFeatureFlags with the account email and the tenant")
+  void otherFlagsStayPerAccount() {
+    try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+      flags.when(() -> GoFeatureFlags.isEnabled(any(), any())).thenReturn(true);
+
+      assertTrue(SupportUserFeatures.forAccount("employee@example.com", "CLIENT-9")
+          .enabled(GoFeatureFlags.FLAG_SEPA_REMITTANCES));
+
+      ArgumentCaptor<FeatureFlagContext> context = ArgumentCaptor.forClass(FeatureFlagContext.class);
+      flags.verify(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_SEPA_REMITTANCES), context.capture()));
+      assertEquals("employee@example.com",
+          context.getValue().getAttributes().get(FeatureFlagContext.ATTRIBUTE_EMAIL));
+      assertEquals("CLIENT-9", context.getValue().getAttributes().get(FeatureFlagContext.ATTRIBUTE_CLIENT_ID));
+    }
   }
 
   @Test

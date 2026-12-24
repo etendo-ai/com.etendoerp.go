@@ -34,6 +34,7 @@ import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.featureflags.FeatureFlagContext;
 import com.etendoerp.go.featureflags.GoFeatureFlags;
 
@@ -44,7 +45,8 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  * <ul>
  *   <li>{@link #list}: the state, for the caller's account and tenant, of every PRODUCT flag
  *       ({@code product-features.json}: key, a plain Spanish title, the Jira keys). The flags are evaluated
- *       exactly as the app does, through {@link GoFeatureFlags}. Support, Copilot, provisioning, billing,
+ *       per account through {@link GoFeatureFlags}, except {@code custom-fields}, which {@link CustomFieldsFlag}
+ *       answers for the tenant owner, as in the app. Support, Copilot, provisioning, billing,
  *       kill-switch and MCP-tooling flags are never listed (see the {@code internalPrefixes} rule of that file);
  *       nothing else leaves: no emails, no internals.</li>
  *   <li>{@link #annotate}: the roadmap items matched to a flag, with the flag and whether it is on for the user.
@@ -188,11 +190,17 @@ final class SupportUserFeatures {
     return evaluators.get().apply(accountEmail, clientId);
   }
 
-  /** Evaluated exactly as the app does: the account email as targeting key, the tenant as {@code clientId}. */
+  /**
+   * Per account: the account email as targeting key, the tenant as {@code clientId}. {@code custom-fields} is per
+   * tenant (ETP-6882): {@link CustomFieldsFlag} answers it for the owner of the {@code OBContext} tenant, so the
+   * evaluator must be used while that context is bound.
+   */
   private static Evaluator appEvaluator(String accountEmail, String clientId) {
     FeatureFlagContext context = FeatureFlagContext.forAccount(accountEmail)
         .with(FeatureFlagContext.ATTRIBUTE_CLIENT_ID, clientId);
-    return key -> GoFeatureFlags.isEnabled(key, context);
+    return key -> GoFeatureFlags.FLAG_CUSTOM_FIELDS.equals(key)
+        ? CustomFieldsFlag.isEnabled()
+        : GoFeatureFlags.isEnabled(key, context);
   }
 
   private static boolean enabled(Evaluator evaluator, String key) {
