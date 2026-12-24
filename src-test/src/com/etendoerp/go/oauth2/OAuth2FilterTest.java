@@ -874,6 +874,7 @@ class OAuth2FilterTest {
       when(rs.getTimestamp("expires_at")).thenReturn(null);
       oAuth2UtilsMock.when(() -> OAuth2Utils.isTokenExpired(any())).thenReturn(false);
       when(rs.getString("client_active")).thenReturn(clientActive);
+      when(rs.getString("identity_active")).thenReturn("Y");
       when(rs.getString("token_scopes")).thenReturn(tokenScopes);
       when(rs.getString("client_scopes")).thenReturn(clientScopes);
       when(rs.getString("ad_user_id")).thenReturn("u1");
@@ -1293,6 +1294,7 @@ class OAuth2FilterTest {
       oAuth2UtilsMock.when(() -> OAuth2Utils.isTokenExpired(any()))
           .thenReturn(false);
       when(rs.getString("client_active")).thenReturn("Y");
+      when(rs.getString("identity_active")).thenReturn("Y");
       when(rs.getString("token_scopes")).thenReturn(scopes);
       when(rs.getString("client_scopes")).thenReturn(null);
       when(rs.getString("ad_user_id")).thenReturn(userId);

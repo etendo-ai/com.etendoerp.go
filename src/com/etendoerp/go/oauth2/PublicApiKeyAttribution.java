@@ -125,11 +125,11 @@ public final class PublicApiKeyAttribution {
   }
 
   /**
-   * Count a token request refused for a wrong secret on a public API key row as one
-   * {@code tokenExchange} (never billed). A plain OAuth2 client is not counted. The key row is the
-   * only place this refusal can be attributed: no token exists. Never throws and does no I/O: the
-   * tenant came with the key row ({@code OAuth2Servlet.findClient}), so a brute force on a secret
-   * costs no extra query.
+   * Count a token request refused for a wrong secret, or for an identity that is not active, on a
+   * public API key row as one {@code tokenExchange} (never billed). A plain OAuth2 client is not
+   * counted. The key row is the only place this refusal can be attributed: no token exists.
+   * Never throws and does no I/O: the tenant came with the key row
+   * ({@code OAuth2Servlet.findClient}), so a brute force on a secret costs no extra query.
    */
   static void countRefusedKeyExchange(String keyId, String scopes, String ownerOrgId,
       String ownerOrgClientId, String roleClientId, String userId, String roleId) {

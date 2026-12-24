@@ -64,6 +64,7 @@ public class OAuth2Filter implements Filter {
   private static final String TOKEN_LOOKUP_SQL =
       "SELECT t.etgo_oauth2_token_id, t.scopes AS token_scopes, t.expires_at, t.is_revoked, "
           + "c.ad_user_id, c.ad_role_id, c.scopes AS client_scopes, c.isactive AS client_active, "
+          + OAuth2ActiveIdentity.SQL_CONDITION + " AS " + OAuth2ActiveIdentity.COLUMN + ", "
           + "COALESCE(o.ad_client_id, c.ad_client_id) AS etendo_client_id, "
           + "t.ad_org_id AS etendo_org_id, "
           // ETP-6057: the key that owns the token and its role's tenant, for usage attribution.
@@ -272,10 +273,9 @@ public class OAuth2Filter implements Filter {
    * Look up a token hash using the Hibernate session's JDBC connection.
    * Does NOT open or close any connection — uses the one DalRequestFilter established.
    *
-   * <p>A refused token (revoked, expired, inactive client) answers an error {@link TokenInfo}
-   * that still carries, in {@link TokenInfo#refusedIdentity}, who the token belonged to: the
-   * refusal itself is decided exactly as before, the identity is only for usage attribution
-   * (ETP-6057).</p>
+   * <p>A refused token (revoked, expired, inactive client or identity) answers an error
+   * {@link TokenInfo} that still carries, in {@link TokenInfo#refusedIdentity}, who the token
+   * belonged to: the identity is only for usage attribution (ETP-6057).</p>
    */
   static TokenInfo lookupToken(String tokenHash) {
     return OBDal.getInstance().getSession().doReturningWork(connection -> {
@@ -316,7 +316,7 @@ public class OAuth2Filter implements Filter {
     return identity;
   }
 
-  /** @return why the token is refused, or null when it is usable; same order as ever */
+  /** @return why the token is refused, or null when it is usable; the first reason that applies */
   private static String refusalOf(ResultSet rs) throws java.sql.SQLException {
     if ("Y".equals(rs.getString("is_revoked"))) {
       log.debug("Token is revoked: {}", rs.getString("etgo_oauth2_token_id"));
@@ -329,6 +329,10 @@ public class OAuth2Filter implements Filter {
     }
     if (!"Y".equals(rs.getString("client_active"))) {
       return "OAuth2 client is inactive";
+    }
+    if (!OAuth2ActiveIdentity.isActive(rs)) {
+      log.debug("Token of an inactive identity: {}", rs.getString("etgo_oauth2_token_id"));
+      return OAuth2ActiveIdentity.MSG_INACTIVE;
     }
     return null;
   }
@@ -367,8 +371,8 @@ public class OAuth2Filter implements Filter {
     }
 
     /**
-     * Who a refused token (revoked, expired, inactive key) belonged to — usage attribution only,
-     * never authentication.
+     * Who a refused token (revoked, expired, inactive key or identity) belonged to — usage
+     * attribution only, never authentication.
      *
      * @return its identity attributes, or null when the token is usable, unknown or unreadable
      */

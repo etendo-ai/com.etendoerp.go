@@ -545,6 +545,7 @@ public class OAuth2ServletTest {
     when(rs.next()).thenReturn(true);
     when(rs.getString("etgo_oauth2_client_id")).thenReturn(TEST_CLIENT_DB_ID);
     when(rs.getString("client_secret_hash")).thenReturn(secretHash);
+    when(rs.getString("identity_active")).thenReturn("Y");
     when(rs.getString("scopes")).thenReturn("neo:read");
     when(rs.getString("redirect_uris")).thenReturn("[]");
     when(rs.getString("ad_client_id")).thenReturn("0");
@@ -586,6 +587,7 @@ public class OAuth2ServletTest {
     when(rs.next()).thenReturn(true);
     when(rs.getString("etgo_oauth2_client_id")).thenReturn(TEST_CLIENT_DB_ID);
     when(rs.getString("client_secret_hash")).thenReturn(secretHash);
+    when(rs.getString("identity_active")).thenReturn("Y");
     when(rs.getString("scopes")).thenReturn("neo:read");
     when(rs.getString("redirect_uris")).thenReturn("[]");
     when(rs.getString("ad_client_id")).thenReturn("0");
@@ -627,6 +629,7 @@ public class OAuth2ServletTest {
     when(findRs.next()).thenReturn(true);
     when(findRs.getString("etgo_oauth2_client_id")).thenReturn(TEST_CLIENT_DB_ID);
     when(findRs.getString("client_secret_hash")).thenReturn(secretHash);
+    when(findRs.getString("identity_active")).thenReturn("Y");
     when(findRs.getString("scopes")).thenReturn("neo:read neo:write");
     when(findRs.getString("redirect_uris")).thenReturn("[]");
     when(findRs.getString("ad_client_id")).thenReturn("0");
@@ -721,6 +724,7 @@ public class OAuth2ServletTest {
     when(findRs.getString("etgo_oauth2_client_id")).thenReturn(TEST_CLIENT_DB_ID);
     when(findRs.getString("client_secret_hash"))
         .thenReturn(OAuth2Utils.hashSecret("correct-secret"));
+    when(findRs.getString("identity_active")).thenReturn("Y");
     when(findRs.getString("scopes")).thenReturn(clientScopes);
     when(findRs.getString("redirect_uris")).thenReturn("[]");
     when(findRs.getString("ad_client_id")).thenReturn("0");
@@ -762,6 +766,7 @@ public class OAuth2ServletTest {
     when(findRs.next()).thenReturn(true);
     when(findRs.getString("etgo_oauth2_client_id")).thenReturn(TEST_CLIENT_DB_ID);
     when(findRs.getString("client_secret_hash")).thenReturn(secretHash);
+    when(findRs.getString("identity_active")).thenReturn("Y");
     when(findRs.getString("scopes")).thenReturn("neo:read neo:write");
     when(findRs.getString("redirect_uris")).thenReturn("[]");
     when(findRs.getString("ad_client_id")).thenReturn("0");
@@ -933,6 +938,7 @@ public class OAuth2ServletTest {
     when(findRs.getString("ad_role_id")).thenReturn("role-1");
     when(findRs.getString("etendo_client_id")).thenReturn("0");
     when(findRs.getString("client_active")).thenReturn("Y");
+    when(findRs.getString("identity_active")).thenReturn("Y");
     // ETP-4393 — legacy row predating the validity_seconds column: getLong()
     // would return 0 for SQL NULL, indistinguishable from "no expiration",
     // so the production code checks wasNull() to detect this and falls back
@@ -989,6 +995,7 @@ public class OAuth2ServletTest {
     when(findRs.getString("ad_role_id")).thenReturn("role-1");
     when(findRs.getString("etendo_client_id")).thenReturn("0");
     when(findRs.getString("client_active")).thenReturn("Y");
+    when(findRs.getString("identity_active")).thenReturn("Y");
     // Non-legacy row: the previous token was issued with a 1-week validity —
     // the refreshed token must reuse that same value, not the default.
     when(findRs.getLong("validity_seconds")).thenReturn(604_800L);
@@ -1037,6 +1044,7 @@ public class OAuth2ServletTest {
     when(findRs.getString("ad_role_id")).thenReturn("role-1");
     when(findRs.getString("etendo_client_id")).thenReturn("0");
     when(findRs.getString("client_active")).thenReturn("Y");
+    when(findRs.getString("identity_active")).thenReturn("Y");
     // Legacy row: column is SQL NULL (predates the ETP-4393 migration).
     when(findRs.getLong("validity_seconds")).thenReturn(0L);
     when(findRs.wasNull()).thenReturn(true);
@@ -1084,6 +1092,7 @@ public class OAuth2ServletTest {
     when(findRs.getString("ad_role_id")).thenReturn("role-1");
     when(findRs.getString("etendo_client_id")).thenReturn("0");
     when(findRs.getString("client_active")).thenReturn("Y");
+    when(findRs.getString("identity_active")).thenReturn("Y");
     // Stored 0 = "no expiration" sentinel — must not be confused with legacy NULL.
     when(findRs.getLong("validity_seconds")).thenReturn(0L);
     when(findRs.wasNull()).thenReturn(false);
@@ -1133,6 +1142,7 @@ public class OAuth2ServletTest {
     when(findRs.getString("ad_role_id")).thenReturn("role-1");
     when(findRs.getString("etendo_client_id")).thenReturn("0");
     when(findRs.getString("client_active")).thenReturn("Y");
+    when(findRs.getString("identity_active")).thenReturn("Y");
 
     PreparedStatement findPs = mock(PreparedStatement.class);
     when(findPs.executeQuery()).thenReturn(findRs);
@@ -2973,6 +2983,7 @@ public class OAuth2ServletTest {
     // The rotated token carries the organization the new one must inherit.
     when(findRs.getString("token_org_id")).thenReturn(tokenOrgId);
     when(findRs.getString("client_active")).thenReturn("Y");
+    when(findRs.getString("identity_active")).thenReturn("Y");
     when(findRs.getLong("validity_seconds")).thenReturn(86_400L);
     when(findRs.wasNull()).thenReturn(false);
 
