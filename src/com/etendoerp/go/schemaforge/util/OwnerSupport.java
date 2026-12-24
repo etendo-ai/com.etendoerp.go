@@ -114,6 +114,10 @@ public final class OwnerSupport {
    * #isOwner(String)}/{@link #clientHasOwner(String)} — the column is not a mapped entity
    * property.
    *
+   * <p>The database does not enforce a single owner. With more than one, the active one wins, then
+   * the oldest ({@code created}, then id), so every caller gets the same user on every call
+   * (ETP-6882).
+   *
    * @param clientId the {@code AD_Client_ID} to look up
    * @return the owner's {@code AD_User_ID}, or {@code null} if {@code clientId} is blank, has no
    *     owner, or the underlying row's id is somehow not a {@code String}
@@ -125,7 +129,7 @@ public final class OwnerSupport {
     Session session = OBDal.getInstance().getSession();
     NativeQuery<Object> query = session.createNativeQuery(
         "SELECT ad_user_id FROM ad_user WHERE ad_client_id = :clientId AND " + COLUMN_IS_OWNER
-            + " = 'Y' LIMIT 1");
+            + " = 'Y' ORDER BY isactive DESC, created, ad_user_id LIMIT 1");
     query.setParameter(PARAM_CLIENT_ID, clientId);
     List<Object> results = query.getResultList();
     if (results.isEmpty() || !(results.get(0) instanceof String)) {

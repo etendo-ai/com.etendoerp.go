@@ -455,7 +455,8 @@ Groups (ETP-6223): `ETGO_GROUP` (`VALUE` = the key, unique; `NAME`; `DESCRIPTION
 (one row per account and group, unique per pair, deleted with either side).
 
 The company data travels as the account's `ONBOARDING_DRAFT` until the environment exists, so a
-retry finds it. The onboarding clears the draft on success.
+retry finds it. The onboarding clears the draft on success, except for a signup account of an
+internal domain: `demo/replace` builds each new environment from it, so it must survive.
 
 ## Operations
 
