@@ -139,6 +139,50 @@ class DatadogSeriesTest(unittest.TestCase):
             ('etendo.ci.pilot.run.duration_minutes', ()): 26.0,
         })
 
+    @staticmethod
+    def job(name, created, started, completed, conclusion='success'):
+        day = '2026-12-28T{}Z'.format
+        return {'name': name, 'status': 'completed', 'conclusion': conclusion,
+                'created_at': day(created), 'started_at': day(started), 'completed_at': day(completed)}
+
+    def run_minutes(self, jobs):
+        return self.series(jobs=jobs)[('etendo.ci.pilot.run.duration_minutes', ())]
+
+    def test_a_partial_rerun_does_not_count_the_wait_between_attempts(self):
+        # Run 52322052696 of etendo_schema_forge, attempt 2: 89 minutes from end to end.
+        jobs = [
+            self.job('Route', '16:09:03', '15:06:16', '15:06:19'),
+            self.job('Unit tests', '16:09:12', '15:06:42', '15:54:15'),
+            self.job('Public API E2E', '16:09:03', '15:06:50', '15:13:24'),
+            self.job('Integration', '16:09:03', '16:09:05', '16:35:29'),
+        ]
+        self.assertEqual(self.run_minutes(jobs), 47.55)
+
+    def test_a_third_attempt_does_not_count_either_wait(self):
+        jobs = [
+            self.job('Public API E2E', '18:00:00', '15:00:00', '15:10:00'),
+            self.job('Integration', '18:00:00', '16:00:00', '16:25:00'),
+            self.job('Go tests', '18:00:00', '18:00:05', '18:20:05'),
+        ]
+        self.assertEqual(self.run_minutes(jobs), 25.0)
+
+    def test_a_pause_inside_a_first_attempt_counts(self):
+        jobs = [
+            self.job('Route', '15:00:00', '15:00:00', '15:01:00'),
+            self.job('Go tests', '15:01:00', '15:05:00', '15:25:00'),
+        ]
+        self.assertEqual(self.run_minutes(jobs), 25.0)
+
+    def test_a_skipped_job_sends_no_duration(self):
+        skipped = self.job('Gradle cache', '16:09:09', '16:09:09', '15:06:20', 'skipped')
+        self.assertFalse([k for k in self.series(jobs=[skipped]) if 'duration' in k[0]])
+        jobs = [skipped, self.job('Go tests', '16:09:03', '16:09:05', '16:29:05')]
+        durations = {k: v for k, v in self.series(jobs=jobs).items() if 'duration' in k[0]}
+        self.assertEqual(durations, {
+            ('etendo.ci.pilot.job.duration_minutes', ('job:go_tests', 'result:success')): 20.0,
+            ('etendo.ci.pilot.run.duration_minutes', ()): 20.0,
+        })
+
     def test_no_finished_job_sends_no_run_duration(self):
         series = self.series(jobs=[{'name': 'Cell report', 'status': 'in_progress'}])
         self.assertFalse([k for k in series if 'duration' in k[0]])
