@@ -168,20 +168,24 @@ public class SignupApiServlet extends HttpBaseServlet {
       throws IOException {
     // Every answer is about one account: never cache one.
     response.setHeader("Cache-Control", "no-store");
+    String method = null;
+    String path = null;
+    String channel = null;
     try {
-      String channel = SignupApiKeys.channelFor(request.getHeader(SignupApiKeys.HEADER));
+      channel = SignupApiKeys.channelFor(request.getHeader(SignupApiKeys.HEADER));
       if (channel == null) {
         throw new SignupException(HttpServletResponse.SC_UNAUTHORIZED, CODE_INVALID_API_KEY,
             null, "Missing or unknown " + SignupApiKeys.HEADER);
       }
-      route(StringUtils.upperCase(request.getMethod()),
-          StringUtils.removeEnd(StringUtils.defaultString(request.getPathInfo()), "/"), channel,
-          request, response);
+      method = StringUtils.upperCase(request.getMethod());
+      path = StringUtils.removeEnd(StringUtils.defaultString(request.getPathInfo()), "/");
+      route(method, path, channel, request, response);
     } catch (SignupException e) {
       writeError(response, e);
     } catch (RuntimeException | JSONException e) {
       // Never the request body in the log: it carries personal data.
-      log.error("Signup request failed", e);
+      log.error("Signup request failed: {}",
+          SignupFailureLog.describe(method, path, channel, e), e);
       writeError(response, new SignupException(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
           CODE_SIGNUP_SERVER_ERROR, null, "Signup failed due to a server error; try again later"));
     }

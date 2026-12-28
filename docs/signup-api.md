@@ -420,6 +420,17 @@ are the contract: never rename one.
 | 503 | `LOGIN_LINK_UNAVAILABLE` | — | the server has no `etendo.go.app.baseUrl` |
 | 500 | `SIGNUP_SERVER_ERROR` | — | anything else; retry later |
 
+**Diagnosing a `SIGNUP_SERVER_ERROR`.** The answer never carries the cause; the server log does, in
+one `ERROR` line of `SignupApiServlet` that is enough without its stack trace (ETP-6959):
+
+```
+Signup request failed: method=POST route=/accounts/{id}/retry channel=web exception=<class> rootCause=<class> at=SignupAccountService.retry:214
+```
+
+`at` is the innermost Etendo module call of the root cause. The line has no ids, body, query string
+or exception message, because they can carry personal data; the message is only in the stack trace
+that follows it.
+
 ## The login link
 
 - **Where it lands.** `<etendo.go.app.baseUrl>/onboarding?loginToken=<token>`, the same route the

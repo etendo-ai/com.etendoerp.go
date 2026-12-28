@@ -46,6 +46,7 @@ import java.util.Optional;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.logging.log4j.Level;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -65,6 +66,7 @@ import com.etendoerp.go.rest.SignupAccountService.LoginLink;
 import com.etendoerp.go.rest.SignupAccountService.DemoReplacement;
 import com.etendoerp.go.rest.SignupAccountService.ReplaceOutcome;
 import com.etendoerp.go.rest.SignupAccountService.RetryOutcome;
+import com.etendoerp.go.usageevents.LogCapture;
 
 /**
  * Routing, key authentication and the error contract of the signup API (ETP-5847). The services
@@ -279,6 +281,42 @@ class SignupApiServletTest {
     assertEquals(500, status);
     assertEquals("SIGNUP_SERVER_ERROR", error().getString("code"));
     assertFalse(body.toString().contains("db down"));
+  }
+
+  @Test
+  void aServerFailureLogsTheOperationWithoutPersonalData() throws Exception {
+    when(registration.emailStatus(anyString()))
+        .thenThrow(new IllegalStateException("db down x@y.com"));
+
+    try (LogCapture log = LogCapture.of(SignupApiServlet.class)) {
+      call("POST", "/accounts", validAccount());
+
+      String line = onlyError(log);
+      assertTrue(line.startsWith("Signup request failed: method=POST route=/accounts channel=web "
+          + "exception=java.lang.IllegalStateException"), line);
+      assertFalse(line.contains("db down"), line);
+      assertFalse(line.contains("@"), line);
+    }
+  }
+
+  @Test
+  void aServerFailureOnAnAccountLogsTheRouteWithoutItsId() throws Exception {
+    when(demoExpiry.update(any(), any())).thenThrow(new IllegalStateException("db down"));
+
+    try (LogCapture log = LogCapture.of(SignupApiServlet.class)) {
+      admin("PATCH", "/accounts/" + ACCOUNT_ID, "{\"demoExpiresAt\":\"2026-12-01\"}");
+
+      String line = onlyError(log);
+      assertEquals(500, status);
+      assertTrue(line.contains("method=PATCH route=/accounts/{id} channel=web "), line);
+      assertFalse(line.contains(ACCOUNT_ID), line);
+    }
+  }
+
+  private static String onlyError(LogCapture log) {
+    List<String> errors = log.messages(Level.ERROR);
+    assertEquals(1, errors.size());
+    return errors.get(0);
   }
 
   @Test
