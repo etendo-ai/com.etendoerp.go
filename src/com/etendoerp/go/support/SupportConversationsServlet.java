@@ -134,6 +134,8 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
 
   private static final String SENDER_AI    = "ai";
   private static final String SENDER_USER  = "user";
+  /** A support person's reply. Package-private: stored by {@link SupportJiraWebhookHandler}. */
+  static final String SENDER_HUMAN = "human";
   static final String STATUS_OPEN  = "open";
   static final String STATUS_CLOSED = "closed";
   private static final String AI_AGENT_NAME = "ValerIA";
@@ -573,7 +575,7 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       // there is no forward-direction webhook at all today. Poll the real assignee on every
       // message that has a linked ticket so both kinds of manual reassignment are caught on the
       // very next message regardless of what Jira Automation is or isn't wired up to do.
-      syncHumanTakeoverFromJira(conv);
+      syncHumanTakeoverFromJira(conv, ctx);
 
       // If ticket is assigned to a human agent, block AI response
       if (Boolean.TRUE.equals(conv.isHumanTakeover())) {
@@ -601,9 +603,11 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
   /**
    * Polls the linked Jira ticket's real current assignee and reconciles {@code humanTakeover}
    * against it, in either direction — see the call site in {@link #handleSendMessage} for why
-   * this can't rely on webhooks alone. No-op when there is no linked ticket.
+   * this can't rely on webhooks alone. No-op when there is no linked ticket. With flag
+   * {@code support-human-turns} a ticket still on the bot does not end a takeover once a person has
+   * replied on it, see {@link SupportJiraWebhookHandler#personHasReplied}.
    */
-  private void syncHumanTakeoverFromJira(SupportConversation conv) {
+  private void syncHumanTakeoverFromJira(SupportConversation conv, AuthContext ctx) {
     String jiraKey = conv.getJiraTicketKey();
     if (jiraKey == null || jiraKey.isEmpty()) return;
 
@@ -611,7 +615,8 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
     boolean assigneeKnown = assignee[0] != null || assignee[1] != null;
     boolean assigneeIsBot = SupportJiraWebhookHandler.isBotIdentity(assignee[0], assignee[1]);
     if (Boolean.TRUE.equals(conv.isHumanTakeover())) {
-      if (assigneeIsBot) {
+      if (assigneeIsBot && !SupportJiraWebhookHandler.personHasReplied(store, conv,
+          GoAccountResolver.currentAccountEmail(), ctx.clientId)) {
         conv.setHumanTakeover(false);
         store.saveConversation(conv);
       }
@@ -933,6 +938,8 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       result.put(SupportFeatureFlags.CAPABILITY_TENANT, ctx.clientId);
       result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_TICKET_FOLLOWUP,
           SupportFeatureFlags.supportTicketFollowup(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_HUMAN_TURNS,
+          SupportFeatureFlags.supportHumanTurns(accountEmail, ctx.clientId));
       writeJson(store, response, HttpServletResponse.SC_OK, result);
     } catch (Exception e) {
       log.error("Error resolving support capabilities", e);

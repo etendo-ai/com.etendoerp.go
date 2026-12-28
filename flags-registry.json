@@ -1421,6 +1421,46 @@
       }
     },
     {
+      "id": "support-human-turns",
+      "flagKey": "support-human-turns",
+      "symbols": [
+        "FLAG_SUPPORT_HUMAN_TURNS",
+        "ETGO_FLAG_SUPPORT_HUMAN_TURNS",
+        "etendo.go.flags.support-human-turns",
+        "supportHumanTurns",
+        "CAPABILITY_SUPPORT_HUMAN_TURNS",
+        "personTakesOver",
+        "personHasReplied",
+        "isReportBesideThePerson"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportJiraWebhookHandler.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java",
+        "src/com/etendoerp/go/support/SupportEscalationEndpoint.java",
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportJiraWebhookHandlerTest.java",
+            "expected": true,
+            "note": "A person's comment takes over the open chat only with the flag, evaluated for the owner; not the reporter, the bot, a retry, a closed chat or a failing evaluation."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "The capability; the assignee check keeps the takeover once a person replied on the current ticket; assignee reset; a report from a taken-over chat."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well, not the roadmap tool; off by default."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
       "id": "support-ticket-on-escalation-only",
       "flagKey": "support-ticket-on-escalation-only",
       "symbols": [
