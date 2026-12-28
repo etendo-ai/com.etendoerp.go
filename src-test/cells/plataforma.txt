@@ -680,6 +680,7 @@ com.etendoerp.go.session.GoSessionServiceSupportTest
 com.etendoerp.go.session.GoSessionServiceTest
 com.etendoerp.go.signup.SignupApiKeysTest
 com.etendoerp.go.signup.SignupApiServletTest
+com.etendoerp.go.signup.SignupFailureLogTest
 com.etendoerp.go.signup.SignupRequestTest
 com.etendoerp.go.startup.BillingReconciliationScheduleStartupTest
 com.etendoerp.go.startup.CostingCadenceStartupTest
