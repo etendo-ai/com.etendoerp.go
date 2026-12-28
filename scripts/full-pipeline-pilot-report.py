@@ -151,15 +151,48 @@ def _job_tag(name):
     return _tag(re.sub(r'^\s*pilot:\s*', '', str(name), flags=re.IGNORECASE))
 
 
-def _span(job):
-    """(start, end) of a finished job, or None."""
-    if job.get('status') != 'completed':
-        return None
+def _time(job, key):
+    """The job's timestamp, or None when it is missing or not a date."""
     try:
-        return (datetime.fromisoformat(job['started_at'].replace('Z', '+00:00')),
-                datetime.fromisoformat(job['completed_at'].replace('Z', '+00:00')))
+        return datetime.fromisoformat(job[key].replace('Z', '+00:00'))
     except (KeyError, AttributeError, TypeError, ValueError):
         return None
+
+
+def _span(job):
+    """(start, end) of a job that ran to its end, or None. A skipped job did not run, and in a
+    re-run GitHub gives it the start of the new attempt and the end of the first one."""
+    if job.get('status') != 'completed' or job.get('conclusion') == 'skipped':
+        return None
+    start, end = _time(job, 'started_at'), _time(job, 'completed_at')
+    return (start, end) if start and end and end >= start else None
+
+
+def _is_carried_over(job):
+    """Whether a "Re-run failed jobs" kept this job from an earlier attempt: GitHub creates its row
+    again with the new attempt but leaves the start it had."""
+    start, created = _time(job, 'started_at'), _time(job, 'created_at')
+    return bool(start and created and start < created)
+
+
+def _run_minutes(jobs):
+    """How long the run took, or None when no job ran: from the first job's start to the last one's
+    end. The jobs of a partial re-run come from several attempts, with the wait for somebody to
+    re-run them in between; there it is the longest stretch without a pause, which is what the
+    whole run takes, since the jobs run in parallel."""
+    ran = [(job, span) for job, span in ((job, _span(job)) for job in jobs) if span]
+    if not ran:
+        return None
+    spans = sorted(span for _, span in ran)
+    partial_rerun = any(_is_carried_over(job) for job, _ in ran)
+    stretches = [spans[0]]
+    for start, end in spans[1:]:
+        first, last = stretches[-1]
+        if partial_rerun and start > last:
+            stretches.append((start, end))
+        else:
+            stretches[-1] = (first, max(last, end))
+    return max(_minutes(*stretch) for stretch in stretches)
 
 
 def _minutes(start, end):
@@ -168,9 +201,8 @@ def _minutes(start, end):
 
 def datadog_series(model, jobs=(), tags=(), now=None):
     """The /api/v2/series payload of one run: tests per suite and outcome, failing tests per cell,
-    the duration of every finished job, and the run's own duration, from the first finished job's
-    start to the last one's end: the jobs run in parallel, so that is what compares with the whole
-    Jenkins build."""
+    the duration of every job that ran, and the run's own duration (_run_minutes), which is what
+    compares with the whole Jenkins build."""
     now = int(now if now is not None else time.time())
     base = list(tags)
 
@@ -189,16 +221,14 @@ def datadog_series(model, jobs=(), tags=(), now=None):
     for cell in model.get('cells') or []:
         series.append(point('etendo.ci.pilot.cell.failed_tests', len(failures.get(cell) or []),
                             [f'cell:{_tag(cell)}']))
-    spans = []
     for job in jobs:
         span = _span(job)
         if span:
-            spans.append(span)
             series.append(point('etendo.ci.pilot.job.duration_minutes', _minutes(*span),
                                 [f"job:{_job_tag(job.get('name', ''))}", f"result:{job.get('conclusion') or 'unknown'}"]))
-    if spans:
-        series.append(point('etendo.ci.pilot.run.duration_minutes',
-                            _minutes(min(s for s, _ in spans), max(e for _, e in spans)), []))
+    run_minutes = _run_minutes(jobs)
+    if run_minutes is not None:
+        series.append(point('etendo.ci.pilot.run.duration_minutes', run_minutes, []))
     return {'series': series}
 
 
