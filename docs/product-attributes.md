@@ -224,10 +224,8 @@ included, plus the read predicate), see "NEO contract".
   same GET streamed to a file (`NeoCsvExportService`), so it honours the attribute filter and sort. The SPA's list
   print (`ReportDrawer`) sends the list's own query since ETP-6745, so it honours the native and the custom-field
   filters, joined with AND (`attrFilters`) or OR (`attrFilter` leaves inside `criteria`); client-side narrowing, such as
-  a `rowFilter` subset, does not reach it. It drops `_sortBy`, `attrGrid`, `attrSortDef` and `attrSortDir` and sends its
-  own `_sortBy`: a native sort is kept, but a list sorted by a custom field prints in the window's default order. That
-  difference is accepted (ETP-6834; debt item `print-ignores-custom-field-sort` of the custom-fields flag,
-  `flags-registry.json`).
+  a `rowFilter` subset, does not reach it. It drops only `attrGrid`: `_sortBy`, `attrSortDef` and `attrSortDir` travel on
+  every page, so a list sorted by a custom field prints in that order (ETP-6834).
 - The sort value is `numberValue` for a number, `dateValue` for a date and `textValue` for text. A **list**
   sorts by what the grid shows (ETP-6835): the option **label** (`name`, not translated), or the stored key when no
   readable active option has it; options with the same label tie. Its filters still match the key. The order is the

@@ -199,6 +199,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
 | `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
 | `support-ticket-followup` | `etendo.go.flags.support-ticket-followup` | `ETGO_FLAG_SUPPORT_TICKET_FOLLOWUP` | absent ⇒ **`false`** (the agent only opens tickets, it does not read or add to them; needs `copilot-native-support` and `support-roadmap-tool`). Placeholder TTL 2027-03-31 |
+| `support-human-turns` | `etendo.go.flags.support-human-turns` | `ETGO_FLAG_SUPPORT_HUMAN_TURNS` | absent ⇒ **`false`** (a person's reply to a suggestion or report does not stop the AI from answering; needs `copilot-native-support`). Placeholder TTL 2027-03-31 |
 | `support-ticket-on-escalation-only` | `etendo.go.flags.support-ticket-on-escalation-only` | `ETGO_FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY` | absent ⇒ **`false`** (ValerIA opens a ticket on the first answered turn, as before). Placeholder TTL 2027-03-31 |
 | `support-direct-escalation` | `etendo.go.flags.support-direct-escalation` | `ETGO_FLAG_SUPPORT_DIRECT_ESCALATION` | absent ⇒ **`false`** (ValerIA offers to escalate, as before). Placeholder TTL 2027-03-31 |
 | `purchase-invoice-auto-matching` | `etendo.go.flags.purchase-invoice-auto-matching` | `ETGO_FLAG_PURCHASE_INVOICE_AUTO_MATCHING` | absent ⇒ **`false`** (completing a purchase invoice links nothing and the Invoice Inbox confirm answers `matching: []`: the completion as before ETP-6520; per account on a hosted arm only; TTL in the schema_forge registry) — see its section below |
@@ -1469,6 +1470,35 @@ Jira problem answers `503`. Only comments with `jsdPublic` true, written by neit
 account nor the reporter, are returned, without authors, links or internal numbers. **So the
 integration must not run on the personal account of someone who answers tickets**: their replies would
 not be shown. TTL 2027-03-31, placeholder.
+
+### `support-human-turns` (epic ETP-3504) — backend-only, per account, off by default
+
+> Contribution entry `support-human-turns` in this module's `flags-registry.json`. The only
+> evaluator is `SupportFeatureFlags.supportHumanTurns`.
+
+The assistant stays quiet while the user talks to a support person. Positive polarity, default
+`false`. **Only meaningful with `copilot-native-support` on**: it reads off otherwise (it does not
+need `support-roadmap-tool`). Locally `etendo.go.flags.support-human-turns` /
+`ETGO_FLAG_SUPPORT_HUMAN_TURNS`.
+
+**What it gates:**
+
+- `capabilities.supportHumanTurns` of `GET /sws/support/capabilities`. The AI BFF then decides,
+  message by message, whether it is for the person (`POST /sws/support/conversations/{id}/messages`)
+  or for the assistant.
+- A support person's comment arriving through the Jira webhook puts the **open** conversation under
+  human takeover (`assigneeKind: "human"`). Not the reporter's own reply, the integration's account,
+  an internal comment or a retry. The webhook has no logged-in user, so it evaluates the flag for the
+  account that owns the conversation; if that fails, the comment is stored as without the flag.
+- The assignee check on send does not end the takeover of a ticket still on the bot once a person has
+  replied on the current ticket. The assignee-reset webhook, `/internal/reset-human-takeover`, closing
+  and reopening work as before.
+- A `suggestion` or `bug` escalation from a chat under takeover gets its own ticket (not linked to
+  the chat) instead of `alreadyEscalated`; `person` and `system_failure` still answer
+  `alreadyEscalated`.
+
+A chat whose person replied before the flag was on changes on the person's next comment. TTL
+2027-03-31, placeholder.
 
 ### `support-ticket-on-escalation-only` and `support-direct-escalation` (ETP-6521, epic ETP-3504) — ValerIA's behaviour, per account, off by default
 

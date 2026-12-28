@@ -32,8 +32,8 @@ from that scope and from the shape of the path only; no spec, entity or tenant i
 |---|---|---|
 | NEO, any `/sws/neo/*` request authenticated with a public key's token | Accepted requests: reads, lists, creates, updates, deletes, actions | 2xx |
 | NEO, `POST /sws/neo/batch` | **One request per operation** (kind `batchOperation`), each with its own spec and entity, method `POST` (every operation is a create) and the batch's status: a synchronous batch is one transaction, so its operations share its outcome; an asynchronous one answers `202` before they run. A batch refused before its operations are read (empty or malformed body) counts once. Decided so a batch cannot be used to dodge per-tier request limits | as answered |
-| NEO, refused after the token is identified | Commercial access refused (402), token without the scope (403), expired, revoked or deactivated key (401), RBAC refusal (403), any handler 4xx/5xx, a classified exception | as answered |
-| `/oauth2/token`, `grant_type=client_credentials` | A public key presented with a **wrong secret** — the key row and its tenant are known, no token exists. **Recorded but not billed** (§2.2) | 401 |
+| NEO, refused after the token is identified | Commercial access refused (402), token without the scope (403), expired, revoked or deactivated key, or a key whose identity is not active (401), RBAC refusal (403), any handler 4xx/5xx, a classified exception | as answered |
+| `/oauth2/token`, `grant_type=client_credentials` | A public key refused by the exchange: presented with a **wrong secret**, or its identity (user, role, assignment, organization or tenant) is not active — the key row and its tenant are known, no token exists. **Recorded but not billed** (§2.2) | 401 |
 
 The status counted is the one the client got: `NeoServlet.processRequest` records in a `finally`
 around the whole request and reads `response.getStatus()`, so every write path — authentication,
@@ -52,7 +52,7 @@ RBAC, a handler, `NeoErrorResponses` — is covered without each of them knowing
   client `0` (a System-role key on organization `*`). Ignored and reported at WARN (throttled),
   instead of a row billed to nobody.
 - **A token exchange that succeeds**, or one for an unknown `client_id` (no key to attribute).
-- **In the billed total, the wrong-secret 401 of the token exchange** — recorded, not billed (§2.2).
+- **In the billed total, the refused token exchange of a known key (401)** — recorded, not billed (§2.2).
 - **The MCP channel** (`/sws/mcp`, `/mcp`): a public API key's token is **refused there with 403**
   (`insufficient_scope`), both by `OAuth2Filter` on the filtered mappings and by `McpServlet`'s own
   token validation. A public key is for the public API only, where it is counted and (later) limited;
@@ -75,8 +75,8 @@ Requests are never written one row per request. They are counted in memory
 | Owner organization | `AD_ORG_ID` |
 | Key's user and role | `AD_USER_ID`, `AD_ROLE_ID` |
 | Key | `properties.keyId` — the key's public `CLIENT_IDENTIFIER`. Never the secret, a token or a hash |
-| Kind | `properties.kind`: `request` (a NEO request), `batchOperation` (one operation of a batch), `tokenExchange` (a wrong-secret exchange). Set only by the backend's factories, never from the path |
-| Spec | `TARGET` (first NEO path segment, or the operation's spec in a batch); `/oauth2/token` for a wrong-secret exchange — a target no path can produce, since `/` never survives normalization |
+| Kind | `properties.kind`: `request` (a NEO request), `batchOperation` (one operation of a batch), `tokenExchange` (a refused exchange: wrong secret or inactive identity). Set only by the backend's factories, never from the path |
+| Spec | `TARGET` (first NEO path segment, or the operation's spec in a batch); `/oauth2/token` for a refused exchange — a target no path can produce, since `/` never survives normalization |
 | Entity | `properties.entity` (second segment) |
 | Action | `properties.actionName`, on a NEO action route only: `/{spec}/{entity}/{recordId}/action/{name}` (`NeoServletSupport.parseActionOrRecordPath`: fourth segment `action`, fifth the name) — what the gateway's `/actions/{action}` becomes |
 | HTTP method | `ACTION` (`GET`, `POST`, …) |
@@ -106,11 +106,12 @@ refusals included, and every operation of a batch; the per-status split stays in
 also excludes rows marked `"actor":"support"`, like `AiSpendCounter`; that filter only takes effect if
 a row is ever written for the tenant's support user, which a public API key does not act as today.
 
-**The wrong-secret 401 of the token exchange is not billed.** Its rows (`properties.kind =
+**The 401 of a refused token exchange (wrong secret or inactive identity) is not billed.** Its rows (`properties.kind =
 'tokenExchange'`) are written and kept for visibility, but the counter leaves them out: a key's
 `client_identifier` is not a secret, so anyone who knows it could otherwise inflate the tenant's bill
 by sending wrong secrets. The exclusion is on the kind, which no request path can set — never on the
-target. Read them with the per-key query of §8 to spot a key under attack. Recording one costs no
+target. Read them with the per-key query of §8 to spot a key under attack, or an integration still
+using a key whose identity was deactivated; the server log tells the two apart. Recording one costs no
 I/O: the key's tenant comes in the same query that reads the key row.
 
 **Nothing is aggregated until an operator adds the catalog row.** The module ships no Billing
@@ -278,7 +279,7 @@ SELECT cast(properties AS jsonb) ->> 'keyId'  AS key_id,
 | `oauth2/OAuth2Filter.java` | Token lookup selects the key (`client_identifier`), its role's client and whether it is a public key; `checkToken` answers, in one query, the identity of a usable token or the owner of a refused one |
 | `oauth2/PublicApiKeyPolicy.java` (`isPublicApiKey`, `carriesPublicApiMarker`) | The scope marker tests; the CRUD refusal of marker scopes |
 | `mcp/McpServlet.java` (`authenticate`), `oauth2/OAuth2Filter.java` (`doFilter`) | Refuse a public API key's token on the MCP (403) |
-| `oauth2/OAuth2Servlet.java` (`SQL_FIND_CLIENT`), `oauth2/PublicApiKeyAttribution.java` (`countRefusedKeyExchange`) | The wrong-secret 401 at the token exchange; the key row query also reads its tenant |
+| `oauth2/OAuth2Servlet.java` (`SQL_FIND_CLIENT`), `oauth2/PublicApiKeyAttribution.java` (`countRefusedKeyExchange`) | The 401 of a refused token exchange (wrong secret or inactive identity); the key row query also reads its tenant |
 | `auth/EnvironmentRequestAuthenticator.java` (`fromOAuth2`) | Attaches the caller before any refusal |
 | `schemaforge/NeoPublicApiUsage.java` | Counts the answered NEO request; one request per batch operation; the action re-read credit |
 | `schemaforge/BatchService.java` (`handle`) | Hands a public API batch's operations to the counter |

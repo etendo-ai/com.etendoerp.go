@@ -21,7 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -33,6 +36,7 @@ import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 import javax.servlet.http.HttpServletRequest;
@@ -43,10 +47,13 @@ import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.enterprise.Organization;
 
+import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.schemaforge.data.Account;
 import com.etendoerp.go.schemaforge.data.SupportConversation;
 import com.etendoerp.go.schemaforge.data.SupportMessage;
 
@@ -2055,6 +2062,168 @@ class SupportJiraWebhookHandlerTest {
       assertFalse(warnings.get(0).contains("\n"));
       assertFalse(warnings.get(0).contains("FORGED "));
       assertTrue(warnings.get(0).length() < 200);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Flag support-human-turns: a support person's comment takes the chat over
+  // -------------------------------------------------------------------------
+
+  @Nested
+  @DisplayName("support-human-turns: a person's comment puts the open chat under takeover")
+  class HumanTurns {
+
+    private static final String OWNER_USERNAME = "ana@cliente.test+acme";
+    private static final String OWNER_EMAIL = "ana@cliente.test";
+    private static final String OWNER_CLIENT = "client-1";
+
+    private final SupportConversation conv = mockConversation("conv-9");
+    private final StringWriter capture = new StringWriter();
+    private boolean flagOn = true;
+    private RuntimeException accountFailure;
+    private boolean flagEvaluated;
+
+    @org.junit.jupiter.api.BeforeEach
+    void openCaseOfAnOwner() {
+      User owner = mock(User.class);
+      when(owner.getUsername()).thenReturn(OWNER_USERNAME);
+      Client client = mock(Client.class);
+      when(client.getId()).thenReturn(OWNER_CLIENT);
+      when(conv.getUser()).thenReturn(owner);
+      when(conv.getClient()).thenReturn(client);
+      when(conv.getStatus()).thenReturn("open");
+      when(conv.getJiraReporterAccountId()).thenReturn("acc-reporter");
+      stubPersistence(conv, "EGS-729");
+    }
+
+    private void deliver(String authorName, String authorAccountId) throws Exception {
+      SupportJiraWebhookHandler.JiraWebhookComment comment = new SupportJiraWebhookHandler.JiraWebhookComment(
+          "EGS-729", "c1", authorName, "", authorAccountId, "no entendemos, que quieres cambiar?", null);
+      HttpServletResponse response = mockResponse(capture);
+      whileFlagged(() -> SupportJiraWebhookHandler.storeJiraWebhookComment(store, response, comment));
+    }
+
+    private void whileFlagged(org.junit.jupiter.api.function.Executable action) throws Exception {
+      Account account = mock(Account.class);
+      when(account.getEmail()).thenReturn(OWNER_EMAIL);
+      try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+           MockedStatic<SupportFeatureFlags> flags = mockStatic(SupportFeatureFlags.class)) {
+        accounts.when(() -> GoAccountResolver.findAccountByUsername(OWNER_USERNAME)).thenAnswer(i -> {
+          if (accountFailure != null) {
+            throw accountFailure;
+          }
+          return Optional.of(account);
+        });
+        flags.when(() -> SupportFeatureFlags.supportHumanTurns(OWNER_EMAIL, OWNER_CLIENT)).thenAnswer(i -> {
+          flagEvaluated = true;
+          return flagOn;
+        });
+        action.execute();
+      } catch (Exception e) {
+        throw e;
+      } catch (Throwable t) {
+        throw new AssertionError(t);
+      }
+    }
+
+    @Test
+    @DisplayName("Flag on for the owner: a support person's comment on an open chat sets the takeover")
+    void personTakesTheChatOver() throws Exception {
+      deliver("Soporte Ana", "acc-agent");
+
+      verify(conv).setHumanTakeover(true);
+      verify(store).saveMessage(any());
+    }
+
+    @Test
+    @DisplayName("Flag off: the comment is stored and the chat stays with the agent")
+    void flagOff() throws Exception {
+      flagOn = false;
+
+      deliver("Soporte Ana", "acc-agent");
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      verify(store).saveMessage(any());
+    }
+
+    @Test
+    @DisplayName("The reporter's own reply does not take the chat over")
+    void reporterReply() throws Exception {
+      deliver("Ana", "acc-reporter");
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      assertFalse(flagEvaluated);
+    }
+
+    @Test
+    @DisplayName("The integration's own comment does not take the chat over")
+    void botComment() throws Exception {
+      deliver("Information Etendo", "acc-bot");
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      assertEquals("{\"status\":\"skipped_bot\"}", capture.toString());
+    }
+
+    @Test
+    @DisplayName("An internal comment does not take the chat over")
+    void internalComment() throws Exception {
+      JSONObject body = new JSONObject()
+          .put("issue", new JSONObject().put("key", "EGS-729"))
+          .put("comment", new JSONObject().put("id", "c2").put("jsdPublic", false).put("body", "nota interna")
+              .put("author", new JSONObject().put("displayName", "Soporte Ana")));
+      HttpServletRequest request = mockRequestWithBody(body.toString());
+      HttpServletResponse response = mockResponse(capture);
+
+      whileFlagged(() -> SupportJiraWebhookHandler.handle(store, request, response));
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      verify(store, never()).saveMessage(any());
+    }
+
+    @Test
+    @DisplayName("A Jira retry of a stored comment does not take the chat over again (e.g. after an assignee reset)")
+    void retry() throws Exception {
+      SupportMessage stored = mock(SupportMessage.class);
+      when(store.findMessageByExternalId("jira:EGS-729:c1")).thenReturn(stored);
+
+      deliver("Soporte Ana", "acc-agent");
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      verify(store, never()).saveMessage(any());
+    }
+
+    @Test
+    @DisplayName("A closed chat is not taken over")
+    void closedChat() throws Exception {
+      when(conv.getStatus()).thenReturn("closed");
+
+      deliver("Soporte Ana", "acc-agent");
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      verify(store).saveMessage(any());
+    }
+
+    @Test
+    @DisplayName("The flag cannot be evaluated: the comment is stored as without it and the webhook does not fail")
+    void evaluationFails() throws Exception {
+      accountFailure = new IllegalStateException("database down");
+
+      deliver("Soporte Ana", "acc-agent");
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      verify(store).saveMessage(any());
+      assertTrue(capture.toString().contains("\"status\":\"ok\""));
+    }
+
+    @Test
+    @DisplayName("The assignee-reset event still gives the chat back after a person's reply")
+    void assigneeResetStillWorks() throws Exception {
+      when(store.listConversationsByJiraKey("EGS-729")).thenReturn(List.of(conv));
+      HttpServletResponse response = mockResponse(capture);
+
+      whileFlagged(() -> SupportJiraWebhookHandler.handleAssigneeReset(store, response, "EGS-729"));
+
+      verify(conv).setHumanTakeover(false);
     }
   }
 }

@@ -40,6 +40,9 @@ class TransactionalAuthEmailSender {
   private static final Logger log = LogManager.getLogger(TransactionalAuthEmailSender.class);
 
   private static final String CONTRACT_COMPANY_INVITATION = "company-invitation";
+  /** ETP-6782: the notice an anonymous registration of a taken address sends to its owner. */
+  static final String CONTRACT_ACCOUNT_EXISTS = "account-exists";
+  private static final long ACCOUNT_EXISTS_WINDOW_SECONDS = 900L;
   private static final String CONTRACT_ENVIRONMENT_READY = "environment-ready";
   private static final String CONTRACT_NEW_ACCOUNT = "new-account";
   private static final String CONTRACT_NEW_ACCOUNT_INVITEE = "new-account-invitee";
@@ -275,6 +278,40 @@ class TransactionalAuthEmailSender {
     }
     return sendAccountLink(CONTRACT_SET_PASSWORD, account, resetLink, resetTokenHash, null,
         expiresAt);
+  }
+
+  /**
+   * Sends the account-exists notice: somebody registered with this account's address, which
+   * already has an account, so nothing was created or changed.
+   *
+   * <p>ETP-6782. The register endpoint answers the same for a new and a taken address so it cannot
+   * be used to find out who has an account; the owner learns here instead. The link goes to the
+   * sign-in screen and carries <strong>no token</strong>: this mail is triggered by an anonymous
+   * request, which must never make the server mint a credential. There is no language argument
+   * for the same reason as {@code reset-password}: the language is the account's own, not
+   * something the requester chooses for somebody else's mailbox, and the greeting uses the
+   * account's stored name, never the one in the request.
+   *
+   * @param account the account that owns the address
+   * @return whether the email was accepted for delivery
+   */
+  boolean sendAccountExists(Account account) {
+    if (account == null) {
+      return false;
+    }
+    return sendAccountLink(CONTRACT_ACCOUNT_EXISTS, account, EtendoGoAuthLinkBuilder.onboardingLink(),
+        accountExistsRecordId(account, Instant.now()));
+  }
+
+  /**
+   * The idempotency record of an account-exists notice: the account and the 15-minute window it
+   * was asked in. The contract's idempotency key is "sent once, ever" per record id, and it
+   * defaults to the account id: without a window the owner would get this notice the first time
+   * somebody registers their address and never again. With it, at most one goes out per window,
+   * the next window sends again, and the contract's per-recipient throttle still bounds the rest.
+   */
+  static String accountExistsRecordId(Account account, Instant now) {
+    return account.getId() + ":" + (now.getEpochSecond() / ACCOUNT_EXISTS_WINDOW_SECONDS);
   }
 
   boolean sendCompanyInvitation(Invitation invitation, String inviteLink) {

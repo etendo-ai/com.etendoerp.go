@@ -57,7 +57,10 @@ ETGO_SIGNUP_API_KEYS=web:<sha256 hex>,crm:<sha256 hex>,agent:<sha256 hex>
 There is no CORS: the API is server to server.
 
 Out of this version, decided 2026-10-21: captcha, rate limiting, and hiding whether an address is
-already registered (the caller is told, `EMAIL_ALREADY_REGISTERED`).
+already registered (the caller is told, `EMAIL_ALREADY_REGISTERED`). That is acceptable here because
+this API sits behind an API key and is server to server. The public app registration
+(`POST /sws/go/session/register` and `/register`) does not tell: it answers the same `202` for every
+address (ETP-6782).
 
 ## Base URL
 

@@ -73,6 +73,7 @@ The current execution classes remain in `com.etendoerp.go.schemaforge` to avoid 
 | `OAuth2ClientPolicy` | Client policy validation that does not require servlet state, including redirect URI safety/registration and scope validation. |
 | `OAuth2Utils` | Token, secret, and hashing helpers. |
 | `PublicApiKeyStore` | Persistence and role checks of the self-service API key lifecycle: the key through DAL, its tokens through SQL. |
+| `OAuth2ActiveIdentity` | The one definition of an active identity for every OAuth2 token (public API keys and MCP): user, role, the user's assignment to the role, organization and tenant. Shared by the token lookup and the `client_credentials` and `refresh_token` grants; see [`public-api-key-provisioning.md`](public-api-key-provisioning.md#active-identity). |
 | `OAuth2Filter` | Servlet filter integration for OAuth2-protected requests. Logs/answers as token validation only its own token-lookup failures; a downstream client abort is DEBUG, other downstream failures are logged as such. |
 
 New OAuth2 validation rules should prefer `OAuth2ClientPolicy` when they are pure policy decisions. Endpoint parsing/rendering should prefer a support class instead of increasing `OAuth2Servlet` method count or cognitive complexity.
@@ -112,8 +113,8 @@ Opaque `client_credentials` tokens are accepted by NeoServlet through the existi
 end-to-end consumption check.
 
 Security edge cases covered by the contract include cross-user or cross-tenant IDs behaving as
-not-found, unknown/wildcard capabilities being rejected, and inactive/revoked credentials being
-unable to issue new tokens.
+not-found, unknown/wildcard capabilities being rejected, and inactive/revoked credentials, or
+credentials whose identity is not active, being unable to issue new tokens.
 
 ### Authorize-grant token validity policy
 
@@ -142,7 +143,7 @@ The Authorization Code + PKCE flow (the grant used by the `/authorize` consent s
 - The chosen validity is persisted on the token row (`VALIDITY_SECONDS`) so it can be reused later.
 - The token response omits `expires_in` entirely when the token never expires; otherwise `expires_in` equals the granted validity in seconds.
 
-**Refresh reuse.** A `refresh_token` grant does **not** reset the lifetime to the default: it reads the originally granted `VALIDITY_SECONDS` off the stored token and recomputes `EXPIRES_AT` from it (a `NULL`/unset stored value falls back to `DEFAULT_AUTHORIZE_VALIDITY_SECONDS`). A never-expiring token therefore stays never-expiring across refreshes, and `expires_in` is likewise omitted from the refresh response.
+**Refresh reuse.** A `refresh_token` grant does **not** reset the lifetime to the default: it reads the originally granted `VALIDITY_SECONDS` off the stored token and recomputes `EXPIRES_AT` from it (a `NULL`/unset stored value falls back to `DEFAULT_AUTHORIZE_VALIDITY_SECONDS`). A never-expiring token therefore stays never-expiring across refreshes, and `expires_in` is likewise omitted from the refresh response. The grant requires an active identity: otherwise it answers `401 invalid_grant` and writes nothing, so the stored token pair is not rotated.
 
 **Scope.** This policy applies only to the `authorization_code` (and its `refresh_token`) grant. The `client_credentials` (M2M) grant is out of scope and keeps its fixed `TOKEN_EXPIRY_SECONDS` (3600s) TTL.
 

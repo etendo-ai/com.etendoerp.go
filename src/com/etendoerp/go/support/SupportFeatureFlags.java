@@ -58,6 +58,8 @@ public final class SupportFeatureFlags {
   public static final String CAPABILITY_TENANT = "tenant";
   /** JSON key of the ticket follow-up capability (Epic ETP-3504). */
   public static final String CAPABILITY_SUPPORT_TICKET_FOLLOWUP = "supportTicketFollowup";
+  /** JSON key of the human-turns capability (Epic ETP-3504). */
+  public static final String CAPABILITY_SUPPORT_HUMAN_TURNS = "supportHumanTurns";
 
   private SupportFeatureFlags() {
   }
@@ -191,6 +193,19 @@ public final class SupportFeatureFlags {
   public static boolean supportTicketFollowup(String accountEmail, String clientId) {
     return supportRoadmapTool(accountEmail, clientId)
         && isEnabled(GoFeatureFlags.FLAG_SUPPORT_TICKET_FOLLOWUP, accountEmail, clientId);
+  }
+
+  /**
+   * The assistant stays quiet while the user talks to a support person (human takeover on a person's reply); needs
+   * native support on as well.
+   *
+   * @param accountEmail the {@code ETGO_ACCOUNT} email; blank matches no per-account rule
+   * @param clientId the tenant; blank is omitted
+   * @return {@code true} only when native support and this flag are both on
+   */
+  public static boolean supportHumanTurns(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_HUMAN_TURNS, accountEmail, clientId);
   }
 
   /**
