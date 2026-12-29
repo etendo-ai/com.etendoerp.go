@@ -15398,10 +15398,10 @@ caller's own client — a client-admin cannot resend an invitation for another t
 
 **Eligibility gate** — matches the frontend button's own visibility check exactly (the button is a UX
 nicety only; this server-side gate is the real boundary): the target user's latest invitation (via
-`CompanyInvitationService#effectiveStatus` — computed live from `expiresAt` at read time, so a
+`CompanyInvitationStatus#effective` — computed live from `expiresAt` at read time, so a
 `PENDING`/`SENT` row past its deadline reads as `EXPIRED` without a batch sweep job; the column itself
-is only written when the invitation is reissued, see below; see `etendo_schema_forge`'s `docs/generated-custom-windows/user.md` "Invite-on-create
-flow" section for the resulting pill states) must
+is only written when the invitation is reissued, see below; see `etendo_schema_forge`'s
+`docs/generated-custom-windows/user.md` "Invite-on-create flow" section for the resulting pill states) must
 read `PENDING`, `SENT`, `EXPIRED`, or `DELIVERY_FAILED`. A `REVOKED` invitation is rejected
 (`INVITATION_NOT_RESENDABLE`) rather than silently resurrected — an admin who revoked an invite on purpose
 should not have that undone by a stale button click; `ACCEPTED` is rejected too (nothing left to resend); a
@@ -15421,8 +15421,11 @@ before updates. This covers every caller: resend, `POST /sws/go/company-invitati
 email correction. Rows nobody reissues keep their stored status.
 
 **Two requests at once.** When another request issues an invitation for the same user first, resend and
-`POST /sws/go/company-invitations` answer `INVITATION_RESEND_CONFLICT` (`httpStatus` 409). The `user`
-window's post-hooks do not map it: they swallow invitation failures, so nobody would receive the code.
+`POST /sws/go/company-invitations` answer `INVITATION_RESEND_CONFLICT`: the latter as a real HTTP 409, the
+resend as HTTP 200 with `httpStatus` 409 in the body, like its other refusals. The `user` window's
+post-hooks do not map it: they swallow invitation failures, so nobody would receive the code. Known limit:
+if the second resend starts while the first is still sending its mail, the first one gets the conflict with
+its mail already out, and that link is revoked; the second mail's link is the valid one.
 
 **Shares its mint-and-send mechanics with `createInvitation` itself**, not a second, divergent
 implementation: `CompanyInvitationService#createInvitationForInviter`'s own token-generation/persist/send
