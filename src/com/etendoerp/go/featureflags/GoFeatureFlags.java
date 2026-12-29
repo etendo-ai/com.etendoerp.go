@@ -797,6 +797,28 @@ public final class GoFeatureFlags {
   public static final String FLAG_COMPANY_ACTIONS = "company-actions";
 
   /**
+   * ETP-6322 — charging the VAT with <b>Stripe Tax</b> at the checkout. Positive polarity, <b>off
+   * by default</b>: unset, unreachable or not a boolean reads {@code false}, which is the checkout
+   * as it was before ETP-6322 (no VAT charged, no billing address or tax id asked).
+   *
+   * <p><b>Turn it on only where Stripe Tax is configured</b> (active, with a default tax behavior
+   * and tax code, and a VAT registration in Spain): without it Stripe refuses every session, and
+   * without the registration it charges 0 % and says nothing. See {@code docs/payments-api.md}.
+   *
+   * <p><b>What it gates.</b> The {@code automatic_tax}, {@code billing_address_collection} and
+   * {@code tax_id_collection} parameters of a new Checkout Session. Not gated: how a payment is
+   * recorded, which follows what its own Stripe invoice says.
+   *
+   * <p><b>One reader.</b> Only {@code StripeTaxCheckoutFlag} reads this key, once per session
+   * created. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the buyer. Locally
+   * {@code etendo.go.flags.stripe-tax-checkout} / {@code ETGO_FLAG_STRIPE_TAX_CHECKOUT}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}; the buyer sees the tax on
+   * Stripe's page. TTL 2027-03-31 (placeholder).
+   */
+  public static final String FLAG_STRIPE_TAX_CHECKOUT = "stripe-tax-checkout";
+
+  /**
    * ConfigCat SDK key. Set ⇒ flags come from ConfigCat and can be flipped without a restart; unset
    * ⇒ {@link PropertiesFeatureProvider} resolves them from local configuration.
    */

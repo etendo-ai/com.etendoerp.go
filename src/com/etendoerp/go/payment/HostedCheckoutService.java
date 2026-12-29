@@ -633,9 +633,13 @@ public class HostedCheckoutService {
     for (Map.Entry<String, String> field : CheckoutPromotionTerms.formFields(terms).entrySet()) {
       add(promotedForm, field.getKey(), field.getValue());
     }
+    boolean stripeTax = StripeTaxCheckoutFlag.isEnabled(accountEmail);
+    if (stripeTax) {
+      addStripeTax(promotedForm);
+    }
     form = promotedForm.toString();
     StripeResponse response = stripeApiClient.postForm("/v1/checkout/sessions", form,
-        idempotencyKey);
+        stripeTax ? stripeTaxIdempotencyKey(idempotencyKey) : idempotencyKey);
     if (!response.isSuccess()) {
       log.error("Checkout provider refused a session for plan '{}' with status {} and code '{}'",
           planKey, response.status(), response.errorCode());
@@ -697,6 +701,34 @@ public class HostedCheckoutService {
 
   static String replacementIdempotencyKey(String requestId, String expiredSessionId) {
     return CHECKOUT_KEY_PREFIX + requestId + ":after:" + expiredSessionId;
+  }
+
+  /**
+   * The key of a session that asks for Stripe Tax. Stripe refuses a key it has already seen with
+   * other parameters, so a retry made after the flag changed needs a key of its own.
+   */
+  static String stripeTaxIdempotencyKey(String idempotencyKey) {
+    return idempotencyKey + ":tax";
+  }
+
+  /**
+   * Asks Stripe Tax to charge the VAT, and the buyer for the data it and the invoice need.
+   *
+   * <p>The prices are net of VAT, and the tax depends on where the buyer is, which only the
+   * billing address tells. A subscription keeps automatic tax for its renewals. Needs Stripe Tax
+   * active with a registration, a tax code and a tax behavior on the price; without them the
+   * session is refused or charges 0 %, which is why {@link StripeTaxCheckoutFlag} gates it.
+   *
+   * <p>The name and tax id are printed on the invoice, and give the reverse charge to a business
+   * from another EU country. They are required wherever Stripe can collect a tax id (Spain among
+   * them): the buyer is a company or a self-employed person, both with one, and the checkout is
+   * the only source of the invoice's fiscal data. Where Stripe collects none, nothing is asked.
+   */
+  private static void addStripeTax(StringBuilder form) throws UnsupportedEncodingException {
+    add(form, "automatic_tax[enabled]", "true");
+    add(form, "billing_address_collection", "required");
+    add(form, "tax_id_collection[enabled]", "true");
+    add(form, "tax_id_collection[required]", "if_supported");
   }
 
   /**
