@@ -445,7 +445,7 @@ final class SupportEscalationEndpoint {
    * Links the case to the ticket of an idea or a failure report ({@link SupportJiraEscalation#isUserReport}), so the
    * Jira webhooks (a support person's comments, the closure) find the chat and the views show the ticket. Unlike
    * {@link #linkCaseToTicket} it does NOT put the case under human takeover: the agent keeps answering the chat
-   * (with flag {@code support-human-turns}, until a support person replies on the ticket).
+   * (with native support, until a support person replies on the ticket).
    * The case holds one ticket key only, so a case that already follows another ticket (a hand-off, an earlier
    * report) keeps it and this ticket stays unlinked (logged). Safe to run twice. Saves, commits nothing.
    *
@@ -486,13 +486,13 @@ final class SupportEscalationEndpoint {
   }
 
   /**
-   * Flag {@code support-human-turns}: a person's reply puts a chat under takeover while the assistant still answers
+   * With native support a person's reply puts a chat under takeover while the assistant still answers
    * other questions in it, so a suggestion or a failure report from it gets its own ticket instead of answering
    * "already escalated".
    */
   private boolean isReportBesideThePerson(String kind) {
     return SupportJiraEscalation.isUserReport(kind)
-        && SupportFeatureFlags.supportHumanTurns(GoAccountResolver.currentAccountEmail(), ctx.clientId);
+        && SupportFeatureFlags.copilotNativeSupport(GoAccountResolver.currentAccountEmail(), ctx.clientId);
   }
 
   /** {@code 202}: accepted, the ticket is being made (flag support-jira-create-verify). */

@@ -2066,11 +2066,11 @@ class SupportJiraWebhookHandlerTest {
   }
 
   // -------------------------------------------------------------------------
-  // Flag support-human-turns: a support person's comment takes the chat over
+  // Human turns: a support person's comment takes the chat over
   // -------------------------------------------------------------------------
 
   @Nested
-  @DisplayName("support-human-turns: a person's comment puts the open chat under takeover")
+  @DisplayName("Human turns: a person's comment puts the open chat under takeover")
   class HumanTurns {
 
     private static final String OWNER_USERNAME = "ana@cliente.test+acme";
@@ -2079,9 +2079,9 @@ class SupportJiraWebhookHandlerTest {
 
     private final SupportConversation conv = mockConversation("conv-9");
     private final StringWriter capture = new StringWriter();
-    private boolean flagOn = true;
+    private boolean nativeOn = true;
     private RuntimeException accountFailure;
-    private boolean flagEvaluated;
+    private boolean nativeEvaluated;
 
     @org.junit.jupiter.api.BeforeEach
     void openCaseOfAnOwner() {
@@ -2100,10 +2100,10 @@ class SupportJiraWebhookHandlerTest {
       SupportJiraWebhookHandler.JiraWebhookComment comment = new SupportJiraWebhookHandler.JiraWebhookComment(
           "EGS-729", "c1", authorName, "", authorAccountId, "no entendemos, que quieres cambiar?", null);
       HttpServletResponse response = mockResponse(capture);
-      whileFlagged(() -> SupportJiraWebhookHandler.storeJiraWebhookComment(store, response, comment));
+      asOwner(() -> SupportJiraWebhookHandler.storeJiraWebhookComment(store, response, comment));
     }
 
-    private void whileFlagged(org.junit.jupiter.api.function.Executable action) throws Exception {
+    private void asOwner(org.junit.jupiter.api.function.Executable action) throws Exception {
       Account account = mock(Account.class);
       when(account.getEmail()).thenReturn(OWNER_EMAIL);
       try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
@@ -2114,9 +2114,9 @@ class SupportJiraWebhookHandlerTest {
           }
           return Optional.of(account);
         });
-        flags.when(() -> SupportFeatureFlags.supportHumanTurns(OWNER_EMAIL, OWNER_CLIENT)).thenAnswer(i -> {
-          flagEvaluated = true;
-          return flagOn;
+        flags.when(() -> SupportFeatureFlags.copilotNativeSupport(OWNER_EMAIL, OWNER_CLIENT)).thenAnswer(i -> {
+          nativeEvaluated = true;
+          return nativeOn;
         });
         action.execute();
       } catch (Exception e) {
@@ -2127,7 +2127,7 @@ class SupportJiraWebhookHandlerTest {
     }
 
     @Test
-    @DisplayName("Flag on for the owner: a support person's comment on an open chat sets the takeover")
+    @DisplayName("Native support for the owner: a support person's comment on an open chat sets the takeover")
     void personTakesTheChatOver() throws Exception {
       deliver("Soporte Ana", "acc-agent");
 
@@ -2136,9 +2136,9 @@ class SupportJiraWebhookHandlerTest {
     }
 
     @Test
-    @DisplayName("Flag off: the comment is stored and the chat stays with the agent")
-    void flagOff() throws Exception {
-      flagOn = false;
+    @DisplayName("Without native support the comment is stored and the chat stays with the agent")
+    void withoutNativeSupport() throws Exception {
+      nativeOn = false;
 
       deliver("Soporte Ana", "acc-agent");
 
@@ -2152,7 +2152,7 @@ class SupportJiraWebhookHandlerTest {
       deliver("Ana", "acc-reporter");
 
       verify(conv, never()).setHumanTakeover(anyBoolean());
-      assertFalse(flagEvaluated);
+      assertFalse(nativeEvaluated);
     }
 
     @Test
@@ -2174,7 +2174,7 @@ class SupportJiraWebhookHandlerTest {
       HttpServletRequest request = mockRequestWithBody(body.toString());
       HttpServletResponse response = mockResponse(capture);
 
-      whileFlagged(() -> SupportJiraWebhookHandler.handle(store, request, response));
+      asOwner(() -> SupportJiraWebhookHandler.handle(store, request, response));
 
       verify(conv, never()).setHumanTakeover(anyBoolean());
       verify(store, never()).saveMessage(any());
@@ -2204,7 +2204,7 @@ class SupportJiraWebhookHandlerTest {
     }
 
     @Test
-    @DisplayName("The flag cannot be evaluated: the comment is stored as without it and the webhook does not fail")
+    @DisplayName("Native support cannot be evaluated: the comment is stored without takeover and the webhook does not fail")
     void evaluationFails() throws Exception {
       accountFailure = new IllegalStateException("database down");
 
@@ -2221,7 +2221,7 @@ class SupportJiraWebhookHandlerTest {
       when(store.listConversationsByJiraKey("EGS-729")).thenReturn(List.of(conv));
       HttpServletResponse response = mockResponse(capture);
 
-      whileFlagged(() -> SupportJiraWebhookHandler.handleAssigneeReset(store, response, "EGS-729"));
+      asOwner(() -> SupportJiraWebhookHandler.handleAssigneeReset(store, response, "EGS-729"));
 
       verify(conv).setHumanTakeover(false);
     }
