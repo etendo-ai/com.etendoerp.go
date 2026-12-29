@@ -203,6 +203,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `support-ticket-on-escalation-only` | `etendo.go.flags.support-ticket-on-escalation-only` | `ETGO_FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY` | absent ⇒ **`false`** (ValerIA opens a ticket on the first answered turn, as before). Placeholder TTL 2027-03-31 |
 | `support-direct-escalation` | `etendo.go.flags.support-direct-escalation` | `ETGO_FLAG_SUPPORT_DIRECT_ESCALATION` | absent ⇒ **`false`** (ValerIA offers to escalate, as before). Placeholder TTL 2027-03-31 |
 | `purchase-invoice-auto-matching` | `etendo.go.flags.purchase-invoice-auto-matching` | `ETGO_FLAG_PURCHASE_INVOICE_AUTO_MATCHING` | absent ⇒ **`false`** (completing a purchase invoice links nothing and the Invoice Inbox confirm answers `matching: []`: the completion as before ETP-6520; per account on a hosted arm only; TTL in the schema_forge registry) — see its section below |
+| `stripe-tax-checkout` | `etendo.go.flags.stripe-tax-checkout` | `ETGO_FLAG_STRIPE_TAX_CHECKOUT` | absent ⇒ **`false`** (the checkout charges no VAT and needs no Stripe Tax, as before ETP-6322; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | *(pattern for a new flag)* | `etendo.go.flags.<key>` | `ETGO_FLAG_<KEY>` | absent ⇒ **`false`** |
 
 `bp-portal-link` (ETP-5267, extended in ETP-6209) decides whether a sales document email —
@@ -1191,6 +1192,33 @@ Datadog rules on the lowercase `email` attribute. Locally `etendo.go.flags.compa
 company until the invitation is `ACCEPTED` (`EtendoGoJwtDalHelper.HQL_USER_IS_MEMBER`), the
 `userCount` of "Mis empresas" follows the seat rule (`TenantSeatCounter.SEAT_CONDITION`), and an
 invitee without a company of its own is not reported to HubSpot as a lead.
+
+### `stripe-tax-checkout` (ETP-6322) — backend-only, per account, off by default
+
+> Registry entry `stripe-tax-checkout` in `etendo_schema_forge` `flags-registry.json`. The only
+> evaluator is `StripeTaxCheckoutFlag` (`GoFeatureFlags.FLAG_STRIPE_TAX_CHECKOUT`), evaluated once
+> per Checkout Session created, for the buyer's `ETGO_ACCOUNT` email.
+
+On, a new Checkout Session charges the VAT with Stripe Tax and asks for a billing address and a tax
+id (`automatic_tax`, `billing_address_collection`, `tax_id_collection`). Off, and on every failure
+of the flag layer, it is the session of before: no VAT, and Stripe Tax need not be configured.
+
+**Before turning it on**, Stripe Tax must be configured in that Stripe account (test and live are
+separate): the checklist is in `payments-api.md`, "Decisions". Without it Stripe refuses every
+session of the targeted accounts; without the VAT registration it charges 0 % and says nothing.
+Target one internal account first, buy, and check in `GET /payments` that `taxes[0].rate` is
+`21.00` and `fiscalData` has the tax id typed at the checkout.
+
+**It decides new sessions only.** A checkout already open keeps the terms it was opened with, and a
+subscription sold without Stripe Tax renews without it. Its retries use an idempotency key of their
+own (`…:tax`), so a change of the flag between two attempts does not make Stripe refuse the second.
+
+**Not gated:** how a payment is recorded. Each Stripe invoice says whether Stripe Tax computed it
+(`automatic_tax.enabled`): with it, `fiscalData` is what the buyer typed at the checkout; without
+it, the tenant's company.
+
+**Turning it on locally:** `etendo.go.flags.stripe-tax-checkout=true` in `Openbravo.properties` (or
+`ETGO_FLAG_STRIPE_TAX_CHECKOUT=true`) and restart Tomcat.
 
 ### `mcp-routines` — retired (ETP-6794)
 
