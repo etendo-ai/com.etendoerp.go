@@ -52,7 +52,12 @@ public class SalesOrderLineHandler extends OrderLineCustomization {
     // ETP-6413: no value for a dimension the accounting schema has deactivated.
     NeoResponse dimensionInactive = InactiveDimensionFence.checkWrite(context,
         InactiveDimensionFence.SALES_ORDER_DOC_BASE_TYPES, "salesOrder");
-    return dimensionInactive != null ? dimensionInactive : super.handle(context);
+    if (dimensionInactive != null) {
+      return dimensionInactive;
+    }
+    // ETP-6940: a discount that contradicts the prices sent is refused before any line rule.
+    NeoResponse contradiction = OrderLineDiscountContradiction.refuse(context);
+    return contradiction != null ? contradiction : super.handle(context);
   }
 
   /**

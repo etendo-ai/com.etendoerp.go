@@ -91,22 +91,34 @@ final class OrderLineProductChangePrice {
       }
       OrderLine line = OBDal.getInstance().get(OrderLine.class, ctx.getRecordId());
       Order order = line == null ? null : line.getSalesOrder();
-      ProductPrice catalog = catalogPrice(order,
-          ctx.getRequestBody().optString(FIELD_PRODUCT, null));
-      if (catalog == null || catalog.getStandardPrice() == null) {
+      Tariff tariff = tariff(order, ctx.getRequestBody().optString(FIELD_PRODUCT, null));
+      if (tariff == null) {
         return;
       }
-      OrderLineCurrencyConversion conversion = OrderLineCurrencyConversion.forOrder(order);
-      BigDecimal standard = conversion.convert(catalog.getStandardPrice());
-      BigDecimal list = conversion.convert(catalog.getListPrice());
-      if (list == null || list.signum() == 0) {
-        list = standard;
-      }
-      writePrices(ctx.getRequestBody(), sent, standard, list);
+      writePrices(ctx.getRequestBody(), sent, tariff.standard(), tariff.list());
     } catch (Exception e) {
       log.warn("[ORDER-LINE-PRICE] Could not price the new product of {} on {} {}: {}",
           ctx.getRecordId(), ctx.getSpecName(), ctx.getEntityName(), e.getMessage());
     }
+  }
+
+  /**
+   * The new product's prices in the order's price list, in the order's currency. A product with no
+   * list price there takes its standard price as list price.
+   */
+  record Tariff(BigDecimal standard, BigDecimal list) {
+  }
+
+  /** @return the product's prices for {@code order}, or {@code null} to abstain */
+  static Tariff tariff(Order order, String productId) {
+    ProductPrice catalog = catalogPrice(order, productId);
+    if (catalog == null || catalog.getStandardPrice() == null) {
+      return null;
+    }
+    OrderLineCurrencyConversion conversion = OrderLineCurrencyConversion.forOrder(order);
+    BigDecimal standard = conversion.convert(catalog.getStandardPrice());
+    BigDecimal list = conversion.convert(catalog.getListPrice());
+    return new Tariff(standard, list == null || list.signum() == 0 ? standard : list);
   }
 
   /** The caller's values: the MCP snapshot when there is one, else the body itself (REST). */
