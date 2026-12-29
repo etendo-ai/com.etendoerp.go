@@ -165,27 +165,4 @@ class SupportFeatureFlagsTest {
       assertTrue(SupportFeatureFlags.supportTicketFollowup("a@b.c", "C1"), "all on");
     }
   }
-
-  @Test
-  @DisplayName("Human turns needs native support and its own flag, not the roadmap tool; off is the default")
-  void humanTurnsNeedsNativeSupport() {
-    String[] chain = { GoFeatureFlags.FLAG_UNIFIED_SUPPORT_COPILOT, GoFeatureFlags.FLAG_COPILOT_NATIVE_SUPPORT,
-        GoFeatureFlags.FLAG_SUPPORT_HUMAN_TURNS };
-    for (String missing : chain) {
-      try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
-        for (String key : chain) {
-          flags.when(() -> GoFeatureFlags.isEnabled(eq(key), any(FeatureFlagContext.class)))
-              .thenReturn(!key.equals(missing));
-        }
-        assertFalse(SupportFeatureFlags.supportHumanTurns("a@b.c", "C1"), "off without " + missing);
-      }
-    }
-    try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
-      assertFalse(SupportFeatureFlags.supportHumanTurns("a@b.c", "C1"), "everything off is the default");
-      for (String key : chain) {
-        flags.when(() -> GoFeatureFlags.isEnabled(eq(key), any(FeatureFlagContext.class))).thenReturn(true);
-      }
-      assertTrue(SupportFeatureFlags.supportHumanTurns("a@b.c", "C1"), "all on, without the roadmap tool");
-    }
-  }
 }

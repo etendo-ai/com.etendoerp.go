@@ -295,13 +295,14 @@ final class SupportJiraWebhookHandler {
   }
 
   /**
-   * Flag {@code support-human-turns}: whether a support person has replied on the case's current ticket. The ticket
+   * Whether a support person has replied on the case's current ticket, for an account with native support. The ticket
    * of a suggestion or a failure report stays on the bot, so its assignee does not say that nobody is on it. A
-   * reopened case lets go of its ticket, so the replies from before the reopen do not count. False with the flag off.
+   * reopened case lets go of its ticket, so the replies from before the reopen do not count. False without native
+   * support.
    */
   static boolean personHasReplied(SupportConversationStore store, SupportConversation conv, String accountEmail,
       String clientId) {
-    if (!SupportFeatureFlags.supportHumanTurns(accountEmail, clientId)) {
+    if (!SupportFeatureFlags.copilotNativeSupport(accountEmail, clientId)) {
       return false;
     }
     String currentTicket = externalIdPrefix(conv.getJiraTicketKey());
@@ -311,10 +312,9 @@ final class SupportJiraWebhookHandler {
   }
 
   /**
-   * Flag {@code support-human-turns}: whether this comment puts the chat under human takeover: a support person's,
-   * on an open chat that is not under it yet. The webhook has no logged-in user, so the flag is evaluated for the
-   * account that owns the conversation. False (as without the flag) when it cannot be evaluated: the comment is
-   * stored all the same.
+   * Whether this comment puts the chat under human takeover: a support person's, on an open chat that is not under
+   * it yet, of an account with native support. The webhook has no logged-in user, so native support is evaluated for
+   * the account that owns the conversation. False when it cannot be evaluated: the comment is stored all the same.
    */
   private static boolean personTakesOver(SupportConversation conv, String sender) {
     if (!SupportConversationsServlet.SENDER_HUMAN.equals(sender)
@@ -325,9 +325,9 @@ final class SupportJiraWebhookHandler {
     try {
       String ownerEmail = GoAccountResolver.findAccountByUsername(conv.getUser().getUsername())
           .map(Account::getEmail).orElse(null);
-      return SupportFeatureFlags.supportHumanTurns(ownerEmail, conv.getClient().getId());
+      return SupportFeatureFlags.copilotNativeSupport(ownerEmail, conv.getClient().getId());
     } catch (RuntimeException e) {
-      log.warn("Human turns flag not evaluated for conversation {}: {}", conv.getId(), e.toString());
+      log.warn("Native support not evaluated for conversation {}: {}", conv.getId(), e.toString());
       return false;
     }
   }
