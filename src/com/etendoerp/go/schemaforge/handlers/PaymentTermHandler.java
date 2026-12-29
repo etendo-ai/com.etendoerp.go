@@ -36,9 +36,8 @@ import com.etendoerp.go.schemaforge.AbstractNeoHandler;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoExtension;
-import com.etendoerp.go.schemaforge.NeoMandatoryDefaultsService;
 import com.etendoerp.go.schemaforge.NeoResponse;
-import com.etendoerp.go.schemaforge.NeoServerOwnedFields;
+import com.etendoerp.go.schemaforge.NeoTargetOrganization;
 
 /**
  * ETP-5826: customization of the {@code payment-term} header ({@code C_PaymentTerm}).
@@ -91,7 +90,6 @@ public class PaymentTermHandler extends AbstractNeoHandler {
   static final String F_OFFSET_MONTH = PaymentTerm.PROPERTY_OFFSETMONTHDUE;
   static final String F_NEXT_BUSINESS_DAY = PaymentTerm.PROPERTY_NEXTBUSINESSDAY;
   static final String F_FIXED_DUE_DATE = PaymentTerm.PROPERTY_FIXEDDUEDATE;
-  static final String F_ORGANIZATION = PaymentTerm.PROPERTY_ORGANIZATION;
 
   public static final int MIN_DAYS = 0;
   public static final int MAX_DAYS = 365;
@@ -356,36 +354,16 @@ public class PaymentTermHandler extends AbstractNeoHandler {
   }
 
   /**
-   * The organization the record will be saved in. A caller-sent {@code organization} is never
-   * it: {@link NeoServerOwnedFields} strips it from every write after this pre-hook. So, on
-   * update, the stored one; on create, the one the generic create defaults — resolved by running
-   * the same {@link NeoMandatoryDefaultsService} pass every channel uses (REST single, batch, MCP)
-   * on a scratch copy of the body, server-owned fields stripped, without the callout cascade.
-   * {@code null} when it cannot be resolved.
+   * The organization the record will be saved in: on update the stored one, on create the one
+   * the generic create defaults ({@link NeoTargetOrganization}). {@code null} when it cannot be
+   * resolved.
    */
   String resolveTargetOrgId(PaymentTerm stored, JSONObject body, NeoContext context)
       throws JSONException {
     if (stored != null) {
       return stored.getOrganization() == null ? null : stored.getOrganization().getId();
     }
-    if (context == null || context.getAdTab() == null) {
-      return null;
-    }
-    JSONObject scratch = new JSONObject(body.toString());
-    NeoServerOwnedFields.stripServerOwned(scratch, null);
-    NeoMandatoryDefaultsService.injectMandatoryDefaults(scratch, context.getAdTab(), context, null,
-        false);
-    return idOf(scratch, F_ORGANIZATION);
-  }
-
-  private static String idOf(JSONObject body, String key) throws JSONException {
-    if (!body.has(key) || body.isNull(key)) {
-      return null;
-    }
-    Object value = body.get(key);
-    String id = value instanceof JSONObject ? ((JSONObject) value).optString("id", null)
-        : String.valueOf(value);
-    return StringUtils.trimToNull(id);
+    return NeoTargetOrganization.ofCreate(body, context);
   }
 
   /**

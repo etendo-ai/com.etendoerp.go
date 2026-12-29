@@ -22,6 +22,7 @@ import org.apache.logging.log4j.Logger;
 import org.openbravo.base.exception.OBException;
 
 import com.etendoerp.go.schemaforge.ContactCategoryRequiredFields;
+import com.etendoerp.go.schemaforge.ContactCategorySearchKeyRule;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoExtension;
 import com.etendoerp.go.schemaforge.NeoHandler;
@@ -43,6 +44,10 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  * that blanks one, is refused with {@code MISSING_REQUIRED_FIELDS} before any SQL, see
  * {@link ContactCategoryRequiredFields}.</p>
  *
+ * <p>Also independently of the flag (ETP-6921), a search key another category of the same client
+ * and organization already uses is refused with 409 {@code duplicate_key}, see
+ * {@link ContactCategorySearchKeyRule}.</p>
+ *
  * <p>The type check is behind the {@code contact-category-type} feature flag: off, the category is
  * saved by the default CRUD with no type check.</p>
  */
@@ -57,13 +62,17 @@ public class BusinessPartnerCategoryHandler implements NeoHandler {
     if (missing != null) {
       return missing;
     }
-    if (!ContactTypeRules.isEnabled() || !ContactTypeRules.isCrudWrite(ctx)) {
-      return null;
-    }
     try {
+      NeoResponse duplicate = ContactCategorySearchKeyRule.validate(ctx);
+      if (duplicate != null) {
+        return duplicate;
+      }
+      if (!ContactTypeRules.isEnabled() || !ContactTypeRules.isCrudWrite(ctx)) {
+        return null;
+      }
       return ContactTypeRules.validateCategoryWrite(ctx, ctx.getRequestBody());
     } catch (Exception e) {
-      log.error("BusinessPartnerCategoryHandler: error validating the contact types of a category", e);
+      log.error("BusinessPartnerCategoryHandler: error validating a category write", e);
       throw new OBException("Error validating the contact category", e);
     }
   }
