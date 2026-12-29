@@ -87,14 +87,16 @@ final class ConversionRateWriteActions {
             + " manualCurrencyOptions(withoutRates:true) lists them. For a currency that already"
             + " has rates use createManualRate." + CREATE_PARAMS_NOTE,
         createParams())
-        .withIdDescription(NOT_A_RECORD));
+        .withIdDescription(NOT_A_RECORD)
+        .asCreateRoute());
     contracts.put(CREATE_RATE, NeoActionContract.write(CREATE_RATE,
         "Enters a new rate for a MANUAL currency that already has rates (the window's \"Nueva"
             + " tasa\"); the rate in force is closed one minute before the new one starts. For a"
             + " currency without rates use createManualCurrency; downloaded currencies are"
             + " refused." + CREATE_PARAMS_NOTE,
         createParams())
-        .withIdDescription(NOT_A_RECORD));
+        .withIdDescription(NOT_A_RECORD)
+        .asCreateRoute());
     contracts.put(UPDATE_RATE, NeoActionContract.write(UPDATE_RATE,
         "Changes ONLY the rate of an existing manual rate, in both directions (its period never"
             + " changes: to change it, etendo_delete the rate and create a new one). Two steps:"

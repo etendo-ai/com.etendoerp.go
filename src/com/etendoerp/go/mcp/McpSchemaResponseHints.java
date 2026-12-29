@@ -36,6 +36,7 @@ import com.etendoerp.go.schemaforge.NeoDefaultsService;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.selector.policy.NeoSelectorPolicy;
+import com.etendoerp.go.schemaforge.util.NeoMethodPolicy;
 
 /**
  * The derivations {@code etendo_schema} adds on top of the field list: what a caller must supply,
@@ -53,6 +54,9 @@ final class McpSchemaResponseHints {
 
   /** The defaults service is asked as a read; the router spells this the same way. */
   private static final String HTTP_METHOD_GET = "GET";
+  private static final String HTTP_METHOD_POST = NeoMethodPolicy.METHOD_POST;
+  private static final String HTTP_METHOD_PUT = NeoMethodPolicy.METHOD_PUT;
+  private static final String HTTP_METHOD_DELETE = NeoMethodPolicy.METHOD_DELETE;
 
   private McpSchemaResponseHints() {
     throw new IllegalStateException("Utility class");
@@ -284,5 +288,33 @@ final class McpSchemaResponseHints {
         info.put("label", label[0]);
       }
     }
+  }
+
+  /** The {@code methods} of the full schema view, from the entity configuration. */
+  static JSONArray schemaMethods(SFEntity sfEntity, boolean entityHasWritableField) {
+    JSONArray methods = new JSONArray();
+    if (Boolean.TRUE.equals(sfEntity.isGet()) || Boolean.TRUE.equals(sfEntity.isGetByID())) {
+      methods.put(HTTP_METHOD_GET);
+    }
+    // IMP-28 clause 4: ETGO_SF_ENTITY can enable POST/PUT while every individual field is
+    // configured read-only (live evidence: product/stock — M_Storage_Detail is a computed
+    // ledger, not a user-editable record — advertised methods:["GET","POST","PUT","DELETE"]
+    // alongside view:"create" returning zero required/optional fields). Advertising a write
+    // method an agent cannot actually use is worse than silence: it spends the write attempt
+    // (and, post clause 2, gets rejected) before the agent learns anything. Gate POST/PUT on
+    // "at least one field the agent may actually set", in addition to the raw entity flag.
+    // DELETE is untouched — deleting a record never requires any field to be writable.
+    // ETP-5558: through McpMethodPolicy, so a verb MCP_CONFIG.verbs hides is not advertised here
+    // while the write verbs refuse it.
+    if (McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_POST) && entityHasWritableField) {
+      methods.put(HTTP_METHOD_POST);
+    }
+    if (McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_PUT) && entityHasWritableField) {
+      methods.put(HTTP_METHOD_PUT);
+    }
+    if (McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_DELETE)) {
+      methods.put(HTTP_METHOD_DELETE);
+    }
+    return methods;
   }
 }

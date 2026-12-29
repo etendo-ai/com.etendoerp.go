@@ -87,6 +87,18 @@ final class McpActionsView {
   }
 
   /**
+   * Whether {@code view:"actions"} offers the entity at least one invokable action (ETP-6922). Asks
+   * that view's own response, so the two cannot disagree; the parameters are those of
+   * {@link #buildResponse(String, String, JSONArray, Map, McpActionsSection.View, Set)}.
+   */
+  static boolean offersRunnableAction(String specName, String entityName, JSONArray fields,
+      Map<String, NeoActionContract> declared, McpActionsSection.View config,
+      Set<String> excluded) throws JSONException {
+    return buildResponse(specName, entityName, fields, declared, config, excluded)
+        .getInt(KEY_INVOKABLE_COUNT) > 0;
+  }
+
+  /**
    * Filters a fully-built schema {@code fields} array down to its {@code type:"button"} entries.
    *
    * @param fields the field array built by {@link McpSchemaFieldBuilder#buildSchemaFieldsArray}
