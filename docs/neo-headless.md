@@ -11843,7 +11843,7 @@ Both creation and active-state synchronization are best-effort secondary effects
 
 - **Create** (REST, batch, MCP): the optional body key `parentAccountId` is the id of the heading. The pre-hook takes it out of the body and answers `400` "The selected parent account is not valid for this code." when it belongs to another tenant, cannot hold subaccounts (neither level `D` nor a heading that already holds some), or starts with 4 digits other than the code's. Without the key, core's placement stands.
 - **Code change** (PUT/PATCH): the parent the account had is kept.
-- The move goes through DAL and keeps siblings in code order with core's own step of 10. On REST single and MCP the save is already committed when the post-hook runs, so a failed move answers `500` "Account … was saved, but not under the selected parent account."; in a batch the whole set rolls back.
+- The move goes through DAL and keeps siblings in code order with core's own step of 10. On REST single and MCP the save is already committed when the post-hook runs, so a failed move, including a parent that sits in another accounts tree, answers `500` "Account … was saved, but not under the selected parent account."; in a batch the whole set rolls back.
 - Declared in `createDirectives()` (accepted and published for MCP) and `deferredCreateValues()` (not reported as lost in `adjustedFields`).
 
 **Which tree is read (ETP-6986).** The list and the code prefix use the tree linked to the ledger's account element, not the first `EV` tree of the client: some tenants own a second, root-only tree.
