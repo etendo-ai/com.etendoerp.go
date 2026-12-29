@@ -18,6 +18,8 @@ package com.etendoerp.go.schemaforge;
 
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
@@ -50,6 +52,8 @@ import com.etendoerp.go.schemaforge.handlers.ContactTypeRules;
  * {@code duplicate_key} of the constraint.
  */
 public final class ContactCategorySearchKeyRule {
+
+  private static final Logger log = LogManager.getLogger(ContactCategorySearchKeyRule.class);
 
   /** Catalog key (no {@code AD_MESSAGE} row): another category already uses the search key. */
   public static final String MSG_DUPLICATE = "ETGO_BPGroupSearchKeyDuplicate";
@@ -87,6 +91,8 @@ public final class ContactCategorySearchKeyRule {
       throws JSONException {
     String orgId = NeoTargetOrganization.ofCreate(body, ctx);
     if (orgId == null) {
+      log.debug("Search key uniqueness not checked: the organization of the new category could not"
+          + " be resolved");
       return null;
     }
     String clientId = OBContext.getOBContext().getCurrentClient().getId();
