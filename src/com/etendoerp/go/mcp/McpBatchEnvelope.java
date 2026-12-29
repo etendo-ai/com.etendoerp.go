@@ -211,6 +211,12 @@ final class McpBatchEnvelope {
     JSONObject envelope = McpToolResponses.classifiedEnvelope(status,
         keyed.optString("code", NeoErrorClassifier.CODE_BUSINESS_RULE),
         keyed.optString(McpConstants.KEY_MESSAGE, message), keyList);
+    // ETP-6921: the refusal's own fields, params and hint, as etendo_create keeps them.
+    liftRefusalDetails(envelope, detail);
+    String ownHint = keyed.optString(McpConstants.KEY_HINT, null);
+    if (StringUtils.isNotBlank(ownHint)) {
+      envelope.put(McpConstants.KEY_HINT, ownHint);
+    }
     envelope.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);
     return envelope;
   }

@@ -32,6 +32,8 @@ import org.openbravo.model.materialmgmt.cost.Costing;
 import org.openbravo.model.common.uom.UOM;
 import org.openbravo.model.financialmgmt.tax.TaxCategory;
 
+import com.etendoerp.go.schemaforge.ContactCategorySearchKeyRule;
+
 /** Copies product and contact records for a demo data transfer. */
 final class DemoDataTransferEntityCopier {
   private static final String ZERO_ID = "0";
@@ -447,6 +449,11 @@ final class DemoDataTransferEntityCopier {
     }
     Category existing = owner.unique(Category.class, CATEGORY_BY_NAME_QUERY, target.getId(),
         source.getName());
+    if (existing != null) return existing;
+    // ETP-6921: the search key is what C_BP_GROUP_VALUE makes unique. A category holding it under
+    // another name is the same category for the copy; inserting a second one would fail.
+    existing = ContactCategorySearchKeyRule.findBySearchKey(target.getId(), targetOrg.getId(),
+        source.getSearchKey(), null);
     if (existing != null) return existing;
     Category copy = OBProvider.getInstance().get(Category.class);
     copy.setClient(target); copy.setOrganization(targetOrg);

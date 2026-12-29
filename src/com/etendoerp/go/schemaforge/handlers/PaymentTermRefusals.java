@@ -31,11 +31,11 @@ import static com.etendoerp.go.schemaforge.handlers.PaymentTermHandler.MSG_NAME_
 
 import javax.servlet.http.HttpServletResponse;
 
-import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.model.financialmgmt.payment.PaymentTerm;
 
+import com.etendoerp.go.schemaforge.NeoFieldRefusals;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
@@ -48,14 +48,6 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  */
 final class PaymentTermRefusals {
 
-  private static final String KEY_ERROR = "error";
-  private static final String KEY_MESSAGE = "message";
-  private static final String KEY_STATUS = "status";
-  private static final String KEY_CODE = "code";
-  private static final String KEY_FIELDS = "fields";
-  private static final String KEY_HINT = "hint";
-  private static final String KEY_MESSAGE_KEYS = "messageKeys";
-  private static final String KEY_MESSAGE_PARAMS = "messageParams";
   /** The allowed range as every message words it: "0 and 365". */
   private static final String DAYS_RANGE = MIN_DAYS + " and " + MAX_DAYS;
 
@@ -115,7 +107,7 @@ final class PaymentTermRefusals {
         + " days, the existing term with that name has another due-date shape (a month offset, a"
         + " fixed due date or installment lines): send an explicit name, or rename the existing"
         + " term.";
-    return refusal(HttpServletResponse.SC_CONFLICT, F_NAME, CODE_NAME_DUPLICATE,
+    return NeoFieldRefusals.of(HttpServletResponse.SC_CONFLICT, F_NAME, CODE_NAME_DUPLICATE,
         MSG_NAME_DUPLICATE, message, params, hint);
   }
 
@@ -123,28 +115,9 @@ final class PaymentTermRefusals {
     return new JSONObject().put("field", F_DAYS).put("min", MIN_DAYS).put("max", MAX_DAYS);
   }
 
-  /**
-   * The refusal shape shared with {@code CompletedInvoiceWriteFence}: everything under
-   * {@code error}, with {@code messageKeys}/{@code messageParams} for the SPA and the MCP, and a
-   * {@code hint} an agent can act on.
-   */
+  /** A refusal of the days field, in the {@link NeoFieldRefusals} shape. */
   private static NeoResponse refusal(int status, String code, String messageKey, String message,
       JSONObject params, String hint) throws JSONException {
-    return refusal(status, F_DAYS, code, messageKey, message, params, hint);
-  }
-
-  private static NeoResponse refusal(int status, String field, String code, String messageKey,
-      String message, JSONObject params, String hint) throws JSONException {
-    JSONObject error = new JSONObject()
-        .put(KEY_STATUS, status)
-        .put(KEY_CODE, code)
-        .put(KEY_MESSAGE, message)
-        .put(KEY_FIELDS, new JSONArray().put(field))
-        .put(KEY_MESSAGE_KEYS, new JSONArray().put(messageKey))
-        .put(KEY_MESSAGE_PARAMS, params);
-    if (hint != null) {
-      error.put(KEY_HINT, hint);
-    }
-    return NeoResponse.error(status, new JSONObject().put(KEY_ERROR, error));
+    return NeoFieldRefusals.of(status, F_DAYS, code, messageKey, message, params, hint);
   }
 }
