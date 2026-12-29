@@ -26,6 +26,8 @@ import org.junit.Test;
 /**
  * Unit tests for {@link OnboardingDatasetDefinition}, the table/column allow-list that drives
  * onboarding dataset normalization.
+ *
+ * @covers com.etendoerp.go.onboarding.OnboardingDatasetDefinition
  */
 public class OnboardingDatasetDefinitionTest {
 
@@ -78,6 +80,19 @@ public class OnboardingDatasetDefinitionTest {
   @Test
   public void testIncludesElementValueOperandTable() {
     assertTrue(OnboardingDatasetDefinition.shouldIncludeTable("C_ELEMENTVALUE_OPERAND"));
+  }
+
+  /**
+   * ETP-6428: BP tax categories are System rows shipped next to the System taxes that reference
+   * them. A per-client copy cannot be linked from a System tax, so importing one per tenant left
+   * every withholding tax without its category. Regression guard against the table coming back to
+   * {@code INCLUDED_TABLES}, next to C_TAX and C_TAXCATEGORY.
+   */
+  @Test
+  public void testSystemTaxTablesAreNotImportedPerClient() {
+    assertFalse(OnboardingDatasetDefinition.shouldIncludeTable("C_BP_TAXCATEGORY"));
+    assertFalse(OnboardingDatasetDefinition.shouldIncludeTable("C_TAX"));
+    assertFalse(OnboardingDatasetDefinition.shouldIncludeTable("C_TAXCATEGORY"));
   }
 
   @Test

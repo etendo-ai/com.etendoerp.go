@@ -72,8 +72,13 @@ final class McpNotOfferedReference {
     error.put(McpConstants.KEY_DETAIL, refused.detail());
     error.put("field", refused.fieldName());
     error.put("value", refused.value() == null ? JSONObject.NULL : refused.value());
+    boolean listed = refused.options() != null && refused.options().length() > 0;
     error.put(McpConstants.KEY_HINT, "Choose a value etendo_selectors returns for '"
-        + refused.fieldName() + "' with this record's context.");
+        + refused.fieldName() + "' with this record's context."
+        + (listed ? " 'options' lists the first values it offers." : ""));
+    if (listed) {
+      error.put("options", refused.options());
+    }
     error.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);
     return error;
   }

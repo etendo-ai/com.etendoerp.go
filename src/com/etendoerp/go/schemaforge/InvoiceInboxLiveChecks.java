@@ -17,7 +17,9 @@
 
 package com.etendoerp.go.schemaforge;
 
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_CURRENCY_UNAVAILABLE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.A_MISSING;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_ADDRESS_DRAFT;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_ADDRESS_STATE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_CURRENCY_ID;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_EXTRACTED;
@@ -38,6 +40,7 @@ import java.util.Optional;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
@@ -86,7 +89,19 @@ final class InvoiceInboxLiveChecks {
    * @return the verdict
    */
   static InvoiceInboxValidator.Result verdict(JSONObject document, IncomingDocument row) {
-    return InvoiceInboxValidator.validate(document, extraMissing(document, row));
+    try {
+      InvoiceInboxPaymentTerms.initialize(document, row);
+    } catch (JSONException e) {
+      throw new IllegalStateException("Could not read invoice inbox payment terms", e);
+    }
+    Live live = live(document, row);
+    return InvoiceInboxValidator.validate(document, live.missing, live.details);
+  }
+
+  /** The live missing codes and the details of those that have any. */
+  private static final class Live {
+    private final List<String> missing = new ArrayList<>();
+    private final JSONObject details = new JSONObject();
   }
 
   /**
@@ -97,40 +112,175 @@ final class InvoiceInboxLiveChecks {
    * @return the codes, empty when nothing is missing or nothing could be asked
    */
   static List<String> extraMissing(JSONObject document, IncomingDocument row) {
-    List<String> missing = new ArrayList<>();
+    return live(document, row).missing;
+  }
+
+  private static Live live(JSONObject document, IncomingDocument row) {
+    Live live = new Live();
     JSONObject header = document == null ? null : document.optJSONObject(K_HEADER);
     if (header == null) {
-      return missing;
+      return live;
+    }
+    if (InvoiceInboxPaymentTerms.isMissing(header)) {
+      live.missing.add(InvoiceInboxPaymentTerms.PAYMENT_TERMS);
+    }
+    if (InvoiceInboxPaymentMethods.needsChoice(header, row)) {
+      live.missing.add(InvoiceInboxPaymentMethods.MISSING);
     }
     try {
-      if (!vendorAddressUsable(header.optJSONObject(K_VENDOR))) {
-        missing.add(VENDOR_ADDRESS);
-      }
-      if (rateMissing(header, row)) {
-        missing.add(EXCHANGE_RATE);
+      addVendorAddress(header.optJSONObject(K_VENDOR), live, row);
+      if (StringUtils.isNotBlank(header.optString(K_CURRENCY_UNAVAILABLE, ""))
+          || rateMissing(header, row)) {
+        live.missing.add(EXCHANGE_RATE);
       }
     } catch (RuntimeException e) {
       log.warn("Invoice inbox live checks failed: {}", e.getClass().getSimpleName());
     }
-    return missing;
+    return live;
   }
 
-  /** Whether the vendor of the document can carry an invoice address. */
+  private static void addVendorAddress(JSONObject vendor, Live live, IncomingDocument row) {
+    String state = vendor == null ? "" : vendor.optString(K_STATE, "");
+    if (S_LINKED.equals(state)) {
+      addLinkedVendorAddress(vendor, live, row);
+      return;
+    }
+    InvoiceInboxAddressGap gap = newVendorGap(vendor);
+    if (gap != null) {
+      live.missing.add(VENDOR_ADDRESS);
+      if (gap.structured()) {
+        // Only the structured rule is detailed: with the flag off the API is exactly what it was
+        // (the bare code, and vendor_address_missing at confirm).
+        try {
+          live.details.put(VENDOR_ADDRESS, gap.toJson());
+        } catch (JSONException e) {
+          throw new IllegalStateException("Could not build the vendor address detail", e);
+        }
+      }
+    }
+  }
+
+  /**
+   * A LINKED vendor's address NOW (ETP-6843 CP-01): the bill-to address is read from the database each
+   * time, so one added in Contacts after the document was read unblocks it without re-picking the
+   * vendor. The stored {@code addressState} is only the answer when the address cannot be read (no
+   * lookups, a failure).
+   *
+   * <p>A vendor with no active location at all whose document carries an address draft
+   * ({@code vendor.addressDraft}) is judged like a NEW vendor's address ({@link InvoiceInboxAddressGap}:
+   * the confirmation creates it): it lacks the code only when the draft is complete, and, with the
+   * structured flag on, a gap carries its detail. Any other vendor without a bill-to address (no draft,
+   * or locations that are none a bill-to one) is the bare code.</p>
+   */
+  private static void addLinkedVendorAddress(JSONObject vendor, Live live, IncomingDocument row) {
+    boolean stored = A_MISSING.equals(vendor.optString(K_ADDRESS_STATE, ""));
+    Optional<OcrLookups> lookups = lookupsOf(row);
+    String vendorId = vendor.optString(K_ID, "");
+    OcrLookups.Address now = InvoiceInboxVendorAddressRefresh.live(vendorId, lookups);
+    boolean unknown = now.state() == OcrLookups.AddressState.UNKNOWN;
+    if (unknown ? !stored : now.state() != OcrLookups.AddressState.MISSING) {
+      return;
+    }
+    JSONObject draft = vendor.optJSONObject(K_ADDRESS_DRAFT);
+    if (unknown || draft == null
+        || InvoiceInboxVendorAddressRefresh.hasActiveLocation(vendorId, lookups)
+        || !InvoiceInboxVendorAddressRefresh.creatable(vendorId, lookups)) {
+      live.missing.add(VENDOR_ADDRESS);
+      return;
+    }
+    InvoiceInboxAddressGap gap = InvoiceInboxAddressGap.of(draft, structuredEnabled(),
+        InvoiceInboxLiveChecks::countries);
+    if (gap == null) {
+      return;
+    }
+    live.missing.add(VENDOR_ADDRESS);
+    if (gap.structured()) {
+      try {
+        live.details.put(VENDOR_ADDRESS, gap.toJson());
+      } catch (JSONException e) {
+        throw new IllegalStateException("Could not build the vendor address detail", e);
+      }
+    }
+  }
+
+  /** The lookups of the row's document type; empty when there is no row or they cannot be had. */
+  private static Optional<OcrLookups> lookupsOf(IncomingDocument row) {
+    try {
+      return row == null ? Optional.empty() : InvoiceInboxReview.lookupsFor(row.getTargetType());
+    } catch (RuntimeException e) {
+      return Optional.empty();
+    }
+  }
+
+  /**
+   * Whether the vendor of the document can carry an invoice address. Intentionally test-visible:
+   * production reads {@link #newVendorGap} through the verdict; this is the boolean the unit tests pin.
+   */
   static boolean vendorAddressUsable(JSONObject vendor) {
     String state = vendor == null ? "" : vendor.optString(K_STATE, "");
     if (S_LINKED.equals(state)) {
       return !A_MISSING.equals(vendor.optString(K_ADDRESS_STATE, ""));
     }
+    return newVendorGap(vendor) == null;
+  }
+
+  /**
+   * What a NEW vendor still lacks to get an address (ETP-6361); {@code null} when it lacks nothing or
+   * the vendor is not a new one.
+   */
+  static InvoiceInboxAddressGap newVendorGap(JSONObject vendor) {
+    String state = vendor == null ? "" : vendor.optString(K_STATE, "");
     if (!S_NEW.equals(state)) {
-      return true;
+      return null;
     }
-    JSONObject extracted = vendor.optJSONObject(K_EXTRACTED);
-    if (!InvoiceInboxConfirmSeeds.hasUsableAddress(extracted)) {
+    return InvoiceInboxAddressGap.of(vendor.optJSONObject(K_EXTRACTED), structuredEnabled(),
+        InvoiceInboxLiveChecks::countries);
+  }
+
+  /**
+   * Whether the structured-address flag is on for the account of the request; total, so a context with
+   * no resolvable account (a background reader) reads it as off, the rule before the flag.
+   */
+  static boolean structuredEnabled() {
+    try {
+      return InvoiceInboxApplyVendorAddress.structuredEnabled();
+    } catch (RuntimeException e) {
+      log.warn("Invoice inbox structured address flag unavailable: {}",
+          e.getClass().getSimpleName());
       return false;
     }
-    String printed = extracted.optString(InvoiceInboxConfirmSeeds.K_COUNTRY, "");
-    return StringUtils.isBlank(printed)
-        || InvoiceInboxConfirmSeeds.countryId(printed, countries()) != null;
+  }
+
+  private static final String EU_COLUMN_SQL = "SELECT count(*) FROM information_schema.columns"
+      + " WHERE table_schema = current_schema() AND table_name = 'c_country'"
+      + " AND column_name = 'em_eucntry_iseucountry'";
+  private static final String EU_FLAG_SQL = "SELECT em_eucntry_iseucountry FROM c_country"
+      + " WHERE c_country_id = :id";
+  private static volatile Boolean euColumnPresent;
+
+  /**
+   * Whether a country is flagged as an EU one ({@code C_Country.EM_Eucntry_IsEuCountry}, the flag the
+   * Contacts address handler reads for its tax key rule). {@code false} when the column does not exist in
+   * this database (asked first: a failed query would abort the transaction) or the country is unknown.
+   *
+   * @param countryId the country id, may be {@code null}
+   * @return the flag
+   */
+  static boolean isEuCountry(String countryId) {
+    if (countryId == null) {
+      return false;
+    }
+    if (euColumnPresent == null) {
+      Object count = OBDal.getInstance().getSession().createNativeQuery(EU_COLUMN_SQL)
+          .uniqueResult();
+      euColumnPresent = count != null && ((Number) count).intValue() > 0;
+    }
+    if (!euColumnPresent) {
+      return false;
+    }
+    Object flag = OBDal.getInstance().getSession().createNativeQuery(EU_FLAG_SQL)
+        .setParameter("id", countryId).uniqueResult();
+    return "Y".equalsIgnoreCase(String.valueOf(flag));
   }
 
   /** The active countries and their translated names, for {@link InvoiceInboxConfirmSeeds}. */
@@ -178,8 +328,8 @@ final class InvoiceInboxLiveChecks {
   }
 
   /**
-   * The currency of the document: the one stored in the header, else the one derived now (vendor
-   * purchase price list, then organization, then client: what the worker, the SPA and
+   * The currency of the document: the one stored in the header, else the one derived now (organization,
+   * then client; the vendor and its price list infer nothing: what the worker, the SPA and
    * {@code PurchaseInvoiceOcrLookups#documentCurrency} agree on), so the column, the review answer and
    * the SPA banner use the same decimals. Total: {@code null} when it cannot be known.
    *

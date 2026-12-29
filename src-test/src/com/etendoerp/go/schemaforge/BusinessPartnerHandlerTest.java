@@ -53,6 +53,9 @@ import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -75,7 +78,8 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  * <p>Covers the full decision tree of {@code handle()} and {@code afterHandle()}:
  * method guards (GET/non-write returns null), the wiring of the person/company identity rules
  * (ETP-6175; the rules themselves are specified in {@code ContactIdentityRulesTest}),
- * searchKey injection, pre-create billing field stripping, and the post-save
+ * searchKey injection, pre-create billing field stripping (through the handler, plus the
+ * caller-sent rule of {@code ContactCreateBillingDefaults} directly), and the post-save
  * searchKey synchronisation from {@code em_etgo_identifier}.
  *
  * <p>Tests that touch the database use {@code mockStatic(OBDal.class)} to provide a
@@ -88,6 +92,7 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  * them, behind the {@code sepa-remittances} flag.
  *
  * @covers com.etendoerp.go.schemaforge.BusinessPartnerHandler
+ * @covers com.etendoerp.go.schemaforge.ContactCreateBillingDefaults
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -433,11 +438,13 @@ class BusinessPartnerHandlerTest {
   // ── handle() — PATCH: name derivation from persisted parts ───────────────────
 
   /**
-   * Billing-related defaults (priceList, paymentMethod, etc.) must be stripped from
-   * the POST body before the record is saved to avoid premature association.
+   * ETP-6822: on REST (single, batch, public API) the pre-hook body is what the caller sent, so a
+   * billing preference in it was chosen by the caller and is saved — it was dropped without a
+   * word. The keys are recorded for {@code completeFilteredWrite}, which clears what the defaults
+   * pass adds later.
    */
   @Test
-  void testHandlePostStripsBillingDefaults() throws Exception {
+  void testHandlePostKeepsBillingFieldsTheCallerSentOverRest() throws Exception {
     JSONObject body = new JSONObject();
     body.put("name", "Empresa Test");
     body.put("priceList", "PRICE_LIST_ID");
@@ -445,12 +452,15 @@ class BusinessPartnerHandlerTest {
     body.put("paymentMethod", "PM_ID");
     when(ctx.getHttpMethod()).thenReturn("POST");
     when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.isMcpOrigin()).thenReturn(false);
 
     handler.handle(ctx);
 
-    assertNull(body.optString("priceList", null));
-    assertNull(body.optString("priceList$_identifier", null));
-    assertNull(body.optString("paymentMethod", null));
+    assertEquals("PRICE_LIST_ID", body.optString("priceList", null));
+    assertEquals("Lista de venta", body.optString("priceList$_identifier", null));
+    assertEquals("PM_ID", body.optString("paymentMethod", null));
+    verify(ctx).setAttribute(ContactCreateBillingDefaults.ATTR_CALLER_BILLING_FIELDS,
+        java.util.Set.of("priceList", "paymentMethod"));
   }
 
   /**
@@ -477,21 +487,227 @@ class BusinessPartnerHandlerTest {
     assertNull(body.optString("priceList", null));
   }
 
-  /** The same body from the app's REST channel is cleared whole: the form never sends them. */
+  /**
+   * ETP-6822: {@code etendo_batch} hands a non-MCP pre-hook the keys the agent sent; that set
+   * decides, so a value its preprocessor or defaults put in is cleared and the agent's is kept.
+   */
   @Test
-  void testHandlePostStripsSentBillingFieldsOutsideMcp() throws Exception {
+  void testHandlePostUsesProvidedFieldsOutsideMcp() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
+    body.put("paymentTerms", "PT_ID");
+    body.put("priceList", "INJECTED_PL");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.isMcpOrigin()).thenReturn(false);
+    when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS))
+        .thenReturn(java.util.Set.of("name", "paymentTerms"));
+
+    handler.handle(ctx);
+
+    assertEquals("PT_ID", body.optString("paymentTerms", null));
+    assertNull(body.optString("priceList", null));
+  }
+
+  /** MCP without the provided-keys witness keeps none, as before ETP-6822: it cannot tell. */
+  @Test
+  void testHandlePostStripsAllBillingFieldsOverMcpWithoutProvidedFields() throws Exception {
     JSONObject body = new JSONObject();
     body.put("name", "Empresa Test");
     body.put("paymentTerms", "PT_ID");
     when(ctx.getHttpMethod()).thenReturn("POST");
     when(ctx.getRequestBody()).thenReturn(body);
-    when(ctx.isMcpOrigin()).thenReturn(false);
-    org.mockito.Mockito.lenient().when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS))
-        .thenReturn(java.util.Set.of("name", "paymentTerms"));
+    when(ctx.isMcpOrigin()).thenReturn(true);
+    when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS)).thenReturn(null);
 
     handler.handle(ctx);
 
     assertNull(body.optString("paymentTerms", null));
+  }
+
+  /**
+   * ETP-6822 (review W1): an explicit {@code null} on create is not a choice. {@code customerBlocking}
+   * and {@code vendorBlocking} are NOT NULL with default 'N', so a kept null would reach the save;
+   * it is stripped, the default applies, and it is not recorded as sent.
+   */
+  @Test
+  void testHandlePostStripsExplicitNullBillingFields() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
+    body.put("customerBlocking", JSONObject.NULL);
+    body.put("vendorBlocking", JSONObject.NULL);
+    body.put("priceList", JSONObject.NULL);
+    body.put("paymentMethod", "PM_ID");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.isMcpOrigin()).thenReturn(false);
+
+    handler.handle(ctx);
+
+    assertFalse(body.has("customerBlocking"));
+    assertFalse(body.has("vendorBlocking"));
+    assertFalse(body.has("priceList"));
+    assertEquals("PM_ID", body.optString("paymentMethod", null));
+    verify(ctx).setAttribute(ContactCreateBillingDefaults.ATTR_CALLER_BILLING_FIELDS,
+        java.util.Set.of("paymentMethod"));
+  }
+
+  /** The same rule when the channel hands over the keys the caller sent ({@code etendo_batch}). */
+  @Test
+  void testCallerSentBillingFieldsIgnoresNullEvenWhenProvided() throws Exception {
+    NeoContext batch = NeoContext.builder().httpMethod("POST").build();
+    batch.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,
+        java.util.Set.of("customerBlocking", "paymentTerms"));
+    JSONObject body = new JSONObject()
+        .put("customerBlocking", JSONObject.NULL)
+        .put("paymentTerms", "PT_ID");
+
+    assertEquals(java.util.Set.of("paymentTerms"),
+        ContactCreateBillingDefaults.callerSentBillingFields(batch, body));
+  }
+
+  /** A billing preference inside a {@code {"data": {...}}} envelope counts as sent too. */
+  @Test
+  void testCallerSentBillingFieldsReadsTheDataEnvelope() throws Exception {
+    JSONObject inner = new JSONObject().put("customerBlocking", true);
+    JSONObject body = new JSONObject().put("data", inner);
+    NeoContext rest = NeoContext.builder().httpMethod("POST").build();
+
+    assertEquals(java.util.Set.of("customerBlocking"),
+        ContactCreateBillingDefaults.callerSentBillingFields(rest, body));
+  }
+
+  // ── completeFilteredWrite() — POST: billing defaults added after the pre-hook (ETP-6822) ──
+
+  /**
+   * On the REST create path the defaults pass and the callouts run after the pre-hook and may put
+   * billing preferences back: every one the caller did not send is cleared, its own are kept.
+   */
+  @Test
+  void testCompleteFilteredWriteClearsOnlyDefaultedBillingFields() throws Exception {
+    NeoContext rest = NeoContext.builder().httpMethod("POST").build();
+    rest.setAttribute(ContactCreateBillingDefaults.ATTR_CALLER_BILLING_FIELDS,
+        java.util.Set.of("paymentMethod"));
+    JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
+    body.put("paymentMethod", "PM_ID");
+    body.put("paymentMethod$_identifier", "Transferencia");
+    body.put("priceList", "DEFAULT_PL");
+    body.put("priceList$_identifier", "Tarifa");
+    body.put("vendorBlocking", false);
+
+    handler.completeFilteredWrite(rest, body);
+
+    assertEquals("PM_ID", body.optString("paymentMethod", null));
+    assertEquals("Transferencia", body.optString("paymentMethod$_identifier", null));
+    assertFalse(body.has("priceList"));
+    assertFalse(body.has("priceList$_identifier"));
+    assertFalse(body.has("vendorBlocking"));
+    assertEquals("Empresa Test", body.optString("name", null));
+  }
+
+  /** Without the pre-hook's record (it did not run) every billing preference is cleared. */
+  @Test
+  void testCompleteFilteredWriteClearsAllWithoutRecordedFields() throws Exception {
+    NeoContext rest = NeoContext.builder().httpMethod("POST").build();
+    JSONObject body = new JSONObject().put("paymentTerms", "PT_ID").put("name", "X");
+
+    handler.completeFilteredWrite(rest, body);
+
+    assertFalse(body.has("paymentTerms"));
+    assertTrue(body.has("name"));
+  }
+
+  /** An update is never touched: a billing preference sent on PATCH is the caller's. */
+  @Test
+  void testCompleteFilteredWriteLeavesUpdatesAlone() throws Exception {
+    NeoContext patch = NeoContext.builder().httpMethod("PATCH").build();
+    JSONObject body = new JSONObject().put("paymentTerms", "PT_ID");
+
+    handler.completeFilteredWrite(patch, body);
+    handler.completeFilteredWrite(null, body);
+    handler.completeFilteredWrite(patch, null);
+
+    assertEquals("PT_ID", body.optString("paymentTerms", null));
+  }
+
+  // ── handle() → completeFilteredWrite() on one request context (ETP-6822) ─────
+
+  /** What the defaults pass and the callouts may put in the body between the two hooks. */
+  private static void addDefaultedBillingFields(JSONObject body) throws Exception {
+    body.put("priceList", "DEFAULT_PL");
+    body.put("priceList$_identifier", "Tarifa");
+    body.put("paymentTerms", "PT_DEF");
+    body.put("paymentTerms$_identifier", "30 días");
+    body.put("vendorBlocking", false);
+  }
+
+  private static void assertOnlyPaymentMethodSurvived(JSONObject body) {
+    assertEquals("PM", body.optString("paymentMethod", null));
+    for (String key : List.of("priceList", "paymentTerms", "vendorBlocking")) {
+      assertFalse(body.has(key), key);
+      assertFalse(body.has(key + "$_identifier"), key);
+    }
+  }
+
+  /**
+   * The two hooks share their answer through the request context: what the caller sent with a value
+   * stays, what arrives later is cleared, and a field sent as {@code null} counts as not sent.
+   */
+  @Test
+  void testCreateKeepsOnlyTheCallerFieldsAcrossBothHooks() throws Exception {
+    NeoContext rest = NeoContext.builder().httpMethod("POST").endpointType(NeoEndpointType.CRUD)
+        .requestBody(new JSONObject().put("name", "Empresa Test").put("paymentMethod", "PM")
+            .put("priceList", JSONObject.NULL))
+        .build();
+    JSONObject body = rest.getRequestBody();
+
+    assertNull(handler.handle(rest));
+    addDefaultedBillingFields(body);
+    handler.completeFilteredWrite(rest, body);
+
+    assertOnlyPaymentMethodSurvived(body);
+  }
+
+  /**
+   * With the channel's witness of the keys the caller sent ({@code etendo_batch}), only its non-null
+   * ones survive, even for a value already in the body when the pre-hook ran.
+   */
+  @Test
+  void testCreateKeepsOnlyTheNonNullProvidedKeysAcrossBothHooks() throws Exception {
+    NeoContext batch = NeoContext.builder().httpMethod("POST").endpointType(NeoEndpointType.CRUD)
+        .requestBody(new JSONObject().put("name", "Empresa Test").put("paymentMethod", "PM")
+            .put("priceList", JSONObject.NULL).put("account", "INJECTED_ACCOUNT"))
+        .build();
+    batch.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,
+        java.util.Set.of("name", "paymentMethod", "priceList"));
+    JSONObject body = batch.getRequestBody();
+
+    assertNull(handler.handle(batch));
+    assertFalse(body.has("account"));
+    addDefaultedBillingFields(body);
+    handler.completeFilteredWrite(batch, body);
+
+    assertOnlyPaymentMethodSurvived(body);
+  }
+
+  /** The strip is a create rule: an update keeps every billing preference and records nothing. */
+  @ParameterizedTest
+  @ValueSource(strings = { "PATCH", "PUT" })
+  void testHandleUpdateKeepsBillingFieldsAndRecordsNothing(String method) throws Exception {
+    NeoContext update = NeoContext.builder().httpMethod(method).endpointType(NeoEndpointType.CRUD)
+        .recordId("REC_001")
+        .requestBody(new JSONObject().put("priceList", "PL_ID").put("customerBlocking", true)
+            .put("paymentTerms", "PT_ID"))
+        .build();
+    JSONObject body = update.getRequestBody();
+
+    assertNull(handler.handle(update));
+
+    assertEquals("PL_ID", body.getString("priceList"));
+    assertTrue(body.getBoolean("customerBlocking"));
+    assertEquals("PT_ID", body.getString("paymentTerms"));
+    assertNull(update.getAttribute(ContactCreateBillingDefaults.ATTR_CALLER_BILLING_FIELDS));
   }
 
   // ── handle() — POST: org currency injection (ETP-4649) ───────────────────────
@@ -1532,9 +1748,11 @@ class BusinessPartnerHandlerTest {
     requestBody.put("etgoEmail", "a@b.com");
     when(ctx.getRequestBody()).thenReturn(requestBody);
 
-    handler.afterHandle(ctx);
-    // No assertion beyond "did not throw" — reaching this line without an exception proves
-    // OBDal.getInstance() was never invoked in this unmocked-static context.
+    try (MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      handler.afterHandle(ctx);
+      // The backfill is the only DAL work on this path: with neither flag sent it never starts.
+      mDal.verifyNoInteractions();
+    }
   }
 
   /**
@@ -1684,8 +1902,9 @@ class BusinessPartnerHandlerTest {
       when(obDalMock.getConnection()).thenThrow(new RuntimeException("connection pool exhausted"));
       mDal.when(OBDal::getInstance).thenReturn(obDalMock);
 
-      // Must not throw.
+      // Must not throw; the backfill was attempted and its failure absorbed.
       handler.afterHandle(ctx);
+      verify(obDalMock).getConnection();
     }
   }
 
@@ -1836,6 +2055,142 @@ class BusinessPartnerHandlerTest {
   void testAfterHandleDeleteReturnsNull() {
     when(ctx.getHttpMethod()).thenReturn("DELETE");
     assertNull(handler.afterHandle(ctx));
+  }
+
+  // ── afterHandle() — CALLOUT: non-column keys ──────────────────────────────
+
+  /**
+   * Builds a callout response body ({@code updates}/{@code combos}) as
+   * {@code NeoCalloutService} emits it for the Payment Method callout, which adds the
+   * non-column {@code ismulticurrencyenabled} key next to the real field updates.
+   */
+  private static JSONObject buildPaymentMethodCalloutBody() throws Exception {
+    JSONObject updates = new JSONObject();
+    updates.put("ismulticurrencyenabled", new JSONObject().put("value", "N"));
+    updates.put("account", new JSONObject().put("value", "ACC_ID"));
+    JSONObject body = new JSONObject();
+    body.put("updates", updates);
+    body.put("combos", new JSONObject());
+    return body;
+  }
+
+  /**
+   * The Payment Method callout returns {@code ismulticurrencyenabled}, which is not a column of
+   * {@code C_BPartner}: applied to the form it never matches the saved record, so the form stays
+   * dirty forever. The CALLOUT post-hook must drop it and keep every real update.
+   */
+  @Test
+  void testAfterHandleCalloutStripsNonColumnMultiCurrencyKey() throws Exception {
+    JSONObject body = buildPaymentMethodCalloutBody();
+    NeoResponse prevResult = NeoResponse.ok(body);
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CALLOUT);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getPreviousResult()).thenReturn(prevResult);
+
+    NeoResponse result = handler.afterHandle(ctx);
+
+    assertNotNull(result);
+    JSONObject updates = result.getBody().getJSONObject("updates");
+    assertFalse(updates.has("ismulticurrencyenabled"));
+    assertEquals("ACC_ID", updates.getJSONObject("account").getString("value"));
+  }
+
+  /** The same non-column key is dropped when the callout reports it as a combo. */
+  @Test
+  void testAfterHandleCalloutStripsNonColumnKeyFromCombos() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("updates", new JSONObject().put("account", new JSONObject().put("value", "ACC_ID")));
+    body.put("combos", new JSONObject().put("ismulticurrencyenabled",
+        new JSONObject().put("selected", "N")));
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CALLOUT);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getPreviousResult()).thenReturn(NeoResponse.ok(body));
+
+    NeoResponse result = handler.afterHandle(ctx);
+
+    assertNotNull(result);
+    assertFalse(result.getBody().getJSONObject("combos").has("ismulticurrencyenabled"));
+    assertTrue(result.getBody().getJSONObject("updates").has("account"));
+  }
+
+  /** A callout response without the non-column key is left as it is: no replacement. */
+  @Test
+  void testAfterHandleCalloutWithoutNonColumnKeyReturnsNull() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("updates", new JSONObject().put("account", new JSONObject().put("value", "ACC_ID")));
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CALLOUT);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getPreviousResult()).thenReturn(NeoResponse.ok(body));
+
+    assertNull(handler.afterHandle(ctx));
+    assertTrue(body.getJSONObject("updates").has("account"));
+  }
+
+  /**
+   * A callout is a POST, but it is not a save: the write-path post-processing (the post-create
+   * searchKey sync and the VIES toast) must never run on it, even if the callout body happened
+   * to carry a {@code response.data} record shaped like a saved partner.
+   */
+  @Test
+  void testAfterHandleCalloutSkipsWritePathPostProcessing() throws Exception {
+    JSONObject body = buildViesBody("2", "V");
+    body.put("updates", new JSONObject());
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CALLOUT);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getPreviousResult()).thenReturn(NeoResponse.ok(body));
+
+    try (MockedStatic<OBMessageUtils> mMsg = mockStatic(OBMessageUtils.class);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      mMsg.when(() -> OBMessageUtils.messageBD(anyString())).thenReturn("msg");
+
+      assertNull(handler.afterHandle(ctx));
+      assertFalse(body.has("messages"));
+      mDal.verifyNoInteractions();
+    }
+  }
+
+  /**
+   * The CALLOUT branch is keyed on the endpoint type, so a CRUD POST keeps its write-path
+   * post-processing (here, the VIES toast) exactly as before.
+   */
+  @Test
+  void testAfterHandleCrudPostStillInjectsViesMessage() throws Exception {
+    JSONObject body = buildViesBody("2", "V");
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CRUD);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getPreviousResult()).thenReturn(NeoResponse.ok(body));
+
+    try (MockedStatic<OBMessageUtils> mMsg = mockStatic(OBMessageUtils.class);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      mMsg.when(() -> OBMessageUtils.messageBD(anyString())).thenReturn("msg");
+      OBDal obDal = mock(OBDal.class);
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      mDal.when(OBDal::getInstance).thenReturn(obDal);
+      when(obDal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(false);
+
+      NeoResponse result = handler.afterHandle(ctx);
+
+      assertNotNull(result);
+      assertEquals(1, body.getJSONArray("messages").length());
+    }
+  }
+
+  /**
+   * {@code handle()} on a callout: the hook context carries no request body, so the pre-hook
+   * must fall through to the default callout service without touching anything.
+   */
+  @Test
+  void testHandleCalloutFallsThrough() {
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CALLOUT);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(null);
+
+    assertNull(handler.handle(ctx));
   }
 
   // ── afterHandle() — injectViesMessage: guard paths ──────────────────────
@@ -2885,6 +3240,50 @@ class BusinessPartnerHandlerTest {
     assertEquals(errors.getString("etgoPhone"), result.getBody().getJSONObject("error").getString("message"));
   }
 
+  /** ETP-6225: spaces never count against the 15-character cap and are not stored. */
+  @ParameterizedTest
+  @CsvSource({
+      "'+34 910 565 400', +34910565400",
+      "'912 345 678', 912345678",
+      "'+34 (910) 565-400', +34(910)565-400",
+      "' 653 120 012 ', 653120012",
+  })
+  void testHandlePostStoresThePhoneWithoutWhitespace(String typed, String stored) throws Exception {
+    JSONObject section = new JSONObject().put("name", "Cliente SL").put("etgoPhone", typed);
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(false)) {
+      assertNull(handlePost(new JSONObject().put("data", section)));
+    }
+    assertEquals(stored, section.getString("etgoPhone"));
+  }
+
+  /** ETP-6225: the leading apostrophe survives the stripping, so the phone is still refused. */
+  @Test
+  void testStripPhoneWhitespaceKeepsTheApostropheAndIgnoresNonStrings() throws Exception {
+    JSONObject quoted = new JSONObject().put("etgoPhone", "'+34 910 565 400");
+    ContactPhoneText.stripWhitespace(quoted);
+    assertEquals("'+34910565400", quoted.getString("etgoPhone"));
+
+    JSONObject cleared = new JSONObject().put("etgoPhone", JSONObject.NULL);
+    ContactPhoneText.stripWhitespace(cleared);
+    assertTrue(cleared.isNull("etgoPhone"));
+
+    JSONObject untouched = new JSONObject().put("name", "x");
+    ContactPhoneText.stripWhitespace(untouched);
+    assertFalse(untouched.has("etgoPhone"));
+  }
+
+  /**
+   * ETP-6225: still too long once the spaces are gone (16 characters). Note the ticket's CP7 value,
+   * "+34 910 565 400 123", is exactly 15 once stripped, so it is accepted.
+   */
+  @Test
+  void testPhoneOverFifteenCharactersWithoutSpacesIsRefused() throws Exception {
+    NeoResponse result = handlePost(new JSONObject().put("etgoPhone", "+34 910 565 400 1234"));
+
+    assertNotNull(result);
+    assertEquals(400, result.getHttpStatus());
+  }
+
   @Test
   void testInvalidNifIsKeyedByField() throws Exception {
     JSONObject body = new JSONObject();
@@ -2912,5 +3311,119 @@ class BusinessPartnerHandlerTest {
     assertEquals(400, result.getHttpStatus());
     JSONObject errors = result.getBody().getJSONObject("response").getJSONObject("errors");
     assertEquals(result.getBody().getJSONObject("error").getString("message"), errors.getString("etgoEmail"));
+  }
+
+  // ── handle() — formats and contact type judged inside the data envelope (ETP-6176) ───────────
+
+  private NeoResponse handlePost(JSONObject body) throws Exception {
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+    return handler.handle(ctx);
+  }
+
+  /** The same invalid email is refused with the same message at the top level and in {@code data}. */
+  @Test
+  void testHandlePostRefusesAnInvalidEmailInsideTheEnvelopeLikeAtTheTopLevel() throws Exception {
+    NeoResponse topLevel = handlePost(new JSONObject().put("etgoEmail", "not-an-email"));
+    NeoResponse enveloped = handlePost(new JSONObject().put("data",
+        new JSONObject().put("etgoEmail", "not-an-email")));
+
+    assertNotNull(topLevel);
+    assertNotNull(enveloped);
+    assertEquals(400, enveloped.getHttpStatus());
+    assertEquals(topLevel.getBody().getJSONObject("error").getString("message"),
+        enveloped.getBody().getJSONObject("error").getString("message"));
+  }
+
+  /** A bad website or phone inside the envelope is refused too: every format rule reads the section. */
+  @Test
+  void testHandlePostRefusesAnInvalidWebsiteOrPhoneInsideTheEnvelope() throws Exception {
+    NeoResponse web = handlePost(new JSONObject().put("data",
+        new JSONObject().put("etgoWeb", "no-domain")));
+    NeoResponse phone = handlePost(new JSONObject().put("data",
+        new JSONObject().put("etgoPhone", "call me")));
+
+    assertNotNull(web);
+    assertEquals(400, web.getHttpStatus());
+    assertNotNull(phone);
+    assertEquals(400, phone.getHttpStatus());
+  }
+
+  /** A well-formed email inside the envelope is not refused by the format rules. */
+  @Test
+  void testHandlePostAcceptsAValidEmailInsideTheEnvelope() throws Exception {
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(false)) {
+      assertNull(handlePost(new JSONObject().put("data",
+          new JSONObject().put("name", "Cliente SL").put("etgoEmail", "ventas@cliente.es"))));
+    }
+  }
+
+  /**
+   * An update whose enveloped email equals the stored one is not refused, even when the stored
+   * value is legacy dirt; the stored row is read through the readable-clients scope.
+   */
+  @Test
+  void testHandlePatchLetsAnUnchangedStoredEmailThroughInsideTheEnvelope() throws Exception {
+    JSONObject body = new JSONObject().put("data",
+        new JSONObject().put("etgoEmail", "legacy-dirt"));
+    when(ctx.getHttpMethod()).thenReturn("PATCH");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.getRecordId()).thenReturn("REC_001");
+    Connection connMock = mock(Connection.class);
+    ResultSet stored = mock(ResultSet.class);
+    when(stored.next()).thenReturn(true);
+    when(stored.getString(1)).thenReturn("legacy-dirt");
+    PreparedStatement psFormats = mock(PreparedStatement.class);
+    when(psFormats.executeQuery()).thenReturn(stored);
+    when(connMock.prepareStatement(
+        argThat(s -> s != null && s.contains("em_etgo_email")))).thenReturn(psFormats);
+    givenStoredContactTypes(connMock, "Y", "N");
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(false);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      OBDal obDalMock = mock(OBDal.class);
+      when(obDalMock.getConnection()).thenReturn(connMock);
+      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
+
+      assertNull(handler.handle(ctx));
+    }
+    verify(psFormats).setString(1, "REC_001");
+  }
+
+  /** A contact sent with no type inside the envelope is refused, like one sent at the top level. */
+  @Test
+  void testHandlePostRejectsAnEnvelopedContactSentWithNoType() throws Exception {
+    JSONObject data = new JSONObject().put("name", "Sin tipo").put("customer", false)
+        .put("vendor", false);
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(true);
+        MockedStatic<OBMessageUtils> msg = mockStatic(OBMessageUtils.class)) {
+      msg.when(() -> OBMessageUtils.messageBD(anyString())).thenAnswer(inv -> inv.getArgument(0));
+
+      assertContactTypeRejection(handlePost(new JSONObject().put("data", data)));
+    }
+  }
+
+  /** The types inherited from the category are written into the section that is persisted. */
+  @Test
+  void testHandlePostInheritsContactTypesIntoTheEnvelope() throws Exception {
+    JSONObject data = new JSONObject().put("name", "Proveedor SL")
+        .put("businessPartnerCategory", "CAT_VENDORS");
+    JSONObject body = new JSONObject().put("data", data);
+    Connection connMock = mock(Connection.class);
+    givenTypesRow(connMock, CATEGORY_TYPES_SQL_MARKER, "N", "Y");
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(true);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      OBDal obDalMock = mock(OBDal.class);
+      when(obDalMock.getConnection()).thenReturn(connMock);
+      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
+
+      assertNull(handlePost(body));
+    }
+
+    assertFalse(data.getBoolean("customer"));
+    assertTrue(data.getBoolean("vendor"));
+    assertFalse(body.has("customer"));
   }
 }

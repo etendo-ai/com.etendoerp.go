@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
@@ -49,7 +50,8 @@ import com.etendoerp.go.common.CorsUtils;
  *
  * Mapped to /sws/report-selectors/* via AD_MODEL_OBJECT registration.
  * Provides searchable selector data for report parameter inputs (currency,
- * bpartner, product, product-all, warehouse, org, account, acctschema, year, tax, project).
+ * bpartner, bpartner-customer, bpartner-vendor, product, product-all, product-stockable, warehouse, org, account, acctschema, year, tax, tax-category,
+ * project).
  *
  * URL:
  *   GET /sws/report-selectors/{type}?q=&limit=20&offset=0
@@ -58,8 +60,11 @@ import com.etendoerp.go.common.CorsUtils;
  *   selectedOrgId         — filter warehouse/product/year by org
  *   selectedAcctSchemaId  — filter account by accounting schema
  *   warehouseIds          — comma-separated warehouse IDs to filter product stock (not product-all)
+ *   categoryIds           — comma-separated product category IDs to filter products (ETP-6417)
  *   roleOrgIds            — comma-separated org IDs accessible to the role
- *   ids                   — comma-separated record IDs (bpartner, product, product-all): resolves exactly those
+ *   ids                   — comma-separated record IDs (bpartner, bpartner-customer, bpartner-vendor, product, product-all,
+ *                           product-stockable,
+ *                           warehouse, product-category, tax, tax-category): resolves exactly those
  *                           rows (same client/role scoping as the list), ignoring q and paging; used
  *                           to label a selection restored from a link. A blank or invalid list
  *                           returns no rows, never the whole selector; ids beyond 100 are silently dropped; other
@@ -78,19 +83,37 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
   private static final int DEFAULT_LIMIT = 20;
   private static final int MAX_LIMIT = 1000;
   private static final String ORDER_BY_NAME = "ORDER BY name";
+  private static final String SQL_AND = " AND ";
   private static final String PARAM_SEARCH = "search";
   private static final String PARAM_CLIENT_ID = "clientId";
   private static final String PARAM_SELECTED_ORG_ID = "selectedOrgId";
   private static final String PARAM_SELECTED_ACCT_SCHEMA_ID = "selectedAcctSchemaId";
   private static final String PARAM_WAREHOUSE_IDS = "warehouseIds";
+  private static final String PARAM_CATEGORY_IDS = "categoryIds";
   private static final String PARAM_ROLE_ORG_IDS = "roleOrgIds";
   private static final String PARAM_IDS = "ids";
   /** The `ids` lookup is capped: a label lookup, not a bulk read. */
   private static final int MAX_IDS = 100;
   /** Selectors that answer `ids`; any other one refuses it rather than ignore it and list everything. */
-  private static final Set<String> IDS_LOOKUP_TYPES = Set.of("bpartner", "product", "product-all");
+  private static final Set<String> IDS_LOOKUP_TYPES = Set.of("bpartner", "bpartner-customer",
+      "bpartner-vendor", "product", "product-all", "product-stockable", "warehouse", "product-category", "tax",
+      "tax-category");
   private static final String ACTIVE_CLIENT_NAME_SEARCH = " AND ad_client_id = :"
       + PARAM_CLIENT_ID + " AND name ILIKE :" + PARAM_SEARCH;
+  /**
+   * ETP-6618: taxes and tax categories are mostly System records (client '0') every client uses, so
+   * their selectors read the client's own rows and System's. Only active rows are listed, as every
+   * other selector; an {@code ids} lookup still resolves an inactive one (a restored selection).
+   */
+  private static final String CLIENT_OR_SYSTEM_NAME_SEARCH = " ad_client_id IN (:"
+      + PARAM_CLIENT_ID + ", '0') AND name ILIKE :" + PARAM_SEARCH;
+  /** The unique last sort key of every paged selector query: its {@code id} output column. */
+  private static final String ORDER_BY_ID_TIE_BREAK = ", id";
+  /**
+   * ETP-6618: the extra item key of the {@code bpartner} selector, what tells two contacts with the
+   * same name apart: the tax id (CIF / NIF), else the search key.
+   */
+  private static final String[] BPARTNER_EXTRA_KEYS = { "identifier" };
 
   // ---------------------------------------------------------------------------
   // Value objects
@@ -105,6 +128,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
     final String selectedOrgId;
     final String selectedAcctSchemaId;
     final List<String> warehouseIds;
+    final List<String> categoryIds;
     final List<String> roleOrgIds;
     /** True when the request carries `ids` at all: then only those rows may come back, even if none is valid. */
     final boolean idsRequested;
@@ -124,6 +148,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       this.selectedOrgId = safeId(request.getParameter(PARAM_SELECTED_ORG_ID));
       this.selectedAcctSchemaId = safeId(request.getParameter(PARAM_SELECTED_ACCT_SCHEMA_ID));
       this.warehouseIds = parseSafeIdList(request.getParameter(PARAM_WAREHOUSE_IDS));
+      this.categoryIds = parseSafeIdList(request.getParameter(PARAM_CATEGORY_IDS));
       this.roleOrgIds = readableOrganizationIds();
     }
 
@@ -261,7 +286,10 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
 
     String fromWhereStr = sq.fromWhere.toString();
     String countSql = "SELECT COUNT(*) " + fromWhereStr;
-    String dataSql  = sq.select + " " + fromWhereStr + " " + sq.orderBy;
+    // ETP-6618: the data query is paged (LIMIT / OFFSET below), so its order must be total: rows
+    // tied on every sort key (two taxes with the same name) would otherwise land on two pages or
+    // on none. Every selector answers its key as `id` (output column), so it is the last key.
+    String dataSql  = sq.select + " " + fromWhereStr + " " + sq.orderBy + ORDER_BY_ID_TIE_BREAK;
 
     NativeQuery countQuery = OBDal.getInstance().getSession().createNativeQuery(countSql);
     NativeQuery dataQuery  = OBDal.getInstance().getSession().createNativeQuery(dataSql);
@@ -279,6 +307,8 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
         req.selectedAcctSchemaId);
     bindOptionalListParameter(countQuery, dataQuery, countSql, dataSql, PARAM_WAREHOUSE_IDS,
         req.warehouseIds);
+    bindOptionalListParameter(countQuery, dataQuery, countSql, dataSql, PARAM_CATEGORY_IDS,
+        req.categoryIds);
     bindOptionalListParameter(countQuery, dataQuery, countSql, dataSql, PARAM_ROLE_ORG_IDS,
         req.roleOrgIds);
     bindOptionalListParameter(countQuery, dataQuery, countSql, dataSql, PARAM_IDS, req.ids);
@@ -308,11 +338,14 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       throw new IllegalArgumentException("ids is not supported for selector: " + type);
     }
     switch (type) {
-      case "bpartner":   return buildBpartnerQuery(req);
+      case "bpartner":   return buildBpartnerQuery(req, null);
+      case "bpartner-customer": return buildBpartnerQuery(req, "iscustomer");
+      case "bpartner-vendor":   return buildBpartnerQuery(req, "isvendor");
       case "product":    return buildProductQuery(req, true);
       case "product-all": return buildProductQuery(req, false);
+      case "product-stockable": return buildStockableProductQuery(req);
       case "warehouse":  return buildWarehouseQuery(req);
-      case "product-category": return buildProductCategoryQuery();
+      case "product-category": return buildProductCategoryQuery(req);
       case "project":    return buildProjectQuery();
       case "costcenter": return buildCostcenterQuery();
       case "org":        return buildOrgQuery();
@@ -321,17 +354,51 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       case "acctschema": return buildAcctschemaQuery();
       case "year":       return buildYearQuery(req);
       case "currency":   return buildCurrencyQuery(req);
-      case "tax":        return buildTaxQuery();
+      case "tax":        return buildTaxQuery(req);
+      case "tax-category": return buildTaxCategoryQuery(req);
       default: throw new IllegalArgumentException("Unknown selector type: " + type);
     }
   }
 
-  private SelectorQuery buildBpartnerQuery(SelectorRequest req) {
+  /**
+   * Role predicate for the contact pickers of the aging reports: the partners flagged with the role
+   * ({@code iscustomer} / {@code isvendor}) PLUS any partner that still has an open document on
+   * that side, so a contact that was un-flagged after invoicing (but still shows in the aging
+   * report) can be picked. "Open" matches what the report counts: a payment schedule of a
+   * non-voided, processed invoice of that side ({@code issotrx} 'Y' receivable / 'N' payable) with
+   * {@code outstandingamt <> 0}. Unapplied credits are deliberately not considered (heavy query;
+   * a credit-only partner stays reachable through its flag). Everything here is a fixed literal
+   * chosen by {@link #buildQuery}, never user input.
+   *
+   * @param roleFlagColumn {@code iscustomer} or {@code isvendor}
+   * @param issotrx 'Y' for the receivable side, 'N' for the payable side
+   */
+  private static String bpartnerRolePredicate(String roleFlagColumn, char issotrx) {
+    return " AND (" + roleFlagColumn + "='Y' OR EXISTS (SELECT 1 FROM c_invoice i"
+        + " JOIN fin_payment_schedule ps ON ps.c_invoice_id = i.c_invoice_id"
+        + " WHERE i.c_bpartner_id = c_bpartner.c_bpartner_id AND i.ad_client_id = c_bpartner.ad_client_id"
+        + " AND i.issotrx='" + issotrx + "' AND i.processed='Y' AND i.docstatus <> 'VO'"
+        + " AND ps.outstandingamt <> 0))";
+  }
+
+  /**
+   * @param roleFlagColumn null for every active partner ("bpartner"), or the c_bpartner Y/N flag
+   *     column ("iscustomer" or "isvendor") that narrows the list to that role's partners plus those
+   *     with open documents on that side (see {@link #bpartnerRolePredicate}). Like the active
+   *     predicate, it only applies to the picker list: an `ids` lookup labels a restored
+   *     selection, so a partner that has since lost the flag must still resolve.
+   */
+  private SelectorQuery buildBpartnerQuery(SelectorRequest req, String roleFlagColumn) {
     StringBuilder fromWhere = new StringBuilder("FROM c_bpartner WHERE " + activePredicate(req)
         + ACTIVE_CLIENT_NAME_SEARCH);
+    if (roleFlagColumn != null && !req.idsRequested) {
+      fromWhere.append(bpartnerRolePredicate(roleFlagColumn, "iscustomer".equals(roleFlagColumn) ? 'Y' : 'N'));
+    }
     appendIdsFilter(fromWhere, "c_bpartner_id", req);
     return new SelectorQuery(
-        "SELECT c_bpartner_id AS id, name, name AS label", fromWhere, ORDER_BY_NAME, true);
+        "SELECT c_bpartner_id AS id, name, name AS label,"
+            + " NULLIF(taxid, '') AS identifier",
+        fromWhere, ORDER_BY_NAME, true, BPARTNER_EXTRA_KEYS);
   }
 
   /** An `ids` lookup labels a restored selection, so a since-deactivated record must still resolve. */
@@ -342,7 +409,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
   /** `ids` narrows the rows the normal scoping already allows (a foreign id never resolves). */
   private void appendIdsFilter(StringBuilder fromWhere, String pkColumn, SelectorRequest req) {
     if (req.idsRequested && !req.ids.isEmpty()) {
-      fromWhere.append(" AND ").append(pkColumn).append(" IN (:").append(PARAM_IDS).append(")");
+      fromWhere.append(SQL_AND).append(pkColumn).append(" IN (:").append(PARAM_IDS).append(")");
     }
   }
 
@@ -351,39 +418,97 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
    *     "product-all" (every product incl. services, scoped by the product's own org).
    */
   private SelectorQuery buildProductQuery(SelectorRequest req, boolean stockScoped) {
+    StringBuilder fromWhere = new StringBuilder(productBaseWhere(req));
+    if (stockScoped) {
+      for (String clause : stockHistoryClauses(req)) {
+        fromWhere.append(SQL_AND).append(clause);
+      }
+    } else if (!req.roleOrgIds.isEmpty()) {
+      fromWhere.append(" AND m_product.ad_org_id IN (:roleOrgIds)");
+    }
+    appendProductCategoryAndIds(fromWhere, req);
+    return productSelectorQuery(fromWhere);
+  }
+
+  /**
+   * ETP-6711: "product-stockable" lists the products the Stock report can show: every active
+   * stockable product (isstocked = 'Y' and producttype = 'I', the criterion GO uses for stock) of the
+   * client, scoped by the product's own org, PLUS every product the "product" selector already offers
+   * (stock rows in scope), so no product pickable before stops being pickable. The org scope binds
+   * the stockable branch only, as the "product" selector scopes its stock branch by the locator.
+   */
+  private SelectorQuery buildStockableProductQuery(SelectorRequest req) {
+    StringBuilder fromWhere = new StringBuilder(productBaseWhere(req));
+    StringBuilder stockable = new StringBuilder(
+        "(m_product.isstocked = 'Y' AND m_product.producttype = 'I'");
+    if (!req.roleOrgIds.isEmpty()) {
+      stockable.append(" AND m_product.ad_org_id IN (:roleOrgIds)");
+    }
+    if (req.selectedOrgId != null) {
+      stockable.append(" AND (ad_isorgincluded(m_product.ad_org_id, :selectedOrgId, m_product.ad_client_id) <> -1"
+          + " OR ad_isorgincluded(:selectedOrgId, m_product.ad_org_id, m_product.ad_client_id) <> -1)");
+    }
+    stockable.append(")");
+    List<String> history = stockHistoryClauses(req);
+    String historyBranch = history.isEmpty()
+        ? "EXISTS (SELECT 1 FROM m_storage_detail sd WHERE sd.m_product_id = m_product.m_product_id)"
+        : "(" + String.join(SQL_AND, history) + ")";
+    fromWhere.append(" AND (").append(stockable).append(" OR ").append(historyBranch).append(")");
+    appendProductCategoryAndIds(fromWhere, req);
+    return productSelectorQuery(fromWhere);
+  }
+
+  private static String productBaseWhere(SelectorRequest req) {
     // ETP-4967: excludes products classified under a category flagged
     // EM_Etgo_IsSystemCategory='Y' (e.g. ETGO_DTO, category "Discounts") — same exclusion as
     // every other product selector in the app, applied directly in SQL since this servlet builds
     // its own queries independently of NeoSelectorService.
-    StringBuilder fromWhere = new StringBuilder(
-        "FROM m_product WHERE " + activePredicate(req) + " AND ad_client_id = :clientId"
+    return "FROM m_product WHERE " + activePredicate(req) + " AND ad_client_id = :clientId"
         + " AND (name ILIKE :search OR value ILIKE :search)"
         + " AND NOT EXISTS (SELECT 1 FROM m_product_category mpc"
         + " WHERE mpc.m_product_category_id = m_product.m_product_category_id"
-        + " AND mpc.em_etgo_issystemcategory = 'Y')");
-    if (stockScoped && !req.warehouseIds.isEmpty()) {
-      fromWhere.append(" AND EXISTS (SELECT 1 FROM m_storage_detail sd"
+        + " AND mpc.em_etgo_issystemcategory = 'Y')";
+  }
+
+  /**
+   * The "has stock rows in scope" conditions of the "product" selector, one EXISTS per active
+   * scope filter (warehouses, selected org, role orgs); empty when the request carries none.
+   */
+  private static List<String> stockHistoryClauses(SelectorRequest req) {
+    List<String> clauses = new ArrayList<>();
+    if (!req.warehouseIds.isEmpty()) {
+      clauses.add("EXISTS (SELECT 1 FROM m_storage_detail sd"
           + " JOIN m_locator l ON l.m_locator_id = sd.m_locator_id"
           + " WHERE sd.m_product_id = m_product.m_product_id"
           + " AND l.m_warehouse_id IN (:warehouseIds))");
     }
-    if (stockScoped && req.selectedOrgId != null) {
-      fromWhere.append(" AND EXISTS (SELECT 1 FROM m_storage_detail sd"
+    // ETP-6417: the natural tree of the selected org (its descendants AND its parents, org '0' included), as the stock
+    // report itself scopes it: onboarding warehouses and their locators live in '0', so descendants alone matched nothing.
+    if (req.selectedOrgId != null) {
+      clauses.add("EXISTS (SELECT 1 FROM m_storage_detail sd"
           + " JOIN m_locator l ON l.m_locator_id = sd.m_locator_id"
           + " WHERE sd.m_product_id = m_product.m_product_id"
-          + " AND ad_isorgincluded(l.ad_org_id, :selectedOrgId, m_product.ad_client_id) <> -1)");
+          + " AND (ad_isorgincluded(l.ad_org_id, :selectedOrgId, m_product.ad_client_id) <> -1"
+          + " OR ad_isorgincluded(:selectedOrgId, l.ad_org_id, m_product.ad_client_id) <> -1))");
     }
     if (!req.roleOrgIds.isEmpty()) {
-      if (stockScoped) {
-        fromWhere.append(" AND EXISTS (SELECT 1 FROM m_storage_detail sd"
-            + " JOIN m_locator l ON l.m_locator_id = sd.m_locator_id"
-            + " WHERE sd.m_product_id = m_product.m_product_id"
-            + " AND l.ad_org_id IN (:roleOrgIds))");
-      } else {
-        fromWhere.append(" AND m_product.ad_org_id IN (:roleOrgIds)");
-      }
+      clauses.add("EXISTS (SELECT 1 FROM m_storage_detail sd"
+          + " JOIN m_locator l ON l.m_locator_id = sd.m_locator_id"
+          + " WHERE sd.m_product_id = m_product.m_product_id"
+          + " AND l.ad_org_id IN (:roleOrgIds))");
+    }
+    return clauses;
+  }
+
+  private void appendProductCategoryAndIds(StringBuilder fromWhere, SelectorRequest req) {
+    // ETP-6417: the Stock report narrows its product picker to the categories chosen in its scope.
+    if (!req.categoryIds.isEmpty()) {
+      fromWhere.append(" AND m_product.m_product_category_id IN (:" + PARAM_CATEGORY_IDS + ")");
     }
     appendIdsFilter(fromWhere, "m_product_id", req);
+  }
+
+  private static SelectorQuery productSelectorQuery(StringBuilder fromWhere) {
     return new SelectorQuery(
         "SELECT m_product_id AS id, name, value || ' - ' || name AS label",
         fromWhere, "ORDER BY value, name", true);
@@ -398,29 +523,31 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
     // selectedOrgId the root organization ('0') is accepted too, because onboarding warehouses
     // live there; roleOrgIds is the role's readable organizations, applied as-is.
     StringBuilder fromWhere = new StringBuilder(
-        "FROM m_warehouse WHERE isactive='Y'" + ACTIVE_CLIENT_NAME_SEARCH);
+        "FROM m_warehouse WHERE " + activePredicate(req) + ACTIVE_CLIENT_NAME_SEARCH);
     if (req.selectedOrgId != null) {
       fromWhere.append(" AND m_warehouse.ad_org_id IN (:selectedOrgId, '0')");
     }
     if (!req.roleOrgIds.isEmpty()) {
       fromWhere.append(" AND m_warehouse.ad_org_id IN (:roleOrgIds)");
     }
+    appendIdsFilter(fromWhere, "m_warehouse_id", req);
     return new SelectorQuery(
         "SELECT m_warehouse_id AS id, name, name AS label",
         fromWhere, ORDER_BY_NAME, true);
   }
 
-  private SelectorQuery buildProductCategoryQuery() {
+  private SelectorQuery buildProductCategoryQuery(SelectorRequest req) {
     // ETP-4967: excludes categories flagged EM_Etgo_IsSystemCategory='Y' (e.g. "Discounts",
     // which exists solely to hold the internal global-discount product ETGO_DTO) from the
     // report scope's category filter/grouping. COALESCE covers rows from before the column
     // existed, same as InventoryStockReportHandler's own exclusion.
+    StringBuilder fromWhere = new StringBuilder("FROM m_product_category WHERE " + activePredicate(req)
+        + ACTIVE_CLIENT_NAME_SEARCH
+        + " AND COALESCE(em_etgo_issystemcategory, 'N') <> 'Y'");
+    appendIdsFilter(fromWhere, "m_product_category_id", req);
     return new SelectorQuery(
         "SELECT m_product_category_id AS id, name, name AS label",
-        new StringBuilder("FROM m_product_category WHERE isactive='Y'"
-            + ACTIVE_CLIENT_NAME_SEARCH
-            + " AND COALESCE(em_etgo_issystemcategory, 'N') <> 'Y'"),
-        ORDER_BY_NAME, true);
+        fromWhere, ORDER_BY_NAME, true);
   }
 
   private SelectorQuery buildProjectQuery() {
@@ -563,11 +690,22 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
         true);
   }
 
-  private SelectorQuery buildTaxQuery() {
-    return new SelectorQuery(
-        "SELECT c_tax_id AS id, name, name AS label",
-        new StringBuilder("FROM c_tax WHERE isactive='Y'"
-            + ACTIVE_CLIENT_NAME_SEARCH),
+  /** ETP-6618: the dynamic Tax Report's "+ Impuesto" filter (see {@link #CLIENT_OR_SYSTEM_NAME_SEARCH}). */
+  private SelectorQuery buildTaxQuery(SelectorRequest req) {
+    StringBuilder fromWhere = new StringBuilder("FROM c_tax WHERE " + activePredicate(req)
+        + " AND" + CLIENT_OR_SYSTEM_NAME_SEARCH);
+    // The view restores its selection from a link through `ids`.
+    appendIdsFilter(fromWhere, "c_tax_id", req);
+    return new SelectorQuery("SELECT c_tax_id AS id, name, name AS label", fromWhere,
+        ORDER_BY_NAME, true);
+  }
+
+  /** ETP-6618: the dynamic Tax Report's "+ Categoría de Impuesto" filter, same scoping as {@code tax}. */
+  private SelectorQuery buildTaxCategoryQuery(SelectorRequest req) {
+    StringBuilder fromWhere = new StringBuilder("FROM c_taxcategory WHERE " + activePredicate(req)
+        + " AND" + CLIENT_OR_SYSTEM_NAME_SEARCH);
+    appendIdsFilter(fromWhere, "c_taxcategory_id", req);
+    return new SelectorQuery("SELECT c_taxcategory_id AS id, name, name AS label", fromWhere,
         ORDER_BY_NAME, true);
   }
 

@@ -19,8 +19,8 @@ package com.etendoerp.go.schemaforge.email;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
 import java.util.Objects;
+import java.util.Optional;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -105,6 +105,25 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
   public static final String ENV_MAX_PER_RECORD = "ETGO_EMAIL_THROTTLE_MAX_PER_RECORD";
   public static final String ENV_MAX_PER_RECIPIENT = "ETGO_EMAIL_THROTTLE_MAX_PER_RECIPIENT";
   public static final String ENV_MAX_PER_DOMAIN = "ETGO_EMAIL_THROTTLE_MAX_PER_DOMAIN";
+
+  /**
+   * ETP-6784: a trial (free-plan) tenant also has a daily ceiling per tenant, on top of the hourly
+   * ones, because a trial account must not be able to send hundreds of emails in Etendo's name.
+   * Paying tenants have no daily ceiling.
+   */
+  static final int DEFAULT_MAX_PER_TENANT_FREE_DAILY = 30;
+  private static final int DAILY_WINDOW_SECONDS = 86400;
+  /** System property that overrides the trial tenant's daily ceiling. */
+  public static final String PROP_MAX_PER_TENANT_FREE_DAILY =
+      "etendo.go.email.throttle.maxPerTenantFreeDaily";
+  /** Environment variable that overrides the trial tenant's daily ceiling. */
+  public static final String ENV_MAX_PER_TENANT_FREE_DAILY =
+      "ETGO_EMAIL_THROTTLE_MAX_PER_TENANT_FREE_DAILY";
+
+  /**
+   * The trial-tenant recipient rule (ETP-6784). Replaced by unit tests so they run without the DAL.
+   */
+  TrialRecipientRestriction trialRestriction = new TrialRecipientRestriction();
 
   private static final String DOCUMENT_RECORD_NOT_FOUND = "Email document record was not found";
 
@@ -373,7 +392,8 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
   }
 
   private String buildDefaultMessage(EmailDocumentRecord document, String language) {
-    String body = EmailMessages.get("document.body", language, documentTypeLabel(language),
+    String body = EmailMessages.get(DocumentSendCopy.bodyKey(name, language), language,
+        documentTypeLabel(document, language),
         document.getDocumentNumber());
     String recipientName = StringUtils.trimToNull(document.getRecipientName());
     return recipientName == null ? body
@@ -406,6 +426,11 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
         return EmailRecipientResolution.noRecipient("Document has no recipient email");
       }
       return EmailRecipientResolution.serverResolved(baseTo.get(0));
+    }
+    EmailRecipientResolution notContact = trialRestriction.refuseNonContacts(name,
+        document.get(), edits.get(), baseTo);
+    if (notContact != null) {
+      return notContact;
     }
     EmailRecipientSet finalSet = edits.get().applyTo(baseTo);
     if (finalSet.isToEmpty()) {
@@ -490,9 +515,7 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
           buildTemplateData(document.get(), downloadLink.get(),
               DocumentSendPortalLink.callToAction(portalLink.orElse(null), downloadLink.get(),
                   language),
-              language, messageEdits, replyTo,
-              DocumentSendPortalLink.withParagraph(extraParagraphHtml.orElse(null),
-                  portalLink.orElse(null), language)),
+              language, messageEdits, replyTo, extraParagraphHtml),
           replyTo).withSendCorrelationId(portalLink.map(PortalLinkService.MintedLink::getId)
               .orElse(null)));
     } catch (JSONException e) {
@@ -512,21 +535,27 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
     EmailRecipientSet finalRecipients = recipient.getRecipientSet() != null
         ? recipient.getRecipientSet()
         : providerRequest.getRecipients();
+    List<EmailThrottleRule> rules = new ArrayList<>(java.util.Arrays.asList(
+        EmailThrottleRule.perTenant(maxAttempts(PROP_MAX_PER_TENANT, ENV_MAX_PER_TENANT,
+            DEFAULT_MAX_PER_TENANT), THROTTLE_WINDOW_SECONDS),
+        EmailThrottleRule.perUser(maxAttempts(PROP_MAX_PER_USER, ENV_MAX_PER_USER,
+            DEFAULT_MAX_PER_USER), THROTTLE_WINDOW_SECONDS),
+        EmailThrottleRule.perRecord(maxAttempts(PROP_MAX_PER_RECORD, ENV_MAX_PER_RECORD,
+            DEFAULT_MAX_PER_RECORD), THROTTLE_WINDOW_SECONDS),
+        EmailThrottleRule.perRecipient(maxAttempts(PROP_MAX_PER_RECIPIENT,
+            ENV_MAX_PER_RECIPIENT, DEFAULT_MAX_PER_RECIPIENT), THROTTLE_WINDOW_SECONDS),
+        EmailThrottleRule.perDomain(maxAttempts(PROP_MAX_PER_DOMAIN, ENV_MAX_PER_DOMAIN,
+            DEFAULT_MAX_PER_DOMAIN), THROTTLE_WINDOW_SECONDS),
+        EmailThrottleRule.global(DEFAULT_MAX_GLOBAL, GLOBAL_WINDOW_SECONDS)));
+    if (trialRestriction.isRestricted(tenantId)) {
+      rules.add(EmailThrottleRule.perTenant(maxAttempts(PROP_MAX_PER_TENANT_FREE_DAILY,
+          ENV_MAX_PER_TENANT_FREE_DAILY, DEFAULT_MAX_PER_TENANT_FREE_DAILY),
+          DAILY_WINDOW_SECONDS));
+    }
     return EmailDeliveryPolicy.serverDerived(
         resolveSendIdempotencyKey(tenantId, documentRecordId, finalRecipients,
             EmailMessageEdits.fromBodyQuietly(command == null ? null : command.getBody())),
-        java.util.Arrays.asList(
-            EmailThrottleRule.perTenant(maxAttempts(PROP_MAX_PER_TENANT, ENV_MAX_PER_TENANT,
-                DEFAULT_MAX_PER_TENANT), THROTTLE_WINDOW_SECONDS),
-            EmailThrottleRule.perUser(maxAttempts(PROP_MAX_PER_USER, ENV_MAX_PER_USER,
-                DEFAULT_MAX_PER_USER), THROTTLE_WINDOW_SECONDS),
-            EmailThrottleRule.perRecord(maxAttempts(PROP_MAX_PER_RECORD, ENV_MAX_PER_RECORD,
-                DEFAULT_MAX_PER_RECORD), THROTTLE_WINDOW_SECONDS),
-            EmailThrottleRule.perRecipient(maxAttempts(PROP_MAX_PER_RECIPIENT,
-                ENV_MAX_PER_RECIPIENT, DEFAULT_MAX_PER_RECIPIENT), THROTTLE_WINDOW_SECONDS),
-            EmailThrottleRule.perDomain(maxAttempts(PROP_MAX_PER_DOMAIN, ENV_MAX_PER_DOMAIN,
-                DEFAULT_MAX_PER_DOMAIN), THROTTLE_WINDOW_SECONDS),
-            EmailThrottleRule.global(DEFAULT_MAX_GLOBAL, GLOBAL_WINDOW_SECONDS)));
+        rules);
   }
 
   /**
@@ -569,6 +598,28 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
    */
   protected Optional<PortalDocumentKind> portalDocumentKind() {
     return Optional.empty();
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>For a contract that declares a portal document kind: {@code portalLink} says whether the
+   * email that left carried the customer portal link (one was minted for this send) or, as without
+   * a link, the PDF download link (ETP-6209: the MCP reports what was actually sent, never what the
+   * flag would suggest — minting can still return nothing, e.g. with no app base URL).</p>
+   */
+  @Override
+  public JSONObject deliveredFacts(EmailSendContext context) {
+    if (!portalDocumentKind().isPresent() || context == null) {
+      return null;
+    }
+    try {
+      return new JSONObject().put(DocumentSendPortalLink.FACT_PORTAL_LINK,
+          context.getProviderRequest() != null
+              && context.getProviderRequest().getSendCorrelationId() != null);
+    } catch (JSONException e) {
+      return null;
+    }
   }
 
   /**
@@ -642,7 +693,15 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
   private EmailContent buildContent(EmailDocumentRecord document, DocumentSendPortalLink.CallToAction cta,
       String language, Optional<EmailMessageEdits> messageEdits, String replyTo,
       Optional<String> extraParagraphHtml) {
-    EmailContent.Builder content = EmailContent.builder();
+    // ETP-6209 QA CP-48 — an email that carries a portal link uses the card design of the portal
+    // decision confirmations (logo, card with the document's data, the portal button, the footer).
+    // Branches only on whether a link was minted, never on which contract this is; without a link
+    // the letter below is unchanged.
+    PortalLinkService.MintedLink portalLink = cta.getPortalLink();
+    EmailContent.Builder content = portalLink == null ? EmailContent.builder()
+        : DocumentSendPortalLink.cardBuilder(portalLink, EmailMessages.get("document.card.title",
+            language, documentTypeLabel(document, language), document.getDocumentNumber()),
+            language);
     // toHtmlBody() has already escaped the operator's text and turned newlines into <br>.
     String override = messageEdits.map(EmailMessageEdits::toHtmlBody).orElse(null);
     if (override != null) {
@@ -659,14 +718,20 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
         content.greetingHtml(EmailEscape.applyBold(EmailMessages.get("document.greeting", language,
             EmailEscape.escapeHtml(recipientName))));
       }
-      content.paragraphHtml(EmailEscape.applyBold(EmailMessages.get("document.body", language,
-          EmailEscape.escapeHtml(documentTypeLabel(language)),
+      content.paragraphHtml(EmailEscape.applyBold(EmailMessages.get(
+          DocumentSendCopy.bodyKey(name, language), language,
+          EmailEscape.escapeHtml(documentTypeLabel(document, language)),
           EmailEscape.escapeHtml(document.getDocumentNumber()))));
     }
     // After the body, before the summary block: the extra copy is context about the document, so it
     // reads with the sentence above it rather than after the facts table.
     extraParagraphHtml.ifPresent(content::paragraphHtml);
-    appendDetails(content, document, language);
+    if (portalLink == null) {
+      appendDetails(content, document, language);
+    } else {
+      DocumentSendPortalLink.appendCardSummary(content, portalLink, document, language);
+      content.ctaNote(DocumentSendPortalLink.ctaNote(portalLink, language));
+    }
     content.cta(cta.getLabel(), cta.getUrl())
         .linkFallbackText(EmailMessages.get("link.fallback", language));
     // A document email is the one place where answering reaches a person, so it closes by saying
@@ -678,7 +743,7 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
     } else {
       content.signature(EmailMessages.get("signature", language));
     }
-    // ETP-6209 — the "Creado con Etendo" footer goes only on an email that reaches the customer
+    // ETP-6209 — the «Creado con etendo.ai» footer goes only on an email that reaches the customer
     // through the portal. No portal link (flag off, or a contract with no portal kind): no footer,
     // so those emails are byte-identical to before.
     if (cta.isPortal()) {
@@ -704,7 +769,7 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
     if (details.isEmpty()) {
       return;
     }
-    content.detail(documentTypeLabel(language), document.getDocumentNumber());
+    content.detail(documentTypeLabel(document, language), document.getDocumentNumber());
     for (EmailDocumentDetail detail : details) {
       content.detail(EmailMessages.get(detail.getLabelKey(), language),
           detail.isDate() ? EmailDates.format(detail.getDate(), language) : detail.getText());
@@ -725,10 +790,22 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
    * the send modal displays and the subject actually delivered came to disagree under
    * {@code en_US}.</p>
    *
+   * <p>A document whose resolver reports a type variant reads {@code <contract>.documentType.
+   * <variant>} first (a credit note sent through the sales invoice contract is a "Factura
+   * rectificativa", ETP-6209 QA): declared by the resolver and the catalog, never branched on
+   * here.</p>
+   *
+   * @param document the resolved document, for its type variant; may be {@code null}
    * @param language the recipient language
    * @return the localized document type label
    */
-  protected String documentTypeLabel(String language) {
+  protected String documentTypeLabel(EmailDocumentRecord document, String language) {
+    String variant = document == null ? null : document.getDocumentTypeVariant();
+    String own = variant == null ? null
+        : EmailMessages.getOptional(name + ".documentType." + variant, language);
+    if (own != null) {
+      return own;
+    }
     // Falls back to the type the contract was constructed with rather than emitting the raw key:
     // a contract added without its catalog entry would otherwise put "foo-send.documentType" in
     // the subject line of a customer's email.
@@ -742,7 +819,7 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
    * subject back as the override, so the two must agree.
    */
   private String buildSubject(EmailDocumentRecord document, String language) {
-    String label = documentTypeLabel(language);
+    String label = documentTypeLabel(document, language);
     String recipientName = StringUtils.trimToNull(document.getRecipientName());
     return recipientName == null
         ? EmailMessages.get("document.subject", language, label, document.getDocumentNumber())
@@ -761,8 +838,10 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
         EmailContractCommandSupport.FIELD_RECORD_ID);
     String documentRecordId = EmailContractCommandSupport.firstNonBlank(
         document == null ? null : document.getRecordId(), recordId);
-    // The download-link token key stays stable per record so re-sends with edited recipients do
-    // not mint new tokens; it must not depend on the recipient-set hash.
+    // The download-link key is per record, not per send: it never depends on the recipient-set
+    // hash, so every link minted for one document carries the same key. Each send attempt still
+    // mints a new share link (ETP-5035), also one that ends up not sent (duplicate, throttled,
+    // suppressed); the link a recipient got is the download_link of its send log row.
     String downloadTokenKey = EmailContractCommandSupport.idempotencyKey(name,
         document.getClientId(), documentRecordId);
     if (StringUtils.isAnyBlank(documentRecordId, document.getClientId(), downloadTokenKey)) {

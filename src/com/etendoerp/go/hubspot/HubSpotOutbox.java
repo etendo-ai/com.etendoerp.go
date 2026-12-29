@@ -67,6 +67,8 @@ public final class HubSpotOutbox {
   static final String FIELD_COUNTRY_CODE = "countryCode";
   /** The booked demo's deal, in a {@code DEMO_READY} payload. */
   static final String FIELD_DEMO_DEAL = "hubspotDealId";
+  /** ETP-6733 — the name a renamed company had. */
+  static final String FIELD_PREVIOUS_NAME = "previousName";
 
   /**
    * The business sectors the register form offers: the internal values of the HubSpot contact's
@@ -95,9 +97,17 @@ public final class HubSpotOutbox {
   static final String FIELD_HUTK = "hutk";
   static final String FIELD_PAGE_URI = "pageUri";
   static final String FIELD_PAGE_NAME = "pageName";
+  /** ETP-6363 — the notice the visitor accepted by signing up, as shown, for HubSpot's record. */
+  static final String FIELD_CONSENT_TEXT = "consentText";
+  /** ETP-6363 — the label of the promotional-mail checkbox, as shown. */
+  static final String FIELD_COMMUNICATIONS_TEXT = "communicationsText";
+  /** ETP-6363 — the checkbox's state when the account was created, added to the sign-up form. */
+  static final String FIELD_MARKETING_CONSENT = "marketingConsent";
   private static final Pattern HUTK = Pattern.compile("[0-9a-f]{32}");
   private static final int MAX_PAGE_URI = 2000;
   private static final int MAX_PAGE_NAME = 255;
+  // With the address and the title it still fits the 4000 characters of HUBSPOT_CONTEXT.
+  private static final int MAX_CONSENT_TEXT = 500;
 
   /**
    * Reads the country sent by the register form (ETP-6363): an ISO 3166-1 alpha-2 code.
@@ -142,6 +152,16 @@ public final class HubSpotOutbox {
       + " where lower(a.email) = lower(?) and a.isactive = 'Y'"
       + " and (a.signup_channel is null or d.hubspot_object_id is not null)";
 
+  /**
+   * ETP-6733 — an address someone invited into a company (the invitation still open, or accepted)
+   * that owns no company of its own: a member of a customer, not a lead.
+   */
+  static final String INVITEE_WITHOUT_COMPANY_SQL = "select 1 from etgo_invitation i"
+      + " where lower(i.email) = lower(?) and i.isactive = 'Y'"
+      + " and i.status in ('PENDING', 'SENT', 'DELIVERY_FAILED', 'ACCEPTED')"
+      + " and not exists (select 1 from ad_user u where lower(u.email) = lower(?)"
+      + " and u.em_etgo_is_owner = 'Y' and u.isactive = 'Y')";
+
   private static final String COUNTRY_NAME_SQL = "select name from c_country"
       + " where countrycode = ?";
 
@@ -177,6 +197,10 @@ public final class HubSpotOutbox {
    * is created by a single sign-on, whose provider already vouched for the address. Reporting it
    * twice adds nothing.
    *
+   * <p>ETP-6733 — an account opened to answer an invitation (a single sign-on from the invitation
+   * page) and that owns no company is not reported: it is a member of a customer, not a lead. If
+   * it later creates a company of its own, that demo's {@code DEMO_READY} creates its deal.
+   *
    * @param account the account
    */
   public static void accountCreated(Account account) {
@@ -184,14 +208,42 @@ public final class HubSpotOutbox {
       return;
     }
     String accountId = account.getId();
+    String email = StringUtils.defaultString(account.getEmail()).trim();
     // ETP-6363: the sign-up form goes first, with the lead attribution the sign-up kept, so
     // HubSpot creates the contact with its source; the account's event then waits for that
     // contact (HubSpotEventSender) instead of creating it without one.
-    String signupContext = signupContextOf(account);
+    String signupContext = withMarketingConsent(signupContextOf(account), account);
     write("account " + accountId + " created", connection -> {
+      if (selectString(connection, INVITEE_WITHOUT_COMPANY_SQL, email, email) != null) {
+        log.info("Account {} joined by invitation and owns no company: not a HubSpot lead",
+            accountId);
+        return;
+      }
       enqueue(connection, accountId, HubSpotOutboxStore.SIGNUP_FORM, null, signupContext);
       enqueue(connection, accountId, HubSpotOutboxStore.ACCOUNT_CREATED, null, null);
     });
+  }
+
+  /**
+   * ETP-6363 — the sign-up form also carries the promotional-mail checkbox: its state always goes
+   * as the {@code etendo_consentimiento_marketing} field (marketing's request, Dec 2026), and, when
+   * the label the visitor saw came with the sign-up, as the subscription HubSpot keeps with that
+   * label as its proof. An account with no recorded state counts as not consenting: nothing is
+   * claimed that the visitor did not tick.
+   */
+  static String withMarketingConsent(String signupContext, Account account) {
+    Boolean recorded = account.isMarketingConsent();
+    if (recorded == null) {
+      log.info("Account {} has no recorded marketing consent; HubSpot gets 'no'",
+          account.getId());
+    }
+    try {
+      JSONObject context = signupContext == null ? new JSONObject()
+          : new JSONObject(signupContext);
+      return context.put(FIELD_MARKETING_CONSENT, Boolean.TRUE.equals(recorded)).toString();
+    } catch (JSONException e) {
+      return signupContext;
+    }
   }
 
   private static String signupContextOf(Account account) {
@@ -202,8 +254,9 @@ public final class HubSpotOutbox {
 
   /**
    * ETP-6363 — the lead attribution a sign-up sends ({@code hubspotContext}), kept as it may reach
-   * HubSpot: the visitor cookie only when it is one (32 hex characters), a web address, a title.
-   * Anything else is dropped, never refused: attribution is not worth a failed sign-up.
+   * HubSpot: the visitor cookie only when it is one (32 hex characters), a web address, a title,
+   * and the consent texts the visitor was shown. Anything else is dropped, never refused:
+   * attribution is not worth a failed sign-up.
    *
    * @param raw what the register form or the single sign-on sent
    * @return the JSON to keep with the account, or {@code null} when nothing is left
@@ -227,6 +280,12 @@ public final class HubSpotOutbox {
       String pageName = StringUtils.trimToNull(raw.optString(FIELD_PAGE_NAME, null));
       if (pageName != null) {
         kept.put(FIELD_PAGE_NAME, StringUtils.left(pageName, MAX_PAGE_NAME));
+      }
+      for (String field : new String[] { FIELD_CONSENT_TEXT, FIELD_COMMUNICATIONS_TEXT }) {
+        String text = StringUtils.trimToNull(raw.optString(field, null));
+        if (text != null) {
+          kept.put(field, StringUtils.left(text, MAX_CONSENT_TEXT));
+        }
       }
       return kept.length() == 0 ? null : kept.toString();
     } catch (JSONException e) {
@@ -257,6 +316,35 @@ public final class HubSpotOutbox {
           demoPayload(companyName, countryName(connection, countryCode), countryCode,
               account[1]));
     });
+  }
+
+  /**
+   * ETP-6733 — reports that the owner renamed a company, in the caller's transaction: the rename
+   * and its event commit together.
+   *
+   * @param accountId    the owner's account
+   * @param clientId     the company's {@code AD_Client_ID}
+   * @param previousName the name it had
+   * @param newName      the name it has now
+   */
+  public static void companyRenamed(String accountId, String clientId, String previousName,
+      String newName) {
+    if (StringUtils.isAnyBlank(accountId, clientId, newName)) {
+      return;
+    }
+    String payload;
+    try {
+      payload = new JSONObject()
+          .put(FIELD_COMPANY_NAME, newName.trim())
+          .put(FIELD_PREVIOUS_NAME, StringUtils.trimToEmpty(previousName))
+          .toString();
+    } catch (JSONException e) {
+      return;
+    }
+    Instant now = Instant.now();
+    write("company " + clientId + " renamed", connection -> enqueue(connection, accountId,
+        HubSpotOutboxStore.COMPANY_RENAMED, clientId + "@" + now.toEpochMilli(), clientId,
+        payload, now));
   }
 
   /**

@@ -101,7 +101,6 @@ public class FinancialAccountBankConnectionHandlerQueryTest {
   private static final String KEY_ACCOUNT_CURRENCY = "accountCurrency";
   private static final String REASON_NO_ACCOUNTS = "noAccounts";
   private static final String REASON_TYPE_MISMATCH = "typeMismatch";
-  private static final String REASON_ALL_LINKED = "allLinked";
   private static final String REASON_CURRENCY_MISMATCH = "currencyMismatch";
   private static final String USD = "USD";
   // ETP-6151 — the bank's history limit on a non-empty accounts response.
@@ -348,7 +347,7 @@ public class FinancialAccountBankConnectionHandlerQueryTest {
       utils.when(() -> BankIntegrationUtils.getPsd2ApiKey(any())).thenReturn(API_KEY);
       utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
           .thenReturn(empty);
-      stubFilters(linkHelper, empty, empty, empty);
+      stubFilters(linkHelper, empty, empty);
 
       NeoResponse response = handler.handle(getContext(accountsParams(null)));
 
@@ -374,7 +373,7 @@ public class FinancialAccountBankConnectionHandlerQueryTest {
       utils.when(() -> BankIntegrationUtils.getPsd2ApiKey(any())).thenReturn(API_KEY);
       utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
           .thenReturn(raw);
-      stubFilters(linkHelper, empty, empty, empty);
+      stubFilters(linkHelper, empty, empty);
 
       NeoResponse response = handler.handle(getContext(accountsParams(null)));
 
@@ -386,11 +385,15 @@ public class FinancialAccountBankConnectionHandlerQueryTest {
     }
   }
 
-  /** Every account of the right type is already linked to another Financial Account. */
+  /**
+   * ETP-6517: when every account of the right type is already linked, the list is NOT emptied: each
+   * row comes back marked {@code linked: true} with the name of the account that holds it, and no
+   * {@code emptyReason} is reported.
+   */
   @Test
-  public void testAccountsEmptiedByLinkedFilterReportsAllLinked() throws Exception {
+  public void testAccountsAllLinkedAreReturnedMarkedInsteadOfHidden() throws Exception {
     JSONArray raw = eurNodes();
-    JSONArray empty = new JSONArray();
+    JSONObject details = new JSONObject().put("provider_name", BBVA).put("provider_code", "bbva");
 
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
         MockedStatic<BankIntegrationUtils> utils = mockStatic(BankIntegrationUtils.class);
@@ -400,15 +403,63 @@ public class FinancialAccountBankConnectionHandlerQueryTest {
       utils.when(() -> BankIntegrationUtils.getPsd2ApiKey(any())).thenReturn(API_KEY);
       utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
           .thenReturn(raw);
-      stubFilters(linkHelper, raw, empty, empty);
+      utils.when(() -> BankIntegrationUtils.getSaltEdgeConnectionDetails(CONNECTION_ID, API_KEY))
+          .thenReturn(details);
+      utils.when(() -> BankIntegrationUtils.makeSaltEdgeRequest(eq(GET), any(), anyString(),
+          eq(API_KEY))).thenReturn(new JSONObject());
+      stubFilters(linkHelper, raw, raw);
+      stubLinked(linkHelper, Map.of("SE-ACC-1", "Cuenta vieja"));
 
       NeoResponse response = handler.handle(getContext(accountsParams(null)));
 
       assertEquals(200, response.getHttpStatus());
       JSONObject data = dataOf(response);
-      assertEquals(0, data.getJSONArray(ACTION_ACCOUNTS).length());
-      assertEquals(REASON_ALL_LINKED, data.getString(KEY_EMPTY_REASON));
-      assertFalse(NO_CURRENCY_WITHOUT_MISMATCH, data.has(KEY_ACCOUNT_CURRENCY));
+      JSONArray rows = data.getJSONArray(ACTION_ACCOUNTS);
+      assertEquals(1, rows.length());
+      assertTrue(rows.getJSONObject(0).getBoolean("linked"));
+      assertEquals("Cuenta vieja", rows.getJSONObject(0).getString("linkedAccountName"));
+      assertFalse(data.has(KEY_EMPTY_REASON));
+    }
+  }
+
+  /**
+   * Mixed offer: a linked account is marked, a free one is returned unmarked ({@code linked:
+   * false}, no {@code linkedAccountName}). The lookup runs on the type-filtered accounts, scoped to
+   * the Financial Account being connected.
+   */
+  @Test
+  public void testAccountsMarkOnlyTheLinkedRows() throws Exception {
+    JSONArray raw = new JSONArray()
+        .put(new JSONObject().put("id", "SE-LINKED").put(KEY_NAME, "A").put("currency_code", "EUR"))
+        .put(new JSONObject().put("id", "SE-FREE").put(KEY_NAME, "B").put("currency_code", "EUR"));
+    JSONObject details = new JSONObject().put("provider_name", BBVA).put("provider_code", "bbva");
+    stubUsdAccount();
+
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<BankIntegrationUtils> utils = mockStatic(BankIntegrationUtils.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> linkHelper =
+            mockStatic(SaltEdgeAccountLinkHelper.class)) {
+      stubObContext(obContext);
+      linkHelper.when(() -> SaltEdgeAccountLinkHelper.getApiKeyForFinAcc(finAcc)).thenReturn(API_KEY);
+      utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
+          .thenReturn(raw);
+      utils.when(() -> BankIntegrationUtils.getSaltEdgeConnectionDetails(CONNECTION_ID, API_KEY))
+          .thenReturn(details);
+      utils.when(() -> BankIntegrationUtils.makeSaltEdgeRequest(eq(GET), any(), anyString(),
+          eq(API_KEY))).thenReturn(new JSONObject());
+      stubFilters(linkHelper, raw, raw);
+      stubLinked(linkHelper, Map.of("SE-LINKED", "Cuenta vieja"));
+
+      JSONArray rows = dataOf(handler.handle(getContext(accountsParams(ACCOUNT_ID))))
+          .getJSONArray(ACTION_ACCOUNTS);
+
+      assertEquals(2, rows.length());
+      assertTrue(rows.getJSONObject(0).getBoolean("linked"));
+      assertEquals("Cuenta vieja", rows.getJSONObject(0).getString("linkedAccountName"));
+      assertFalse(rows.getJSONObject(1).getBoolean("linked"));
+      assertFalse(rows.getJSONObject(1).has("linkedAccountName"));
+      linkHelper.verify(() -> SaltEdgeAccountLinkHelper.findLinkedAccountNames(any(),
+          eq(ACCOUNT_ID), any()));
     }
   }
 
@@ -433,7 +484,7 @@ public class FinancialAccountBankConnectionHandlerQueryTest {
       linkHelper.when(() -> SaltEdgeAccountLinkHelper.getApiKeyForFinAcc(finAcc)).thenReturn(API_KEY);
       utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
           .thenReturn(raw);
-      stubFilters(linkHelper, raw, raw, empty);
+      stubFilters(linkHelper, raw, empty);
 
       NeoResponse response = handler.handle(getContext(accountsParams(ACCOUNT_ID)));
 
@@ -464,7 +515,7 @@ public class FinancialAccountBankConnectionHandlerQueryTest {
       linkHelper.when(() -> SaltEdgeAccountLinkHelper.getApiKeyForFinAcc(finAcc)).thenReturn(API_KEY);
       utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
           .thenReturn(raw);
-      stubFilters(linkHelper, empty, empty, empty);
+      stubFilters(linkHelper, empty, empty);
 
       NeoResponse response = handler.handle(getContext(accountsParams(ACCOUNT_ID)));
 
@@ -493,7 +544,7 @@ public class FinancialAccountBankConnectionHandlerQueryTest {
           .thenReturn(details);
       utils.when(() -> BankIntegrationUtils.makeSaltEdgeRequest(eq(GET), any(), anyString(),
           eq(API_KEY))).thenReturn(new JSONObject());
-      stubFilters(linkHelper, raw, raw, raw);
+      stubFilters(linkHelper, raw, raw);
 
       NeoResponse response = handler.handle(getContext(accountsParams(null)));
 
@@ -664,26 +715,30 @@ public class FinancialAccountBankConnectionHandlerQueryTest {
   }
 
   /**
-   * Stubs each of the three account filters with its OWN result, so a test can pinpoint which one
-   * empties the list. {@link #passThroughFilters} cannot express that: it hands the same array back
-   * from every filter.
+   * Stubs each account filter with its OWN result, so a test can pinpoint which one empties the
+   * list. {@link #passThroughFilters} cannot express that: it hands the same array back from every
+   * filter. ETP-6517: an already-linked account no longer empties the list, so there is no
+   * "linked" filter; the already-linked lookup is stubbed separately ({@link #stubLinked}).
    */
   private static void stubFilters(MockedStatic<SaltEdgeAccountLinkHelper> linkHelper,
-      JSONArray afterTypeFilter, JSONArray afterLinkedFilter, JSONArray afterCurrencyFilter) {
+      JSONArray afterTypeFilter, JSONArray afterCurrencyFilter) {
     linkHelper.when(() -> SaltEdgeAccountLinkHelper.filterAccountsByFAType(any(), any()))
         .thenReturn(afterTypeFilter);
-    linkHelper.when(() -> SaltEdgeAccountLinkHelper.filterUnlinkedAccounts(any(), any()))
-        .thenReturn(afterLinkedFilter);
     linkHelper.when(() -> SaltEdgeAccountLinkHelper.filterAccountsByCurrency(any(), any()))
         .thenReturn(afterCurrencyFilter);
   }
 
-  /** Stubs the three account filters to return the input array unchanged (case-2 path). */
+  /** Makes the already-linked lookup report {@code linked} (Salt Edge id to FA name). */
+  private static void stubLinked(MockedStatic<SaltEdgeAccountLinkHelper> linkHelper,
+      Map<String, String> linked) {
+    linkHelper.when(() -> SaltEdgeAccountLinkHelper.findLinkedAccountNames(any(), any(), any()))
+        .thenReturn(linked);
+  }
+
+  /** Stubs the type filter to return the input array unchanged (case-2 path). */
   private static void passThroughFilters(MockedStatic<SaltEdgeAccountLinkHelper> linkHelper,
       JSONArray accounts) {
     linkHelper.when(() -> SaltEdgeAccountLinkHelper.filterAccountsByFAType(any(), anyString()))
-        .thenReturn(accounts);
-    linkHelper.when(() -> SaltEdgeAccountLinkHelper.filterUnlinkedAccounts(any(), any()))
         .thenReturn(accounts);
   }
 
@@ -773,7 +828,7 @@ public class FinancialAccountBankConnectionHandlerQueryTest {
         utils.when(() -> BankIntegrationUtils.makeSaltEdgeRequest(eq(GET), any(), anyString(),
             eq(API_KEY))).thenReturn(saltEdgeAnswer);
       }
-      stubFilters(linkHelper, raw, raw, raw);
+      stubFilters(linkHelper, raw, raw);
 
       NeoResponse response = handler.handle(getContext(accountsParams(null)));
 

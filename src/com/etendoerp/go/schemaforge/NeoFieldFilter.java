@@ -31,6 +31,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.ObjectNotFoundException;
 import org.hibernate.criterion.Restrictions;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
@@ -340,7 +341,7 @@ public class NeoFieldFilter {
       //   GET:  propToApiMap (propName → qualifier) for renameToApiKeys()
       // A property-path field (ETP-6148) has no column: its qualifier is its API key, and it is
       // collected apart, never into the column maps or the writable set.
-      String qualifier = sfField.getJavaQualifier();
+      String qualifier = apiKeyOf(sfField);
       String propertyPath = propertyPathOf(sfField);
       Property prop = propertyPath == null
           ? resolveProperty(sfField, dalEntity, dalEntityName)
@@ -371,6 +372,20 @@ public class NeoFieldFilter {
         }
       }
     }
+  }
+
+  /**
+   * The field's API key as the push stored it in {@code ETGO_SF_FIELD.JAVA_QUALIFIER}: the name the
+   * client sends and receives. That column shares its accessor with the legacy handler binding of
+   * {@code ETGO_SF_ENTITY}, which the extension guardrail counts per file; this is the one reading
+   * of it as an API key, shared with the declared-constraint rules (ETP-4558), so a field's key is
+   * never read as a customization binding.
+   *
+   * @param sfField the field row
+   * @return the stored API key, possibly {@code null}
+   */
+  public static String apiKeyOf(SFField sfField) {
+    return sfField.getJavaQualifier();
   }
 
   /** Adds an included property-path field to {@code pathBuilder}, under its API key. */
@@ -473,14 +488,27 @@ public class NeoFieldFilter {
 
   /**
    * Resolves the DAL {@link Property} for the given SF field, or returns {@code null}
-   * if the field has no AD column or the column has no matching DAL property.
+   * if the field has no AD column or the column has no matching DAL property. A field whose
+   * {@code AD_COLUMN} row does not exist is skipped (WARN) so one orphan cannot disable the
+   * whole entity's filter.
    */
   private static Property resolveProperty(SFField sfField, Entity dalEntity, String dalEntityName) {
-    Column adColumn = sfField.getADColumn();
-    if (adColumn == null) {
+    String dbColumnName;
+    try {
+      Column adColumn = sfField.getADColumn();
+      if (adColumn == null) {
+        return null;
+      }
+      dbColumnName = adColumn.getDBColumnName();
+    } catch (ObjectNotFoundException e) {
+      // The ETGO_SF_FIELD row points to an AD_COLUMN row that does not exist in this database
+      // (e.g. a partial update.database). Skip this one field instead of letting forEntity fall
+      // back to an inactive filter for the whole entity.
+      // follow-up: Harden other ETGO_SF_FIELD AD_COLUMN readers against orphan rows
+      log.warn("Skipping ETGO_SF_FIELD {} of entity {}: its AD_COLUMN row does not exist ({})",
+          sfField.getId(), dalEntityName, e.getMessage());
       return null;
     }
-    String dbColumnName = adColumn.getDBColumnName();
     Property prop = dalEntity.getPropertyByColumnName(dbColumnName);
     if (prop == null) {
       log.debug("No DAL property found for column {} in entity {}", dbColumnName, dalEntityName);

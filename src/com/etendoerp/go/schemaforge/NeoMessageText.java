@@ -66,6 +66,8 @@ public final class NeoMessageText {
 
   private static final Logger log = LogManager.getLogger(NeoMessageText.class);
   private static final String ENGLISH = "en";
+  /** Bound of the cause-chain walk in {@link #rethrowIfError}, against a cyclic chain. */
+  private static final int MAX_CAUSE_DEPTH = 32;
 
   private NeoMessageText() {
   }
@@ -84,7 +86,8 @@ public final class NeoMessageText {
 
   /**
    * The text of {@code key} in {@code language}, resolved in the order the class documents.
-   * Total: never throws.
+   * Total: never throws an exception; an {@link Error} met while reading {@code AD_MESSAGE} is
+   * rethrown (ETP-6634).
    *
    * @param key      the {@code AD_MESSAGE} value
    * @param language the AD language code, for example {@code es_ES}
@@ -150,6 +153,20 @@ public final class NeoMessageText {
   }
 
   /**
+   * The text of {@code key} from the versioned catalog only — the request language's, else the
+   * English one — without reading the database. For a caller that must word a refusal on a session
+   * where {@code AD_MESSAGE} may not be readable ({@link NeoErrorClassifier#displayMessage}, after a
+   * failed write) and whose key may have no {@code AD_MESSAGE} row at all (ETP-6247).
+   *
+   * @param key the message key
+   * @return the catalog text, or {@code null} when neither catalog has the key
+   */
+  static String catalogText(String key) {
+    String text = NeoHints.catalogText(key, currentLanguage());
+    return text != null ? text : NeoHints.catalogText(key, ENGLISH);
+  }
+
+  /**
    * The request language, or {@code null} when there is no usable context: the one captured at the
    * start of the request when there is one ({@link NeoLanguage#requestCode()}, which a Classic call
    * cannot change, ETP-6158), else the current {@code OBContext} language.
@@ -189,6 +206,20 @@ public final class NeoMessageText {
     return queryText("SELECT msgtext FROM ad_message WHERE value = ?", key);
   }
 
+  /**
+   * Reads one message text on the session's connection, <b>without flushing</b> (ETP-6634).
+   *
+   * <p>A refusal is often worded inside a DAL event observer, that is, while Hibernate is
+   * flushing. {@code OBDal.getConnection()} flushes first, and that nested flush ran the same
+   * observer again, which refused again and flushed again, until the thread ran out of stack. The
+   * {@code StackOverflowError} could strike inside the JDBC driver mid-exchange and leave the
+   * pooled connection unusable for every later borrower. A message lookup never needs the pending
+   * changes written, so the connection is taken as it is.
+   *
+   * <p>A failed read is not a refusal of its own: the text falls back to the catalog. An
+   * {@link Error} anywhere in the failure's causes is never swallowed, though: it is rethrown so
+   * the request fails visibly instead of answering a clean-looking refusal.
+   */
   private static String queryText(String sql, String... params) {
     boolean adminMode = false;
     try {
@@ -196,7 +227,7 @@ public final class NeoMessageText {
       // pop it even then.
       adminMode = true;
       OBContext.setAdminMode(true);
-      Connection conn = OBDal.getInstance().getConnection();
+      Connection conn = OBDal.getInstance().getConnection(false);
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         for (int i = 0; i < params.length; i++) {
           ps.setString(i + 1, params[i]);
@@ -206,12 +237,32 @@ public final class NeoMessageText {
         }
       }
     } catch (Exception e) {
+      rethrowIfError(e);
       log.debug("Could not read message text: {}", e.getMessage());
       return null;
     } finally {
       if (adminMode) {
         OBContext.restorePreviousMode();
       }
+    }
+  }
+
+  /**
+   * Rethrows the first {@link Error} in the cause chain of {@code failure}, if any (ETP-6634).
+   * Weld hands an observer's {@code Error} back wrapped in a {@code RuntimeException}, so a catch
+   * of {@code Exception} would otherwise hide a {@code StackOverflowError} or an
+   * {@code OutOfMemoryError}. The walk is bounded so a cyclic cause chain cannot loop.
+   *
+   * @param failure the caught exception
+   * @throws Error the first error found among its causes
+   */
+  static void rethrowIfError(Throwable failure) {
+    Throwable cause = failure;
+    for (int depth = 0; cause != null && depth < MAX_CAUSE_DEPTH; depth++) {
+      if (cause instanceof Error error) {
+        throw error;
+      }
+      cause = cause.getCause();
     }
   }
 }

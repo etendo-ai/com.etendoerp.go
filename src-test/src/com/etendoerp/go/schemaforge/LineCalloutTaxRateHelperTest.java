@@ -49,6 +49,9 @@ import org.openbravo.model.financialmgmt.tax.TaxRate;
  *
  * <p>The class is package-private (same package as the test). All tests mock
  * {@link OBDal} statically so no live database is needed.</p>
+ *
+ * @covers com.etendoerp.go.schemaforge.LineCalloutTaxRateHelper
+ * @covers com.etendoerp.go.schemaforge.TaxAmountCalculator
  */
 public class LineCalloutTaxRateHelperTest {
 
@@ -414,5 +417,62 @@ public class LineCalloutTaxRateHelperTest {
     JSONObject taxRateEntry = updates.optJSONObject("taxRate");
     assertNotNull(taxRateEntry);
     assertEquals(21.0, taxRateEntry.getDouble("value"), 0.001);
+  }
+
+  /** A callout context whose trigger is the {@code C_Tax_ID} column and whose tax is {@code tax}. */
+  @SuppressWarnings("unchecked")
+  private NeoContext taxTriggerContext(TaxRate tax) throws Exception {
+    Tab tab = mock(Tab.class);
+    Table table = mock(Table.class);
+    when(tab.getTable()).thenReturn(table);
+    when(table.getId()).thenReturn("table-id-line");
+    OBCriteria<Column> criteria = mock(OBCriteria.class);
+    when(dal.createCriteria(Column.class)).thenReturn(criteria);
+    when(criteria.add(any())).thenReturn(criteria);
+    Column col = mock(Column.class);
+    when(col.getDBColumnName()).thenReturn("C_Tax_ID");
+    when(criteria.list()).thenReturn(Collections.singletonList(col));
+    when(dal.get(eq(TaxRate.class), any())).thenReturn(tax);
+
+    JSONObject requestBody = new JSONObject();
+    requestBody.put("field", "C_Tax_ID");
+    requestBody.put("value", "tax-id");
+    return NeoContext.builder()
+        .endpointType(NeoEndpointType.CALLOUT)
+        .requestBody(requestBody)
+        .adTab(tab)
+        .build();
+  }
+
+  /**
+   * ETP-6323: under a summary (withholding) tax the published {@code taxRate} is the children's
+   * combined rate — 21 and -15 give 6 — never the parent's own rate (stubbed at the wrong 21).
+   */
+  @Test
+  public void augmentTaxRate_summaryTax_publishesTheChildrenCombinedRate() throws Exception {
+    TaxRate vat21 = OrderInvoicePendingAmountTest.childTax("vat21", "21", 10L, false);
+    TaxRate ret15 = OrderInvoicePendingAmountTest.childTax("ret15", "-15", 20L, false);
+    TaxRate summary = OrderInvoicePendingAmountTest.summaryTax("w21-15", List.of(vat21, ret15));
+
+    NeoResponse result = LineCalloutTaxRateHelper.augmentTaxRate(taxTriggerContext(summary));
+
+    assertNotNull(result);
+    assertEquals(6.0,
+        result.getBody().getJSONObject("updates").getJSONObject("taxRate").getDouble("value"),
+        0.001);
+  }
+
+  /** ETP-6323: a nesting cycle makes {@code lineRate} throw; the callout publishes nothing. */
+  @Test
+  public void augmentTaxRate_taxNestingCycle_returnsNullWithoutThrowing() throws Exception {
+    TaxRate cycleA = OrderInvoicePendingAmountTest.simpleTax("cycleA", "10");
+    TaxRate cycleB = OrderInvoicePendingAmountTest.simpleTax("cycleB", "10");
+    when(cycleA.getBaseAmount()).thenReturn("TAX");
+    when(cycleA.getTaxBase()).thenReturn(cycleB);
+    when(cycleB.getBaseAmount()).thenReturn("TAX");
+    when(cycleB.getTaxBase()).thenReturn(cycleA);
+    TaxRate summary = OrderInvoicePendingAmountTest.summaryTax("cyc", List.of(cycleA));
+
+    assertNull(LineCalloutTaxRateHelper.augmentTaxRate(taxTriggerContext(summary)));
   }
 }

@@ -21,19 +21,24 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,13 +52,16 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.openbravo.base.exception.OBSecurityException;
 import org.openbravo.base.provider.OBProvider;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.ad.system.Language;
 import org.openbravo.model.ad.utility.Sequence;
+import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.financialmgmt.gl.GLCategory;
@@ -81,6 +89,8 @@ import org.openbravo.module.remittance.RemittanceTypeParameter;
  * execution type {@code A}; the link tests pin exactly those setters.
  *
  * @covers com.etendoerp.go.schemaforge.RemittanceSepaProvisioning
+ * @covers com.etendoerp.go.schemaforge.RemittanceClientSetupWrites
+ * @covers com.etendoerp.go.schemaforge.RemittanceLazyProvisioning
  * @covers com.etendoerp.go.schemaforge.RemittanceSepaFileSetup
  */
 class RemittanceSepaProvisioningTest {
@@ -107,6 +117,9 @@ class RemittanceSepaProvisioningTest {
 
   private MockedStatic<OBDal> dalStatic;
   private MockedStatic<OBProvider> providerStatic;
+  private MockedStatic<OBContext> contextStatic;
+  /** The {@code doOrgClientAccessCheck} argument of every open admin mode, innermost first. */
+  private final Deque<Boolean> adminModes = new ArrayDeque<>();
   private OBDal dal;
   private Session session;
   private Organization star;
@@ -148,6 +161,24 @@ class RemittanceSepaProvisioningTest {
       return instance;
     });
 
+    OBContext context = mock(OBContext.class);
+    when(context.getCurrentClient()).thenReturn(client);
+    when(context.doOrgClientAccessCheck()).thenAnswer(
+        inv -> adminModes.isEmpty() || adminModes.peek());
+    contextStatic = mockStatic(OBContext.class, inv -> {
+      switch (inv.getMethod().getName()) {
+        case "getOBContext":
+          return context;
+        case "setAdminMode":
+          adminModes.push(inv.getArguments().length > 0 && (boolean) inv.getArgument(0));
+          return null;
+        case "restorePreviousMode":
+          adminModes.pop();
+          return null;
+        default:
+          return null;
+      }
+    });
     dalStatic = mockStatic(OBDal.class);
     dalStatic.when(OBDal::getInstance).thenReturn(dal);
     providerStatic = mockStatic(OBProvider.class);
@@ -156,6 +187,7 @@ class RemittanceSepaProvisioningTest {
 
   @AfterEach
   void tearDown() {
+    contextStatic.close();
     dalStatic.close();
     providerStatic.close();
     Mockito.framework().clearInlineMocks();
@@ -260,7 +292,64 @@ class RemittanceSepaProvisioningTest {
         sct, "ETP-6247: the SCT type also gets the SEPA file parameters");
     verify(types.get(0)).setJavaClassName(RemittanceSepaFileSetup.CLASS_CORE);
     verify(types.get(1)).setJavaClassName(RemittanceSepaFileSetup.CLASS_SCT);
-    verify(dal).flush();
+    verify(dal, atLeastOnce()).flush();
+  }
+
+  // ---------------------------------------------------------------- organization 0 permissions
+
+  @Test
+  void aRoleThatCannotWriteOrganizationZeroProvisionsItsClient() {
+    refuseWritesUnderTheOrganizationCheck();
+
+    RemittanceSepaProvisioning.ensureClient(client);
+
+    assertEquals(1, all(PaymentExecutionProcess.class).size());
+    assertEquals(3, all(FIN_PaymentMethod.class).size());
+    assertEquals(List.of(true), new ArrayList<>(adminModes), "the caller's mode is restored");
+  }
+
+  @Test
+  void aRoleThatCannotWriteOrganizationZeroGetsItsReturnMethod() {
+    refuseWritesUnderTheOrganizationCheck();
+
+    RemittanceSepaProvisioning.ensureReturnPaymentMethod(client);
+
+    assertEquals(1, all(FIN_PaymentMethod.class).size());
+    assertEquals(List.of(true), new ArrayList<>(adminModes), "the caller's mode is restored");
+  }
+
+  @Test
+  void aRoleThatCannotWriteOrganizationZeroCompletesTheFileSetupOfItsType() {
+    refuseWritesUnderTheOrganizationCheck();
+    RemittanceType type = mock(RemittanceType.class);
+    when(type.getClient()).thenReturn(client);
+
+    assertTrue(RemittanceSepaFileSetup.ensure(type, RemittanceSepaProvisioning.SCHEME_CORE));
+  }
+
+  @Test
+  void theSetupOfAnotherClientIsRefusedBeforeAnyWrite() {
+    refuseWritesUnderTheOrganizationCheck();
+    Client other = mock(Client.class);
+    when(other.getId()).thenReturn("OTHER");
+
+    assertThrows(OBSecurityException.class, () -> RemittanceSepaProvisioning.ensureClient(other));
+
+    verify(dal, never()).save(any());
+  }
+
+  /**
+   * What core does for a role without organization {@code 0}: a save is refused while the
+   * innermost admin mode keeps the organization/client check, which the callers' does.
+   */
+  private void refuseWritesUnderTheOrganizationCheck() {
+    adminModes.push(true);
+    doAnswer(invocation -> {
+      if (Boolean.TRUE.equals(adminModes.peek())) {
+        throw new OBSecurityException("Organization 0 is not present in OrganizationList");
+      }
+      return null;
+    }).when(dal).save(any());
   }
 
   // ---------------------------------------------------------------- ETP-6247 return method
@@ -369,7 +458,7 @@ class RemittanceSepaProvisioningTest {
     assertTrue(all(DocumentType.class).isEmpty());
     assertTrue(all(Sequence.class).isEmpty());
     assertEquals(2, all(RemittanceType.class).size());
-    verify(dal).flush();
+    verify(dal, atLeastOnce()).flush();
   }
 
   // ---------------------------------------------------------------- ensureClient: idempotency
@@ -406,7 +495,7 @@ class RemittanceSepaProvisioningTest {
 
     assertTrue(created.isEmpty(), "nothing created on a second run: " + created.keySet());
     verify(dal, never()).save(any());
-    verify(dal).flush();
+    verify(dal, atLeastOnce()).flush();
   }
 
   /**
@@ -868,6 +957,168 @@ class RemittanceSepaProvisioningTest {
     assertFalse(RemittanceSepaProvisioning.hasRemittanceMethodLink(null));
   }
 
+  /**
+   * ETP-6247: the one EUR predicate of the remittance rules. Only {@code C_Currency_ID} 102 is
+   * euros; another currency, no currency and no account are not.
+   */
+  @Test
+  void isEurAccountIsTrueOnlyForAnAccountInEuros() {
+    assertTrue(RemittanceSepaProvisioning.isEurAccount(inCurrency(account("ACC"), "102")));
+    assertEquals("102", RemittanceFileReadiness.EUR_ID);
+    assertFalse(RemittanceSepaProvisioning.isEurAccount(inCurrency(account("ACC"), "100")));
+    assertFalse(RemittanceSepaProvisioning.isEurAccount(account("ACC")), "no currency");
+    assertFalse(RemittanceSepaProvisioning.isEurAccount(null));
+  }
+
+  /**
+   * ETP-6247: the lazy provisioning never touches an account not in euros: NOT_NEEDED before the
+   * never-linked query, no client setup, no link, nothing created.
+   */
+  @Test
+  void provisionIfNeverLinkedLeavesAnAccountNotInEurosUntouched() {
+    FIN_FinancialAccount usd = inCurrency(account("ACC-USD"), "100");
+    when(usd.isActive()).thenReturn(true);
+    when(usd.getType()).thenReturn(RemittanceSepaProvisioning.TYPE_BANK);
+
+    assertEquals(RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED,
+        RemittanceLazyProvisioning.provisionIfNeverLinked(usd));
+
+    verify(session, never()).createQuery(anyString(), any(Class.class));
+    assertTrue(queries.isEmpty(), "no lookup at all");
+    assertTrue(created.isEmpty(), "nothing created");
+    verify(dal, never()).save(any());
+  }
+
+  /** An active Bank account in euros, the one lazy provisioning applies to. */
+  private FIN_FinancialAccount activeEurBankAccount(String id) {
+    FIN_FinancialAccount account = inCurrency(account(id), "102");
+    when(account.isActive()).thenReturn(true);
+    when(account.getType()).thenReturn(RemittanceSepaProvisioning.TYPE_BANK);
+    return account;
+  }
+
+  @SuppressWarnings("unchecked")
+  private Query<Long> countsOf(Long first, Long... more) {
+    Query<Long> query = mock(Query.class, RETURNS_SELF);
+    when(query.uniqueResult()).thenReturn(first, more);
+    when(session.createQuery(anyString(), eq(Long.class))).thenReturn(query);
+    return query;
+  }
+
+  /** The never-linked rule: active, Bank, and not one remittance link of any kind. */
+  @Test
+  void isNeverLinkedBankAccountNeedsAnActiveBankAccountWithoutAnyRemittanceLink() {
+    Query<Long> query = countsOf(0L, 3L, null);
+    FIN_FinancialAccount bank = activeEurBankAccount("ACC");
+
+    assertTrue(RemittanceLazyProvisioning.isNeverLinkedBankAccount(bank), "no link at all");
+    assertFalse(RemittanceLazyProvisioning.isNeverLinkedBankAccount(bank), "has links");
+    assertTrue(RemittanceLazyProvisioning.isNeverLinkedBankAccount(bank), "null count");
+    verify(query, Mockito.times(3)).setParameter("account", "ACC");
+    verify(query, Mockito.times(3)).setParameter(RemittanceSepaProvisioning.PARAM_MARKER,
+        RemittanceSepaProvisioning.PARAM_SCHEME);
+
+    FIN_FinancialAccount inactive = activeEurBankAccount("ACC-OFF");
+    when(inactive.isActive()).thenReturn(false);
+    FIN_FinancialAccount cash = activeEurBankAccount("ACC-CASH");
+    when(cash.getType()).thenReturn("C");
+    assertFalse(RemittanceLazyProvisioning.isNeverLinkedBankAccount(inactive));
+    assertFalse(RemittanceLazyProvisioning.isNeverLinkedBankAccount(cash));
+    assertFalse(RemittanceLazyProvisioning.isNeverLinkedBankAccount(account(null)));
+    assertFalse(RemittanceLazyProvisioning.isNeverLinkedBankAccount(null));
+    verify(session, Mockito.times(3)).createQuery(anyString(), eq(Long.class));
+  }
+
+  /**
+   * A never-linked euro account of a client with no remittance types gets the client setup, then
+   * its links; answers PROVISIONED, or UNLINKABLE when it still has no link afterwards.
+   */
+  @Test
+  void provisionIfNeverLinkedSetsUpAnUnprovisionedClientThenLinksTheAccount() {
+    countsOf(0L, 0L);
+    FIN_FinancialAccount bank = activeEurBankAccount("ACC");
+    try (MockedStatic<RemittanceSepaProvisioning> provisioning =
+        mockStatic(RemittanceSepaProvisioning.class, Mockito.CALLS_REAL_METHODS)) {
+      provisioning.when(() -> RemittanceSepaProvisioning.findType(any(), anyString()))
+          .thenReturn(null);
+      provisioning.when(() -> RemittanceSepaProvisioning.ensureClient(any()))
+          .thenAnswer(inv -> null);
+      provisioning.when(() -> RemittanceSepaProvisioning.ensureAccountLinks(any()))
+          .thenAnswer(inv -> null);
+      provisioning.when(() -> RemittanceSepaProvisioning.hasRemittanceMethodLink(bank))
+          .thenReturn(true, false);
+
+      assertEquals(RemittanceLazyProvisioning.LazyProvisioning.PROVISIONED,
+          RemittanceLazyProvisioning.provisionIfNeverLinked(bank));
+      assertEquals(RemittanceLazyProvisioning.LazyProvisioning.UNLINKABLE,
+          RemittanceLazyProvisioning.provisionIfNeverLinked(bank));
+
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureClient(client),
+          Mockito.times(2));
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureAccountLinks(bank),
+          Mockito.times(2));
+    }
+  }
+
+  /** A client that already has both types only gets the account's links: no second setup. */
+  @Test
+  void provisionIfNeverLinkedSkipsTheClientSetupWhenTheClientIsProvisioned() {
+    countsOf(0L);
+    FIN_FinancialAccount bank = activeEurBankAccount("ACC");
+    RemittanceType type = mock(RemittanceType.class);
+    when(type.getPaymentMethod()).thenReturn(mock(FIN_PaymentMethod.class));
+    try (MockedStatic<RemittanceSepaProvisioning> provisioning =
+        mockStatic(RemittanceSepaProvisioning.class, Mockito.CALLS_REAL_METHODS)) {
+      provisioning.when(() -> RemittanceSepaProvisioning.findType(any(), anyString()))
+          .thenReturn(type);
+      provisioning.when(() -> RemittanceSepaProvisioning.ensureAccountLinks(any()))
+          .thenAnswer(inv -> null);
+      provisioning.when(() -> RemittanceSepaProvisioning.hasRemittanceMethodLink(bank))
+          .thenReturn(true);
+
+      assertEquals(RemittanceLazyProvisioning.LazyProvisioning.PROVISIONED,
+          RemittanceLazyProvisioning.provisionIfNeverLinked(bank));
+
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureClient(any()), never());
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureAccountLinks(bank));
+    }
+  }
+
+  /** An account that already has links costs one count query and writes nothing. */
+  @Test
+  void provisionIfNeverLinkedLeavesAnAlreadyLinkedAccountUntouched() {
+    countsOf(2L);
+    FIN_FinancialAccount bank = activeEurBankAccount("ACC");
+    try (MockedStatic<RemittanceSepaProvisioning> provisioning =
+        mockStatic(RemittanceSepaProvisioning.class, Mockito.CALLS_REAL_METHODS)) {
+      assertEquals(RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED,
+          RemittanceLazyProvisioning.provisionIfNeverLinked(bank));
+
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureClient(any()), never());
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureAccountLinks(any()), never());
+    }
+    verify(dal, never()).save(any());
+  }
+
+  /** Provisioned only when BOTH types exist and each has a payment method. */
+  @Test
+  void isClientProvisionedNeedsBothTypesEachWithAPaymentMethod() {
+    RemittanceType complete = mock(RemittanceType.class);
+    when(complete.getPaymentMethod()).thenReturn(mock(FIN_PaymentMethod.class));
+    RemittanceType noMethod = mock(RemittanceType.class);
+    try (MockedStatic<RemittanceSepaProvisioning> provisioning =
+        mockStatic(RemittanceSepaProvisioning.class, Mockito.CALLS_REAL_METHODS)) {
+      provisioning.when(() -> RemittanceSepaProvisioning.findType(client, "CORE"))
+          .thenReturn(complete);
+      provisioning.when(() -> RemittanceSepaProvisioning.findType(client, "SCT"))
+          .thenReturn(complete, noMethod, null);
+
+      assertTrue(RemittanceLazyProvisioning.isClientProvisioned(client));
+      assertFalse(RemittanceLazyProvisioning.isClientProvisioned(client), "type without method");
+      assertFalse(RemittanceLazyProvisioning.isClientProvisioned(client), "missing type");
+    }
+  }
+
   @Test
   @SuppressWarnings("unchecked")
   void countOpenRemittancesCountsTheOpenStatusesOfMarkedTypesOnTheAccount() {
@@ -972,6 +1223,13 @@ class RemittanceSepaProvisioningTest {
     return account;
   }
 
+  private static FIN_FinancialAccount inCurrency(FIN_FinancialAccount account, String currencyId) {
+    Currency currency = mock(Currency.class);
+    when(currency.getId()).thenReturn(currencyId);
+    when(account.getCurrency()).thenReturn(currency);
+    return account;
+  }
+
   private static Client clientWithLanguage(String code) {
     Language language = mock(Language.class);
     when(language.getLanguage()).thenReturn(code);
@@ -1016,5 +1274,18 @@ class RemittanceSepaProvisioningTest {
   private Recorded first(Class<?> entity) {
     return queries.stream().filter(q -> q.entity == entity).findFirst()
         .orElseThrow(() -> new AssertionError("no query on " + entity.getSimpleName()));
+  }
+
+  /** CP-54: the remittance return method is recognised by its flag only, and null-safely. */
+  @Test
+  void isReturnMethodReadsTheFlag() {
+    FIN_PaymentMethod returned = Mockito.mock(FIN_PaymentMethod.class);
+    Mockito.when(returned.isEtarIsreturn()).thenReturn(true);
+    FIN_PaymentMethod plain = Mockito.mock(FIN_PaymentMethod.class);
+    Mockito.when(plain.isEtarIsreturn()).thenReturn(false);
+
+    org.junit.jupiter.api.Assertions.assertTrue(RemittanceSepaProvisioning.isReturnMethod(returned));
+    org.junit.jupiter.api.Assertions.assertFalse(RemittanceSepaProvisioning.isReturnMethod(plain));
+    org.junit.jupiter.api.Assertions.assertFalse(RemittanceSepaProvisioning.isReturnMethod(null));
   }
 }

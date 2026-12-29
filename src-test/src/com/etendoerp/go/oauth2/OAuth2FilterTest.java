@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -30,6 +31,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.EOFException;
+import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.reflect.Method;
@@ -37,13 +40,17 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Timestamp;
+import java.util.Locale;
 import java.util.Map;
 
 import javax.servlet.FilterChain;
+import javax.servlet.ServletException;
 import javax.servlet.annotation.WebFilter;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.logging.log4j.Level;
+import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.Session;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -51,6 +58,10 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -61,6 +72,7 @@ import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.session.GoSessionSecurity;
+import com.etendoerp.go.usageevents.LogCapture;
 
 /**
  * Unit tests for {@link OAuth2Filter}.
@@ -444,12 +456,135 @@ class OAuth2FilterTest {
 
     when(session.doReturningWork(any())).thenThrow(new RuntimeException("DB down"));
 
-    filter.doFilter(httpRequest, httpResponse, filterChain);
+    try (LogCapture logs = LogCapture.of(OAuth2Filter.class)) {
+      filter.doFilter(httpRequest, httpResponse, filterChain);
+
+      assertEquals(java.util.List.of("Error during OAuth2 token validation"),
+          logs.messages(Level.ERROR));
+    }
 
     verify(httpResponse).setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
     verify(filterChain, never()).doFilter(any(), any());
     printWriter.flush();
     assertTrue(responseBody.toString().contains("server_error"));
+  }
+
+  // ── doFilter: failures of the rest of the chain are not token-validation errors ──
+
+  /** Stand-in for Tomcat's ClientAbortException (catalina is not on the test classpath). */
+  private static final class ClientAbortException extends IOException {
+    private static final long serialVersionUID = 1L;
+
+    ClientAbortException(Throwable cause) {
+      super(cause);
+    }
+  }
+
+  private void givenValidTokenAndPost(String token) throws Exception {
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/mcp");
+    when(httpRequest.getHeader("Authorization")).thenReturn("Bearer " + token);
+    oAuth2UtilsMock.when(() -> OAuth2Utils.hashToken(token)).thenReturn("hashed-" + token);
+    mockLookupReturningValid("user-1", "role-1", "client-1", "read");
+  }
+
+  private void assertNothingWritten() throws Exception {
+    verify(httpResponse, never()).setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+    verify(httpResponse, never()).getWriter();
+  }
+
+  /** A client that disconnects on the JWT fallback path is not an OAuth2 error. */
+  @Test
+  @DisplayName("doFilter: client abort on the JWT fallback is not an OAuth2 error")
+  void doFilterClientAbortOnJwtFallbackIsNotAnOAuthError() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getHeader("Authorization")).thenReturn("Bearer jwt-secret-token");
+    oAuth2UtilsMock.when(() -> OAuth2Utils.hashToken("jwt-secret-token"))
+        .thenReturn("hashed-jwt");
+    mockLookupReturningNull();
+    org.mockito.Mockito.doThrow(new ClientAbortException(new EOFException()))
+        .when(filterChain).doFilter(httpRequest, httpResponse);
+
+    try (LogCapture logs = LogCapture.of(OAuth2Filter.class)) {
+      filter.doFilter(httpRequest, httpResponse, filterChain);
+
+      assertTrue(logs.messages(Level.ERROR).isEmpty());
+    }
+    assertNothingWritten();
+  }
+
+  /** A client abort wrapped as a cause, after a valid OAuth2 token, is not an OAuth2 error. */
+  @Test
+  @DisplayName("doFilter: wrapped client abort after a valid token is not an OAuth2 error")
+  void doFilterClientAbortAfterValidTokenIsNotAnOAuthError() throws Exception {
+    givenValidTokenAndPost("valid-abort");
+    org.mockito.Mockito.doThrow(new IOException("wrapper", new ClientAbortException(new EOFException())))
+        .when(filterChain).doFilter(httpRequest, httpResponse);
+
+    try (LogCapture logs = LogCapture.of(OAuth2Filter.class)) {
+      filter.doFilter(httpRequest, httpResponse, filterChain);
+
+      assertTrue(logs.messages(Level.ERROR).isEmpty());
+    }
+    assertNothingWritten();
+  }
+
+  /** Any other downstream failure is logged as such and keeps the JSON 500. */
+  @Test
+  @DisplayName("doFilter: downstream failure is logged as downstream and answers 500")
+  void doFilterDownstreamFailureIsLoggedAsDownstream() throws Exception {
+    givenValidTokenAndPost("valid-boom");
+    when(httpResponse.isCommitted()).thenReturn(false);
+    org.mockito.Mockito.doThrow(new RuntimeException("boom"))
+        .when(filterChain).doFilter(httpRequest, httpResponse);
+
+    try (LogCapture logs = LogCapture.of(OAuth2Filter.class)) {
+      filter.doFilter(httpRequest, httpResponse, filterChain);
+
+      java.util.List<String> errors = logs.messages(Level.ERROR);
+      assertEquals(1, errors.size());
+      assertTrue(errors.get(0).contains("POST /etendo/sws/mcp"));
+      assertFalse(errors.get(0).contains("token validation"));
+      assertFalse(errors.get(0).contains("valid-boom"));
+    }
+    verify(httpResponse).setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+    printWriter.flush();
+    assertTrue(responseBody.toString().contains("server_error"));
+  }
+
+  /** A response already in progress is not written on top of. */
+  @Test
+  @DisplayName("doFilter: downstream failure on a committed response writes nothing")
+  void doFilterDownstreamFailureOnCommittedResponseWritesNothing() throws Exception {
+    givenValidTokenAndPost("valid-committed");
+    when(httpResponse.isCommitted()).thenReturn(true);
+    org.mockito.Mockito.doThrow(new RuntimeException("boom"))
+        .when(filterChain).doFilter(httpRequest, httpResponse);
+
+    try (LogCapture logs = LogCapture.of(OAuth2Filter.class)) {
+      filter.doFilter(httpRequest, httpResponse, filterChain);
+
+      assertEquals(1, logs.messages(Level.ERROR).size());
+    }
+    assertNothingWritten();
+  }
+
+  /** The abort detector follows causes and ServletException root causes, and tolerates cycles. */
+  @Test
+  @DisplayName("isClientAbort: follows the cause chain and the servlet root cause")
+  void isClientAbortDetectsCauseChain() {
+    ClientAbortException abort = new ClientAbortException(new EOFException());
+
+    assertTrue(OAuth2Filter.isClientAbort(abort));
+    assertTrue(OAuth2Filter.isClientAbort(new RuntimeException("x", new IOException(abort))));
+    assertTrue(OAuth2Filter.isClientAbort(new ServletException("wrapped", abort)));
+    assertFalse(OAuth2Filter.isClientAbort(null));
+    assertFalse(OAuth2Filter.isClientAbort(new IOException("plain")));
+    assertFalse(OAuth2Filter.isClientAbort(new RuntimeException("plain")));
+
+    RuntimeException selfReferencing = new RuntimeException("loop");
+    selfReferencing.initCause(new IOException("inner", selfReferencing));
+    assertFalse(OAuth2Filter.isClientAbort(selfReferencing));
   }
 
   // ── doFilter: WWW-Authenticate header on 401 ─────────────────────────────
@@ -730,6 +865,10 @@ class OAuth2FilterTest {
 
   // ── ETP-6057: public API key attribution of the token lookup ──────────────
 
+  /** Columns of {@link #mockRow} that only some specs change. */
+  private String rowIdentityActive = "Y";
+  private Timestamp rowExpiresAt;
+
   /** Mocks the token lookup to answer one row with the given columns; no refusal unless set. */
   private void mockRow(String clientScopes, String tokenScopes, String isRevoked,
       String clientActive, String clientIdentifier, String roleClientId, String orgClientId) {
@@ -742,9 +881,11 @@ class OAuth2FilterTest {
       when(ps.executeQuery()).thenReturn(rs);
       when(rs.next()).thenReturn(true);
       when(rs.getString("is_revoked")).thenReturn(isRevoked);
-      when(rs.getTimestamp("expires_at")).thenReturn(null);
-      oAuth2UtilsMock.when(() -> OAuth2Utils.isTokenExpired(any())).thenReturn(false);
+      when(rs.getTimestamp("expires_at")).thenReturn(rowExpiresAt);
+      oAuth2UtilsMock.when(() -> OAuth2Utils.isTokenExpired(any()))
+          .thenReturn(rowExpiresAt != null);
       when(rs.getString("client_active")).thenReturn(clientActive);
+      when(rs.getString("identity_active")).thenReturn(rowIdentityActive);
       when(rs.getString("token_scopes")).thenReturn(tokenScopes);
       when(rs.getString("client_scopes")).thenReturn(clientScopes);
       when(rs.getString("ad_user_id")).thenReturn("u1");
@@ -986,6 +1127,61 @@ class OAuth2FilterTest {
   }
 
   @Nested
+  @DisplayName("inactive identity")
+  class InactiveIdentity {
+
+    @BeforeEach
+    void bearer() {
+      when(httpRequest.getMethod()).thenReturn("POST");
+      when(httpRequest.getHeader("Authorization")).thenReturn("Bearer tok");
+      oAuth2UtilsMock.when(() -> OAuth2Utils.hashToken("tok")).thenReturn("hashed-tok");
+    }
+
+    @ParameterizedTest(name = "identity column {0}")
+    @NullSource
+    @ValueSource(strings = "N")
+    @DisplayName("anything but Y is a 401 invalid_token that names no part, with no chain")
+    void isRefused(String column) throws Exception {
+      rowIdentityActive = column;
+      mockRow("neo:read", null, "N", "Y", "key-x", "ROLECLI", "ORGCLI");
+
+      filter.doFilter(httpRequest, httpResponse, filterChain);
+
+      verify(httpResponse).setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+      verify(filterChain, never()).doFilter(any(), any());
+      printWriter.flush();
+      JSONObject body = new JSONObject(responseBody.toString());
+      assertEquals("invalid_token", body.getString("error"));
+      String description = body.getString("error_description");
+      assertEquals("Invalid or expired token", description);
+      assertFalse(description.toLowerCase(Locale.ROOT)
+          .matches(".*(user|role|organization|tenant).*"), description);
+      assertEquals("key-x",
+          OAuth2Filter.checkToken("tok").refusedIdentity().get(OAuth2Filter.ATTR_KEY_ID));
+    }
+
+    @ParameterizedTest(name = "{3}")
+    @CsvSource({
+        "Y, Y, false, Token has been revoked",
+        "N, Y, true, Token expired",
+        "N, N, false, OAuth2 client is inactive"
+    })
+    @DisplayName("an earlier reason for refusal is the one answered")
+    void earlierRefusalsWin(String revoked, String clientActive, boolean expired,
+        String description) throws Exception {
+      rowIdentityActive = "N";
+      rowExpiresAt = expired ? new Timestamp(1L) : null;
+      mockRow("neo:read", null, revoked, clientActive, "key-x", "ROLECLI", "ORGCLI");
+
+      filter.doFilter(httpRequest, httpResponse, filterChain);
+
+      printWriter.flush();
+      assertEquals(description,
+          new JSONObject(responseBody.toString()).getString("error_description"));
+    }
+  }
+
+  @Nested
   @DisplayName("doFilter and public API keys (ETP-6057)")
   class DoFilterPublicKey {
 
@@ -1164,6 +1360,7 @@ class OAuth2FilterTest {
       oAuth2UtilsMock.when(() -> OAuth2Utils.isTokenExpired(any()))
           .thenReturn(false);
       when(rs.getString("client_active")).thenReturn("Y");
+      when(rs.getString("identity_active")).thenReturn("Y");
       when(rs.getString("token_scopes")).thenReturn(scopes);
       when(rs.getString("client_scopes")).thenReturn(null);
       when(rs.getString("ad_user_id")).thenReturn(userId);

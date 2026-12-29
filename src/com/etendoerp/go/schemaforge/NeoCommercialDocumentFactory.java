@@ -283,6 +283,10 @@ final class NeoCommercialDocumentFactory {
     // Carry over the header-level total discount percentage so TotalDiscountService
     // can materialize the matching ETGO_DTO discount line on the new invoice.
     invoice.setEtgoTotalDiscount(order.getEtgoTotalDiscount());
+    // ETP-6413: the header's accounting dimensions follow the order, as each line's already do
+    // (core's UpdateInvoiceLineInformation copies them from the order line, else its header).
+    invoice.setProject(order.getProject());
+    invoice.setCostcenter(order.getCostcenter());
     // ETP-4888: this header is built directly via OBProvider, bypassing the normal NEO CRUD
     // "new record" HTTP path that would otherwise resolve every declared contract.json
     // derivation (e.g. SII/SIF fields like etsgDateOperation/aeatsiiFechaRegCont). Fields

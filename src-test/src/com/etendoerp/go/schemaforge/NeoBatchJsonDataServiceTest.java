@@ -18,7 +18,9 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -57,6 +59,8 @@ import org.openbravo.service.json.DataToJsonConverter;
 import org.openbravo.service.json.JsonConstants;
 import org.openbravo.service.json.JsonToDataConverter;
 import org.openbravo.service.json.JsonUtils;
+
+import com.etendoerp.go.mcp.LogCapture;
 
 /**
  * Unit tests for NEO's write service: it persists like core's — committing a single write, leaving
@@ -332,6 +336,153 @@ class NeoBatchJsonDataServiceTest {
       JSONObject classification = NeoErrorResponses.classificationOf(
           result.getJSONObject(JsonConstants.RESPONSE_RESPONSE));
       assertEquals(NeoErrorClassifier.CODE_BUSINESS_RULE, classification.getString("code"));
+    }
+  }
+
+  /**
+   * ETP-6247: a row the save itself removed (the etabam observer orphan-deleted a contact's bank
+   * account through its partner's bag) is no longer in the database when the write re-reads it.
+   * Core dereferenced the missing object and failed with a NullPointerException, answered as an
+   * unexplained 500; it is now a keyed 422 worded from the catalog, answered through the same
+   * failure path (and so the same rollback) as any other failed write, without committing.
+   */
+  @Test
+  @DisplayName("a saved row the save removed is a keyed refusal, not a NullPointerException")
+  void savedRowRemovedBySaveIsAKeyedRefusal() throws Exception {
+    when(dal.get("Order", "A")).thenReturn(null);
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class);
+        MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+        MockedStatic<org.openbravo.erpCommon.utility.OBMessageUtils> msg =
+            mockStatic(org.openbravo.erpCommon.utility.OBMessageUtils.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      json.when(() -> JsonUtils.getAdditionalProperties(any())).thenReturn(Collections.emptyList());
+      json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_FAILURE);
+      msg.when(() -> org.openbravo.erpCommon.utility.OBMessageUtils.translateError(any(), any(),
+          any(), anyString())).thenReturn(new org.openbravo.erpCommon.utility.OBError());
+
+      JSONObject result = new JSONObject(service.update(params(), "{\"data\":{\"id\":\"A\"}}"));
+
+      JSONObject classification = NeoErrorResponses.classificationOf(
+          result.getJSONObject(JsonConstants.RESPONSE_RESPONSE));
+      assertNotNull(classification);
+      assertEquals(422, classification.getInt("status"));
+      assertEquals(NeoErrorClassifier.CODE_BUSINESS_RULE, classification.getString("code"));
+      assertEquals(NeoBatchJsonDataService.MSG_RECORD_REMOVED_ON_SAVE,
+          classification.getJSONArray("messageKeys").getString(0));
+      // No request language in a unit test: the English catalog words it, never the generic text.
+      assertEquals("The record could not be saved: a system process removed it while saving it.",
+          classification.getString("message"));
+      verify(dal, never()).commitAndClose();
+      verify(service, never()).doPostAction(any(), anyString(), any(), anyString());
+    }
+  }
+
+  @Test
+  @DisplayName("a saved row the save removed inside a batch is the same keyed refusal, not committed")
+  void savedRowRemovedInsideABatchIsAKeyedRefusal() throws Exception {
+    when(dal.get("Order", "A")).thenReturn(null);
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class);
+        MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+        MockedStatic<org.openbravo.erpCommon.utility.OBMessageUtils> msg =
+            mockStatic(org.openbravo.erpCommon.utility.OBMessageUtils.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_FAILURE);
+      msg.when(() -> org.openbravo.erpCommon.utility.OBMessageUtils.translateError(any(), any(),
+          any(), anyString())).thenReturn(new org.openbravo.erpCommon.utility.OBError());
+      BatchService.beginCallerOwnedTransaction();
+      JSONObject result;
+      try {
+        result = new JSONObject(service.update(params(), "{\"data\":{\"id\":\"A\"}}"));
+      } finally {
+        BatchService.endCallerOwnedTransaction();
+      }
+
+      JSONObject classification = NeoErrorResponses.classificationOf(
+          result.getJSONObject(JsonConstants.RESPONSE_RESPONSE));
+      assertEquals(422, classification.getInt("status"));
+      assertEquals(NeoBatchJsonDataService.MSG_RECORD_REMOVED_ON_SAVE,
+          classification.getJSONArray("messageKeys").getString(0));
+      verify(dal, never()).commitAndClose();
+    }
+  }
+
+  private Map<String, String> paramsWithTabAndWindow() {
+    Map<String, String> params = params();
+    params.put(JsonConstants.TAB_PARAMETER, "186");
+    params.put(JsonConstants.WINDOW_ID, "143");
+    return params;
+  }
+
+  @Test
+  @DisplayName("a failed update logs the entity, tab, window and record it was writing")
+  void failedUpdateLogsItsWriteContext() throws Exception {
+    when(fromJson.toBaseOBObject(any())).thenThrow(new NullPointerException("boom"));
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class);
+        MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+        LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_FAILURE);
+
+      service.update(paramsWithTabAndWindow(), "{\"data\":{\"id\":\"A\"}}");
+
+      String message = capture.events().get(0).getMessage().getFormattedMessage();
+      assertTrue(message.startsWith("Write failed: 500 server_error"), message);
+      assertTrue(message.contains("operation=PUT entity=Order tab=186 window=143 record=A"),
+          message);
+    }
+  }
+
+  @Test
+  @DisplayName("a failed delete logs the entity, tab, window and record it was removing")
+  void failedDeleteLogsItsWriteContext() throws Exception {
+    doThrow(new NullPointerException("boom")).when(dal).remove(bob);
+    try (MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class);
+        MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+        LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_FAILURE);
+
+      service.remove(paramsWithTabAndWindow());
+
+      String message = capture.events().get(0).getMessage().getFormattedMessage();
+      assertTrue(message.contains("operation=DELETE entity=Order tab=186 window=143 record=A"),
+          message);
+    }
+  }
+
+  @Test
+  @DisplayName("giving up on a dirty session does not put the request body in the exception")
+  void flushGiveUpMessageCarriesNoRequestContent() throws Exception {
+    when(dal.isSessionDirty()).thenReturn(true);
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class);
+        MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+        LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_FAILURE);
+      json.when(() -> JsonUtils.getAdditionalProperties(any()))
+          .thenReturn(Collections.emptyList());
+
+      service.update(params(), "{\"data\":{\"id\":\"A\",\"taxID\":\"B12345678\"}}");
+
+      Throwable thrown = capture.events().get(0).getThrown();
+      assertNotNull(thrown);
+      assertTrue(thrown.getMessage().contains("Infinite loop in flushing"));
+      assertFalse(capture.everything().contains("B12345678"));
+      assertFalse(thrown.getMessage().contains("taxID"));
     }
   }
 }

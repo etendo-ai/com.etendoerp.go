@@ -18,9 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -51,6 +49,7 @@ import org.openbravo.service.json.DefaultJsonDataService;
 import org.openbravo.service.json.JsonConstants;
 
 import com.etendoerp.go.common.BoundedJsonParser;
+import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
@@ -132,18 +131,6 @@ class NeoCrudHandler {
   static final String KEY_FIELD = "field";
   static final String KEY_HINT = "hint";
   static final String KEY_SEE_ALSO = "seeAlso";
-  private static final Set<String> CONTACTS_PRECREATE_BILLING_FIELDS = new HashSet<>(
-      Arrays.asList(
-          "priceList",
-          "paymentMethod",
-          "paymentTerms",
-          "account",
-          "customerBlocking",
-          "purchasePricelist",
-          "pOPaymentMethod",
-          "pOPaymentTerms",
-          "pOFinancialAccount",
-          "vendorBlocking"));
 
   private final NeoServlet servlet;
   private final NeoTelemetryService telemetryService;
@@ -204,7 +191,8 @@ class NeoCrudHandler {
     // with a different projection — and, since
     // ETP-5009, through the same customization read predicates
     // (NeoHandler#readPredicates), so it never offers a value only rows the
-    // list hides carry. The pre/post hooks still do not run for it.
+    // list hides carry, and since ETP-6832 through the list contributors'
+    // narrowing (custom-field filters). The pre/post hooks still do not run for it.
     if ("GET".equals(method) && queryParams != null
         && StringUtils.isNotBlank(queryParams.get(JsonConstants.DISTINCT_PARAMETER))) {
       servlet.writeResponse(response, handleDistinctFetch(adTab, queryParams, neoContext));
@@ -216,13 +204,23 @@ class NeoCrudHandler {
         return;
       }
       warnOnClientReadOnlyFields(neoContext);
+      if (!"POST".equals(method)) {
+        // ETP-6929: before any customization edits the body; read back by executeUpdate.
+        NeoMandatoryFieldValidator.rememberFieldsSentEmpty(neoContext);
+      }
     }
-    NeoResponse neoResponse = dispatchCrudRequest(entity, neoContext, request, response);
+    NeoResponse neoResponse;
+    try {
+      neoResponse = dispatchCrudRequest(entity, neoContext, request, response);
+    } finally {
+      NeoSlowRequestDetail.appendRemoveTiming(request, neoContext);
+    }
     if (neoResponse != null) {
       // Generic file export: when the GET carries export=csv or export=xlsx, stream the rows
       // the handler produced as a file attachment instead of the JSON envelope.
       if ("GET".equals(method)
-          && NeoCsvExportService.tryExport(neoResponse, queryParams, response)) {
+          && NeoCsvExportService.tryExport(neoResponse, queryParams,
+              response)) {
         return;
       }
       servlet.writeResponse(response, neoResponse);
@@ -231,12 +229,14 @@ class NeoCrudHandler {
 
   /**
    * Reads the HTTP request body, parses it as JSON, and returns a new NeoContext with the body
-   * attached. Returns null and sends a 400 error response if the body is malformed.
+   * attached. Returns null and sends a 400 error response if the body is malformed or larger than
+   * {@link NeoRequestBodyParser#MAX_JSON_BODY_BYTES} (ETP-4558: read through the capped reader, so
+   * a REST write is bounded before anything else looks at it).
    */
   private NeoContext parseAndAttachRequestBody(NeoContext neoContext,
       HttpServletRequest request, HttpServletResponse response) throws IOException {
     try {
-      String bodyStr = new String(request.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      String bodyStr = NeoRequestBodyParser.readRequestBody(request);
       if (StringUtils.isBlank(bodyStr)) {
         return neoContext;
       }
@@ -252,6 +252,9 @@ class NeoCrudHandler {
           .obContext(neoContext.getObContext())
           .endpointType(neoContext.getEndpointType())
           .build();
+    } catch (MalformedJsonException e) {
+      NeoRequestBodyParser.sendInvalidBody(servlet, response, e);
+      return null;
     } catch (Exception e) {
       servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
           "Invalid JSON body: " + e.getMessage());
@@ -295,24 +298,38 @@ class NeoCrudHandler {
   private NeoResponse dispatchCrudRequest(SFEntity entity, NeoContext neoContext,
       HttpServletRequest request, HttpServletResponse response) {
     if (NeoTelemetryService.isWriteMethod(neoContext.getHttpMethod())) {
-      return telemetryService.measureBackendOperation(neoContext,
-          () -> dispatchCrudRequestInternal(entity, neoContext, request, response));
+      long startedAt = System.nanoTime();
+      NeoResponse result = null;
+      try {
+        result = telemetryService.measureBackendOperation(neoContext,
+            () -> dispatchCrudRequestInternal(entity, neoContext, request, response));
+        return result;
+      } finally {
+        // ETP-6557: one business write event per REST write; a thrown write records an error.
+        NeoWriteUsage.recordResponse(neoContext.getSpecName(), neoContext.getEntityName(),
+            NeoWriteUsage.actionForMethod(neoContext.getHttpMethod()), result,
+            neoContext.getRecordId(), startedAt);
+      }
     }
     return dispatchCrudRequestInternal(entity, neoContext, request, response);
   }
 
   private NeoResponse dispatchCrudRequestInternal(SFEntity entity, NeoContext neoContext,
       HttpServletRequest request, HttpServletResponse response) {
-    // ETP-5785: before ANY customization — its handle() may persist on its own — and once per
-    // write. handleDefault does not repeat it. See NeoWritePreflight.
-    NeoResponse refusal = NeoWritePreflight.refusalFor(neoContext);
-    if (refusal != null) {
-      return refusal;
-    }
-    // ETP-5693: always through the hook pipeline, so an @NeoExtension on an entity without a
-    // Java_Qualifier runs on REST too (ETP-5415 removed this early return from batch/MCP only).
-    // handleWithDefaultStep falls back to handleDefault when nothing resolves.
-    return servlet.handleWithHooks(entity.getJavaQualifier(), neoContext, request, response);
+    // ETP-6584: the generic write contributors (custom field values) wrap the whole write, so
+    // their rows and the record commit or roll back together; a GET passes straight through.
+    return NeoWriteContributors.run(neoContext, () -> {
+      // ETP-5785: before ANY customization — its handle() may persist on its own — and once per
+      // write. handleDefault does not repeat it. See NeoWritePreflight.
+      NeoResponse refusal = NeoWritePreflight.refusalFor(neoContext);
+      if (refusal != null) {
+        return refusal;
+      }
+      // ETP-5693: always through the hook pipeline, so an @NeoExtension on an entity without a
+      // Java_Qualifier runs on REST too (ETP-5415 removed this early return from batch/MCP only).
+      // handleWithDefaultStep falls back to handleDefault when nothing resolves.
+      return servlet.handleWithHooks(entity.getJavaQualifier(), neoContext, request, response);
+    });
   }
 
   /**
@@ -368,6 +385,9 @@ class NeoCrudHandler {
 
       return executeJsonServiceAndBuildResponse(
           context, adTab, dalEntityName, fieldFilter, jsonService, params);
+    } catch (NeoRefusalException e) {
+      // ETP-6712: a list parameter core would splice into the HQL (NeoQueryParamGuard).
+      return e.getResponse();
     } catch (MissingRequiredFieldsException e) {
       // ETP-3894: structured 400 lists the missing fields so the UI can highlight them.
       return buildMissingRequiredFieldsResponse(e);
@@ -530,6 +550,15 @@ class NeoCrudHandler {
     }
 
     normalizeBooleanCriteria(params, dalEntityName);
+    if ("GET".equals(context.getHttpMethod())) {
+      // ETP-6828: before the guard below, which refuses a contributed leaf that is still there.
+      NeoContributedCriteria.rewrite(context, params);
+    }
+    // ETP-6712: NeoServlet already refused these for every REST request; checked again here, on
+    // the map core reads, for the callers that reach this without one. Before the server's own
+    // where clause and default sort are added: those are not the client's. Writes are checked too:
+    // their query params reach core in the same map, and no write needs these forms either.
+    NeoQueryParamGuard.requireAcceptable(params);
 
     String parentId = context.getQueryParams() != null
         ? context.getQueryParams().get(PARAM_PARENT_ID)
@@ -595,7 +624,11 @@ class NeoCrudHandler {
     String result;
     switch (context.getHttpMethod()) {
       case "GET":
-        result = jsonService.fetch(params);
+        try {
+          result = NeoReadPredicates.fetchRead(context, jsonService, params);
+        } catch (NeoRefusalException e) {
+          return e.getResponse();
+        }
         break;
       case "POST": {
         NeoResponse earlyError = validatePostRequest(context);
@@ -634,9 +667,18 @@ class NeoCrudHandler {
         result = executeUpdate(context, dalEntityName, fieldFilter, jsonService, params);
         break;
       }
-      case METHOD_DELETE:
-        result = jsonService.remove(params);
+      case METHOD_DELETE: {
+        // follow-up: Core remove timing in the slow-request detail of MCP and batch deletes
+        long removeStartedAt = System.nanoTime();
+        try {
+          result = jsonService.remove(params);
+        } finally {
+          // ETP-6750: only recorded; the slow-request detail reads it (NeoSlowRequestDetail).
+          context.setAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE,
+              (System.nanoTime() - removeStartedAt) / 1_000_000L);
+        }
         break;
+      }
       default:
         return NeoResponse.error(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
             "Unsupported method: " + context.getHttpMethod());
@@ -728,7 +770,11 @@ class NeoCrudHandler {
     String updated = body.optString(FIELD_UPDATED, null);
     if (StringUtils.isBlank(updated) || "null".equals(updated)) {
       NeoWriteRefusalLog.missingUpdated(context, FIELD_UPDATED);
-      return buildMissingUpdatedResponse();
+      return buildUpdatedTokenRefusal(true);
+    }
+    if (!NeoRecordVersion.isWellFormedToken(updated)) {
+      NeoWriteRefusalLog.invalidUpdated(context, FIELD_UPDATED, updated);
+      return buildUpdatedTokenRefusal(false);
     }
     return null;
   }
@@ -775,7 +821,8 @@ class NeoCrudHandler {
       "This record was modified by someone else after you read it. Your changes were not saved.";
 
   /**
-   * ETP-5073 / DOC-04: the structured 400 returned when an update omits {@code updated}.
+   * ETP-5073 / DOC-04: the structured 400 returned when an update omits {@code updated}
+   * ({@code missing}), or, since ETP-6561, sends one that is not a timestamp.
    *
    * <p>Uses the flat IMP-5 shape (status/error/detail/hint/seeAlso) that
    * {@link NeoReadOnlyFieldResponse#build(ReadOnlyFieldRejectedException)} also emits, so an MCP
@@ -785,27 +832,37 @@ class NeoCrudHandler {
    * existing caller and error-mapping layer already handles — the machine-readable code, not the
    * number, is what tells this apart from other 400s.
    */
-  private NeoResponse buildMissingUpdatedResponse() {
+  private NeoResponse buildUpdatedTokenRefusal(boolean missing) {
+    // ETP-6561: a token that is present but not a timestamp gets its own discriminator. Refused
+    // before the concurrency check, which could not run on it, and before core, which would then
+    // fail on the same value with a generic error.
+    String error = missing ? "missing_updated" : "invalid_updated";
     try {
       JSONObject errorObj = new JSONObject();
       errorObj.put(KEY_STATUS, HttpServletResponse.SC_BAD_REQUEST);
-      errorObj.put(KEY_ERROR, "missing_updated");
-      errorObj.put(KEY_DETAIL, "Updates must carry the '" + FIELD_UPDATED + "' value of the record"
-          + " as it was read, so the concurrency check can verify nobody else changed it in the"
-          + " meantime. The field is absent or null, so this write was refused rather than allowed"
-          + " to silently overwrite a concurrent edit.");
+      errorObj.put(KEY_ERROR, error);
+      errorObj.put(KEY_DETAIL, missing
+          ? "Updates must carry the '" + FIELD_UPDATED + "' value of the record as it was read, so"
+              + " the concurrency check can verify nobody else changed it in the meantime. The"
+              + " field is absent or null, so this write was refused rather than allowed to"
+              + " silently overwrite a concurrent edit."
+          : "The '" + FIELD_UPDATED + "' value is not a timestamp. Updates must carry the '"
+              + FIELD_UPDATED + "' value of the record exactly as it was read.");
       errorObj.put(KEY_FIELD, FIELD_UPDATED);
       errorObj.put(KEY_HINT, "Re-read the record (GET the same URL, or etendo_get) and send back the"
-          + " '" + FIELD_UPDATED + "' value it returns, verbatim and unmodified, alongside the"
-          + " fields you are changing.");
+          + " '" + FIELD_UPDATED + "' value it returns, verbatim and unmodified"
+          + (missing ? ", alongside the fields you are changing." : ". Never invent it."));
       errorObj.put(KEY_SEE_ALSO, "docs(topic:\"updating records\")");
       return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, errorObj);
     } catch (Exception fallback) {
-      log.warn("Could not build missing_updated body: {}", fallback.getMessage());
-      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST,
-          "Updates require the '" + FIELD_UPDATED + "' value of the record as it was read");
+      log.warn("Could not build {} body: {}", error, fallback.getMessage());
+      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, missing
+          ? "Updates require the '" + FIELD_UPDATED + "' value of the record as it was read"
+          : "The '" + FIELD_UPDATED + "' value is not a timestamp");
     }
   }
+
+
 
 
   /**
@@ -972,7 +1029,11 @@ class NeoCrudHandler {
     // (currency-typed property of the line or of its parent) and only when an amount is derived.
     NeoCommercialLinePolicy.injectCommercialAmounts(filteredBody,
         NeoCurrencyPrecision.forWrite(adTab, filteredBody, null));
-    stripContactsPreCreateBillingDefaults(filteredBody, context, adTab);
+    // ETP-6481: the customization's last word on the filtered body (see the hook's javadoc).
+    // ETP-6822: the contacts pre-create billing strip moved there (BusinessPartnerHandler).
+    if (handler != null) {
+      handler.completeFilteredWrite(context, filteredBody);
+    }
     // Coerce String primitives injected by injectMandatoryDefaults to their correct Java types.
     // Utility.getDefault() always returns String; JsonToDataConverter has no String→BigDecimal/
     // Integer/Boolean path and falls through to return value, causing OBDal type mismatches.
@@ -1082,27 +1143,6 @@ class NeoCrudHandler {
     }
   }
 
-  // Pending: move to the @NeoExtension of each entity that needs it (contacts/businessPartner)
-  // through a NeoHandler hook to strip after default injection; kept here until that hook exists
-  // (ETP-6206, skill neo-extension-migration).
-  private void stripContactsPreCreateBillingDefaults(JSONObject body, NeoContext context, Tab adTab) {
-    if (body == null || context == null || adTab == null) {
-      return;
-    }
-    if (!("contacts".equalsIgnoreCase(context.getSpecName())
-        && "businessPartner".equals(context.getEntityName())
-        && adTab.getTabLevel() != null
-        && adTab.getTabLevel() == 0)) {
-      return;
-    }
-
-    for (String key : CONTACTS_PRECREATE_BILLING_FIELDS) {
-      body.remove(key);
-      body.remove(key + "$_identifier");
-    }
-  }
-
-
   /**
    * Executes the PUT/PATCH (update) JSON service operation and returns the raw result string.
    */
@@ -1160,6 +1200,22 @@ class NeoCrudHandler {
     // ETP-5703: rounded to the document currency's standard precision (see executePostCreate).
     NeoCommercialLinePolicy.injectCommercialAmounts(filteredBody,
         NeoCurrencyPrecision.forWrite(context.getAdTab(), filteredBody, context.getRecordId()));
+    // ETP-6481: the customization's last word on the filtered body (see the hook's javadoc).
+    // Resolved statically, as in executePostCreate.
+    NeoHandler handler = NeoHandlerLookup.forEntity(context.getSfEntity(),
+        NeoServletSupport::lookupHandler);
+    if (handler != null) {
+      handler.completeFilteredWrite(context, filteredBody);
+    }
+    // ETP-6929: a mandatory field that holds a value cannot be cleared, whether or not the table
+    // allows NULL. Last, so a value the customization or a callout filled in is accepted.
+    List<String> cleared = NeoMandatoryFieldValidator.findClearedMandatoryFields(context,
+        filteredBody, fieldFilter);
+    if (!cleared.isEmpty()) {
+      // Nothing the pre-hook changed may outlive a refused update.
+      NeoErrorResponses.rollbackUnlessBatchOwned();
+      throw new MissingRequiredFieldsException(cleared);
+    }
     // ETP-4531: re-apply accountingDate now that filtering (which stripped it, correctly, as a
     // read-only field the CLIENT should never write directly) has run. Each header handler's
     // handle() pre-hook (e.g. AbstractInvoiceHeaderHandler#mirrorAccountingDate) mirrors the
@@ -1245,6 +1301,9 @@ class NeoCrudHandler {
    * filters) now narrows the values too, so a dropdown offers only values present in the current
    * view. The caller drops the filtered field's own condition to keep its alternatives listed.
    *
+   * <p>ETP-6832: the {@link NeoListContributor}s narrow it as they narrow the list page
+   * ({@link NeoListContributor#listNarrowing}), so a custom-field filter narrows the values too.
+   *
    * @param context the request context, from which the params and the customization are resolved
    */
   private NeoResponse handleDistinctFetch(Tab adTab, Map<String, String> queryParams,
@@ -1313,9 +1372,14 @@ class NeoCrudHandler {
 
       Map<String, Object> searchParams = searchPredicate == null ? null
           : Map.of("search", "%" + search.toLowerCase() + "%");
+      // ETP-6832: a list contributor that narrows the list page by its own parameters (custom-field
+      // filters) narrows the values too; a parameter it refuses is answered below as is.
+      NeoListNarrowing narrowing = NeoListNarrowing.of(searchPredicate, searchParams)
+          .and(NeoListContributors.listNarrowing(context));
       // fetch one extra row to detect hasMore
-      List<Object> results = NeoListAggregateQuery.forParams(params)
-          .distinctValues(projection, searchPredicate, searchParams, startRow, pageSize + 1);
+      List<Object> results = NeoListAggregateQuery.forParams(params, context)
+          .distinctValues(projection, narrowing.getPredicate(),
+              narrowing.getPredicate() == null ? null : narrowing.getParams(), startRow, pageSize + 1);
       boolean hasMore = results.size() > pageSize;
       List<Object> page = hasMore ? new ArrayList<>(results.subList(0, pageSize)) : results;
 
@@ -1329,6 +1393,9 @@ class NeoCrudHandler {
       JSONObject envelope = new JSONObject();
       envelope.put("response", payload);
       return NeoResponse.ok(envelope);
+    } catch (NeoRefusalException e) {
+      // ETP-6712: a list parameter core would splice into the HQL (NeoQueryParamGuard).
+      return e.getResponse();
     } catch (Exception e) {
       log.error("Distinct fetch failed for {} / {}: {}",
           dalEntityName, resolvedProperty, e.getMessage(), e);

@@ -544,4 +544,18 @@ public class FinancialAccountCountrySupportTest {
     body.put("iBAN", VALID_ES_IBAN);
     assertFalse(FinancialAccountCountrySupport.isExplicitClear(body, "iBAN"));
   }
+
+  @Test
+  public void countryOrNullSkipsLoaderForBlankAndUsesItOtherwise() {
+    Country country = mock(Country.class);
+    java.util.function.Function<String, Country> loader = id -> {
+      if ("ES".equals(id)) {
+        return country;
+      }
+      throw new AssertionError("loader must not be called for " + id);
+    };
+    assertNull(FinancialAccountCountrySupport.countryOrNull(null, loader));
+    assertNull(FinancialAccountCountrySupport.countryOrNull("  ", loader));
+    assertSame(country, FinancialAccountCountrySupport.countryOrNull("ES", loader));
+  }
 }

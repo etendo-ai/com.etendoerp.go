@@ -20,12 +20,10 @@ package com.etendoerp.go.schemaforge;
 import java.math.BigDecimal;
 import java.time.DateTimeException;
 import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -55,7 +53,9 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * The SQL each subclass ends up running is byte-for-byte the text it ran before this base existed.
  *
  * <p>Org scoping is an org TREE here ({@code ad_isorgincluded}), unlike the exact-match sibling
- * reports — see {@link BalanceSheetReportHandler}'s class javadoc.
+ * reports — see {@link BalanceSheetReportHandler}'s class javadoc. It is evaluated over the
+ * client's {@code ad_org} rows and turned into an {@code fa.ad_org_id IN (...)} list, so its cost
+ * does not grow with the number of accounting lines (ETP-6147).
  *
  * <p>Not a bean (abstract, no {@code @Named}) — see {@link AbstractSqlReportHandler}.
  */
@@ -75,13 +75,12 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
       BREAKDOWN_QUARTER);
   /** Most columns a breakdown may produce: two years of months. Each column is one more query. */
   static final int MAX_BREAKDOWN_PERIODS = 24;
-  private static final DateTimeFormatter MONTH_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM");
 
   private static final String DEFAULT_ACCOUNT_LEVEL = "C";
   private static final List<String> ACCOUNT_LEVELS = List.of("C", "D", "E", "S");
 
   /** The {@code SUM(...)} expression both amount columns fall back to when not comparing. */
-  private static final String NO_REFERENCE_AMOUNT = "0";
+  static final String NO_REFERENCE_AMOUNT = "0";
 
   // -------------------------------------------------------------------------
   // Hooks
@@ -99,6 +98,22 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
    * the range into month or quarter columns. A snapshot has neither: its only bound is the year.</p>
    */
   abstract boolean hasLowerDateBounds();
+
+  /**
+   * Whether {@code breakdown} is honoured (ETP-6292). A period report has it with its date bounds;
+   * a snapshot overrides this and {@link #slicePeriods} to give each column its own end date.
+   */
+  boolean supportsBreakdown() {
+    return hasLowerDateBounds();
+  }
+
+  /**
+   * How each breakdown column is queried: by default the slice's own dates, with no year. A
+   * {@code null} result for a slice is a 400 {@code breakdown_no_fiscal_year}.
+   */
+  Function<LocalDate[], Period> slicePeriods(TreeQuery q) {
+    return slice -> new Period(null, PARAM_DATE_FROM, PARAM_DATE_TO, "", slice[0], slice[1]);
+  }
 
   /**
    * One {@code SUM} CASE over {@code fa.amtacctdr - fa.amtacctcr} for one period: the year named by
@@ -146,8 +161,8 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
                 + "postings are used. Default: the organization's general ledger."),
         NeoReportParam.optional(PARAM_ORG_ID, NeoReportParam.TYPE_STRING,
             "Organization id to report on. Filters that organization AND every descendant in its "
-                + "org tree (unlike the exact-match orgId of generate_report_trial_balance / "
-                + "generate_report_journal_entries). Default: the session's current organization. "
+                + "org tree (unlike the exact-match orgId of the report-trial-balance / "
+                + "report-journal-entries reports). Default: the session's current organization. "
                 + "Pass an empty string to report on every organization of the client instead."),
         NeoReportParam.optional(PARAM_DATE_FROM, NeoReportParam.TYPE_DATE, dateFromDescription),
         NeoReportParam.optional(PARAM_DATE_TO, NeoReportParam.TYPE_DATE, dateToDescription),
@@ -208,9 +223,9 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
       return referenceError;
     }
 
-    String breakdown = hasLowerDateBounds() ? body.optString(PARAM_BREAKDOWN, BREAKDOWN_NONE)
+    String breakdown = supportsBreakdown() ? body.optString(PARAM_BREAKDOWN, BREAKDOWN_NONE)
         : BREAKDOWN_NONE;
-    NeoResponse breakdownError = validateBreakdown(breakdown, compareTo);
+    NeoResponse breakdownError = validateBreakdown(body, breakdown, compareTo);
     if (breakdownError != null) {
       return breakdownError;
     }
@@ -244,17 +259,23 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
     List<AccountReportTree.NodeRow> nodeRows = queryNodeRows(query);
     List<AccountReportTree.OperandRow> operandRows = queryOperandRows(clientId, acctSchemaId);
 
+    AccountTreeBreakdown.Columns columns = new AccountTreeBreakdown.Columns();
+    if (!BREAKDOWN_NONE.equals(breakdown)) {
+      NeoResponse breakdownRangeError = readColumns(query, body, breakdown, accountLevel,
+          operandRows, columns);
+      if (breakdownRangeError != null) {
+        return breakdownRangeError;
+      }
+    }
+
     List<AccountReportTree.OutputRow> tree = AccountReportTree.build(nodeRows, operandRows,
-        accountLevel, showOnlyWithValue);
+        accountLevel, showOnlyWithValue, columns.nodesWithValue);
 
     JSONArray data = buildDataArray(tree, compareTo);
     JSONObject meta = buildMeta(query, accountLevel, showOnlyWithValue);
     if (!BREAKDOWN_NONE.equals(breakdown)) {
-      NeoResponse breakdownRangeError = addBreakdown(query, breakdown, accountLevel, operandRows,
-          tree, data, meta);
-      if (breakdownRangeError != null) {
-        return breakdownRangeError;
-      }
+      AccountTreeBreakdown.write(new AccountTreeBreakdown.Output(tree, data, meta), breakdown,
+          columns.slices, columns.amounts);
     }
     return reportResponse(data, data.length(), meta);
   }
@@ -292,7 +313,7 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
     return null;
   }
 
-  private static LocalDate parseOptionalDate(JSONObject body, String paramName) {
+  static LocalDate parseOptionalDate(JSONObject body, String paramName) {
     String raw = body.optString(paramName, "");
     return raw.isEmpty() ? null : LocalDate.parse(raw, DATE_FORMATTER);
   }
@@ -321,16 +342,22 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
     return null;
   }
 
-  private static NeoResponse validateBreakdown(String breakdown, boolean compareTo) {
-    if (!BREAKDOWNS.contains(breakdown)) {
-      return actionableError(400, "breakdown_invalid",
-          "breakdown '" + breakdown + "' is not one of none, month, quarter.",
-          "Use none (one total column), month or quarter.");
+  /**
+   * The breakdown value and its combinations. A snapshot ignores {@code dateFrom}, except as the
+   * first column of a breakdown (ETP-6292), so only then is it validated.
+   */
+  private NeoResponse validateBreakdown(JSONObject body, String breakdown, boolean compareTo) {
+    NeoResponse invalid = AccountTreeBreakdown.invalidError(breakdown);
+    if (invalid != null) {
+      return invalid;
     }
     if (compareTo && !BREAKDOWN_NONE.equals(breakdown)) {
       return actionableError(400, "breakdown_with_compare",
           "breakdown cannot be combined with compareTo.",
           "Ask for the breakdown and the comparison in two calls.");
+    }
+    if (!BREAKDOWN_NONE.equals(breakdown) && !hasLowerDateBounds()) {
+      return validateOptionalDate(body, PARAM_DATE_FROM);
     }
     return null;
   }
@@ -393,7 +420,7 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
     final LocalDate from;
     final LocalDate to;
 
-    private Period(String yearParam, String fromParam, String toParam, String yearId,
+    Period(String yearParam, String fromParam, String toParam, String yearId,
         LocalDate from, LocalDate to) {
       this.yearParam = yearParam;
       this.fromParam = fromParam;
@@ -448,11 +475,15 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
    * every value is a real bind parameter, never string-concatenated; (2) the {@code ('__X__' = ''
    * OR ...)} optional-filter pattern is replaced with conditional SQL construction (see {@link
    * #amountCase}); (3) the org filter keeps the contract's own {@code ad_isorgincluded} org-TREE
-   * semantics, only omitted entirely when {@code orgId} is blank.
+   * semantics, only omitted entirely when {@code orgId} is blank. The function runs once per org of
+   * the client, never once per {@code fact_acct} line (ETP-6147): the line-level form made the
+   * report scan every line of the client, and is what the contracts used before.
    */
   private String buildNodeSql(TreeQuery q) {
     String orgFilter = q.orgId.isEmpty() ? "" :
-        "    AND ad_isorgincluded(fa.ad_org_id, :orgId, fa.ad_client_id) <> -1 ";
+        "    AND fa.ad_org_id IN (SELECT o.ad_org_id FROM ad_org o "
+        + "WHERE o.ad_client_id IN (:clientId, '0') "
+        + "AND ad_isorgincluded(o.ad_org_id, :orgId, :clientId) <> -1) ";
 
     String mainCase = amountCase(q.period);
     String refCase = q.compareTo ? amountCase(q.reference) : NO_REFERENCE_AMOUNT;
@@ -661,109 +692,47 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
   // -------------------------------------------------------------------------
 
   /**
-   * Adds one amount per month or quarter to every row: {@code byPeriod} maps each column's key to
-   * the row's amount over that slice of the range, and {@code meta.periods} lists the columns in
-   * order ({@code key}, {@code dateFrom}, {@code dateTo}). The range is the request's dates, a
-   * missing one taken from the year's own period bounds. Each slice is the same report run over
-   * its dates, with every row kept, so a row of the total always has a value in every column.
+   * Reads one amount per month or quarter for every row into {@code out}. The range is the
+   * request's dates, a missing one taken from the year's own period bounds. Each slice is the same
+   * report run over {@link #slicePeriods}, with every row kept, so a row of the total has a value
+   * in every column and a row with a value in any column is listed even if its total is zero, as
+   * in the SPA.
    *
-   * @return a 400 when the range is empty, inverted or longer than {@link #MAX_BREAKDOWN_PERIODS}
-   *     slices; {@code null} once {@code data} and {@code meta} carry the breakdown
+   * @return a 400 when the range is empty, inverted, longer than {@link #MAX_BREAKDOWN_PERIODS}
+   *     slices or has a column with no fiscal year; {@code null} once {@code out} carries it
    */
-  private NeoResponse addBreakdown(TreeQuery q, String breakdown, String accountLevel,
-      List<AccountReportTree.OperandRow> operandRows, List<AccountReportTree.OutputRow> tree,
-      JSONArray data, JSONObject meta) throws JSONException {
-    LocalDate[] yearBounds = q.period.from == null || q.period.to == null
-        ? queryYearBounds(q.period.yearId) : new LocalDate[2];
-    LocalDate from = q.period.from != null ? q.period.from : yearBounds[0];
-    LocalDate to = q.period.to != null ? q.period.to : yearBounds[1];
-    if (from == null || to == null || from.isAfter(to)) {
-      return actionableError(400, "breakdown_range_invalid",
-          "The report range " + formatOrEmpty(from) + " to " + formatOrEmpty(to)
-              + " cannot be split into periods.",
-          "Pass dateFrom on or before dateTo, or a yearId whose periods exist.");
+  private NeoResponse readColumns(TreeQuery q, JSONObject body, String breakdown,
+      String accountLevel, List<AccountReportTree.OperandRow> operandRows,
+      AccountTreeBreakdown.Columns out) {
+    LocalDate[] range = AccountTreeBreakdown.range(q,
+        hasLowerDateBounds() ? q.period.from : parseOptionalDate(body, PARAM_DATE_FROM));
+    NeoResponse rangeError = AccountTreeBreakdown.rangeError(range[0], range[1]);
+    if (rangeError != null) {
+      return rangeError;
     }
-    List<LocalDate[]> slices = slices(from, to, BREAKDOWN_MONTH.equals(breakdown) ? 1 : 3);
-    if (slices.size() > MAX_BREAKDOWN_PERIODS) {
-      return actionableError(400, "breakdown_too_many_periods",
-          "A " + breakdown + " breakdown of " + formatOrEmpty(from) + " to " + formatOrEmpty(to)
-              + " has " + slices.size() + " periods; at most " + MAX_BREAKDOWN_PERIODS
-              + " are allowed.",
-          "Narrow dateFrom/dateTo, or use quarter instead of month.");
+    out.slices.addAll(AccountTreeBreakdown.slicesFor(breakdown, range[0], range[1]));
+    NeoResponse countError = AccountTreeBreakdown.countError(range, breakdown, out.slices.size(),
+        MAX_BREAKDOWN_PERIODS);
+    if (countError != null) {
+      return countError;
     }
-
-    JSONArray periods = new JSONArray();
-    List<Map<String, BigDecimal>> amounts = new ArrayList<>();
-    for (LocalDate[] slice : slices) {
-      periods.put(new JSONObject().put("key", sliceKey(slice))
-          .put(PARAM_DATE_FROM, formatOrEmpty(slice[0]))
-          .put(PARAM_DATE_TO, formatOrEmpty(slice[1])));
-      TreeQuery sliceQuery = new TreeQuery(q.clientId, q.orgId, q.acctSchemaId,
-          new Period(null, PARAM_DATE_FROM, PARAM_DATE_TO, "", slice[0], slice[1]), false,
-          q.reference);
-      Map<String, BigDecimal> byRow = new HashMap<>();
-      for (AccountReportTree.OutputRow row : AccountReportTree.build(queryNodeRows(sliceQuery),
-          operandRows, accountLevel, false)) {
-        byRow.put(rowKey(row), row.amount);
+    Function<LocalDate[], Period> slicePeriod = slicePeriods(q);
+    List<Period> periods = new ArrayList<>();
+    for (LocalDate[] slice : out.slices) {
+      Period p = slicePeriod.apply(slice);
+      if (p == null) {
+        return AccountTreeBreakdown.noFiscalYearError(slice);
       }
-      amounts.add(byRow);
+      periods.add(p);
     }
-
-    for (int i = 0; i < tree.size(); i++) {
-      JSONObject byPeriod = new JSONObject();
-      String key = rowKey(tree.get(i));
-      for (int s = 0; s < slices.size(); s++) {
-        byPeriod.put(periods.getJSONObject(s).getString("key"),
-            amounts.get(s).getOrDefault(key, BigDecimal.ZERO));
-      }
-      data.getJSONObject(i).put("byPeriod", byPeriod);
+    for (Period p : periods) {
+      out.add(AccountReportTree.build(queryNodeRows(new TreeQuery(q.clientId, q.orgId,
+          q.acctSchemaId, p, false, q.reference)), operandRows, accountLevel, false));
     }
-    meta.put(PARAM_BREAKDOWN, breakdown);
-    meta.put("periods", periods);
     return null;
   }
 
-  /**
-   * Splits {@code from..to} (both inclusive) into consecutive slices of {@code months} calendar
-   * months, counted from {@code from}'s month: a quarter breakdown of a July-June year gives
-   * July-September first. The first and last slices are clipped to the range.
-   */
-  static List<LocalDate[]> slices(LocalDate from, LocalDate to, int months) {
-    List<LocalDate[]> slices = new ArrayList<>();
-    LocalDate blockStart = from.withDayOfMonth(1);
-    while (!blockStart.isAfter(to)) {
-      LocalDate blockEnd = blockStart.plusMonths(months).minusDays(1);
-      slices.add(new LocalDate[] { blockStart.isBefore(from) ? from : blockStart,
-          blockEnd.isAfter(to) ? to : blockEnd });
-      blockStart = blockStart.plusMonths(months);
-    }
-    return slices;
-  }
-
-  /** {@code 2026-07} for a slice within one month, {@code 2026-07/2026-09} otherwise. */
-  static String sliceKey(LocalDate[] slice) {
-    String start = slice[0].format(MONTH_FORMATTER);
-    String end = slice[1].format(MONTH_FORMATTER);
-    return start.equals(end) ? start : start + "/" + end;
-  }
-
-  private static String rowKey(AccountReportTree.OutputRow row) {
-    return row.nodeId + '\u0000' + (row.group == null ? "" : row.group) + '\u0000'
-        + row.isFormula;
-  }
-
-  /** The year's first period start and last period end; {@code null}s when it has no periods. */
-  private static LocalDate[] queryYearBounds(String yearId) {
-    Object[] bounds = (Object[]) OBDal.getInstance().getSession()
-        .createNativeQuery("SELECT MIN(p.startdate), MAX(p.enddate) FROM c_period p "
-            + "WHERE p.c_year_id = :yearId")
-        .setParameter(PARAM_YEAR_ID, yearId)
-        .uniqueResult();
-    return new LocalDate[] { toLocalDate(bounds == null ? null : bounds[0]),
-        toLocalDate(bounds == null ? null : bounds[1]) };
-  }
-
-  private static LocalDate toLocalDate(Object value) {
+  static LocalDate toLocalDate(Object value) {
     String iso = toIsoDate(value);
     return iso.isEmpty() ? null : LocalDate.parse(iso, DATE_FORMATTER);
   }

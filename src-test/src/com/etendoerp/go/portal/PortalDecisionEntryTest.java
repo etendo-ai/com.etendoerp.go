@@ -25,6 +25,7 @@ import static org.junit.Assert.assertSame;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -38,9 +39,12 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
@@ -79,6 +83,10 @@ public class PortalDecisionEntryTest {
   private static final String ORG_ID = "ORG-1";
   private static final String BP_ID = "BP-1";
   private static final String TOKEN = "raw-portal-token";
+  private static final String SYSTEM_ID = "0";
+  /** Where a write ran: as System, or in the request's own context. */
+  private static final String AS_SYSTEM = "system";
+  private static final String AS_REQUEST = "request";
 
   private MockedStatic<PortalLinkDal> dal;
   private MockedStatic<OBContext> obContext;
@@ -177,9 +185,12 @@ public class PortalDecisionEntryTest {
       boolean added = (Boolean) c[1];
       assertEquals(added, body.has(PortalDecisionEntry.FIELD_PORTAL_TOKEN));
       assertEquals(added, body.has(PortalDecisionEntry.FIELD_QUOTATION_ID));
+      assertEquals(added, body.has(PortalDecisionEntry.FIELD_CLIENT_ID));
       if (added) {
         assertEquals(TOKEN, body.getString(PortalDecisionEntry.FIELD_PORTAL_TOKEN));
         assertEquals(QUOTATION_ID, body.getString(PortalDecisionEntry.FIELD_QUOTATION_ID));
+        // QA CP-43: the tenant, so the landing opens /portal/{clientId} without the token.
+        assertEquals(CLIENT_ID, body.getString(PortalDecisionEntry.FIELD_CLIENT_ID));
       }
     }
   }
@@ -200,7 +211,29 @@ public class PortalDecisionEntryTest {
 
   @Test
   public void mintChainsAConfirmedDecisionLinkToTheDecisionsLinkAndCommits() {
+    // ETP-6732: the request may carry another tenant's Etendo session; the row is written as
+    // System and the request's own context is put back afterwards.
+    OBContext requestContext = mock(OBContext.class);
+    AtomicReference<String> current = trackContext(requestContext);
+    List<String> writtenAs = new ArrayList<>();
+    dal.when(() -> PortalLinkDal.insertPending(any())).thenAnswer(inv -> {
+      writtenAs.add(current.get());
+      return null;
+    });
+    dal.when(() -> PortalLinkDal.confirm(any(), any(), any(), any())).thenAnswer(inv -> {
+      writtenAs.add(current.get());
+      return null;
+    });
+    // The commit too: it flushes the row, so it must not run back in the request's context.
+    doAnswer(inv -> {
+      writtenAs.add(current.get());
+      return null;
+    }).when(sessionHandler).commitAndStart();
+
     String token = entry().mint(DECISION_LINK_ID, QUOTATION_ID);
+
+    assertEquals(Arrays.asList(AS_SYSTEM, AS_SYSTEM, AS_SYSTEM), writtenAs);
+    assertEquals(AS_REQUEST, current.get());
 
     PortalLinkDal.NewLink inserted = lastInsertedLink();
     PortalLink source = decisionLink("ROOT-1");
@@ -222,7 +255,8 @@ public class PortalDecisionEntryTest {
     dal.verify(() -> PortalLinkDal.confirm(newRow, Date.from(NOW), Date.from(NOW.plus(TTL)),
         null));
     verify(sessionHandler).commitAndStart();
-    obContext.verify(OBContext::restorePreviousMode);
+    // mint's own admin-mode scope and the System write's, both left.
+    obContext.verify(OBContext::restorePreviousMode, times(2));
   }
 
   @Test
@@ -269,6 +303,8 @@ public class PortalDecisionEntryTest {
 
   @Test
   public void aFailedMintRollsBackAndAnswersNull() {
+    // A request carrying a session's context, so the write goes through the System switch.
+    trackContext(mock(OBContext.class));
     dal.when(() -> PortalLinkDal.insertPending(any()))
         .thenThrow(new IllegalStateException("could not flush"));
 
@@ -276,7 +312,8 @@ public class PortalDecisionEntryTest {
 
     verify(obDal).rollbackAndClose();
     verify(sessionHandler, never()).commitAndStart();
-    obContext.verify(OBContext::restorePreviousMode);
+    // A failed System write still leaves both admin-mode scopes.
+    obContext.verify(OBContext::restorePreviousMode, times(2));
   }
 
   // ── body ────────────────────────────────────────────────────────────────────
@@ -364,6 +401,25 @@ public class PortalDecisionEntryTest {
 
   // ── fixtures ────────────────────────────────────────────────────────────────
 
+  /**
+   * Makes {@code requestContext} the request's context and follows the switches to System and
+   * back; the answer reads {@link #AS_SYSTEM} or {@link #AS_REQUEST}.
+   */
+  private AtomicReference<String> trackContext(OBContext requestContext) {
+    AtomicReference<String> current = new AtomicReference<>(AS_REQUEST);
+    obContext.when(OBContext::getOBContext).thenReturn(requestContext);
+    obContext.when(() -> OBContext.setOBContext(SYSTEM_ID, SYSTEM_ID, SYSTEM_ID, SYSTEM_ID))
+        .thenAnswer(inv -> {
+          current.set(AS_SYSTEM);
+          return null;
+        });
+    obContext.when(() -> OBContext.setOBContext(requestContext)).thenAnswer(inv -> {
+      current.set(AS_REQUEST);
+      return null;
+    });
+    return current;
+  }
+
   private PortalDecisionEntry entry() {
     return new PortalDecisionEntry(linkService, clock());
   }
@@ -388,6 +444,7 @@ public class PortalDecisionEntryTest {
       String reasonText) {
     PortalDecisionService.Decision decision = new PortalDecisionService.Decision();
     decision.linkId = DECISION_LINK_ID;
+    decision.clientId = CLIENT_ID;
     decision.quotationId = QUOTATION_ID;
     decision.action = action;
     decision.reasonCode = reasonCode;

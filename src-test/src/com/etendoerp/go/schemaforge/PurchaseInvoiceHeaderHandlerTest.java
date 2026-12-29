@@ -26,6 +26,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -46,6 +47,7 @@ import javax.servlet.http.HttpServletResponse;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.Session;
 import org.hibernate.criterion.Criterion;
 import org.junit.Rule;
 import org.junit.Test;
@@ -58,6 +60,7 @@ import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 import org.openbravo.advpaymentmngt.ProcessInvoiceUtil;
+import org.openbravo.base.model.Entity;
 import org.openbravo.base.secureApp.VariablesSecureApp;
 import org.openbravo.base.weld.WeldUtils;
 import org.openbravo.client.kernel.RequestContext;
@@ -66,6 +69,7 @@ import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 import org.openbravo.erpCommon.utility.OBError;
+import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.ui.Process;
 import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.model.ad.ui.Window;
@@ -107,6 +111,7 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  * </ul>
  *
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.AbstractInvoiceHeaderHandler
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceManualTaxLines
  */
 public class PurchaseInvoiceHeaderHandlerTest {
@@ -975,6 +980,43 @@ public class PurchaseInvoiceHeaderHandlerTest {
     }
   }
 
+  /**
+   * ETP-6365: the static {@code isRectificativeDocType} — the AP rule the Currency Conversion KPI
+   * uses to leave credit notes and returns out — and {@code classifyDocType} answer the same for
+   * every shape, so the KPI and {@code apInvoiceSubtype} can never disagree.
+   */
+  @Test
+  public void isRectificativeDocType_agreesWithClassifyDocType() {
+    AbstractInvoiceHeaderHandler.setRectificativeColumnPresentForTests(true);
+    try {
+      // name, category, IsReturn, rectificative flag, expected (null category row = no doc type)
+      Object[][] cases = {
+          { "no document type", null, false, false, false },
+          { "rectificative flag on a plain API", "API", false, true, true },
+          { "APC credit note", "APC", false, false, true },
+          { "API with IsReturn", "API", true, false, true },
+          { "plain API", "API", false, false, false },
+      };
+      TestablePurchaseHandler h = new TestablePurchaseHandler();
+      for (Object[] c : cases) {
+        String name = (String) c[0];
+        DocumentType dt = null;
+        if (c[1] != null) {
+          dt = mock(DocumentType.class);
+          when(dt.getDocumentCategory()).thenReturn((String) c[1]);
+          when(dt.isReturn()).thenReturn((Boolean) c[2]);
+          when(dt.isEtsgIsRectificative()).thenReturn((Boolean) c[3]);
+        }
+        boolean expected = (Boolean) c[4];
+
+        assertEquals(name, expected, PurchaseInvoiceHeaderHandler.isRectificativeDocType(dt));
+        assertEquals(name, expected ? "RECTIFICATIVA" : "FAC", h.classifyDocType(dt));
+      }
+    } finally {
+      AbstractInvoiceHeaderHandler.setRectificativeColumnPresentForTests(null);
+    }
+  }
+
   @Test
   public void resolveSubtype_otherCategory_returnsFac() {
     try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
@@ -1314,6 +1356,8 @@ public class PurchaseInvoiceHeaderHandlerTest {
 
       OBDal dal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(dal);
+      // InvoiceCompletionService flushes and clears the session before the process (ETP-6414).
+      when(dal.getSession()).thenReturn(mock(Session.class));
       dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
       Connection conn = mock(Connection.class);
       PreparedStatement ps = mock(PreparedStatement.class);
@@ -1391,6 +1435,133 @@ public class PurchaseInvoiceHeaderHandlerTest {
   }
 
   /**
+   * ETP-6693: a record-process guard that refuses the completion (an empty mandatory custom field) answers
+   * its 422 before the total discount is recalculated and before the document action runs: a pre-hook refusal
+   * does not roll those writes back.
+   */
+  @Test
+  public void handle_completionRefusedByARecordProcessGuard_returnsBeforeTheDiscountAndTheProcess()
+      throws Exception {
+    JSONObject body = new JSONObject().put("documentAction", "CO");
+    NeoContext ctx = NeoContext.builder()
+        .httpMethod("PATCH")
+        .endpointType(NeoEndpointType.CRUD)
+        .recordId("inv-guarded")
+        .requestBody(body)
+        .build();
+    ProcessInvoiceUtil processInvoiceUtil = mock(ProcessInvoiceUtil.class);
+
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<NeoDefaultsService> defaultsMock = Mockito.mockStatic(NeoDefaultsService.class);
+         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class);
+         MockedStatic<NeoRecordProcessGuards> guards = Mockito.mockStatic(NeoRecordProcessGuards.class)) {
+      obContextMock.when(() -> OBContext.setAdminMode(anyBoolean())).thenAnswer(i -> null);
+      obContextMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
+
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(false); // no unpriced line: only the guard can refuse
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(processInvoiceUtil);
+      guards.when(() -> NeoRecordProcessGuards.beforeDocAction(any(), eq("inv-guarded"), eq("CO")))
+          .thenReturn(NeoResponse.error(422, "custom field is mandatory"));
+
+      NeoResponse result = handler.handle(ctx);
+
+      assertNotNull(result);
+      assertEquals(422, result.getHttpStatus());
+      guards.verify(() -> NeoRecordProcessGuards.beforeDocAction(any(), eq("inv-guarded"), eq("CO")));
+      Mockito.verify(totalDiscountService, Mockito.never()).recalculate(anyString(), anyBoolean());
+      Mockito.verify(processInvoiceUtil, Mockito.never()).process(any(), any(), any(), any(),
+          any(), any(), any());
+    }
+  }
+
+  /**
+   * ETP-6284: an import with DUA without import tax lines is refused before anything is written:
+   * no discount line, no SII type F5 on the stored invoice, no document action.
+   */
+  @Test
+  public void handle_completionOfAnImportWithoutTaxLines_isRefusedBeforeAnythingIsWritten()
+      throws Exception {
+    assertImportWithoutTaxLinesRefused("documentAction", new JSONObject().put("fieldValues",
+        new JSONObject().put("documentAction", "CO")));
+  }
+
+  /** ETP-6284: the same button without docAction runs the stored CO, so it is refused as well. */
+  @Test
+  public void handle_buttonWithoutDocActionOnAnImportWithoutTaxLines_isRefused() throws Exception {
+    assertImportWithoutTaxLinesRefused("documentAction", new JSONObject());
+    assertImportWithoutTaxLinesRefused("DocAction", new JSONObject());
+  }
+
+  private void assertImportWithoutTaxLinesRefused(String button, JSONObject body)
+      throws Exception {
+    Tab tab = mock(Tab.class);
+    Table table = mock(Table.class);
+    when(tab.getId()).thenReturn("tab-pinv");
+    when(tab.getTable()).thenReturn(table);
+    when(table.getName()).thenReturn(Invoice.ENTITY_NAME);
+    NeoContext ctx = NeoContext.builder()
+        .httpMethod("POST")
+        .endpointType(NeoEndpointType.ACTION)
+        .fieldName(button)
+        .recordId("inv-import-no-tax")
+        .adTab(tab)
+        .requestBody(body)
+        .build();
+    ProcessInvoiceUtil processInvoiceUtil = mock(ProcessInvoiceUtil.class);
+
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<SiiImportDuaFlag> flag =
+             Mockito.mockStatic(SiiImportDuaFlag.class, Mockito.CALLS_REAL_METHODS);
+         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
+      flag.when(SiiImportDuaFlag::isEnabled).thenReturn(true);
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(false);
+      Invoice invoice = mock(Invoice.class);
+      when(dal.get(Invoice.class, "inv-import-no-tax")).thenReturn(invoice);
+      when(dal.get(Tab.class, "tab-pinv")).thenReturn(tab);
+      when(dal.get(Invoice.ENTITY_NAME, "inv-import-no-tax")).thenReturn(invoice);
+      Entity entity = mock(Entity.class);
+      when(invoice.getEntity()).thenReturn(entity);
+      when(entity.hasProperty("documentAction")).thenReturn(true);
+      when(invoice.get("documentAction")).thenReturn("CO");
+      when(invoice.get(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA)).thenReturn(true);
+      when(invoice.getAeatsiiClaveTipoFc()).thenReturn("F1");
+      when(invoice.getDocumentStatus()).thenReturn("DR");
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(processInvoiceUtil);
+
+      NeoResponse result = handler.handle(ctx);
+
+      assertNotNull(result);
+      assertEquals(422, result.getHttpStatus());
+      assertEquals(PurchaseInvoiceImportDua.MSG_NO_IMPORT_TAX, result.getBody()
+          .getJSONObject("error").getJSONArray(NeoProcessService.MESSAGE_KEYS).getString(0));
+      Mockito.verifyNoInteractions(totalDiscountService, processInvoiceUtil);
+      Mockito.verify(invoice, Mockito.never()).setAeatsiiClaveTipoFc(any());
+    }
+  }
+
+  /**
    * Non-completion requests must not trigger discount recalculation at all — only the CO path
    * does (guarded by {@code applyTotalDiscountBeforeComplete}'s own completion check).
    */
@@ -1453,6 +1624,8 @@ public class PurchaseInvoiceHeaderHandlerTest {
 
       OBDal dal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(dal);
+      // InvoiceCompletionService flushes and clears the session before the process (ETP-6414).
+      when(dal.getSession()).thenReturn(mock(Session.class));
       dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
       Connection conn = mock(Connection.class);
       PreparedStatement ps = mock(PreparedStatement.class);
@@ -1578,6 +1751,25 @@ public class PurchaseInvoiceHeaderHandlerTest {
   private List<String> renderedCriteria(ArgumentCaptor<Criterion> captor) {
     return captor.getAllValues().stream().map(Criterion::toString)
         .collect(java.util.stream.Collectors.toList());
+  }
+
+  /**
+   * ETP-6360: the payment-term SELECTOR the invoice inbox asks for (terms without installments) is
+   * answered by the header's own selector before anything is captured or written.
+   */
+  @Test
+  public void testHandleServesThePaymentTermSelectorBeforeTheWriteGuards() {
+    NeoContext ctx = NeoContext.builder().httpMethod("GET").endpointType(NeoEndpointType.SELECTOR)
+        .fieldName("paymentTerms").build();
+    NeoResponse served = NeoResponse.ok(new org.codehaus.jettison.json.JSONObject());
+
+    try (MockedStatic<PurchaseInvoicePaymentTermSelector> selector =
+        Mockito.mockStatic(PurchaseInvoicePaymentTermSelector.class)) {
+      selector.when(() -> PurchaseInvoicePaymentTermSelector.handleIfPaymentTermSelector(ctx))
+          .thenReturn(served);
+
+      assertSame(served, handler.handle(ctx));
+    }
   }
 
   /**

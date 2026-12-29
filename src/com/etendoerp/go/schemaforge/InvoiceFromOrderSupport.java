@@ -148,7 +148,9 @@ public class InvoiceFromOrderSupport {
   /**
    * Computes the gross amount for a single invoice line.
    * Uses {@code grossUnitPrice * qty} when positive; otherwise falls back to
-   * {@code lineNetAmount * (1 + taxRate/100)}.
+   * {@code lineNetAmount * (1 + taxRate/100)}, where the rate is
+   * {@link TaxAmountCalculator#lineRate} (a summary tax's children, never its own meaningless
+   * {@code Rate}; ETP-6323).
    *
    * <p>Package-private for unit testing.
    */
@@ -160,7 +162,8 @@ public class InvoiceFromOrderSupport {
     }
     BigDecimal net = il.getLineNetAmount() != null ? il.getLineNetAmount() : BigDecimal.ZERO;
     TaxRate tax = il.getTax();
-    BigDecimal rate = (tax != null && tax.getRate() != null) ? tax.getRate() : BigDecimal.ZERO;
+    BigDecimal lineRate = TaxAmountCalculator.lineRate(tax);
+    BigDecimal rate = lineRate != null ? lineRate : BigDecimal.ZERO;
     BigDecimal taxAmt = net.multiply(rate).divide(new BigDecimal("100"), precision, ROUNDING);
     return net.add(taxAmt).setScale(precision, ROUNDING);
   }

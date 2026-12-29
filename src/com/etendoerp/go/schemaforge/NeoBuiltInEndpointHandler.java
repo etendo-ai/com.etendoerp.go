@@ -16,10 +16,12 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.common.BoundedJsonParser;
+import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.schemaforge.NeoAttachmentAuthorizer.Access;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.email.TransactionalEmailService;
-import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
+import com.etendoerp.go.schemaforge.util.GoFeature;
+import com.etendoerp.go.schemaforge.util.GoFeatureAccess;
 import com.etendoerp.go.schemaforge.util.NeoImageHelper;
 import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
 
@@ -117,6 +119,18 @@ class NeoBuiltInEndpointHandler {
     // spec falls through to the regular spec router.
     if (InvoiceInboxUploadEndpoint.serves(pathInfo.specName, pathInfo.entityName, method)) {
       servlet.writeResponse(response, InvoiceInboxUploadEndpoint.handle(request));
+      return true;
+    }
+    // ETP-6361: reprocess of inbox documents. Same delegation as the upload: the flag, the access
+    // check and the work live in InvoiceInboxReprocess.
+    if (InvoiceInboxReprocess.serves(pathInfo.specName, pathInfo.entityName, method)) {
+      servlet.writeResponse(response, InvoiceInboxReprocess.handle(request));
+      return true;
+    }
+    // ETP-6615: review time of inbox documents. Same delegation again: the flag, the access check
+    // and the work live in InvoiceInboxReviewTime.
+    if (InvoiceInboxReviewTime.serves(pathInfo.specName, pathInfo.entityName, method)) {
+      servlet.writeResponse(response, InvoiceInboxReviewTime.handle(request));
       return true;
     }
     AbstractFiscalHandler fiscalHandler = fiscalHandlerFor(pathInfo.specName);
@@ -220,7 +234,7 @@ class NeoBuiltInEndpointHandler {
    */
   private void handleFiscalModelsCatalogEndpoint(String method,
       HttpServletRequest request, HttpServletResponse response) throws IOException {
-    if (!NeoAccessHelper.hasWindowAccess(RoleAccessMatrix.TAX_MODELS_PROXY_WINDOW_ID, method)) {
+    if (!GoFeatureAccess.hasAccess(GoFeature.FISCAL_MODELS, method)) {
       servlet.sendError(response, HttpServletResponse.SC_FORBIDDEN, "Access denied");
       return;
     }
@@ -233,7 +247,7 @@ class NeoBuiltInEndpointHandler {
         NeoFiscalModelsCatalogService.saveActiveModels(NeoRequestBodyParser.readRequestBody(request));
         OBDal.getInstance().flush();
         servlet.writeResponse(response, null);
-      } catch (IllegalArgumentException e) {
+      } catch (IllegalArgumentException | MalformedJsonException e) {
         servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
       }
       return;
@@ -267,7 +281,7 @@ class NeoBuiltInEndpointHandler {
       try {
         NeoFiltersService.savePreset(pathInfo.entityName, pathInfo.recordId,
             NeoRequestBodyParser.readRequestBody(request));
-      } catch (IllegalArgumentException e) {
+      } catch (IllegalArgumentException | MalformedJsonException e) {
         servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
         return;
       }
@@ -373,7 +387,7 @@ class NeoBuiltInEndpointHandler {
     try {
       JSONObject body = NeoRequestBodyParser.parseJsonObject(
           NeoRequestBodyParser.readRequestBody(request));
-      servlet.writeResponse(response, transactionalEmailService.send(pathInfo.entityName, body));
+      servlet.writeResponse(response, transactionalEmailService.sendFromEndpoint(pathInfo.entityName, body));
     } catch (JSONException e) {
       servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST, "Invalid JSON body");
     } catch (IOException e) {

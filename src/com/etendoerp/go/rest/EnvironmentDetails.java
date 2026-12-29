@@ -17,18 +17,25 @@
 package com.etendoerp.go.rest;
 
 import java.util.List;
+import java.util.Optional;
 
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.query.NativeQuery;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.access.Role;
 import org.openbravo.model.ad.access.User;
 
+import com.etendoerp.go.payment.SubscriptionService;
+import com.etendoerp.go.schemaforge.data.Plan;
+import com.etendoerp.go.schemaforge.data.Subscription;
 import com.etendoerp.go.schemaforge.util.OwnerSupport;
+import com.etendoerp.go.usage.TenantSeatCounter;
 
 /**
  * ETP-5734 — the per-company details the "Mis empresas" page shows, appended to a
@@ -40,7 +47,12 @@ import com.etendoerp.go.schemaforge.util.OwnerSupport;
  *
  * <p>What is appended depends on the account's relationship with the company:
  * <ul>
- *   <li>Owner: {@code userCount}.</li>
+ *   <li>Owner: {@code userCount}, and the catalog plan of the company's open subscription —
+ *       {@code planName}, {@code planDisplayPrice}, {@code planCurrency} and
+ *       {@code planBillingInterval} (ETP-6731) — so each row names the plan and what it costs.
+ *       Read from {@code ETGO_SUBSCRIPTION} and {@code ETGO_PLAN}, never from Stripe: the list
+ *       makes no provider call per company. A company with no open subscription, or whose plan
+ *       has no catalog price, gets none of the four.</li>
  *   <li>Invited: {@code ownerName} and the account's role in that company — {@code roleName},
  *       {@code roleIsClientAdmin} and {@code roleTemplateNames}, the same three inputs the web
  *       client's user menu already turns into a localized role label (ETP-5329).</li>
@@ -58,17 +70,20 @@ final class EnvironmentDetails {
   static final String FIELD_ROLE_NAME = "roleName";
   static final String FIELD_ROLE_IS_CLIENT_ADMIN = "roleIsClientAdmin";
   static final String FIELD_ROLE_TEMPLATE_NAMES = "roleTemplateNames";
+  static final String FIELD_PLAN_NAME = "planName";
+  static final String FIELD_PLAN_DISPLAY_PRICE = "planDisplayPrice";
+  static final String FIELD_PLAN_CURRENCY = "planCurrency";
+  static final String FIELD_PLAN_BILLING_INTERVAL = "planBillingInterval";
 
   /**
-   * Counts the users the Users window lists for the client: active users that are either the
-   * tenant owner or were created through an invitation. The same structural rule as
-   * {@code UserRoleAssignmentHandler#buildContactOnlyExclusion} (ETP-5411), so a business-partner
-   * contact row never counts as a user.
+   * Counts the client's seats, with the plan's own rule ({@link TenantSeatCounter#SEAT_CONDITION}):
+   * active users that are the tenant owner or hold an invitation that was not revoked. A
+   * business-partner contact never counts (ETP-5411), and since ETP-6733 neither does a user whose
+   * invitations were all revoked, so the column matches what the user limit counts.
    */
   private static final String SQL_COUNT_USERS = "SELECT count(*) FROM ad_user u "
-      + "WHERE u.ad_client_id = :clientId AND u.isactive = 'Y' "
-      + "AND (u.em_etgo_is_owner = 'Y' "
-      + "OR EXISTS (SELECT 1 FROM etgo_invitation i WHERE i.ad_user_id = u.ad_user_id))";
+      + "WHERE u.ad_client_id = :clientId AND u.isactive = 'Y'"
+      + TenantSeatCounter.SEAT_CONDITION;
 
   private EnvironmentDetails() {
   }
@@ -83,9 +98,18 @@ final class EnvironmentDetails {
    * @return the detail fields, never {@code null}
    */
   static JSONObject resolve(String clientId, User environmentUser, boolean owner) {
+    return resolve(clientId, environmentUser, owner, new SubscriptionService());
+  }
+
+  /**
+   * {@link #resolve(String, User, boolean)} with the subscription lookup supplied, for tests.
+   */
+  static JSONObject resolve(String clientId, User environmentUser, boolean owner,
+      SubscriptionService subscriptions) {
     JSONObject details = new JSONObject();
     if (owner) {
       putUserCount(details, clientId);
+      putPlan(details, clientId, subscriptions);
     } else {
       putOwnerName(details, clientId);
       putRole(details, environmentUser);
@@ -121,6 +145,36 @@ final class EnvironmentDetails {
       }
     } catch (RuntimeException | JSONException e) {
       log.warn("Could not count the users of client {}", clientId, e);
+    }
+  }
+
+  /**
+   * ETP-6731 — the catalog plan of the company's open subscription and its display price. All
+   * four fields or none: a price without its currency or interval could not be rendered. The plan
+   * row is read in admin mode, as {@code ETGO_PLAN} lives at client {@code 0} and the account's
+   * role need not read it.
+   */
+  private static void putPlan(JSONObject details, String clientId,
+      SubscriptionService subscriptions) {
+    OBContext.setAdminMode(true);
+    try {
+      Optional<Subscription> open = subscriptions.findOpen(clientId);
+      Plan plan = open.map(Subscription::getPlan).orElse(null);
+      if (plan == null || plan.getDisplayPrice() == null
+          || StringUtils.isBlank(plan.getCurrencyCode())
+          || StringUtils.isBlank(plan.getBillingInterval())) {
+        return;
+      }
+      JSONObject planFields = new JSONObject();
+      planFields.put(FIELD_PLAN_NAME, StringUtils.defaultString(plan.getName()));
+      planFields.put(FIELD_PLAN_DISPLAY_PRICE, plan.getDisplayPrice().toPlainString());
+      planFields.put(FIELD_PLAN_CURRENCY, plan.getCurrencyCode());
+      planFields.put(FIELD_PLAN_BILLING_INTERVAL, plan.getBillingInterval());
+      merge(details, planFields);
+    } catch (RuntimeException | JSONException e) {
+      log.warn("Could not resolve the plan of client {}", clientId, e);
+    } finally {
+      OBContext.restorePreviousMode();
     }
   }
 

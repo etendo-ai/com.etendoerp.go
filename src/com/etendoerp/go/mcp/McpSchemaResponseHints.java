@@ -27,6 +27,7 @@ import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.base.model.Entity;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.ad.ui.Tab;
 
@@ -34,6 +35,8 @@ import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoDefaultsService;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.data.SFEntity;
+import com.etendoerp.go.schemaforge.selector.policy.NeoSelectorPolicy;
+import com.etendoerp.go.schemaforge.util.NeoMethodPolicy;
 
 /**
  * The derivations {@code etendo_schema} adds on top of the field list: what a caller must supply,
@@ -51,6 +54,9 @@ final class McpSchemaResponseHints {
 
   /** The defaults service is asked as a read; the router spells this the same way. */
   private static final String HTTP_METHOD_GET = "GET";
+  private static final String HTTP_METHOD_POST = NeoMethodPolicy.METHOD_POST;
+  private static final String HTTP_METHOD_PUT = NeoMethodPolicy.METHOD_PUT;
+  private static final String HTTP_METHOD_DELETE = NeoMethodPolicy.METHOD_DELETE;
 
   private McpSchemaResponseHints() {
     throw new IllegalStateException("Utility class");
@@ -118,6 +124,48 @@ final class McpSchemaResponseHints {
   }
 
   /**
+   * ETP-5806 CP-13 (QA finding) — republishes the composer-owned address lines as read-only while
+   * {@code structured-address-for-sepa} is on for the caller's account.
+   *
+   * <p>{@code addressLine1}/{@code addressLine2} were advertised under {@code view:"create"}'s
+   * {@code optional} group, which its own hint describes as "accepted but not needed", while the
+   * structured-address handlers overwrite both from {@code streetName}/{@code buildingNumber}/
+   * {@code buildingName} on every write and report nothing. Read-only keeps them discoverable and
+   * readable — {@link McpSchemaFieldBuilder#isAgentSuppliable} is what drops them from the create
+   * projection — and removes the only part of the descriptor that was false.
+   *
+   * <p>Applied as a post-processing overlay, for the same two reasons
+   * {@link McpSchemaFieldBuilder#applyPreconditionRequirements} is: that builder's
+   * {@code buildSchemaField} is at its parameter budget (Sonar S107) and cannot take the gate, and
+   * this one overlay covers both the direct table walk
+   * ({@code bp-location}, whose entity IS {@code C_Location}) and the wrapper path
+   * ({@code contacts/locationAddress}, {@code warehouse/location}) with one rule instead of two.
+   *
+   * <p>The gate is consulted only after a composer-owned column is actually found, so a walk over a
+   * table that has none — almost every table — never resolves the account, and a table that has
+   * both resolves it once (see {@code McpSchemaFieldBuilder.StructuredAddressGate}).
+   *
+   * @param fieldsArray the fully assembled field array, mutated in place; may be {@code null}
+   * @throws JSONException if a descriptor cannot be rewritten
+   */
+  static void applyComposerOwnedVisibility(JSONArray fieldsArray) throws JSONException {
+    if (fieldsArray == null) {
+      return;
+    }
+    McpSchemaFieldBuilder.StructuredAddressGate gate =
+        new McpSchemaFieldBuilder.StructuredAddressGate();
+    for (int i = 0; i < fieldsArray.length(); i++) {
+      JSONObject field = fieldsArray.optJSONObject(i);
+      String column = field == null ? null : field.optString("column", null);
+      if (NeoSelectorPolicy.isComposerOwnedColumn(column) && gate.isEnabled()) {
+        field.put(McpSchemaFieldBuilder.KEY_VISIBILITY, McpSchemaFieldBuilder.VISIBILITY_READ_ONLY);
+        field.put(McpSchemaFieldBuilder.KEY_READ_ONLY, true);
+        field.put(McpSchemaFieldBuilder.KEY_USER_REQUIRED, false);
+      }
+    }
+  }
+
+  /**
    * Whether any field in the list is one the agent may supply.
    *
    * @param fieldsArray the schema field array, may be {@code null}
@@ -176,6 +224,48 @@ final class McpSchemaResponseHints {
   }
 
   /**
+   * ETP-6105: publishes the {@code created} and {@code updated} dates the generic read of a
+   * traceable entity returns. They have no {@code ETGO_SF_FIELD} row, so the schema never named
+   * them. Rows a customization serves itself ({@link McpProvidedReadShaper}) may lack them, and
+   * nothing declares which ones do, so the description says so.
+   *
+   * @param fields    the schema's fields; not modified
+   * @param dalEntity the DAL entity; {@code null} or not traceable answers {@code fields}
+   * @return the fields plus the audit dates that were not already there
+   */
+  static JSONArray withAuditDates(JSONArray fields, Entity dalEntity) throws JSONException {
+    if (dalEntity == null || !dalEntity.isTraceable()) {
+      return fields;
+    }
+    Set<String> present = new java.util.HashSet<>();
+    for (int i = 0; i < fields.length(); i++) {
+      present.add(fields.getJSONObject(i).optString("name", ""));
+    }
+    JSONArray all = new JSONArray(fields.toString());
+    addAuditDate(all, present, McpFieldProjection.KEY_CREATED,
+        "When the record was created. Also accepted as creationDate. ");
+    addAuditDate(all, present, McpConstants.PARAM_UPDATED, "When the record was last changed. ");
+    return all;
+  }
+
+  private static void addAuditDate(JSONArray all, Set<String> present, String name,
+      String meaning) throws JSONException {
+    if (present.contains(name)) {
+      return;
+    }
+    JSONObject f = new JSONObject();
+    f.put("name", name);
+    f.put("type", "datetime");
+    f.put(McpSchemaFieldBuilder.KEY_READ_ONLY, true);
+    f.put(McpSchemaFieldBuilder.KEY_VISIBILITY, McpSchemaFieldBuilder.VISIBILITY_READ_ONLY);
+    f.put(McpConstants.KEY_DESCRIPTION, meaning + "Set by the server. Works in fields, filters and "
+        + "orderBy, except on the few entities whose rows do not carry it: the answer says so. In a "
+        + "filter, a date without time means 00:00: to include a whole day, use lt with the next "
+        + "day.");
+    all.put(f);
+  }
+
+  /**
    * ETP-5852 (M-245): puts on each {@code missingFields} entry of a create refusal the label
    * {@code etendo_schema} shows for the same column — the form's label in the session language —
    * instead of the {@code AD_Column} name the entry was built with, so "Business Partner" in the
@@ -198,5 +288,33 @@ final class McpSchemaResponseHints {
         info.put("label", label[0]);
       }
     }
+  }
+
+  /** The {@code methods} of the full schema view, from the entity configuration. */
+  static JSONArray schemaMethods(SFEntity sfEntity, boolean entityHasWritableField) {
+    JSONArray methods = new JSONArray();
+    if (Boolean.TRUE.equals(sfEntity.isGet()) || Boolean.TRUE.equals(sfEntity.isGetByID())) {
+      methods.put(HTTP_METHOD_GET);
+    }
+    // IMP-28 clause 4: ETGO_SF_ENTITY can enable POST/PUT while every individual field is
+    // configured read-only (live evidence: product/stock — M_Storage_Detail is a computed
+    // ledger, not a user-editable record — advertised methods:["GET","POST","PUT","DELETE"]
+    // alongside view:"create" returning zero required/optional fields). Advertising a write
+    // method an agent cannot actually use is worse than silence: it spends the write attempt
+    // (and, post clause 2, gets rejected) before the agent learns anything. Gate POST/PUT on
+    // "at least one field the agent may actually set", in addition to the raw entity flag.
+    // DELETE is untouched — deleting a record never requires any field to be writable.
+    // ETP-5558: through McpMethodPolicy, so a verb MCP_CONFIG.verbs hides is not advertised here
+    // while the write verbs refuse it.
+    if (McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_POST) && entityHasWritableField) {
+      methods.put(HTTP_METHOD_POST);
+    }
+    if (McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_PUT) && entityHasWritableField) {
+      methods.put(HTTP_METHOD_PUT);
+    }
+    if (McpMethodPolicy.isMethodEnabled(sfEntity, HTTP_METHOD_DELETE)) {
+      methods.put(HTTP_METHOD_DELETE);
+    }
+    return methods;
   }
 }

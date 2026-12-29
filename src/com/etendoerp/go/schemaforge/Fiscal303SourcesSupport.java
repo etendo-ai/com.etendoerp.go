@@ -33,6 +33,8 @@ import org.openbravo.model.financialmgmt.calendar.Period;
 import org.openbravo.model.financialmgmt.tax.TaxRate;
 import org.openbravo.module.aeat303.es.api.CashVATOperationType;
 import org.openbravo.module.aeat303.es.report.v2014.AEAT303Report2014Dao;
+import org.openbravo.module.aeat303.es.util.AEAT303CalculationsHelper;
+import org.openbravo.module.aeat303.es.util.AEAT303_Utility;
 
 /**
  * Builds the per-invoice {@code sources} rows returned alongside the AEAT 303 boxes by
@@ -68,6 +70,12 @@ import org.openbravo.module.aeat303.es.report.v2014.AEAT303Report2014Dao;
  * hardcoded: any future operation with the same both-sides-of-the-declaration shape is handled
  * automatically because it necessarily uses two different box sets already known to {@code
  * rateToBoxes}.</p>
+ *
+ * <p><b>Currency:</b> every row amount is expressed in euros, like the casillas. Each line is
+ * converted with the same helper the classic engine uses for the boxes ({@code
+ * AEAT303_Utility.getConvertedAmtforInvoice(amount, invoice, AEAT303CalculationsHelper.EURO_ID)}),
+ * so the rows of a foreign-currency invoice add up to the boxes they feed — see {@link
+ * #accumulateInvoiceTax}.</p>
  */
 class Fiscal303SourcesSupport {
 
@@ -246,10 +254,22 @@ class Fiscal303SourcesSupport {
    * line: the base keeps {@code taxableAmount}'s own sign untouched, and the tax magnitude is
    * {@code .abs()}'d — a reverse-charge line's rate is modeled as e.g. {@code -21%}, which is an
    * artifact of how the rate is stored, not a business sign — then re-signed to match the base.
+   *
+   * <p>Both amounts are first converted to euros with the SAME helper the casillas use ({@code
+   * AEAT303_Utility.getConvertedAmtforInvoice(amount, invoice, AEAT303CalculationsHelper.EURO_ID)}
+   * in {@code AEAT303CalculationsHelper}): the invoice's stored document conversion rate first,
+   * else the rate at its accounting date; an invoice already in euros is returned unchanged, and a
+   * missing rate throws the same {@code OBException} the box computation does. {@code C_INVOICETAX}
+   * amounts are in the invoice's own currency, so without this a foreign-currency invoice's row
+   * would not add up to the boxes it feeds. Conversion happens before the re-signing, and the
+   * converted amounts are accumulated at full precision.</p>
    */
   private void accumulateInvoiceTax(Map<String, Object> row, InvoiceTax it) {
-    BigDecimal base = it.getTaxableAmount() != null ? it.getTaxableAmount() : BigDecimal.ZERO;
-    BigDecimal tax  = it.getTaxAmount()     != null ? it.getTaxAmount().abs() : BigDecimal.ZERO;
+    Invoice inv = it.getInvoice();
+    BigDecimal base = it.getTaxableAmount() != null
+        ? toEuros(it.getTaxableAmount(), inv) : BigDecimal.ZERO;
+    BigDecimal tax  = it.getTaxAmount() != null
+        ? toEuros(it.getTaxAmount().abs(), inv) : BigDecimal.ZERO;
     if (base.signum() < 0) {
       tax = tax.negate();
     }
@@ -258,6 +278,12 @@ class Fiscal303SourcesSupport {
     // drift across a ".xx5" boundary.
     row.put("base", ((BigDecimal) row.get("base")).add(base));
     row.put("vat",  ((BigDecimal) row.get("vat")).add(tax));
+  }
+
+  /** Converts an invoice amount to euros exactly as the classic 303 casillas do. */
+  private static BigDecimal toEuros(BigDecimal amount, Invoice inv) {
+    return AEAT303_Utility.getConvertedAmtforInvoice(amount, inv,
+        AEAT303CalculationsHelper.EURO_ID);
   }
 
   /**

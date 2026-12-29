@@ -20,7 +20,11 @@ import org.codehaus.jettison.json.JSONObject;
  * {@code NeoCsvExportService}'s CSV branch. Window-agnostic: it serializes whatever table it is
  * handed and knows nothing about any entity.
  *
- * <p><b>Every cell is written as a string, and that is the load-bearing decision.</b> Measured
+ * <p><b>Every cell is written as a string except a plain number in a numeric column, and that is
+ * the load-bearing decision.</b> The exception (ETP-6719): an {@code amount}/{@code decimal}/
+ * {@code price}/{@code quantity} column holding a plain dot-decimal number is a number cell with a
+ * {@code #,##0.00##} format, so Excel shows it in the reader's own decimal and can sum it; the
+ * import reads a number cell back as its plain digits, so the round trip holds. Measured
  * against the reader the import uses: a text cell round-trips byte-exactly — {@code '08018'}
  * keeps its leading zero, {@code '1.234,56'} keeps its separators, a date keeps the exact
  * {@code dd-MM-yyyy} the CSV writes — whereas a typed cell does not. Written as a number,
@@ -50,6 +54,9 @@ final class NeoXlsxExportWriter {
    * flushed row cannot be revisited, and nothing here writes backwards.
    */
   private static final int ROW_WINDOW = 100;
+
+  /** Number cells (ETP-6719): two decimals at least, up to four for a unit price. Locale-agnostic. */
+  private static final String NUMBER_FORMAT = "#,##0.00##";
 
   /** Sheet name. Singular and fixed — {@code parseXlsx} rejects a workbook with two data sheets. */
   private static final String SHEET_NAME = "Export";
@@ -83,7 +90,7 @@ final class NeoXlsxExportWriter {
     try (SXSSFWorkbook workbook = new SXSSFWorkbook(ROW_WINDOW)) {
       Sheet sheet = workbook.createSheet(SHEET_NAME);
       writeHeader(workbook, sheet, table.headers());
-      writeRows(sheet, table);
+      writeRows(workbook, sheet, table);
       // The header stays visible while a user scrolls a long export — with 20 columns of
       // Contacts data, a scrolled-away header makes the file unreadable.
       sheet.createFreezePane(0, 1);
@@ -107,7 +114,10 @@ final class NeoXlsxExportWriter {
     }
   }
 
-  private static void writeRows(Sheet sheet, NeoExportTable table) {
+  private static void writeRows(SXSSFWorkbook workbook, Sheet sheet, NeoExportTable table) {
+    // One style for every number cell: a style per cell would hit the workbook's style cap.
+    CellStyle number = workbook.createCellStyle();
+    number.setDataFormat(workbook.createDataFormat().getFormat(NUMBER_FORMAT));
     JSONArray rows = table.rows();
     int rowNum = 1;
     for (int r = 0; r < rows.length(); r++) {
@@ -118,9 +128,16 @@ final class NeoXlsxExportWriter {
       Row sheetRow = sheet.createRow(rowNum++);
       List<String> cells = table.cells(row);
       for (int c = 0; c < cells.size(); c++) {
-        // setCellValue(String) produces a string cell. Never a typed setter, and never
+        // A string cell, or a number cell for a plain number in a numeric column; never
         // setCellFormula — see the class comment.
-        sheetRow.createCell(c).setCellValue(cells.get(c) == null ? "" : cells.get(c));
+        String value = cells.get(c);
+        Cell cell = sheetRow.createCell(c);
+        if (table.isNumberCell(c, value)) {
+          cell.setCellValue(Double.parseDouble(value));
+          cell.setCellStyle(number);
+        } else {
+          cell.setCellValue(value == null ? "" : value);
+        }
       }
     }
   }

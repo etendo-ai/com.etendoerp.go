@@ -64,6 +64,7 @@ import org.openbravo.base.structure.BaseOBObject;
  *   <li>{@code Em_Aeatsii_Send} → {@link SiiSendHandler}</li>
  *   <li>{@code Em_Tbai_Xmlgenerator} → {@link TbaiXmlgeneratorHandler}</li>
  *   <li>{@code siiDeferredVat} (GET) → {@link PurchaseInvoiceSiiDeferredVat} (ETP-6284)</li>
+ *   <li>"Importación con DUA" header rule → {@link PurchaseInvoiceImportDua} (ETP-6284)</li>
  *   <li>{@code createGoodsReceipt} → {@link FollowUpActionHandler} with a {@link FollowUpFlow}
  *       of {@link InvoicePendingResolver} + {@link InOutFollowUpCreator} ({@code PURCHASE}): the
  *       draft goods receipt for the still-pending quantities (ETP-5576)</li>
@@ -214,8 +215,29 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
     return PaymentActionHandlerSupport.AGENT_EXCLUDED_ACTIONS;
   }
 
+  /** Tells an agent refused a PIS action what to do instead (ETP-6641). */
   @Override
-  public NeoResponse handle(NeoContext context) {
+  public String agentExcludedReason(String action) {
+    return PaymentActionHandlerSupport.agentExcludedReason(action);
+  }
+
+  /**
+   * Withholds project and cost center from {@code etendo_schema} while the dimension is inactive
+   * for the caller (ETP-6709), as the window hides them.
+   *
+   * @return the field names to withhold
+   */
+  @Override
+  public Set<String> schemaWithheldFields() {
+    return InactiveDimensionFence.withheldFields(Invoice.ENTITY_NAME,
+        InactiveDimensionFence.PURCHASE_INVOICE_DOC_BASE_TYPES);
+  }
+
+  /**
+   * The answers given before anything is captured or written: the read-only actions and selectors
+   * this header serves itself, then the write guards. {@code null} lets the request continue.
+   */
+  private NeoResponse answerBeforeCapture(NeoContext context) {
     // ETP-6284: a read-only GET action, served before anything with side effects runs.
     NeoResponse siiDeferredVat = PurchaseInvoiceSiiDeferredVat.handleIfDeferredVat(context);
     if (siiDeferredVat != null) {
@@ -226,11 +248,32 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
     if (ownSelector != null) {
       return ownSelector;
     }
+    // ETP-6360: payment terms without installments, only when the caller (the invoice inbox) asks
+    NeoResponse singleDueTerms = PurchaseInvoicePaymentTermSelector.handleIfPaymentTermSelector(context);
+    if (singleDueTerms != null) {
+      return singleDueTerms;
+    }
     // ETP-5692: completed-invoice write fence + unpost status gate, before anything is captured.
     NeoResponse invoiceGuard =
         InvoicePostingGate.checkHeaderRequest(context, completedEditableHeaderFields());
     if (invoiceGuard != null) {
       return invoiceGuard;
+    }
+    // ETP-6709: no value for a dimension the accounting schema has deactivated, as the UI hides it.
+    NeoResponse dimensionInactive = InactiveDimensionFence.checkWrite(context,
+        InactiveDimensionFence.PURCHASE_INVOICE_DOC_BASE_TYPES, null);
+    if (dimensionInactive != null) {
+      return dimensionInactive;
+    }
+    // ETP-6284: "Importación con DUA" on → DUA and DUA date required (unless Multiple DUA).
+    return PurchaseInvoiceImportDua.checkHeaderWrite(context);
+  }
+
+  @Override
+  public NeoResponse handle(NeoContext context) {
+    NeoResponse early = answerBeforeCapture(context);
+    if (early != null) {
+      return early;
     }
     NeoHandlerUtils.mirrorAccountingDateOnCreate(context, "invoiceDate", "accountingDate");
     // ETP-5840 (QA CP-12b): an update that changes the invoice date copies it into the accounting
@@ -238,6 +281,9 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
     mirrorInvoiceDateOnUpdate(context);
     // ETP-5703: server-side defaults for a write that leaves them out (an agent; the SPA sends both).
     resolveServerCreateFields(context);
+    // ETP-6284 (QA CP-21b): an import with DUA of an organization in SII is written as F5, as the
+    // SIF tab does in the SPA.
+    PurchaseInvoiceImportDua.applyImportInvoiceType(context);
     // ETP-5840: exchange rate — recalculation on the accounting date, save and completion
     // validation — before anything with side effects runs.
     NeoResponse rateRefusal = DocumentRateGuards.guardInvoiceHeader(context, currencyRate);
@@ -259,13 +305,20 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
     // to the ORDER is still rejected, by the core, in C_INVOICE_POST (@QtyInvoicedHigherOrdered@).
     // ETP-5710: refuse to complete an invoice with a line that kept a net amount of 0 next to a
     // quantity and a price — before the discount is recalculated and before the document action runs.
-    NeoResponse unpricedLines = InvoiceCompletionLineGuard.refuseIfLinesHaveNoAmount(context);
-    if (unpricedLines != null) {
-      return unpricedLines;
+    NeoResponse completionRefusal = refuseCompletionBeforeWrites(context);
+    if (completionRefusal != null) {
+      return completionRefusal;
+    }
+    // ETP-6284: an import with DUA needs at least one import tax line to be completed.
+    NeoResponse importWithoutTaxes = PurchaseInvoiceImportDua.checkCompletion(context);
+    if (importWithoutTaxes != null) {
+      return importWithoutTaxes;
     }
     // Must run BEFORE completeInvoiceIfNeeded: the discount line has to reflect the final set of
     // product lines before ProcessInvoiceUtil.process() completes/posts the document (ETP-4388).
     AbstractOrderHeaderHandler.applyTotalDiscountBeforeComplete(context, totalDiscountService, true);
+    // ETP-6284 (QA CP-21b): a stored import draft still on another SII type completes as F5.
+    PurchaseInvoiceImportDua.alignInvoiceTypeBeforeCompletion(context);
     NeoResponse completionResponse = completeInvoiceIfNeeded(context);
     if (completionResponse != null) {
       return completionResponse;
@@ -319,6 +372,16 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
   @Override
   public NeoResponse afterCallout(NeoContext context) {
     return handleInvoiceAfterCallout(context, currencyRate);
+  }
+
+  /**
+   * ETP-6284 (QA CP-21b): the SII invoice type of an import with DUA is this header's on create
+   * ({@link PurchaseInvoiceImportDua#governedCreateFields}), so the create callout's generic F1 is
+   * not reported as a superseded default.
+   */
+  @Override
+  public Set<String> governedCreateFields(NeoContext context) {
+    return PurchaseInvoiceImportDua.governedCreateFields(context);
   }
 
   /**
@@ -486,13 +549,27 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
    */
   @Override
   protected String classifyDocType(DocumentType dt) {
+    return isRectificativeDocType(dt) ? SUBTYPE_RECTIFICATIVA : SUBTYPE_FAC;
+  }
+
+  /**
+   * The AP rectificative rule behind {@link #classifyDocType}, callable without a handler instance
+   * — the AP twin of {@code SalesInvoiceHeaderHandler.isRectificativeDocType}; the Currency
+   * Conversion KPI uses both to leave returns and credit notes out (ETP-6365).
+   *
+   * @param dt the document type, may be {@code null}
+   * @return {@code true} for the unified rectificative type, APC, and API with {@code IsReturn}
+   */
+  static boolean isRectificativeDocType(DocumentType dt) {
+    if (dt == null) {
+      return false;
+    }
     if (RectificativeSupport.isRectificative(dt)) {
-      return SUBTYPE_RECTIFICATIVA;
+      return true;
     }
     String category = dt.getDocumentCategory();
-    if ("APC".equals(category)) return SUBTYPE_RECTIFICATIVA;
-    if ("API".equals(category) && Boolean.TRUE.equals(dt.isReturn())) return SUBTYPE_RECTIFICATIVA;
-    return SUBTYPE_FAC;
+    return "APC".equals(category)
+        || ("API".equals(category) && Boolean.TRUE.equals(dt.isReturn()));
   }
 
   /**

@@ -17,7 +17,12 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.Map;
 import java.util.Set;
+
+import org.codehaus.jettison.json.JSONArray;
+
+import com.etendoerp.go.schemaforge.data.IncomingDocument;
 
 /**
  * ETP-6049 — keeps the whole invoice inbox spec behind the {@code invoice-inbox} feature flag, not
@@ -52,6 +57,18 @@ import java.util.Set;
 @NeoExtension(spec = "invoice-inbox", entity = "header")
 public class InvoiceInboxHeaderHandler implements NeoHandler {
 
+  /**
+   * ETP-6051: the inbox row is not a {@code C_Invoice}, so the currency options are scoped by the
+   * row itself: its organization and client (never the session's) and its stored invoice date
+   * (the summary column the edits keep in sync with the document), unless the caller asks for
+   * another {@code date}. Stateless, so a plain instance serves every request.
+   */
+  private static final DocumentCurrencyRate.RateType RATE_TYPE = new DocumentCurrencyRate.RateType(
+      IncomingDocument.ENTITY_NAME, null, IncomingDocument.PROPERTY_INVOICEDATE,
+      DocumentRateMessages.LABEL_ACCOUNTING_DATE);
+
+  private final CurrencyOptionsHandler currencyOptions = new CurrencyOptionsHandler();
+
   @Override
   public NeoResponse handle(NeoContext context) {
     // Evaluated at request entry, while the request runs as the account owner.
@@ -59,15 +76,21 @@ public class InvoiceInboxHeaderHandler implements NeoHandler {
       return InvoiceInboxUploadEndpoint.featureDisabled();
     }
     if (context.getEndpointType() != NeoEndpointType.ACTION) {
+      // ETP-6361: the list search by linked vendor must not drop the documents without one.
+      InvoiceInboxVendorSearch.rewrite(context);
       return null;
     }
     return dispatchAction(context);
   }
 
   /** Routes an inbox action to its implementation; {@code null} for an action not served here. */
-  private static NeoResponse dispatchAction(NeoContext context) {
+  private NeoResponse dispatchAction(NeoContext context) {
     String action = context.getFieldName();
     boolean post = "POST".equals(context.getHttpMethod());
+    if (CurrencyOptionsHandler.CONTRACT.getName().equals(action)) {
+      context.setAttribute(DocumentCurrencyRate.ATTR_RATE_TYPE, RATE_TYPE);
+      return currencyOptions.handle(context);
+    }
     if (InvoiceInboxReview.ACTION.equals(action)) {
       // The review only reads: it is a GET (the record id is kept for GET actions).
       return "GET".equals(context.getHttpMethod())
@@ -95,6 +118,51 @@ public class InvoiceInboxHeaderHandler implements NeoHandler {
         : NeoResponse.error(405, "The discard action only supports POST");
   }
 
+  /**
+   * ETP-6361: the list order. {@code PROCESSING} rows first, the requested sort next with its
+   * empty values last in both directions, the newest first as tie-break ({@link InvoiceInboxListOrder}).
+   * Applies to the list the SPA shows, and runs with the flag already judged by {@link #handle}:
+   * the pre-phase refuses a request without the flag before the list is built. The filtered set keeps
+   * the readable client/organization restrictions of the default list.
+   */
+  @Override
+  public NeoOrderedPage orderedPage(NeoContext context, NeoListAggregateQuery filteredSet,
+      int startRow, int pageSize) {
+    Map<String, String> params = context.getQueryParams();
+    String sortBy = params == null ? null : params.get("_sortBy");
+    return new NeoOrderedPage(
+        filteredSet.orderedIds(InvoiceInboxListOrder.orderBy(sortBy), startRow, pageSize),
+        filteredSet.count());
+  }
+
+  /**
+   * ETP-6361: adds the vendor state to every record of the LIST (the Proveedor cell's second line), see
+   * {@link InvoiceInboxVendorState}, and (ETP-6615) the processing stage of the {@code PROCESSING} ones, see
+   * {@link InvoiceInboxStage}. Only a CRUD list read: a single record, the actions and the other
+   * sub-endpoints (selectors, defaults, callouts...) are untouched.
+   */
+  @Override
+  public NeoResponse afterHandle(NeoContext context) {
+    if (context.getEndpointType() != NeoEndpointType.CRUD || context.getRecordId() != null) {
+      return null;
+    }
+    JSONArray rows = NeoHandlerUtils.extractGetDataArray(context);
+    if (rows == null) {
+      return null;
+    }
+    InvoiceInboxVendorState.enrich(rows);
+    InvoiceInboxStage.enrich(rows);
+    return NeoResponse.ok(context.getPreviousResult().getBody());
+  }
+
+  /** {@inheritDoc} The keys {@link #afterHandle} adds to a list record (see {@link InvoiceInboxVendorState}). */
+  @Override
+  public Set<String> responseEnrichedFields() {
+    Set<String> keys = new java.util.HashSet<>(InvoiceInboxVendorState.RESPONSE_KEYS);
+    keys.addAll(InvoiceInboxStage.RESPONSE_KEYS);
+    return keys;
+  }
+
   @Override
   public boolean servesActions() {
     return true;
@@ -103,12 +171,13 @@ public class InvoiceInboxHeaderHandler implements NeoHandler {
   /**
    * Discard is irreversible; review, apply and mark-reviewed are the review panel's own read and
    * edits; confirm (ETP-6051) creates and completes an invoice with its vendor and products from a
-   * document nobody but its reviewer vouched for: all five ship for people only
-   * (neo-headless.md §4.12.9).
+   * document nobody but its reviewer vouched for; and so does {@code currencyOptions} (ETP-6051,
+   * the currency selector's read): all six ship for people only (neo-headless.md §4.12.9).
    */
   @Override
   public Set<String> agentExcludedActions() {
     return Set.of(InvoiceInboxDiscard.ACTION, InvoiceInboxReview.ACTION, InvoiceInboxApply.ACTION,
-        InvoiceInboxMarkReviewed.ACTION, InvoiceInboxConfirm.ACTION);
+        InvoiceInboxMarkReviewed.ACTION, InvoiceInboxConfirm.ACTION,
+        CurrencyOptionsHandler.CONTRACT.getName());
   }
 }

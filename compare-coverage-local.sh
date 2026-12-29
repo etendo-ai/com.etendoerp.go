@@ -14,7 +14,7 @@
 #                         using Sonar's exact coverage formula:
 #                           (covered_lines + covered_conditions)
 #                           / (lines_to_cover + conditions_to_cover) * 100
-#   - Epic baseline     : queried live from SonarQube for `epic/ETP-3504`,
+#   - Epic baseline     : queried live from SonarQube for `main`,
 #                         identical to sonarUtils.getCoverageWithRetry().
 #   - Pass/fail rule    : strict `current < epic` → FAIL (same as Jenkins).
 #
@@ -31,7 +31,7 @@ CORE_DIR="$(cd -- "$MODULE_DIR/../.." && pwd)"
 REPORT="$CORE_DIR/build/reports/jacoco/jacocoRootReport/jacocoRootReport.xml"
 
 # Defaults mirror Jenkinsfile:418
-COMPARE_BRANCH="epic/ETP-3504"
+COMPARE_BRANCH="main"
 RUN_TESTS=1
 FAIL_ON_DROP=1
 

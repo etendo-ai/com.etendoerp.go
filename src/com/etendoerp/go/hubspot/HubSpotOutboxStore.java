@@ -81,6 +81,12 @@ interface HubSpotOutboxStore {
    * account (ETP-6082). Written already sent: the record that the account is a demo's.
    */
   String DEMO_DEAL = "DEMO_DEAL";
+  /**
+   * ETP-6733 — the owner renamed a company: its deal, and its HubSpot company when that one still
+   * bears the old name, take the new one. Keyed by the environment and the instant, since a
+   * company can be renamed more than once.
+   */
+  String COMPANY_RENAMED = "COMPANY_RENAMED";
 
   /** The key of an event that happens at most once per account. */
   String ONCE = "-";
@@ -164,6 +170,17 @@ interface HubSpotOutboxStore {
   Optional<EnvironmentDeal> findEnvironmentDeal(String accountId, String environmentId);
 
   /**
+   * ETP-6733 — the deal an environment's events land on: its productive deal, else the deal its
+   * demo created.
+   *
+   * @param accountId     the account
+   * @param environmentId the environment
+   * @return the deal, {@code owned} when the sync created it (a booked demo's deal is
+   *     marketing's), or empty while the environment has none
+   */
+  Optional<EnvironmentDeal> findDealOfEnvironment(String accountId, String environmentId);
+
+  /**
    * Counts the productive environments of an account that already have a deal.
    *
    * @param accountId the account
@@ -242,6 +259,16 @@ interface HubSpotOutboxStore {
    * @return the id of the deal its demo created, or {@code null} while there is none
    */
   String findDealId(String accountId);
+
+  /**
+   * The deal the account's {@code ACCOUNT_CREATED} event created (ETP-6363). HubSpot's search
+   * indexes a new deal only some seconds later, so the account's next event, often sent in the same
+   * run, takes it from here instead of finding nothing and creating a second one.
+   *
+   * @param accountId the account
+   * @return the deal's id, or {@code null} while that event has not been sent
+   */
+  String findAccountDealId(String accountId);
 
   /**
    * Finds the status of one of an account's events.
@@ -362,10 +389,20 @@ interface HubSpotOutboxStore {
    * @param phone         the account's phone, or {@code null}
    * @param sector        the business sector chosen at sign-up, or {@code null}
    * @param countryCode   the country chosen at sign-up (ISO alpha-2), or {@code null}
+   * @param signupChannel the signup API channel that created the account (the website), or
+   *                      {@code null} for an account created in the app itself
    */
   record PendingEvent(String id, String accountId, String eventType, String environmentId,
       String payload, int attemptCount, Instant nextAttemptAt, String email, String name,
-      Instant occurredAt, String phone, String sector, String countryCode) {
+      Instant occurredAt, String phone, String sector, String countryCode, String signupChannel) {
+
+    /** An event of an account created in the app (ETP-6363: no signup API channel). */
+    PendingEvent(String id, String accountId, String eventType, String environmentId,
+        String payload, int attemptCount, Instant nextAttemptAt, String email, String name,
+        Instant occurredAt, String phone, String sector, String countryCode) {
+      this(id, accountId, eventType, environmentId, payload, attemptCount, nextAttemptAt, email,
+          name, occurredAt, phone, sector, countryCode, null);
+    }
 
     /** An event of an account with no country (ETP-6363: asked only from then on). */
     PendingEvent(String id, String accountId, String eventType, String environmentId,

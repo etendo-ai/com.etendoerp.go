@@ -20,33 +20,35 @@ package com.etendoerp.go.schemaforge.ocr;
 import java.text.Normalizer;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Candidate;
 
 /**
  * Decides what to do with the products the similarity search proposed for one line — a port of the
- * application's {@code classifyProductMatch} (ETP-5715).
+ * application's {@code classifyProductMatch} (ETP-5715). Since ETP-6364 the two are NOT identical: the 90 %
+ * auto-match here also goes through {@link InboxNumberGuard} (a near name with other numbers or codes
+ * stays a suggestion), which the application's reader does not have; see
+ * {@code docs/generated-custom-windows/purchase-invoice.md}. It is the catalog policy
+ * of the standalone OCR review and of the MCP tool when no supplier memory applies (no vendor chosen
+ * and no exact single suggested vendor, or a line entity without {@code ocrMemory}); the invoice inbox, and the MCP once the vendor is chosen
+ * on an entity with memory, decide through {@link InboxProductDecision} instead.
  *
- * <p>Exactly one candidate whose name equals the description (trimmed, case- and accent-insensitive,
- * n-tilde distinct) is safe to take as the match. Failing that, the single highest candidate at
- * {@link #AUTO_MATCH_MIN_SIMILARITY} or more is taken too (ETP-5654), even if a runner-up is also
- * above the threshold; two or more candidates tied at the highest value are ambiguous. A missing
- * or non-numeric similarity never qualifies. Otherwise the best candidate is only a suggestion the
- * user must confirm — a partial name ("Mantenimiento Web") is a different product from the long one
- * it resembles.</p>
+ * <p>In order: exactly one candidate whose name equals the description (trimmed, case- and
+ * accent-insensitive, n-tilde distinct) is taken; otherwise, if none is equal, the single candidate
+ * with the highest search score when it reaches {@link #LEGACY_MIN_SCORE} (ETP-5654); otherwise the
+ * first candidate is only a suggestion the user must confirm. The edit-distance rule that used to live
+ * here moved to {@link InboxProductTypo} (ETP-6364).</p>
  */
 final class OcrProductMatch {
 
-  /** Minimum similarity (0-100, inclusive) at which a catalog product is taken automatically. */
-  static final double AUTO_MATCH_MIN_SIMILARITY = 90;
+  /** Score threshold (0-100, inclusive) at which one candidate is taken automatically. */
+  static final double LEGACY_MIN_SCORE = 90;
 
   /** How a line's product was resolved. */
   enum State {
-    /**
-     * One candidate with the very same name, or the single highest candidate at
-     * {@link #AUTO_MATCH_MIN_SIMILARITY} or more.
-     */
+    /** One candidate equal to the description, or one clearly ahead by whole-string similarity. */
     AUTO_MATCHED("auto_matched"),
     /** Candidates exist but none is certain. */
     SUGGESTED("suggested"),
@@ -81,13 +83,7 @@ final class OcrProductMatch {
     return chosen;
   }
 
-  /**
-   * Classifies the candidates of one description.
-   *
-   * @param description the line description
-   * @param candidates  the proposals, best first
-   * @return the classification
-   */
+  /** Catalog policy for the standalone OCR review. */
   static OcrProductMatch classify(String description, List<Candidate> candidates) {
     List<Candidate> usable = candidates.stream().filter(c -> c.id() != null)
         .collect(Collectors.toList());
@@ -101,8 +97,10 @@ final class OcrProductMatch {
       return new OcrProductMatch(State.AUTO_MATCHED, exact.get(0));
     }
     if (exact.isEmpty()) {
-      Candidate bySimilarity = pickBySimilarity(usable);
-      if (bySimilarity != null) {
+      Candidate bySimilarity = pickBy(usable, Candidate::similarity, LEGACY_MIN_SCORE, 0);
+      // ETP-6364 (QA CP-9/CP-10): a near name with other numbers or codes ("A5" / "A4") is not taken
+      // automatically; it stays a suggestion for the user to confirm.
+      if (bySimilarity != null && InboxNumberGuard.compatible(description, bySimilarity.name())) {
         return new OcrProductMatch(State.AUTO_MATCHED, bySimilarity);
       }
     }
@@ -110,36 +108,36 @@ final class OcrProductMatch {
   }
 
   /**
-   * The candidate to take by similarity, or {@code null} when taking one is not safe: the highest
-   * valid similarity must reach the threshold and be held by exactly one candidate (strict
-   * equality on the parsed numbers).
+   * The candidate to take, or {@code null} when taking one is not safe: the highest valid value
+   * must reach {@code minValue}, be held by exactly one candidate (strict equality on the parsed
+   * numbers) and lead the runner-up by {@code minGap}.
    */
-  private static Candidate pickBySimilarity(List<Candidate> usable) {
+  private static Candidate pickBy(List<Candidate> usable, Function<Candidate, String> valueOf,
+      double minValue, double minGap) {
+    Candidate best = null;
     double top = Double.NaN;
+    double runnerUp = Double.NEGATIVE_INFINITY;
     for (Candidate c : usable) {
-      double sim = similarity(c);
-      if (!Double.isNaN(sim) && (Double.isNaN(top) || sim > top)) {
-        top = sim;
+      double value = parsePercent(valueOf.apply(c));
+      if (Double.isNaN(value)) {
+        continue;
+      }
+      if (Double.isNaN(top) || value > top) {
+        runnerUp = Double.isNaN(top) ? runnerUp : top;
+        top = value;
+        best = c;
+      } else if (value > runnerUp) {
+        runnerUp = value;
       }
     }
-    if (Double.isNaN(top) || top < AUTO_MATCH_MIN_SIMILARITY) {
+    if (best == null || top < minValue || runnerUp == top || top - runnerUp < minGap) {
       return null;
     }
-    Candidate holder = null;
-    for (Candidate c : usable) {
-      if (similarity(c) == top) {
-        if (holder != null) {
-          return null;
-        }
-        holder = c;
-      }
-    }
-    return holder;
+    return best;
   }
 
-  /** The similarity as a number; {@code NaN} when missing, blank or not numeric (e.g. "96.7%"). */
-  private static double similarity(Candidate candidate) {
-    String raw = candidate.similarity();
+  /** The percentage as a number; {@code NaN} when missing, blank or not numeric (e.g. "96.7%"). */
+  private static double parsePercent(String raw) {
     if (raw == null || raw.trim().isEmpty()) {
       return Double.NaN;
     }

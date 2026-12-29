@@ -50,6 +50,12 @@ final class DocumentRateMessages {
    * {@code %2} reference date, {@code %3} reference date name. */
   static final String MSG_MISSING_ON_SAVE = "ETGO_ExchangeRateMissingOnSave";
   /**
+   * The text of {@link #MSG_MISSING_ON_SAVE} while {@code currency-conversion-v2} is off: the user
+   * cannot add rates, so it names no window (ETP-6365). The identity stays
+   * {@link #MSG_MISSING_ON_SAVE}; {@code messageParams.manualRates} tells the two apart.
+   */
+  static final String MSG_MISSING_ON_SAVE_NO_MANUAL = "ETGO_ExchangeRateMissingOnSaveNoManual";
+  /**
    * Save refused: foreign currency, the rate left empty (cleared, zero or never set) although a
    * conversion rate range exists for the reference date. {@code %0} org ISO, {@code %1} doc ISO.
    */
@@ -70,6 +76,8 @@ final class DocumentRateMessages {
 
   private static final String PARAM_ORG_CURRENCY = "orgCurrency";
   private static final String PARAM_DOC_CURRENCY = "documentCurrency";
+  /** Whether the user can add rates ({@code currency-conversion-v2}), so a client words the advice. */
+  static final String PARAM_MANUAL_RATES = "manualRates";
 
   private DocumentRateMessages() {
   }
@@ -98,9 +106,31 @@ final class DocumentRateMessages {
   /** The save-refusal text, in the request language. */
   static String missingOnSaveText(String orgIso, String docIso, LocalDate date,
       String referenceDateLabelKey) {
+    return missingOnSaveText(orgIso, docIso, date, referenceDateLabelKey, manualRatesEnabled());
+  }
+
+  /**
+   * The save-refusal text, in the request language: with manual rates it points to the Currency
+   * Conversion window where the rate is added; without, only to the document's rate.
+   */
+  static String missingOnSaveText(String orgIso, String docIso, LocalDate date,
+      String referenceDateLabelKey, boolean manualRates) {
     String language = NeoLanguage.currentCode();
-    return text(MSG_MISSING_ON_SAVE, language, orgIso, docIso, formatDate(date),
-        text(referenceDateLabelKey, language));
+    return text(manualRates ? MSG_MISSING_ON_SAVE : MSG_MISSING_ON_SAVE_NO_MANUAL, language,
+        orgIso, docIso, formatDate(date), text(referenceDateLabelKey, language));
+  }
+
+  /**
+   * Whether the request user can add conversion rates: the {@code currency-conversion-v2} flag
+   * (ETP-6365). Total: an evaluation failure is off, as the flag's default.
+   */
+  static boolean manualRatesEnabled() {
+    try {
+      return CurrencyConversionV2Flag.isEnabled();
+    } catch (RuntimeException e) {
+      log.debug("[ETP-6365] Could not evaluate currency-conversion-v2: {}", e.getMessage());
+      return false;
+    }
   }
 
   /** The empty-rate save-refusal text, in the request language. */
@@ -117,10 +147,12 @@ final class DocumentRateMessages {
    * 422 refusing a save of a foreign-currency document without a rate. {@code messageParams}:
    * {@code orgCurrency}, {@code documentCurrency} (ISO codes), {@code date} ({@code yyyy-MM-dd}),
    * {@code dateField} (the reference-date property, e.g. {@code accountingDate}) and
-   * {@code referenceDate} (the {@code AD_MESSAGE} naming it).
+   * {@code referenceDate} (the {@code AD_MESSAGE} naming it) and {@code manualRates} (whether the
+   * user can add rates, ETP-6365: the text names the Currency Conversion window only then).
    */
   static NeoResponse missingOnSave(String orgIso, String docIso, LocalDate date,
       String referenceDateLabelKey, String dateField) {
+    boolean manualRates = manualRatesEnabled();
     JSONObject params = new JSONObject();
     try {
       params.put(PARAM_ORG_CURRENCY, orgIso);
@@ -128,11 +160,12 @@ final class DocumentRateMessages {
       params.put("date", date != null ? date.toString() : JSONObject.NULL);
       params.put("dateField", dateField);
       params.put("referenceDate", referenceDateLabelKey);
+      params.put(PARAM_MANUAL_RATES, manualRates);
     } catch (Exception e) {
       log.debug("[ETP-5840] Could not build the refusal params: {}", e.getMessage());
     }
     return refusal(CODE_MISSING_ON_SAVE,
-        missingOnSaveText(orgIso, docIso, date, referenceDateLabelKey), params,
+        missingOnSaveText(orgIso, docIso, date, referenceDateLabelKey, manualRates), params,
         MSG_MISSING_ON_SAVE, referenceDateLabelKey);
   }
 

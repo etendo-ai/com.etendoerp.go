@@ -20,6 +20,7 @@ package com.etendoerp.go.schemaforge.handlers;
 import java.math.BigDecimal;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
@@ -48,22 +49,26 @@ import org.openbravo.model.financialmgmt.payment.FIN_PaymentProposal;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentPropDetail;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentScheduleDetail;
 
+import com.etendoerp.go.schemaforge.InvoiceRemittance;
 import com.etendoerp.go.schemaforge.NeoActionRecordGuard;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoCurrencyTotals;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.NeoListAggregateQuery;
+import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.PaymentInvoiceApplications;
 import com.etendoerp.go.schemaforge.PaymentRegistrationService;
 import com.etendoerp.go.schemaforge.PisDeferredPaymentService;
 import com.etendoerp.go.schemaforge.PisPaymentService;
 import com.etendoerp.go.schemaforge.ReconciledPaymentReactivation;
+import com.etendoerp.go.schemaforge.RemittanceMethodPaymentGuard;
 import com.etendoerp.go.schemaforge.util.NeoButtonActionHelper;
 import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 import com.etendoerp.payment.removal.util.PaymentRemovalUtil;
 import com.etendoerp.psd2.bank.integration.data.PisPayment;
+import com.etendoerp.psd2.bank.integration.utils.BankIntegrationConstants;
 
 /**
  * Shared {@code NeoHandler} for the payment Reactivate, Confirm, and Remove actions, used
@@ -198,8 +203,13 @@ public class ReactivatePaymentHandler implements NeoHandler {
       CONFIRM_ACTION_FIELD, REMOVE_ACTION_FIELD, PIS_RETRY_ACTION_FIELD, PIS_STATUS_ACTION_FIELD);
   /** Mirrors {@code PisDeferredPaymentService.PAYMENT_STATUS_ERROR}, which is not visible here. */
   private static final String PAYMENT_STATUS_ERROR = "ETGOERR";
-  /** A voided payment; the payment window does not offer Eliminar on it. */
+  /** A voided payment; the payment window offers neither Eliminar nor Reactivar on it. */
   private static final String PAYMENT_STATUS_VOID = "RPVOID";
+  /**
+   * Catalog key ({@code neo_hints_<lang>.properties}, no {@code AD_MESSAGE}) of the 422 refusing to
+   * reactivate a voided payment (ETP-6247).
+   */
+  static final String MSG_PAYMENT_VOID_NOT_REACTIVABLE = "ETGO_PaymentVoidNotReactivable";
   private static final String FIELD_PIS_PAYMENT_ID = "pisPaymentId";
   /**
    * Read-only flag telling the UI that this payment's lifecycle belongs to its bank transfer, so
@@ -236,6 +246,7 @@ public class ReactivatePaymentHandler implements NeoHandler {
   private static final String KEY_RESPONSE = "response";
   private static final String KEY_DATA = "data";
   private static final String KEY_SUMMARY = "summary";
+  private static final String MSG_PAYMENT_NOT_FOUND = "Payment not found: ";
 
   /**
    * Pre-hook: intercepts {@code etprReactivatePayment} (injects {@code action = "RE"}),
@@ -300,6 +311,35 @@ public class ReactivatePaymentHandler implements NeoHandler {
   }
 
   /**
+   * The refusals of Reactivate, on one load of the payment: the 404 of
+   * {@link #requireOwnedPayment} (ETP-5558); then ETP-6247's 422
+   * {@value #MSG_PAYMENT_VOID_NOT_REACTIVABLE} for a voided payment ({@code RPVOID}, e.g. one a
+   * remittance return undid), on which Classic offers no action at all and the payment window shows
+   * no Reactivar; then ETP-6247's 422 {@code ETGO_PaymentInRemittance} when a remittance line
+   * references the payment, at any status (remitted, collected, returned). Classic REM owns that
+   * payment; reactivating it here would leave the remittance pointing at a payment that no longer
+   * matches it, and Classic would refuse it anyway with an English text and a double ERROR log;
+   * answering here keeps Classic from being called. See {@link InvoiceRemittance#paymentRefusal}.
+   * Every action channel (REST and MCP) reaches this through the same handler, so none diverges.
+   */
+  private static NeoResponse reactivationRefusal(NeoContext context) {
+    OBContext.setAdminMode(true);
+    try {
+      FIN_Payment payment = NeoActionRecordGuard.loadOwned(FIN_Payment.class,
+          context.getRecordId());
+      if (payment == null) {
+        return NeoResponse.error(404, MSG_PAYMENT_NOT_FOUND + context.getRecordId());
+      }
+      if (StringUtils.equals(PAYMENT_STATUS_VOID, payment.getStatus())) {
+        return NeoMessageText.error(422, MSG_PAYMENT_VOID_NOT_REACTIVABLE);
+      }
+      return InvoiceRemittance.paymentRefusal(payment);
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
    * 404 unless the record the action is posted to is a payment of the current tenant (ETP-5558).
    * The action path checks this before any customization runs ({@code NeoActionRecordGuard}); this
    * repeats it where the payment is mutated, so the handler does not depend on being reached only
@@ -310,7 +350,21 @@ public class ReactivatePaymentHandler implements NeoHandler {
     try {
       return NeoActionRecordGuard.loadOwned(FIN_Payment.class, context.getRecordId()) != null
           ? null
-          : NeoResponse.error(404, "Payment not found: " + context.getRecordId());
+          : NeoResponse.error(404, MSG_PAYMENT_NOT_FOUND + context.getRecordId());
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * The {@link RemittanceMethodPaymentGuard} refusal for the payment being confirmed, or
+   * {@code null} to proceed.
+   */
+  private static NeoResponse remittanceMethodRefusal(NeoContext context) {
+    OBContext.setAdminMode(true);
+    try {
+      return RemittanceMethodPaymentGuard.check(
+          NeoActionRecordGuard.loadOwned(FIN_Payment.class, context.getRecordId()));
     } finally {
       OBContext.restorePreviousMode();
     }
@@ -330,9 +384,9 @@ public class ReactivatePaymentHandler implements NeoHandler {
    * user to edit that draft.
    */
   private NeoResponse handleReactivate(NeoContext context) {
-    NeoResponse notOwned = requireOwnedPayment(context);
-    if (notOwned != null) {
-      return notOwned;
+    NeoResponse refused = reactivationRefusal(context);
+    if (refused != null) {
+      return refused;
     }
     ReconciledPaymentReactivation.Prepared reconciled = null;
     try {
@@ -401,6 +455,12 @@ public class ReactivatePaymentHandler implements NeoHandler {
     NeoResponse notOwned = requireOwnedPayment(context);
     if (notOwned != null) {
       return notOwned;
+    }
+    // ETP-6247 (CP-54): a payment with a remittance method is only generated by a remittance. REST
+    // and MCP both confirm through here, so neither can strand one "awaiting execution".
+    NeoResponse remittanceMethod = remittanceMethodRefusal(context);
+    if (remittanceMethod != null) {
+      return remittanceMethod;
     }
     try {
       JSONObject params = new JSONObject();
@@ -485,8 +545,15 @@ public class ReactivatePaymentHandler implements NeoHandler {
    * session itself, but nothing after this method touches any entity loaded before it, so that
    * is harmless now.
    *
+   * <p><b>ETP-6658 — remittance references:</b> the first guard after the 404 is {@link
+   * InvoiceRemittance#paymentRemovalRefusal}, which also answers the 422 when a remittance line
+   * references the payment or one of its schedule details ({@code REM_REMLINE_FINPAYSCHDET},
+   * {@code REM_FIN_PMT_ISINREMITTANCE_TRG}); it used to fail on flush with a 500 showing raw SQL,
+   * after the payment had already been reactivated.
+   *
    * @param context the current NEO request context
-   * @return a 200 on success, a 404 if the payment does not exist, a 422 for an agent when the UI
+   * @return a 200 on success, a 404 if the payment does not exist, a 422 when the payment is in a
+   *     remittance (remitted, or referenced by a remittance line), a 422 for an agent when the UI
    *     would not offer Eliminar (see {@link #agentRemovalRefusal}), a 400 if the payment is
    *     tied to a processed Payment Proposal, or a 500 error on unexpected failure
    */
@@ -495,13 +562,23 @@ public class ReactivatePaymentHandler implements NeoHandler {
       FIN_Payment payment = NeoActionRecordGuard.loadOwned(FIN_Payment.class,
           context.getRecordId());
       if (payment == null) {
-        return NeoResponse.error(404, "Payment not found: " + context.getRecordId());
+        return NeoResponse.error(404, MSG_PAYMENT_NOT_FOUND + context.getRecordId());
+      }
+      NeoResponse inRemittance = InvoiceRemittance.paymentRemovalRefusal(payment);
+      if (inRemittance != null) {
+        return inRemittance;
       }
       if (context.isMcpOrigin()) {
         NeoResponse refused = agentRemovalRefusal(payment);
         if (refused != null) {
           return refused;
         }
+      }
+      // Every channel: a payment whose bank transfer is live or executed must not be deleted, or
+      // the invoice becomes payable again while the money has moved (ETP-6247, review W1).
+      NeoResponse transferLocked = transferLockRefusal(payment);
+      if (transferLocked != null) {
+        return transferLocked;
       }
 
       FIN_PaymentPropDetail blocking = findProcessedProposalPropDetail(payment);
@@ -538,9 +615,11 @@ public class ReactivatePaymentHandler implements NeoHandler {
         OBDal.getInstance().flush();
       }
 
+      detachBankTransferAttempts(payment);
       PaymentRemovalUtil.remove(payment);
 
       return NeoResponse.ok(new JSONObject().put("success", true));
+      // follow-up: Sanitize the generic 500 of payment removal
     } catch (Exception e) {
       log.error("Error removing payment for record {}", context.getRecordId(), e);
       return NeoResponse.error(500, "Payment removal failed: " + e.getMessage());
@@ -548,25 +627,72 @@ public class ReactivatePaymentHandler implements NeoHandler {
   }
 
   /**
-   * The UI's own gate on Eliminar, applied to an agent (ETP-5558): the payment window hides the
-   * button on a void payment ({@code visibleWhen "@status@!='RPVOID'"}) and on one whose lifecycle
-   * belongs to its bank transfer ({@code pisLocked}, the same predicate the GET emits — see
-   * {@link #injectLockFlags}). The SPA enforces both by not offering the button, so the REST path
-   * stays as it was; an agent has no button to withhold, so it gets a 422 instead.
+   * Detaches the UNDONE bank-transfer attempts ({@code PSD2_PIS_PAYMENT}, status {@code failed}) of
+   * a payment about to be deleted, keeping the rows as the audit trail (ETP-6247). Every attempt
+   * of a Compras payment paid by transfer references the payment through
+   * {@code psd2_pis_payment_fin_payment}, a foreign key with no cascade: deleting the payment while
+   * one is attached raised a constraint violation that surfaced as the 500 "Payment removal failed"
+   * - only on payment-out, since a transfer is only ever instructed for a payment.
+   * {@code PisPaymentService.handleCancelPisPayment} detaches the same way before removing the
+   * payment.
    *
-   * @return a 422 when the UI would not offer Eliminar on {@code payment}, otherwise {@code null}
+   * <p>Only a {@code failed} attempt is detached: one that is live or executed is left attached, so
+   * the foreign key still stops the delete, as a last defence behind {@link #transferLockRefusal}.
+   */
+  static void detachBankTransferAttempts(FIN_Payment payment) {
+    OBContext.setAdminMode(true);
+    try {
+      OBCriteria<PisPayment> attempts = OBDal.getInstance().createCriteria(PisPayment.class);
+      attempts.add(Restrictions.eq(PisPayment.PROPERTY_PAYMENT, payment));
+      boolean detached = false;
+      for (PisPayment attempt : attempts.list()) {
+        if (BankIntegrationConstants.PIS_STATUS_FAILED.equalsIgnoreCase(attempt.getStatus())) {
+          attempt.setPayment(null);
+          OBDal.getInstance().save(attempt);
+          detached = true;
+        }
+      }
+      if (detached) {
+        OBDal.getInstance().flush();
+      }
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * Refuses to delete a payment whose lifecycle belongs to a live or executed bank transfer
+   * ({@code pisLocked}), on every channel. The SPA already withholds the button; an API caller does
+   * not see it, and the foreign key was the only thing stopping it from deleting a payment the bank
+   * had executed.
+   *
+   * @return a 422 when the payment is locked by its transfer, otherwise {@code null}
+   */
+  private static NeoResponse transferLockRefusal(FIN_Payment payment) {
+    boolean hasBankTransfer = PisDeferredPaymentService
+        .paymentsWithBankTransfer(Collections.singleton(payment.getId())).contains(payment.getId());
+    if (PisDeferredPaymentService.isLifecycleLockedByTransfer(payment.getStatus(),
+        hasBankTransfer)) {
+      return NeoResponse.error(422, "This payment belongs to a live bank transfer (pisLocked) and "
+          + "cannot be deleted while the transfer is in progress or executed. Nothing was changed.");
+    }
+    return null;
+  }
+
+  /**
+   * The UI's gate on Eliminar for a void payment, applied to an agent (ETP-5558): the payment
+   * window hides the button on a void payment ({@code visibleWhen "@status@!='RPVOID'"}). The SPA
+   * enforces it by not offering the button, so the REST path stays as it was; an agent has no
+   * button to withhold, so it gets a 422 instead. The {@code pisLocked} gate is not agent-only:
+   * see {@link #transferLockRefusal}.
+   *
+   * @return a 422 when the payment is void, otherwise {@code null}
    */
   private static NeoResponse agentRemovalRefusal(FIN_Payment payment) {
     String status = payment.getStatus();
     if (StringUtils.equals(PAYMENT_STATUS_VOID, status)) {
       return NeoResponse.error(422, "This payment is void (RPVOID) and cannot be deleted: Eliminar "
           + "is offered at every status except void. Nothing was changed.");
-    }
-    boolean hasBankTransfer = PisDeferredPaymentService
-        .paymentsWithBankTransfer(Set.of(payment.getId())).contains(payment.getId());
-    if (PisDeferredPaymentService.isLifecycleLockedByTransfer(status, hasBankTransfer)) {
-      return NeoResponse.error(422, "This payment belongs to a live bank transfer (pisLocked) and "
-          + "cannot be deleted while the transfer is in progress or executed. Nothing was changed.");
     }
     return null;
   }

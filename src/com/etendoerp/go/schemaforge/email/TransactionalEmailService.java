@@ -181,6 +181,30 @@ public class TransactionalEmailService {
   }
 
   /**
+   * Executes a command posted to {@code /sws/neo/email-contracts/{contract}/send}.
+   *
+   * <p>ETP-6784: the caller of that endpoint controls the whole command, so it accepts only the
+   * document-send contracts and refuses every other registered one. Server code sends the rest
+   * through {@link #send}.</p>
+   *
+   * @param contractName stable contract name from the route
+   * @param commandBody contract-specific command body
+   * @return the {@link #send} response, or 403 for a contract the endpoint does not accept
+   */
+  public NeoResponse sendFromEndpoint(String contractName, JSONObject commandBody) {
+    String normalizedContract = StringUtils.trimToNull(contractName);
+    Optional<EmailContract> contract = normalizedContract == null
+        ? Optional.empty()
+        : contractRegistry.find(normalizedContract);
+    if (contract.isPresent() && !(contract.get() instanceof DefaultDocumentSendEmailContract)) {
+      return observedResponse(System.nanoTime(), null, null,
+          ResponseOutcome.of(HttpServletResponse.SC_FORBIDDEN, STATUS_UNAUTHORIZED,
+              normalizedContract, "Email contract cannot be sent from this endpoint", null));
+    }
+    return send(contractName, commandBody);
+  }
+
+  /**
    * Executes a named email contract command.
    *
    * @param contractName stable contract name from the route
@@ -291,7 +315,7 @@ public class TransactionalEmailService {
           : HttpServletResponse.SC_BAD_REQUEST;
       return observedResponse(startedAtNanos, command, null,
           ResponseOutcome.of(status, STATUS_VALIDATION_FAILED, normalizedContract, recipientError,
-              null));
+              recipient == null ? null : recipient.getExtra()));
     }
     return null;
   }
@@ -456,7 +480,10 @@ public class TransactionalEmailService {
 
     Optional<EmailAuditRecord> duplicate = safetyStore.findSentByIdempotencyKey(context,
         idempotencyKey);
-    if (duplicate.isPresent() && isWithinDuplicateWindow(duplicate.get())) {
+    // Only a recent SENT audit suppresses a repeat (double click, network retry). After the window
+    // an operator may intentionally resend the same document to the same recipients (ETP-5484).
+    if (duplicate.isPresent()
+        && clock.getAsLong() - duplicate.get().getCreatedAtMillis() < duplicateWindowMillis) {
       EmailAuditRecord prior = duplicate.get();
       recordAudit(context, idempotencyKey, HttpServletResponse.SC_OK, STATUS_DUPLICATE,
           MESSAGE_DUPLICATE, prior.getProviderStatus(), true);
@@ -477,14 +504,6 @@ public class TransactionalEmailService {
               ObservationFields.throttle(throttle.getScope())));
     }
     return null;
-  }
-
-  /**
-   * Only a recent SENT audit suppresses a repeat (double click, network retry). After the window an
-   * operator may intentionally resend the same document to the same recipients (ETP-5484).
-   */
-  private boolean isWithinDuplicateWindow(EmailAuditRecord prior) {
-    return clock.getAsLong() - prior.getCreatedAtMillis() < duplicateWindowMillis;
   }
 
   private NeoResponse submitProviderRequest(long startedAtNanos, EmailSendContext context,
@@ -510,6 +529,7 @@ public class TransactionalEmailService {
         extra.put(FIELD_PROVIDER_STATUS, providerResponse.getStatusCode());
         extra.put(FIELD_DUPLICATE, false);
         extra.put(FIELD_RETRY_AFTER_SECONDS, JSONObject.NULL);
+        putDeliveredFacts(extra, context);
         recordDeliveredAudit(context, idempotencyKey, providerResponse.getStatusCode());
         return observedResponse(startedAtNanos, context.getCommand(), context,
             ResponseOutcome.of(HttpServletResponse.SC_OK, STATUS_SENT, context.getContractName(),
@@ -690,6 +710,29 @@ public class TransactionalEmailService {
     }
   }
 
+  /**
+   * Adds the contract's {@link EmailContract#deliveredFacts} to a {@code SENT} answer, never
+   * overwriting a field of the service's own. A failure only loses the facts: the email has left.
+   */
+  private void putDeliveredFacts(JSONObject extra, EmailSendContext context) {
+    try {
+      Optional<EmailContract> contract = contractRegistry.find(context.getContractName());
+      JSONObject facts = contract.isPresent() ? contract.get().deliveredFacts(context) : null;
+      if (facts == null) {
+        return;
+      }
+      for (java.util.Iterator<?> keys = facts.keys(); keys.hasNext();) {
+        String key = String.valueOf(keys.next());
+        if (!extra.has(key)) {
+          extra.put(key, facts.opt(key));
+        }
+      }
+    } catch (JSONException | RuntimeException e) {
+      log.warn("Could not add the delivered facts of contract [{}]: {}",
+          context.getContractName(), e.getClass().getSimpleName());
+    }
+  }
+
   private static JSONObject suppressionExtra(EmailKillSwitchResult killSwitch) {
     try {
       JSONObject extra = new JSONObject();
@@ -713,9 +756,13 @@ public class TransactionalEmailService {
         data.put("message", message);
       }
       if (extra != null) {
+        // The service's own fields (status, contract, message) are never overwritten by an extra
+        // key: a contract's deliveredFacts reach the answer only under keys of their own.
         for (java.util.Iterator<?> keys = extra.keys(); keys.hasNext();) {
           String key = String.valueOf(keys.next());
-          data.put(key, extra.opt(key));
+          if (!data.has(key)) {
+            data.put(key, extra.opt(key));
+          }
         }
       }
 

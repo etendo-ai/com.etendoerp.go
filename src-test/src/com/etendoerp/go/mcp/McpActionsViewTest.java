@@ -27,6 +27,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -34,6 +35,8 @@ import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import com.etendoerp.go.schemaforge.GoodsReceiptHeaderHandler;
 import com.etendoerp.go.schemaforge.GoodsShipmentHeaderHandler;
@@ -231,6 +234,31 @@ class McpActionsViewTest {
     }
   }
 
+  @ParameterizedTest(name = "{0} -> {1}")
+  @CsvSource({ "none,false", "button,true", "declared,true", "blocked,false", "hidden,false",
+      "excluded,false" })
+  @DisplayName("offersRunnableAction: only an action the caller can run counts (ETP-6922)")
+  void offersRunnableAction(String offered, boolean expected) throws JSONException {
+    JSONArray fields = new JSONArray().put(field("documentNo", "string"));
+    if (!Set.of("none", "declared").contains(offered)) {
+      JSONObject button = buttonField("completeAction", "Complete");
+      if ("blocked".equals(offered)) {
+        button.remove("invokeVia");
+        button.put("invokable", false);
+      }
+      fields.put(button);
+    }
+    Map<String, NeoActionContract> declared = "declared".equals(offered)
+        ? Map.of("pay", NeoActionContract.write("pay", "Pays it.")) : Map.of();
+    McpActionsSection.View config = "hidden".equals(offered)
+        ? withAvailability("{\"actions\":{\"hidden\":[\"completeAction\"],\"reason\":\"r\"}}")
+        : null;
+    Set<String> excluded = "excluded".equals(offered) ? Set.of("completeAction") : Set.of();
+
+    assertEquals(expected, McpActionsView.offersRunnableAction("spec", "entity", fields, declared,
+        config, excluded));
+  }
+
   // ── ETP-5714: availability ────────────────────────────────────────────────
 
   private static int sequence;
@@ -355,7 +383,7 @@ class McpActionsViewTest {
 
         String post = declared.get("post").getDescription();
         assertTrue(post.contains("costNotCalculated") && post.contains("retryAfterSeconds"), post);
-        assertTrue(post.contains("costCalculationStalled") && post.contains("do not retry"), post);
+        assertTrue(post.contains("stalled:true") && post.contains("do not retry automatically"), post);
         assertEquals(0, declared.get("post").getParams().size());
         assertEquals(0, declared.get("unpost").getParams().size());
       }

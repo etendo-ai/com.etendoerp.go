@@ -45,6 +45,21 @@ public final class InboxDocument {
   public static final String K_EXTRACTED = "extracted";
   public static final String K_ADDRESS_STATE = "addressState";
   public static final String K_LOCATION_ID = "locationId";
+  /**
+   * ETP-6843 CP-01: the address a linked vendor that has no active location at all would be created
+   * with at confirm, as the keys of {@code vendor.extracted} (address, address2, postalCode, city,
+   * country, countryName, region, regionName, buildingNumber, buildingName); present only while
+   * the vendor has none, edited by the {@code linkedVendorAddress} operation.
+   */
+  public static final String K_ADDRESS_DRAFT = "addressDraft";
+  /** Read-time only (never stored): whether a linked vendor's address can be created at confirm. */
+  public static final String K_ADDRESS_CREATABLE = "addressCreatable";
+  /** Read-time only (never stored): why a linked vendor has no usable address, see {@code A_KIND_*}. */
+  public static final String K_ADDRESS_MISSING_KIND = "addressMissingKind";
+  /** {@code addressMissingKind}: the vendor has no active location at all. */
+  public static final String A_KIND_NO_LOCATION = "noLocation";
+  /** {@code addressMissingKind}: the vendor has active locations but none is a bill-to one. */
+  public static final String A_KIND_NOT_BILL_TO = "notBillTo";
   public static final String K_TAX_ID = "taxId";
 
   public static final String K_DOCUMENT_NO = "documentNo";
@@ -62,12 +77,25 @@ public final class InboxDocument {
   public static final String K_INDEX = "index";
   public static final String K_DESCRIPTION = "description";
   public static final String K_QUANTITY = "quantity";
+  /**
+   * Line key (ETP-6051): {@code true} on a line the user added with {@code addLine}, never on a
+   * line the OCR read. Written only by the server; a line without it (every legacy document, every
+   * OCR line) is an OCR line. It selects the lines whose product is priced from the price list.
+   */
+  public static final String K_MANUAL = "manual";
   public static final String K_UNIT_PRICE = "unitPrice";
   public static final String K_TAX_RATE = "taxRate";
   public static final String K_TAX_LABEL = "taxLabel";
   public static final String K_PRODUCT = "product";
   public static final String K_TAX = "tax";
   public static final String K_SIMILARITY = "similarity";
+  /**
+   * Product key (ETP-6364): {@code "similar"} when the history link was made through a NEAR booked text,
+   * not an identical one (history by proximity). Absent for every other link. The MCP review renders the
+   * same key and value.
+   */
+  public static final String K_HISTORY_MATCH = "historyMatch";
+  public static final String HISTORY_MATCH_SIMILAR = "similar";
   public static final String K_RATE = "rate";
   /** Line key (ETP-6050): the discount of the line, percent 0-100; absent means 0. */
   public static final String K_DISCOUNT = "discount";
@@ -75,6 +103,61 @@ public final class InboxDocument {
   public static final String K_DOC_TAX_AMOUNT = "docTaxAmount";
   /** Header key (ETP-6050): the id of the document currency. */
   public static final String K_CURRENCY_ID = "currencyId";
+  /**
+   * Header key (ETP-6051): where the currency came from, one of {@link #CURRENCY_PRINTED},
+   * {@link #CURRENCY_MANUAL} or {@link #CURRENCY_DEFAULT}.
+   */
+  public static final String K_CURRENCY_SOURCE = "currencySource";
+  /**
+   * Header key (ETP-6051): the currency exactly as printed on the document (symbol or code),
+   * display only.
+   */
+  public static final String K_CURRENCY_RAW = "currencyRaw";
+  /**
+   * Header key (ETP-6051): the ISO code the document printed that is not an active currency of
+   * the tenant.
+   */
+  public static final String K_CURRENCY_UNAVAILABLE = "currencyUnavailable";
+  /** Currency source: the currency the document printed. */
+  public static final String CURRENCY_PRINTED = "printed";
+  /** Currency source: chosen by the user in the review panel. */
+  public static final String CURRENCY_MANUAL = "manual";
+  /** Currency source: the organization / client default. */
+  public static final String CURRENCY_DEFAULT = "default";
+  /** Header key (ETP-6890): the payment method of the invoice, {@code {id, name}} or null. */
+  public static final String K_PAYMENT_METHOD = "paymentMethod";
+  /**
+   * Header key (ETP-6890): where the payment method came from, one of the {@code PM_*} values; null
+   * when the document has no method.
+   */
+  public static final String K_PAYMENT_METHOD_SOURCE = "paymentMethodSource";
+  /** Header key (ETP-6890): the method text read from the document, display only. */
+  public static final String K_PAYMENT_METHOD_RAW = "paymentMethodRaw";
+  /** Header key (ETP-6890): the methods the printed text matched when it matched several. */
+  public static final String K_PAYMENT_METHOD_CANDIDATES = "paymentMethodCandidates";
+  /**
+   * Header marker (ETP-6890): the person cleared the method on purpose. Present only while the
+   * method stays cleared; it keeps the chain from refilling it (reprocess, vendor change).
+   */
+  public static final String K_PAYMENT_METHOD_CLEARED = "paymentMethodCleared";
+  /** Payment method source: the method the document printed. */
+  public static final String PM_PRINTED = "printed";
+  /** Payment method source: the last three confirmed purchase invoices of the vendor share it. */
+  public static final String PM_HISTORY = "history";
+  /** Payment method source: the vendor card. */
+  public static final String PM_VENDOR = "vendor";
+  /** Payment method source: the system default of the purchase invoice. */
+  public static final String PM_DEFAULT = "default";
+  /** Payment method source: a guess by whole-text similarity to one method name (ETP-6890). */
+  public static final String PM_SIMILAR = "similar";
+  /** Header key (ETP-6890): the whole-text similarity percent of a method chosen by similarity. */
+  public static final String K_PAYMENT_METHOD_SIMILARITY = "paymentMethodSimilarity";
+  /** Header key (ETP-6890): {@code [{id, name, similarity}]}, best first, for the one selector. */
+  public static final String K_PAYMENT_METHOD_SUGGESTIONS = "paymentMethodSuggestions";
+  /** Payment method source: chosen (or cleared) by the user in the review panel. */
+  public static final String PM_MANUAL = "manual";
+  /** Notice code (ETP-6051): the printed currency symbol matches none or several currencies. */
+  public static final String N_CURRENCY_SYMBOL_AMBIGUOUS = "currency_symbol_ambiguous";
   /** Product key (ETP-6050): the data of the product to create, {@code state = new}. */
   public static final String K_NEW = "new";
   public static final String K_CATEGORY_ID = "categoryId";
@@ -111,6 +194,15 @@ public final class InboxDocument {
    * nothing.
    */
   public static final String MATCHED_SUGGESTED = "suggested";
+  public static final String MATCHED_HISTORY = "history";
+  /** {@code matchedBy} value of a product whose name is the description's own (accents and case aside). */
+  public static final String MATCHED_EXACT = "exact";
+  /**
+   * {@code matchedBy} value of a VENDOR the matcher linked by whole-name similarity (ETP-6361): the best
+   * candidate from 70 %. Never produced for a product (those are {@code exact}, {@code suggested},
+   * {@code history} or {@code manual}).
+   */
+  public static final String MATCHED_SIMILARITY = "similarity";
 
   /** Notice code: the document carries a number already in another inbox document. */
   public static final String N_DUPLICATE_IN_INBOX = "duplicate_in_inbox";
@@ -118,6 +210,12 @@ public final class InboxDocument {
   public static final String N_DUPLICATE_CHECK_UNKNOWN = "duplicate_check_unknown";
   /** Notice code: the linked vendor has no address. */
   public static final String N_VENDOR_ADDRESS_MISSING = "vendor_address_missing";
+
+  /**
+   * Most candidate vendors the matcher keeps for an {@code ambiguous} vendor. A stored count equal to it means
+   * "at least this many" (the list shows "10+ Coincidencias", ETP-6361).
+   */
+  public static final int VENDOR_CANDIDATE_LIMIT = 10;
 
   /** Matching state: matched with certainty to an existing record. */
   public static final String S_LINKED = "linked";

@@ -26,9 +26,11 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.Optional;
@@ -48,6 +50,7 @@ import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.ad.access.User;
 
 import com.etendoerp.go.schemaforge.data.Account;
+import com.etendoerp.go.schemaforge.util.OwnerSupport;
 
 /**
  * Specifies how an environment user is traced back to its platform account ({@code ETGO_ACCOUNT}).
@@ -78,7 +81,10 @@ class GoAccountResolverTest {
             .thenReturn(registeredEmail.toLowerCase().equals(requested) ? account : null);
         return query;
       });
-      return GoAccountResolver.findAccountByUsername(username);
+      Optional<Account> resolved = GoAccountResolver.findAccountByUsername(username);
+      dalMock.verify(OBDal::getReadOnlyInstance, atLeastOnce());
+      dalMock.verify(OBDal::getInstance, never());
+      return resolved;
     }
   }
 
@@ -86,7 +92,10 @@ class GoAccountResolverTest {
   @NullAndEmptySource
   @ValueSource(strings = { "   ", "\t" })
   void aBlankUsernameResolvesToNothing(String username) {
-    assertFalse(GoAccountResolver.findAccountByUsername(username).isPresent());
+    try (var dalMock = mockStatic(OBDal.class)) {
+      assertFalse(GoAccountResolver.findAccountByUsername(username).isPresent());
+      dalMock.verifyNoInteractions();
+    }
   }
 
   @Test
@@ -260,11 +269,190 @@ class GoAccountResolverTest {
     try (MockedStatic<OBContext> obContextStatic = mockStatic(OBContext.class);
         MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
       obContextStatic.when(OBContext::getOBContext).thenReturn(ctx);
-      dalStatic.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
 
       assertEquals(expectedEmail, GoAccountResolver.currentAccountEmail(), scenario);
 
+      dalStatic.verify(OBDal::getReadOnlyInstance, never());
       obContextStatic.verify(() -> OBContext.setAdminMode(true));
+      obContextStatic.verify(OBContext::restorePreviousMode);
+    }
+  }
+
+  // ── tenantOwnerAccountEmail(): the account of the tenant owner (ETP-6831) ──────────────────
+
+  private static final String TENANT = "48F0981053084BC49CCEEFEC296E2A3D";
+  private static final String OWNER_USER_ID = "OWNER_USER";
+
+  private static User ownerUser(boolean active, String username) {
+    User owner = mock(User.class);
+    when(owner.isActive()).thenReturn(active);
+    when(owner.getUsername()).thenReturn(username);
+    return owner;
+  }
+
+  /** A DAL whose account query answers {@code account} only for the exact (lower-case) email. */
+  private static OBDal dalWithAccount(User owner, String registeredEmail, Account account) {
+    OBDal dal = mock(OBDal.class);
+    when(dal.get(User.class, OWNER_USER_ID)).thenReturn(owner);
+    @SuppressWarnings("unchecked")
+    OBQuery<Account> query = mock(OBQuery.class);
+    when(dal.createQuery(eq(Account.class), anyString())).thenReturn(query);
+    when(query.setNamedParameter(anyString(), any())).thenReturn(query);
+    when(query.uniqueResult()).thenReturn(null);
+    if (registeredEmail != null) {
+      when(query.setNamedParameter(eq("email"), eq(registeredEmail))).thenAnswer(invocation -> {
+        when(query.uniqueResult()).thenReturn(account);
+        return query;
+      });
+    }
+    return dal;
+  }
+
+  @ParameterizedTest
+  @NullAndEmptySource
+  @ValueSource(strings = { "   ", "\t" })
+  void tenantOwnerAccountEmailIsNullForABlankClientWithoutTouchingAnything(String clientId) {
+    try (MockedStatic<OBContext> obContextStatic = mockStatic(OBContext.class);
+        MockedStatic<OwnerSupport> owners = mockStatic(OwnerSupport.class);
+        MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
+      assertNull(GoAccountResolver.tenantOwnerAccountEmail(clientId));
+
+      owners.verifyNoInteractions();
+      dalStatic.verifyNoInteractions();
+      obContextStatic.verify(() -> OBContext.setAdminMode(anyBoolean()), never());
+      obContextStatic.verify(OBContext::restorePreviousMode, never());
+    }
+  }
+
+  @Test
+  void tenantOwnerAccountEmailIsNullWhenTheTenantHasNoOwner() {
+    try (MockedStatic<OBContext> obContextStatic = mockStatic(OBContext.class);
+        MockedStatic<OwnerSupport> owners = mockStatic(OwnerSupport.class);
+        MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
+      owners.when(() -> OwnerSupport.findOwnerUserId(TENANT)).thenReturn(null);
+
+      assertNull(GoAccountResolver.tenantOwnerAccountEmail(TENANT));
+
+      dalStatic.verifyNoInteractions();
+      obContextStatic.verify(() -> OBContext.setAdminMode(true));
+      obContextStatic.verify(OBContext::restorePreviousMode);
+    }
+  }
+
+  @Test
+  void tenantOwnerAccountEmailIsNullForAnInactiveOwnerUser() {
+    OBDal dal = dalWithAccount(ownerUser(false, "owner@example.com"), "owner@example.com",
+        mock(Account.class));
+    try (MockedStatic<OBContext> obContextStatic = mockStatic(OBContext.class);
+        MockedStatic<OwnerSupport> owners = mockStatic(OwnerSupport.class);
+        MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
+      owners.when(() -> OwnerSupport.findOwnerUserId(TENANT)).thenReturn(OWNER_USER_ID);
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
+
+      assertNull(GoAccountResolver.tenantOwnerAccountEmail(TENANT));
+
+      verify(dal, never()).createQuery(eq(Account.class), anyString());
+      obContextStatic.verify(OBContext::restorePreviousMode);
+    }
+  }
+
+  @Test
+  void tenantOwnerAccountEmailIsNullWhenTheOwnerUserRowIsMissing() {
+    OBDal dal = dalWithAccount(null, null, null);
+    try (MockedStatic<OBContext> obContextStatic = mockStatic(OBContext.class);
+        MockedStatic<OwnerSupport> owners = mockStatic(OwnerSupport.class);
+        MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
+      owners.when(() -> OwnerSupport.findOwnerUserId(TENANT)).thenReturn(OWNER_USER_ID);
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
+
+      assertNull(GoAccountResolver.tenantOwnerAccountEmail(TENANT));
+
+      obContextStatic.verify(OBContext::restorePreviousMode);
+    }
+  }
+
+  @Test
+  void tenantOwnerAccountEmailResolvesTheOwnerAccountByExactUsername() {
+    Account account = mock(Account.class);
+    when(account.getEmail()).thenReturn("Owner@Example.com");
+    OBDal dal = dalWithAccount(ownerUser(true, "owner@example.com"), "owner@example.com", account);
+    try (MockedStatic<OBContext> obContextStatic = mockStatic(OBContext.class);
+        MockedStatic<OwnerSupport> owners = mockStatic(OwnerSupport.class);
+        MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
+      owners.when(() -> OwnerSupport.findOwnerUserId(TENANT)).thenReturn(OWNER_USER_ID);
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
+
+      assertEquals("Owner@Example.com", GoAccountResolver.tenantOwnerAccountEmail(TENANT));
+
+      dalStatic.verify(OBDal::getReadOnlyInstance, never());
+      obContextStatic.verify(() -> OBContext.setAdminMode(true));
+      obContextStatic.verify(OBContext::restorePreviousMode);
+    }
+  }
+
+  /** A later-environment owner username carries the client suffix; the account is the base email. */
+  @Test
+  void tenantOwnerAccountEmailStripsThePlusSuffixOfTheOwnerUsername() {
+    Account account = mock(Account.class);
+    when(account.getEmail()).thenReturn("owner@example.com");
+    OBDal dal = dalWithAccount(ownerUser(true, "owner@example.com+acmeltd"), "owner@example.com",
+        account);
+    try (MockedStatic<OBContext> obContextStatic = mockStatic(OBContext.class);
+        MockedStatic<OwnerSupport> owners = mockStatic(OwnerSupport.class);
+        MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
+      owners.when(() -> OwnerSupport.findOwnerUserId(TENANT)).thenReturn(OWNER_USER_ID);
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
+
+      assertEquals("owner@example.com", GoAccountResolver.tenantOwnerAccountEmail(TENANT));
+
+      obContextStatic.verify(OBContext::restorePreviousMode);
+    }
+  }
+
+  /** No active ETGO_ACCOUNT behind the owner (inactive rows are filtered by the query) gives null. */
+  @Test
+  void tenantOwnerAccountEmailIsNullWhenTheOwnerHasNoActiveAccount() {
+    OBDal dal = dalWithAccount(ownerUser(true, "owner@example.com+acmeltd"), null, null);
+    try (MockedStatic<OBContext> obContextStatic = mockStatic(OBContext.class);
+        MockedStatic<OwnerSupport> owners = mockStatic(OwnerSupport.class);
+        MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
+      owners.when(() -> OwnerSupport.findOwnerUserId(TENANT)).thenReturn(OWNER_USER_ID);
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
+
+      assertNull(GoAccountResolver.tenantOwnerAccountEmail(TENANT));
+
+      obContextStatic.verify(OBContext::restorePreviousMode);
+    }
+  }
+
+  @Test
+  void tenantOwnerAccountEmailIsNullWhenTheOwnerLookupThrowsAndRestoresAdminMode() {
+    try (MockedStatic<OBContext> obContextStatic = mockStatic(OBContext.class);
+        MockedStatic<OwnerSupport> owners = mockStatic(OwnerSupport.class);
+        MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
+      owners.when(() -> OwnerSupport.findOwnerUserId(TENANT))
+          .thenThrow(new IllegalStateException("no session"));
+
+      assertNull(GoAccountResolver.tenantOwnerAccountEmail(TENANT));
+
+      obContextStatic.verify(() -> OBContext.setAdminMode(true));
+      obContextStatic.verify(OBContext::restorePreviousMode);
+    }
+  }
+
+  @Test
+  void tenantOwnerAccountEmailIsNullWhenTheUserReadThrowsAndRestoresAdminMode() {
+    OBDal dal = mock(OBDal.class);
+    when(dal.get(User.class, OWNER_USER_ID)).thenThrow(new IllegalStateException("boom"));
+    try (MockedStatic<OBContext> obContextStatic = mockStatic(OBContext.class);
+        MockedStatic<OwnerSupport> owners = mockStatic(OwnerSupport.class);
+        MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
+      owners.when(() -> OwnerSupport.findOwnerUserId(TENANT)).thenReturn(OWNER_USER_ID);
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
+
+      assertNull(GoAccountResolver.tenantOwnerAccountEmail(TENANT));
+
       obContextStatic.verify(OBContext::restorePreviousMode);
     }
   }

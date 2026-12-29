@@ -203,14 +203,9 @@ public class PooledTenantClaimService {
 
   /** The cheap checks, all before the pool is touched. */
   boolean isEligible(ClaimRequest request) {
-    return isPoolEnabled(request.accountEmail())
-        && TenantPoolConfig.supports(request.currencyIso(), request.countryCode(),
-            request.language())
+    return TenantPoolConfig.supports(request.currencyIso(), request.countryCode(),
+        request.language())
         && !TenantPoolConfig.isPlaceholderName(request.clientName());
-  }
-
-  boolean isPoolEnabled(String accountEmail) {
-    return TenantPoolConfig.isEnabled(accountEmail);
   }
 
   /**

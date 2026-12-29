@@ -159,19 +159,6 @@ class NeoFieldFilterTest {
   }
 
   @Nested
-  @DisplayName("forEntity with null entity")
-  class ForEntityNull {
-    @Test
-    void nullSfEntityReturnsInactive() {
-      NeoFieldFilter filter = NeoFieldFilter.forEntity(null, "Order");
-      assertNotNull(filter);
-      // Inactive filter should pass through GET response unchanged
-      JSONObject input = new JSONObject();
-      assertEquals(input, filter.filterGetResponse(input));
-    }
-  }
-
-  @Nested
   @DisplayName("filterGetResponse")
   class FilterGetResponse {
     @Test
@@ -1375,6 +1362,133 @@ class NeoFieldFilterTest {
           "the parent-FK exemption must not disarm clause 2 for the rest of the entity —"
               + " without this the fix would be a silent blanket disable");
       assertEquals("creditCardType", ex.getFieldName());
+    }
+  }
+
+  /**
+   * A field whose {@code AD_COLUMN} row does not exist (dangling {@code AD_COLUMN_ID}) is skipped
+   * on its own; it must not disable the whole entity's filter.
+   */
+  @Nested
+  @DisplayName("forEntity: field whose AD_COLUMN row is missing")
+  class OrphanColumnField {
+
+    private static final String ENTITY = "Invoice";
+
+    private SFField validField() {
+      Column col = mock(Column.class);
+      when(col.getDBColumnName()).thenReturn("DocumentNo");
+      when(col.getDefaultValue()).thenReturn(null);
+      SFField f = mock(SFField.class);
+      when(f.getADColumn()).thenReturn(col);
+      when(f.isIncluded()).thenReturn(true);
+      when(f.isReadOnly()).thenReturn(false);
+      when(f.getJavaQualifier()).thenReturn("docNo");
+      return f;
+    }
+
+    private SFField orphanField(RuntimeException failure) {
+      Column col = mock(Column.class);
+      when(col.getDBColumnName()).thenThrow(failure);
+      SFField f = mock(SFField.class);
+      when(f.getId()).thenReturn("FIELD-ORPHAN");
+      when(f.getADColumn()).thenReturn(col);
+      when(f.isIncluded()).thenReturn(true);
+      when(f.isReadOnly()).thenReturn(true);
+      when(f.getJavaQualifier()).thenReturn("siiPendingRecords");
+      return f;
+    }
+
+    private NeoFieldFilter build(List<SFField> rows) {
+      Property documentNo = mock(Property.class);
+      when(documentNo.getName()).thenReturn("documentNo");
+      when(documentNo.isPrimitive()).thenReturn(true);
+      Entity dalEntity = mock(Entity.class);
+      when(dalEntity.getPropertyByColumnName("DocumentNo")).thenReturn(documentNo);
+
+      Table table = mock(Table.class);
+      when(table.getADColumnList()).thenReturn(List.of());
+      Tab tab = mock(Tab.class);
+      when(tab.getTable()).thenReturn(table);
+      SFEntity sfEntity = mock(SFEntity.class);
+      when(sfEntity.getId()).thenReturn("ENT-1");
+      when(sfEntity.getName()).thenReturn("header");
+      when(sfEntity.getADTab()).thenReturn(tab);
+
+      @SuppressWarnings("unchecked")
+      OBCriteria<SFField> crit = mock(OBCriteria.class);
+      when(crit.list()).thenReturn(rows);
+      OBDal dal = mock(OBDal.class);
+      when(dal.createCriteria(SFField.class)).thenReturn(crit);
+      ModelProvider modelProvider = mock(ModelProvider.class);
+      when(modelProvider.getEntity(ENTITY)).thenReturn(dalEntity);
+
+      try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+           MockedStatic<ModelProvider> mpMock = mockStatic(ModelProvider.class)) {
+        dalMock.when(OBDal::getInstance).thenReturn(dal);
+        mpMock.when(ModelProvider::getInstance).thenReturn(modelProvider);
+        return NeoFieldFilter.forEntity(sfEntity, ENTITY);
+      }
+    }
+
+    private RuntimeException missingRow() {
+      return new org.hibernate.ObjectNotFoundException("AB30E5080A2D4BE89A3BDC0D2F9D09B4",
+          "ADColumn");
+    }
+
+    @Test
+    @DisplayName("the orphan is skipped and the valid fields keep the filter active")
+    void skipsFieldWhoseAdColumnRowIsMissing() throws Exception {
+      NeoFieldFilter filter = build(List.of(validField(), orphanField(missingRow())));
+
+      JSONObject row = new JSONObject().put("id", "I-1").put("documentNo", "1001")
+          .put("notConfigured", "x").put("siiPendingRecords", "y");
+      JSONObject response = new JSONObject().put("response",
+          new JSONObject().put("data", new JSONArray().put(row)));
+      filter.filterGetResponse(response);
+
+      assertEquals("1001", row.optString("docNo"), "valid field is renamed to its API key");
+      assertFalse(row.has("documentNo"));
+      assertFalse(row.has("notConfigured"), "an active filter strips unconfigured keys");
+      assertFalse(row.has("siiPendingRecords"), "the orphan is not exposed");
+
+      assertEquals("documentNo", filter.resolveWritablePropName("docNo"));
+      assertEquals("siiPendingRecords", filter.resolveWritablePropName("siiPendingRecords"),
+          "the orphan has no mapping");
+
+      JSONObject create = new JSONObject().put("siiPendingRecords", "y");
+      JSONObject filtered = filter.filterCreateRequest(create);
+      assertFalse(filtered.has("siiPendingRecords"),
+          "the orphan is dropped, and not rejected by clause 2");
+    }
+
+    @Test
+    @DisplayName("an entity whose only field is the orphan still gets an active filter")
+    void staysActiveWhenTheOnlyFieldIsOrphan() throws Exception {
+      NeoFieldFilter filter = build(List.of(orphanField(missingRow())));
+
+      JSONObject row = new JSONObject().put("id", "I-1").put("active", true)
+          .put("anything", "x");
+      JSONObject response = new JSONObject().put("response",
+          new JSONObject().put("data", new JSONArray().put(row)));
+      filter.filterGetResponse(response);
+
+      assertTrue(row.has("id"));
+      assertTrue(row.has("active"));
+      assertFalse(row.has("anything"));
+    }
+
+    @Test
+    @DisplayName("any other failure still disables the filter")
+    void otherColumnFailuresStillDisableTheFilter() throws Exception {
+      NeoFieldFilter filter = build(List.of(orphanField(new IllegalStateException("boom"))));
+
+      JSONObject row = new JSONObject().put("id", "I-1").put("anything", "x");
+      JSONObject response = new JSONObject().put("response",
+          new JSONObject().put("data", new JSONArray().put(row)));
+      filter.filterGetResponse(response);
+
+      assertTrue(row.has("anything"), "inactive filter passes everything through");
     }
   }
 

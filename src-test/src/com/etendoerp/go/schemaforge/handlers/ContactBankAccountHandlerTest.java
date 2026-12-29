@@ -23,6 +23,14 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.util.Locale;
 
@@ -30,6 +38,11 @@ import javax.inject.Named;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
+import org.mockito.InOrder;
+import org.mockito.MockedStatic;
+import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.common.businesspartner.BankAccount;
+import org.openbravo.model.common.businesspartner.BusinessPartner;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
@@ -41,7 +54,8 @@ import com.etendoerp.go.schemaforge.NeoExtension;
  * envelope, or both; under any casing of the key, each kept as sent — is stored without whitespace
  * (non-breaking spaces included) and upper-cased, so the SEPA file check and the generator see the
  * IBAN the bank expects. Only CRUD writes (POST, PUT, PATCH) are touched; the handler never
- * short-circuits.
+ * short-circuits. An update (PUT, PATCH) also loads the account and then its parent business
+ * partner, Classic's load order, so the etabam observer's bag removal does not orphan-delete it.
  *
  * <p>A class of its own: {@code ContactBankAccountHandler} is a new production class;
  * {@code ContactHandlerTest} covers the contact header's handler, another entity.
@@ -242,6 +256,129 @@ public class ContactBankAccountHandlerTest {
 
     assertSame(body, context.getRequestBody());
     assertEquals(NORMALIZED, context.getRequestBody().getString(IBAN));
+  }
+
+  // ------------------------------------------------- update load order (ETP-6247)
+
+  private static final String ACCOUNT_ID = "BA1";
+  private static final String PARTNER_ID = "BP1";
+
+  /**
+   * An update loads the account and only then its parent partner — Classic's order — so the
+   * partner's bank-account bag is built with the account already in the session and the etabam
+   * observer's {@code remove(current)} does not orphan-delete the row being edited.
+   */
+  @Test
+  public void anUpdateLoadsTheAccountAndThenItsParentPartner() throws Exception {
+    for (String method : new String[] { "PUT", "PATCH" }) {
+      OBDal dal = mock(OBDal.class);
+      BusinessPartner proxy = partner();
+      BankAccount account = account(proxy);
+      when(dal.get(BankAccount.class, ACCOUNT_ID)).thenReturn(account);
+      try (MockedStatic<OBDal> obdal = mockStatic(OBDal.class)) {
+        obdal.when(OBDal::getInstance).thenReturn(dal);
+        JSONObject body = new JSONObject().put("swiftCode", "CAIXESBBXXX");
+
+        assertNull(method, handler.handle(update(method, ACCOUNT_ID, body)));
+
+        InOrder order = inOrder(dal);
+        order.verify(dal).get(BankAccount.class, ACCOUNT_ID);
+        order.verify(dal).get(BusinessPartner.class, PARTNER_ID);
+        assertEquals(method + ": the body is not touched", "CAIXESBBXXX",
+            body.getString("swiftCode"));
+        assertFalse(method + ": no businessPartner is added to the body",
+            body.has("businessPartner"));
+      }
+    }
+  }
+
+  /** The IBAN of an update is still normalized alongside the load. */
+  @Test
+  public void anUpdateStillNormalizesTheIban() throws Exception {
+    OBDal dal = mock(OBDal.class);
+    BankAccount account = account(partner());
+    when(dal.get(BankAccount.class, ACCOUNT_ID)).thenReturn(account);
+    try (MockedStatic<OBDal> obdal = mockStatic(OBDal.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      JSONObject body = new JSONObject().put(IBAN, TYPED);
+
+      assertNull(handler.handle(update("PATCH", ACCOUNT_ID, body)));
+      assertEquals(NORMALIZED, body.getString(IBAN));
+    }
+  }
+
+  /** An id that names no account is left to the generic path: nothing else is loaded. */
+  @Test
+  public void anUnknownAccountIdIsANoOp() throws Exception {
+    OBDal dal = mock(OBDal.class);
+    try (MockedStatic<OBDal> obdal = mockStatic(OBDal.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+
+      assertNull(handler.handle(update("PATCH", "missing", new JSONObject())));
+
+      verify(dal).get(BankAccount.class, "missing");
+      verify(dal, never()).get(eq(BusinessPartner.class), anyString());
+    }
+  }
+
+  /** An account without a partner (not reachable through the contacts tab) loads nothing else. */
+  @Test
+  public void anAccountWithoutPartnerLoadsNothingElse() throws Exception {
+    OBDal dal = mock(OBDal.class);
+    BankAccount account = account(null);
+    when(dal.get(BankAccount.class, ACCOUNT_ID)).thenReturn(account);
+    try (MockedStatic<OBDal> obdal = mockStatic(OBDal.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+
+      assertNull(handler.handle(update("PUT", ACCOUNT_ID, new JSONObject())));
+
+      verify(dal, never()).get(BusinessPartner.class, PARTNER_ID);
+    }
+  }
+
+  /**
+   * A create, a read, a delete, a non-CRUD surface or an update without id never reach the DAL:
+   * the load order matters only when an existing account is being updated.
+   */
+  @Test
+  public void onlyAnUpdateOfAnExistingAccountLoadsAnything() throws Exception {
+    OBDal dal = mock(OBDal.class);
+    try (MockedStatic<OBDal> obdal = mockStatic(OBDal.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+
+      handler.handle(context("POST", NeoEndpointType.CRUD, new JSONObject()));
+      handler.handle(update("GET", ACCOUNT_ID, null));
+      handler.handle(update("DELETE", ACCOUNT_ID, null));
+      handler.handle(NeoContext.builder().httpMethod("PATCH").recordId(ACCOUNT_ID)
+          .endpointType(NeoEndpointType.CALLOUT).requestBody(new JSONObject()).build());
+      handler.handle(update("PATCH", null, new JSONObject()));
+      handler.handle(update("PUT", " ", new JSONObject()));
+
+      obdal.verify(OBDal::getInstance, never());
+    }
+  }
+
+  private static BusinessPartner partner() {
+    BusinessPartner partner = mock(BusinessPartner.class);
+    when(partner.getId()).thenReturn(PARTNER_ID);
+    return partner;
+  }
+
+  private static BankAccount account(BusinessPartner partner) {
+    BankAccount account = mock(BankAccount.class);
+    when(account.getBusinessPartner()).thenReturn(partner);
+    return account;
+  }
+
+  private static NeoContext update(String method, String recordId, JSONObject body) {
+    return NeoContext.builder()
+        .specName("contacts")
+        .entityName("bankAccount")
+        .httpMethod(method)
+        .recordId(recordId)
+        .endpointType(NeoEndpointType.CRUD)
+        .requestBody(body)
+        .build();
   }
 
   private static NeoContext context(String method, NeoEndpointType type, JSONObject body) {

@@ -123,6 +123,14 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Check contract validation vs exported MCP_CONFIG (ETP-6817)
+        working-directory: etendo_core/etendo_schema_forge
+        run: |
+          # Fails for the windows in ENFORCED_SPECS of scripts/check-neo-validation-drift.js,
+          # reports the others. Needs no DB: contract.json + the committed ETGO_SF_*.xml.
+          make check-neo-validation-drift \
+            XML_DIR=../modules/com.etendoerp.go/src-db/database/sourcedata
+
       - name: Run offline regeneration check (make regen-check FROM_CACHE=1)
         working-directory: etendo_core/etendo_schema_forge
         run: |

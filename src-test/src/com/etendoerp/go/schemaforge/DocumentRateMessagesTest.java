@@ -82,7 +82,7 @@ public class DocumentRateMessagesTest {
     when(conn.prepareStatement(contains("ad_message_trl"))).thenReturn(trl);
     when(conn.prepareStatement(startsWith("SELECT msgtext FROM ad_message "))).thenReturn(base);
     OBDal dal = mock(OBDal.class);
-    when(dal.getConnection()).thenReturn(conn);
+    when(dal.getConnection(false)).thenReturn(conn);
     OBContext context = mock(OBContext.class);
     Language lang = null;
     if (language != null) {
@@ -193,6 +193,43 @@ public class DocumentRateMessagesTest {
     assertEquals("2026-03-31",
         error.getJSONObject(NeoProcessService.MESSAGE_PARAMS).getString("date"));
     assertEquals(422, error.getInt("status"));
+  }
+
+  /**
+   * ETP-6365 (QA pass 3): with {@code currency-conversion-v2} on, the save refusal points to the
+   * window where the rate is added (Sistema → Configuración → Conversión de divisas); off, the user
+   * cannot add rates, so it points only to the document's rate. The identity is the same key either
+   * way and {@code messageParams.manualRates} tells the two apart.
+   */
+  @Test
+  public void missingOnSaveNamesTheRatesWindowOnlyWhenTheUserCanAddRates() throws Exception {
+    Object[][] cases = {
+        { true, "Indique la Tasa de cambio en el documento o agregue la tasa de conversión en"
+            + " Sistema → Configuración → Conversión de divisas." },
+        { false, "(Fecha contable). Indique la Tasa de cambio en el documento." },
+    };
+    for (Object[] c : cases) {
+      boolean flag = (Boolean) c[0];
+      JSONObject error = withMessageRows(null, null, "es_ES", trl -> {
+        try (MockedStatic<CurrencyConversionV2Flag> v2 =
+            Mockito.mockStatic(CurrencyConversionV2Flag.class)) {
+          v2.when(CurrencyConversionV2Flag::isEnabled).thenReturn(flag);
+          return DocumentRateMessages.missingOnSave("EUR", "USD", LocalDate.of(2026, 3, 31),
+              DocumentRateMessages.LABEL_ACCOUNTING_DATE, "accountingDate")
+              .getBody().getJSONObject("error");
+        } catch (Exception e) {
+          throw new IllegalStateException(e);
+        }
+      });
+
+      String message = error.getString("message");
+      assertTrue(message, message.endsWith((String) c[1]));
+      assertFalse(message, message.contains("Finanzas"));
+      assertEquals(DocumentRateMessages.MSG_MISSING_ON_SAVE,
+          error.getJSONArray(NeoProcessService.MESSAGE_KEYS).getString(0));
+      assertEquals(flag, error.getJSONObject(NeoProcessService.MESSAGE_PARAMS)
+          .getBoolean(DocumentRateMessages.PARAM_MANUAL_RATES));
+    }
   }
 
   /**

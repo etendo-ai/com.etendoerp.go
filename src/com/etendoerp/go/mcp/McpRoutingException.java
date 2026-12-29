@@ -73,7 +73,7 @@ class McpRoutingException extends OBException {
    */
   private JSONObject extras;
 
-  private McpRoutingException(String detail, int status, String errorCode, String field,
+  McpRoutingException(String detail, int status, String errorCode, String field,
       List<String> available, String hint, String seeAlso) {
     super(detail);
     this.status = status;

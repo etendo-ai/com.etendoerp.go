@@ -35,8 +35,11 @@ import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 
+import com.etendoerp.psd2.bank.integration.data.FinaccConnection;
 import com.etendoerp.psd2.bank.integration.data.Provider;
 import com.etendoerp.psd2.bank.integration.utils.AccountSyncLock;
+import com.etendoerp.psd2.bank.integration.utils.BankIntegrationConstants;
+import com.etendoerp.psd2.bank.integration.utils.SaltEdgeAccountLinkHelper;
 
 /**
  * Shared test fixtures for the {@link FinancialAccountBankConnectionHandler} test classes. The handler is one
@@ -184,5 +187,26 @@ final class BankConnectionHandlerTestSupport {
     FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
     when(account.getId()).thenReturn(id);
     return account;
+  }
+
+  /**
+   * Makes {@code finAcc} a connected, healthy account for {@link BankConnectionState#of}: status
+   * {@code CO} and, through a statically mocked {@link SaltEdgeAccountLinkHelper}, an active
+   * connection that is not stale. A sync of an account in any other state is refused before the
+   * fetch, so every test that needs the sync to run opens this around its call.
+   *
+   * @param finAcc the account mock to make connected
+   * @return the open static mock; the caller closes it (try-with-resources)
+   */
+  static org.mockito.MockedStatic<SaltEdgeAccountLinkHelper> connected(FIN_FinancialAccount finAcc) {
+    when(finAcc.getPSD2ConnectionStatus())
+        .thenReturn(BankIntegrationConstants.FA_CONNECTION_STATUS_CONNECTED);
+    FinaccConnection connection = mock(FinaccConnection.class);
+    org.mockito.MockedStatic<SaltEdgeAccountLinkHelper> helper =
+        org.mockito.Mockito.mockStatic(SaltEdgeAccountLinkHelper.class);
+    helper.when(() -> SaltEdgeAccountLinkHelper.getActiveConnectionForFinAcc(finAcc))
+        .thenReturn(connection);
+    helper.when(() -> SaltEdgeAccountLinkHelper.isConnectionStale(connection)).thenReturn(false);
+    return helper;
   }
 }

@@ -42,10 +42,12 @@ import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.enterprise.Warehouse;
 import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.model.common.order.Order;
+import org.openbravo.model.financialmgmt.accounting.Costcenter;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
 import org.openbravo.model.financialmgmt.payment.PaymentTerm;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOut;
 import org.openbravo.model.pricing.pricelist.PriceList;
+import org.openbravo.model.project.Project;
 import org.openbravo.model.ad.system.Client;
 
 /**
@@ -276,6 +278,32 @@ public class NeoCommercialDocumentFactoryTest {
       verify(invoice).setWithholdingamount(BigDecimal.ZERO);
       verify(invoice).setClient(order.getClient());
       verify(invoice).setOrganization(order.getOrganization());
+    }
+  }
+
+  /**
+   * The invoice header inherits the order's accounting dimensions (project, cost center), as its
+   * lines already do through core's {@code UpdateInvoiceLineInformation}: invoicing an order must
+   * not leave the header without the dimensions the order carries.
+   */
+  @Test
+  public void testCreateInvoiceFromOrderHeaderInheritsAccountingDimensions() {
+    try (MockedStatic<OBProvider> obProviderMock = Mockito.mockStatic(OBProvider.class)) {
+      OBProvider provider = mock(OBProvider.class);
+      Invoice invoice = mock(Invoice.class);
+      Order order = mock(Order.class);
+      Project project = mock(Project.class);
+      Costcenter costcenter = mock(Costcenter.class);
+      obProviderMock.when(OBProvider::getInstance).thenReturn(provider);
+      when(provider.get(Invoice.class)).thenReturn(invoice);
+      when(order.getProject()).thenReturn(project);
+      when(order.getCostcenter()).thenReturn(costcenter);
+
+      NeoCommercialDocumentFactory.createInvoiceFromOrderHeader(order, mock(DocumentType.class),
+          true);
+
+      verify(invoice).setProject(project);
+      verify(invoice).setCostcenter(costcenter);
     }
   }
 

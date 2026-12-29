@@ -29,18 +29,19 @@ import com.etendoerp.go.common.SpanishTaxIdValidator;
  * The fiscal data a payment is invoiced to (ETP-6322): what the buyer typed at the Stripe
  * checkout.
  *
- * <p>The checkout is the only source: it is what Stripe computed the VAT from, it has the address
- * (the signup asks for none) and, where Stripe supports it, a tax id the buyer had to give
- * ({@code tax_id_collection[required]=if_supported}). The signup's data are optional and often
- * left for later, so they never complete or replace the checkout's.
+ * <p>For an invoice Stripe Tax computed, the checkout is the only source: it is what Stripe
+ * computed the VAT from, it has the address (the signup asks for none) and, where Stripe supports
+ * it, a tax id the buyer had to give ({@code tax_id_collection[required]=if_supported}). The
+ * signup's data are optional and often left for later, so they never complete or replace the
+ * checkout's.
  *
  * <p>A Spanish tax id ({@code es_cif}, or {@code es_vat} without its {@code ES} prefix) is checked
  * with {@link SpanishTaxIdValidator}, check digit included, because Stripe only checks its shape.
  * One that fails is left out ({@code taxId} and {@code taxIdType} null) rather than printed on an
  * invoice; {@code stripe.billingDetails} still has it as typed.
  *
- * <p>The tenant's company is returned, unchanged, only for a payment whose checkout told nothing
- * (one recorded before the checkout data were kept).
+ * <p>The tenant's company is returned, unchanged, for a payment without checkout data: one whose
+ * invoice Stripe Tax did not compute ({@link StripeInvoicePayment#billingDetails()}).
  */
 final class FiscalSnapshot {
 
@@ -64,7 +65,7 @@ final class FiscalSnapshot {
    * The snapshot of a payment.
    *
    * @param checkout    what the buyer typed at the checkout ({@link
-   *     StripeInvoiceTaxes#billingDetailsOf}); null for a payment recorded before it was kept
+   *     StripeInvoiceTaxes#billingDetailsOf}); null for a payment without Stripe Tax
    * @param environment the tenant's company ({@link PaymentLedgerStore#fiscalData}), used only
    *     when the checkout told nothing; null while the environment does not exist
    * @param checkoutCountryName the name of the checkout's country, or null

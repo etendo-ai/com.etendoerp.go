@@ -80,7 +80,8 @@ final class DalReturnToVendorShipmentEmailDocumentResolver implements EmailDocum
         // No total: a return shipment carries no amount, same as a receipt.
         Collections.singletonList(
             EmailDocumentDetail.date("document.detail.movementDate", shipment.getMovementDate())))
-        .withDocumentStatus(shipment.getDocumentStatus()));
+        .withDocumentStatus(shipment.getDocumentStatus())
+        .withBusinessPartnerId(businessPartner == null ? null : businessPartner.getId()));
   }
 
   private static boolean isReturnDocument(ShipmentInOut shipment) {

@@ -65,6 +65,17 @@ public class BatchJobJdbcStoreSqlTest {
     assertTrue(sql.contains("heartbeat < now()"));
   }
 
+  /** ETP-6557: the swept jobs come back in the column order readJob expects (SELECT_SQL's). */
+  @Test
+  public void sweepReturnsTheSweptJobsInTheSelectColumnOrder() {
+    String sweep = norm(BatchJobJdbcStore.SWEEP_SQL);
+    String select = norm(BatchJobJdbcStore.SELECT_SQL);
+    String returned = sweep.substring(sweep.indexOf("returning ") + "returning ".length());
+    String selected = select.substring("select ".length(), select.indexOf(" from "));
+    assertTrue(sweep.contains("returning "));
+    org.junit.Assert.assertEquals(selected, returned);
+  }
+
   @Test
   public void purgeNeverDeletesAnActiveJob() {
     assertTrue(norm(BatchJobJdbcStore.PURGE_SQL).contains("state not in ('queued', 'running')"));

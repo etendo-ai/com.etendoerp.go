@@ -74,8 +74,7 @@ final class McpAccountingKpiObserver {
         observeRefusals(clientId, source, spec, entity, operation, result, failed);
       }
       if (!failed && WRITE_TOOLS.contains(toolName)) {
-        AccountingKpiTelemetry.enqueueFirstDocumentProbe(clientId, source, spec, entity,
-            actionTool ? action : null);
+        AccountingKpiTelemetry.enqueueFirstDocumentProbe(clientId, source);
       }
     } catch (RuntimeException e) {
       log.debug("Accounting KPI telemetry: could not observe MCP tool '{}'.", toolName, e);

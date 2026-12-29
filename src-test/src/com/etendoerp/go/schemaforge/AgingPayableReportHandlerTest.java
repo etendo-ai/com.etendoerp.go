@@ -33,8 +33,6 @@ import static org.mockito.Mockito.when;
 import java.util.Collections;
 import java.util.List;
 
-import javax.inject.Named;
-
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -58,10 +56,11 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * distinct from {@code generate_aging_receivable}, mirroring Classic's two separate "Aging Balance
  * Process Definition" reports (Receivables / Payables).
  *
- * <p>Covers exactly the three behaviors that differ from the parent: the side served is always
- * forced to PAYABLES regardless of any {@code recOrPay} in the request, {@code recOrPay} is not
- * part of its declared parameter contract, and its {@code @Named} qualifier is its own (required
- * for CDI resolution, since {@code @Named} is not {@code @Inherited}).
+ * <p>Covers the forced PAYABLES side, the parameter contract, and the separate
+ * {@link NeoExtension} binding for each aging report.
+ *
+ * @covers com.etendoerp.go.schemaforge.AgingPayableReportHandler
+ * @covers com.etendoerp.go.schemaforge.AgingReportHandler
  */
 class AgingPayableReportHandlerTest {
 
@@ -71,20 +70,21 @@ class AgingPayableReportHandlerTest {
   private static final String AGING_PAYABLE_PROCESS_ID = "EB4C4053F3B94A17A08D1DD7E89CEB7E";
 
   // -------------------------------------------------------------------------
-  // @Named qualifier
+  // Extension binding
   // -------------------------------------------------------------------------
 
   @Test
-  @DisplayName("carries its own @Named qualifier, distinct from the parent's")
-  void carriesOwnNamedQualifier() {
-    Named named = AgingPayableReportHandler.class.getAnnotation(Named.class);
-    assertNotNull(named, "@Named is not @Inherited — a subclass without its own annotation "
-        + "would not be resolvable by WeldUtils.getInstances(NeoHandler.class)");
-    assertEquals("agingPayableReportHandler", named.value());
+  @DisplayName("Binds each handler to its own aging report spec and entity")
+  void bindsEachHandlerToItsOwnReport() {
+    NeoExtension payable = AgingPayableReportHandler.class.getDeclaredAnnotation(NeoExtension.class);
+    assertNotNull(payable);
+    assertEquals("aging-payable", payable.spec());
+    assertEquals("aging-payable", payable.entity());
 
-    Named parentNamed = AgingReportHandler.class.getAnnotation(Named.class);
-    assertNotNull(parentNamed);
-    assertEquals("agingReportHandler", parentNamed.value());
+    NeoExtension receivable = AgingReportHandler.class.getDeclaredAnnotation(NeoExtension.class);
+    assertNotNull(receivable);
+    assertEquals("aging-receivable", receivable.spec());
+    assertEquals("aging-receivable", receivable.entity());
   }
 
   // -------------------------------------------------------------------------
@@ -208,6 +208,7 @@ class AgingPayableReportHandlerTest {
                      anyBoolean()))
                  .thenReturn(new org.openbravo.data.FieldProvider[0]))) {
       accessMock.when(() -> NeoAccessHelper.hasObuiappProcessAccess(anyString())).thenReturn(true);
+      accessMock.when(() -> NeoAccessHelper.canReportOnOrg(anyString())).thenReturn(true);
       paymentStatusMock.when(FIN_Utility::getListPaymentConfirmed)
           .thenReturn(Collections.singletonList("RPR"));
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
@@ -233,6 +234,47 @@ class AgingPayableReportHandlerTest {
 
       JSONObject responseBody = result.getBody().getJSONObject("response");
       assertEquals("PAYABLES", responseBody.getJSONObject("meta").getString("recOrPay"));
+    }
+  }
+
+  /**
+   * ETP-6631: the payables handler inherits the readable-organization gate, so an in-tenant
+   * organization the role cannot read answers the same 403 body, before the DAO is built.
+   */
+  @Test
+  @DisplayName("an organization the role cannot read answers 403 ORG_ACCESS_DENIED")
+  void unreadableOrganizationAnswers403() throws Exception {
+    OBDal dal = mock(OBDal.class);
+    Organization org = mock(Organization.class);
+    org.openbravo.model.ad.system.Client orgClient =
+        mock(org.openbravo.model.ad.system.Client.class);
+    when(orgClient.getId()).thenReturn("own-client");
+    when(org.getClient()).thenReturn(orgClient);
+    OBContext obContext = mock(OBContext.class);
+    when(obContext.getReadableClients()).thenReturn(new String[] { "own-client", "0" });
+
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<FIN_Utility> paymentStatusMock = mockStatic(FIN_Utility.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+         MockedConstruction<AgingDao> daoConstruction = mockConstruction(AgingDao.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasObuiappProcessAccess(anyString())).thenReturn(true);
+      accessMock.when(() -> NeoAccessHelper.canReportOnOrg("restricted-org")).thenReturn(false);
+      contextMock.when(OBContext::getOBContext).thenReturn(obContext);
+      paymentStatusMock.when(FIN_Utility::getListPaymentConfirmed)
+          .thenReturn(Collections.singletonList("RPR"));
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(Organization.class, "restricted-org")).thenReturn(org);
+
+      JSONObject body = new JSONObject();
+      body.put("orgId", "restricted-org");
+      NeoResponse result = handler.handle(
+          NeoContext.builder().httpMethod("POST").requestBody(body).build());
+
+      assertEquals(403, result.getHttpStatus());
+      assertEquals("org_access_denied", result.getBody().getString("error"));
+      assertEquals("ORG_ACCESS_DENIED", result.getBody().getString("code"));
+      assertTrue(daoConstruction.constructed().isEmpty());
     }
   }
 }

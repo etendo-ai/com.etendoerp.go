@@ -28,7 +28,10 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.Address;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.AddressState;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Candidate;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicates;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Party;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.RegionRef;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.ScoredParty;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
 
 /**
@@ -45,9 +48,43 @@ final class InboxFakeLookups implements OcrLookups {
   /** The tax id stored for each vendor id. */
   final Map<String, String> storedTaxIds = new HashMap<>();
   Address address = new Address(AddressState.PRESENT, "LOC1");
+  /** Whether the vendor has any active location, whatever its flags (ETP-6843 CP-01); the lookups' own default. */
+  boolean hasActiveLocation = true;
   Duplicates duplicates = new Duplicates(true, List.of());
   /** One list of candidates per line description, in line order. */
   List<List<Candidate>> products = new ArrayList<>();
+  Optional<List<List<HistoryProduct>>> history = Optional.empty();
+  String historyVendor;
+  /** The history by proximity (ETP-6364), one list per asked description; empty means no memory. */
+  Optional<List<List<HistoryProduct>>> near = Optional.empty();
+  /** The (vendor, descriptions) of each proximity ask, one entry per ask. */
+  final List<String> nearAsks = new ArrayList<>();
+  /** Vendors the whole-name similarity search returns, whatever the text (ETP-6361). */
+  List<ScoredParty> similar = new ArrayList<>();
+  /** The (name, floor, limit) of each similarity search. */
+  final List<String> similarAsks = new ArrayList<>();
+  /** The limit each product search was asked with, one entry per search. */
+  final List<Integer> productLimits = new ArrayList<>();
+  /** Regions by id (ETP-6361). */
+  final Map<String, RegionRef> regions = new HashMap<>();
+  /** The country id each printed country resolves to; a text not in the map resolves to none. */
+  final Map<String, String> countriesByPrinted = new HashMap<>();
+  /** The ISO code and EU flag each printed country resolves to; a text not in the map resolves to none. */
+  final Map<String, CountryFacts> countryFacts = new HashMap<>();
+
+  @Override
+  public Optional<List<List<HistoryProduct>>> productHistory(String vendorId,
+      List<String> descriptions) {
+    historyVendor = vendorId;
+    return history;
+  }
+
+  @Override
+  public Optional<List<List<HistoryProduct>>> productHistoryNear(String vendorId,
+      List<String> descriptions) {
+    nearAsks.add(vendorId + "|" + descriptions);
+    return near;
+  }
   /** The tax answer for each requested rate (key: plain string of the rate, "" for no rate). */
   final Map<String, TaxAnswer> taxByRate = new HashMap<>();
   TaxAnswer defaultTaxAnswer = new TaxAnswer(true, null, List.of());
@@ -55,6 +92,8 @@ final class InboxFakeLookups implements OcrLookups {
 
   final List<String> taxIdSearches = new ArrayList<>();
   final List<String> nameSearches = new ArrayList<>();
+  /** The row limit each name search was made with, one entry per search. */
+  final List<Integer> nameSearchLimits = new ArrayList<>();
   final List<String> addressAsks = new ArrayList<>();
   final List<String> duplicateAsks = new ArrayList<>();
   final List<List<String>> productAsks = new ArrayList<>();
@@ -69,12 +108,21 @@ final class InboxFakeLookups implements OcrLookups {
   Optional<DocCurrency> currency = Optional.empty();
   /** The vendor ids the document currency was asked with, one entry per ask ({@code null} too). */
   final List<String> currencyAsks = new ArrayList<>();
+  /** Every (vendorId, organizationId) the two-argument default currency was asked with. */
+  final List<List<String>> currencyOrgAsks = new ArrayList<>();
   /** The unit each printed text resolves to (ETP-6051); a text not in the map resolves to none. */
   final Map<String, Party> unitsByPrinted = new HashMap<>();
   /** The tenant default unit, empty when none. */
   Optional<Party> defaultUom = Optional.empty();
   /** The tenant default product category, empty when none. */
   Optional<Party> defaultCategory = Optional.empty();
+  /** The active currency each printed ISO code resolves to (ETP-6051); a code not in the map is unknown. */
+  final Map<String, DocCurrency> currenciesByCode = new HashMap<>();
+  /** The currencies each printed symbol resolves to (ETP-6051); a symbol not in the map has none. */
+  final Map<String, List<DocCurrency>> currenciesBySymbolMap = new HashMap<>();
+  final List<String> codeAsks = new ArrayList<>();
+  final List<String> symbolAsks = new ArrayList<>();
+  final List<String> symbolOrganizations = new ArrayList<>();
   final List<String> printedUnitAsks = new ArrayList<>();
   final List<String> categoryOrganizations = new ArrayList<>();
   int defaultUomAsks;
@@ -82,7 +130,24 @@ final class InboxFakeLookups implements OcrLookups {
   @Override
   public List<Party> searchVendors(String name, int limit) {
     nameSearches.add(name);
+    nameSearchLimits.add(limit);
     return byName;
+  }
+
+  @Override
+  public List<ScoredParty> similarVendors(String name, int minPercent, int limit) {
+    similarAsks.add(name + "|" + minPercent + "|" + limit);
+    return similar;
+  }
+
+  @Override
+  public Optional<RegionRef> regionById(String id) {
+    return Optional.ofNullable(regions.get(id));
+  }
+
+  @Override
+  public Optional<String> countryIdByPrinted(String printed) {
+    return Optional.ofNullable(countriesByPrinted.get(printed));
   }
 
   @Override
@@ -102,6 +167,24 @@ final class InboxFakeLookups implements OcrLookups {
   }
 
   @Override
+  public Optional<CountryFacts> countryFactsByPrinted(String printed) {
+    return Optional.ofNullable(countryFacts.get(printed));
+  }
+
+  /** What {@link #vendorOrganizationWritable} answers: whether the user may write in the vendor's organization. */
+  boolean organizationWritable = true;
+
+  @Override
+  public boolean vendorOrganizationWritable(String vendorId) {
+    return organizationWritable;
+  }
+
+  @Override
+  public boolean vendorHasActiveLocation(String vendorId) {
+    return hasActiveLocation;
+  }
+
+  @Override
   public Address vendorAddress(String vendorId) {
     addressAsks.add(vendorId);
     return address;
@@ -117,6 +200,12 @@ final class InboxFakeLookups implements OcrLookups {
   public List<List<Candidate>> productCandidates(List<String> descriptions) {
     productAsks.add(descriptions);
     return products;
+  }
+
+  @Override
+  public List<List<Candidate>> productCandidates(List<String> descriptions, int limit) {
+    productLimits.add(limit);
+    return productCandidates(descriptions);
   }
 
   @Override
@@ -143,6 +232,25 @@ final class InboxFakeLookups implements OcrLookups {
   public Optional<DocCurrency> documentCurrency(String vendorId) {
     currencyAsks.add(vendorId);
     return currency;
+  }
+
+  @Override
+  public Optional<DocCurrency> documentCurrency(String vendorId, String organizationId) {
+    currencyOrgAsks.add(java.util.Arrays.asList(vendorId, organizationId));
+    return documentCurrency(vendorId);
+  }
+
+  @Override
+  public Optional<DocCurrency> currencyByCode(String isoCode) {
+    codeAsks.add(isoCode);
+    return Optional.ofNullable(currenciesByCode.get(isoCode));
+  }
+
+  @Override
+  public List<DocCurrency> currenciesBySymbol(String symbol, String organizationId) {
+    symbolAsks.add(symbol);
+    symbolOrganizations.add(organizationId);
+    return currenciesBySymbolMap.getOrDefault(symbol, List.of());
   }
 
   @Override

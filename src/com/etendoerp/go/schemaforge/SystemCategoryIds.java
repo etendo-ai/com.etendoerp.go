@@ -54,6 +54,9 @@ public final class SystemCategoryIds {
    * Resolves every {@code M_Product_Category} id of {@code clientId} flagged
    * {@code EM_Etgo_IsSystemCategory = 'Y'}.
    *
+   * <p>The lookup uses the request's DAL connection without flushing pending writes. A savepoint
+   * lets the request continue if the SQL fails and the connection can be recovered.
+   *
    * @param clientId the tenant to scope the lookup to
    * @return ids of every system-flagged category for that client, or an empty set on any
    *         resolution failure (fail open — callers must treat an empty set as "hide nothing",
@@ -67,18 +70,21 @@ public final class SystemCategoryIds {
     String sql = "SELECT m_product_category_id FROM m_product_category "
         + "WHERE ad_client_id = ? AND em_etgo_issystemcategory = 'Y'";
     try {
-      Connection conn = OBDal.getReadOnlyInstance().getConnection();
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setString(1, clientId);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            ids.add(rs.getString(1));
+      Connection conn = OBDal.getInstance().getConnection(false);
+      JdbcSavepoints.run(conn, () -> {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+          ps.setString(1, clientId);
+          try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+              ids.add(rs.getString(1));
+            }
           }
         }
-      }
+      });
     } catch (Exception e) {
       log.warn("Could not resolve system product categories for client {}: {}", clientId,
           e.getMessage());
+      ids.clear();
     }
     return ids;
   }

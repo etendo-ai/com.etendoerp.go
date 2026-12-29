@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -28,8 +29,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-
-import javax.inject.Named;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -55,9 +54,26 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  *   - summaryByCategory: aggregated by tax category
  *   - summaryByRate: aggregated by tax rate percentage, with per-BP breakdown
  *
+ * <p><b>Dynamic view (ETP-6618).</b> While {@code dynamic-tax-report} is on for the account
+ * ({@link TaxReportFlag}, evaluated at request entry), the answer is {@code data.view} alone,
+ * built by {@link TaxReportView} over the same rows: groups per transaction side ({@code groupBy}
+ * tax / category / rateContact), the {@code taxIds} / {@code taxCategoryIds} / {@code search}
+ * filters, the invoice order, the KPI cards and the Etendo document-type names. The contact is
+ * always the Razón Social ({@code c_bpartner.name}). The classic {@code purchase} / {@code sales}
+ * sections are not built, and their inputs ({@code taxId}, {@code showDetails}, {@code groupByBp},
+ * {@code bpNameType}) are neither declared nor read, on every channel (REST and MCP alike). Nor are
+ * {@code taxType} (the report is always the deductible taxes: non-deductible ones, flagged
+ * {@code istaxundeductable}, are excluded) and {@code currencyId} (every amount is in the
+ * organization's currency); {@code transactionType} defaults to {@code S}, as the screen. Off,
+ * the answer and the declared parameters are exactly the pre-ETP-6618 ones.
+ *
+ * <p>Bound by {@code @NeoExtension} since ETP-6618 (was {@code @Named("taxReportHandler")} through
+ * {@code ETGO_SF_ENTITY.Java_Qualifier}). A report spec: {@code NeoRequestRouter} dispatches it
+ * with {@code entityName = specName}, so the entity is named like the spec.
+ *
  * URL: POST /sws/neo/tax-report
  */
-@Named("taxReportHandler")
+@NeoExtension(spec = "tax-report", entity = "tax-report")
 public class TaxReportHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(TaxReportHandler.class);
@@ -89,8 +105,15 @@ public class TaxReportHandler implements NeoHandler {
   private static final String PARAM_GROUP_BY_BP  = "groupByBp";
   private static final String PARAM_BP_NAME_TYPE = "bpNameType";
 
-  /** Amount columns run through C_CURRENCY_CONVERT_RATE: tax base, tax amount, document total. */
-  private static final int CONVERTED_AMOUNT_COLUMNS = 3;
+  /** {@code transactionType} defaults: off both sides, on Ventas / Cobros (the view's default). */
+  private static final String TX_TYPE_BOTH = "B";
+  private static final String TX_TYPE_SALES = "S";
+
+  /** The {@code taxType} of the deductible taxes; the only one the dynamic view reports. */
+  private static final String TAX_TYPE_TAX = "tax";
+
+  /** The {@code bpNameType} that reads {@code c_bpartner.name}, the Razón Social GO shows. */
+  private static final String BP_NAME_COMMERCIAL = "commercial";
 
   // ---- JSON field name constants ----
   private static final String F_TAX_NAME  = "taxName";
@@ -112,48 +135,74 @@ public class TaxReportHandler implements NeoHandler {
    *
    * <p>Every entry below is a key {@link #parseParams} actually reads, with the fallback it
    * applies. The two dates are the only mandatory ones — {@link #executeReport} rejects the call
-   * without them — and the enums are the values the SQL genuinely branches on. Declaring the
+   * without them, or with dates that are not {@code yyyy-MM-dd} or are inverted, with a 400 — and the enums are the values the SQL genuinely branches on. Declaring the
    * closed sets matters more here than anywhere: {@code dateType} is compared with
    * {@code "acct".equals(…)}, so any unrecognised value silently means "invoice date" and quietly
    * changes which period the figures belong to.</p>
    */
   @Override
   public Optional<List<NeoReportParam>> reportParameters() {
-    return Optional.of(List.of(
-        NeoReportParam.required(PARAM_DATE_FROM, NeoReportParam.TYPE_DATE,
-            "Start of the reporting period, inclusive."),
-        NeoReportParam.required(PARAM_DATE_TO, NeoReportParam.TYPE_DATE,
-            "End of the reporting period, inclusive."),
-        NeoReportParam.options(PARAM_DATE_TYPE,
-            "Which invoice date the period filters on: 'acct' the accounting date, 'invoiced' the "
-                + "invoice date (default: acct).",
-            List.of("acct", "invoiced")),
-        NeoReportParam.options(PARAM_TX_TYPE,
-            "Transactions to include: 'B' both, 'P' purchases only, 'S' sales only (default: B).",
-            List.of("B", "P", "S")),
-        NeoReportParam.options(PARAM_TAX_TYPE,
-            "Tax family: 'tax' VAT and similar, 'withholding' withholdings (default: tax).",
-            List.of("tax", "withholding")),
-        NeoReportParam.optional(PARAM_TAX_ID, NeoReportParam.TYPE_STRING,
-            "Restrict to one C_Tax id. Default: every tax."),
-        NeoReportParam.optional(PARAM_BP_ID, NeoReportParam.TYPE_STRING,
-            "Restrict to these business partners: one C_BPartner id, or several separated by "
-                + "commas. Default: every partner."),
-        NeoReportParam.optional(PARAM_ORG_ID, NeoReportParam.TYPE_STRING,
-            "Organization id to report on, readable by your role. Default: the session's "
-                + "organization."),
-        NeoReportParam.optional(PARAM_CURRENCY_ID, NeoReportParam.TYPE_STRING,
-            "Currency id (C_Currency) every amount is CONVERTED to, so invoices issued in other "
-                + "currencies are summed in one currency (same as Classic and the SPA). Default: "
-                + "the organization's general-ledger currency, else the client's currency."),
-        NeoReportParam.optional(PARAM_SHOW_DETAILS, NeoReportParam.TYPE_BOOLEAN,
-            "Include the per-invoice detail rows alongside the summaries (default: false)."),
-        NeoReportParam.optional(PARAM_GROUP_BY_BP, NeoReportParam.TYPE_BOOLEAN,
-            "Break each tax rate down by business partner (default: false)."),
-        NeoReportParam.options(PARAM_BP_NAME_TYPE,
-            "Which partner name to show: 'commercial' the trading name, 'legal' the registered "
-                + "name (default: commercial).",
-            List.of("commercial", "legal"))));
+    // ETP-6618: with dynamic-tax-report on, what the dynamic view offers, the MCP offers: the
+    // classic-only inputs (taxId, showDetails, groupByBp, bpNameType) are not declared, the
+    // view's are. Off, the pre-ETP-6618 list in its pre-ETP-6618 order.
+    boolean dynamic = dynamicViewEnabled();
+    List<NeoReportParam> params = new ArrayList<>();
+    params.add(NeoReportParam.required(PARAM_DATE_FROM, NeoReportParam.TYPE_DATE,
+        "Start of the reporting period, inclusive."));
+    params.add(NeoReportParam.required(PARAM_DATE_TO, NeoReportParam.TYPE_DATE,
+        "End of the reporting period, inclusive."));
+    params.add(TaxReportView.dateTypeParameter(PARAM_DATE_TYPE, dynamic));
+    // The dynamic view opens on Ventas / Cobros, so its MCP default is S as well; off, B.
+    params.add(NeoReportParam.options(PARAM_TX_TYPE,
+        "Transactions to include: 'B' both, 'P' purchases only, 'S' sales only (default: "
+            + (dynamic ? TX_TYPE_SALES : TX_TYPE_BOTH) + ").",
+        List.of("B", "P", "S")));
+    if (!dynamic) {
+      // On, the report is always the deductible taxes (non-deductible ones such as RE in
+      // purchases, REBU or IGIC implicito are excluded): taxType is neither offered nor read.
+      params.add(NeoReportParam.options(PARAM_TAX_TYPE,
+          "Tax family: 'tax' VAT and similar, 'withholding' withholdings (default: tax).",
+          List.of(TAX_TYPE_TAX, "withholding")));
+      params.add(NeoReportParam.optional(PARAM_TAX_ID, NeoReportParam.TYPE_STRING,
+          "Restrict to one C_Tax id. Default: every tax."));
+    }
+    params.add(NeoReportParam.optional(PARAM_BP_ID, NeoReportParam.TYPE_STRING,
+        "Restrict to these business partners: one C_BPartner id, or several separated by "
+            + "commas. Default: every partner."));
+    params.add(NeoReportParam.optional(PARAM_ORG_ID, NeoReportParam.TYPE_STRING,
+        "Organization id to report on, readable by your role. Default: the session's "
+            + "organization."));
+    if (!dynamic) {
+      // On, every amount is in the organization's currency: currencyId is neither offered nor read.
+      params.add(NeoReportParam.optional(PARAM_CURRENCY_ID, NeoReportParam.TYPE_STRING,
+          "Currency id (C_Currency) every amount is CONVERTED to, so invoices issued in other "
+              + "currencies are summed in one currency (same as Classic and the SPA). Default: "
+              + "the organization's general-ledger currency, else the client's currency."));
+    }
+    if (dynamic) {
+      params.addAll(TaxReportView.parameters());
+    } else {
+      // The inputs only the classic answer reads (purchase / sales sections, contact name).
+      params.add(NeoReportParam.optional(PARAM_SHOW_DETAILS, NeoReportParam.TYPE_BOOLEAN,
+          "Include the per-invoice detail rows alongside the summaries (default: false)."));
+      params.add(NeoReportParam.optional(PARAM_GROUP_BY_BP, NeoReportParam.TYPE_BOOLEAN,
+          "Break each tax rate down by business partner (default: false)."));
+      params.add(NeoReportParam.options(PARAM_BP_NAME_TYPE,
+          "Which partner name to show: 'commercial' the trading name, 'legal' the registered "
+              + "name (default: commercial).",
+          List.of(BP_NAME_COMMERCIAL, "legal")));
+    }
+    return Optional.of(params);
+  }
+
+  /**
+   * Whether the dynamic view ({@code dynamic-tax-report}) is on for the request user. The one
+   * place the handler asks {@link TaxReportFlag}; a seam for unit tests.
+   *
+   * @return {@code true} only when the flag resolves to on
+   */
+  boolean dynamicViewEnabled() {
+    return TaxReportFlag.isEnabled();
   }
 
   @Override
@@ -207,38 +256,59 @@ public class TaxReportHandler implements NeoHandler {
         return orgError;
       }
 
-      ReportParams p = parseParams(body);
-      if (p.dateFrom.isEmpty() || p.dateTo.isEmpty()) {
-        return NeoResponse.error(400, "dateFrom and dateTo are required");
+      // ETP-6659: missing, malformed (not yyyy-MM-dd) or inverted dates are a 400 before anything
+      // is resolved or queried, like every other SQL report. After the org check on purpose.
+      NeoResponse dateError = AbstractSqlReportHandler.validateDateRange(body);
+      if (dateError != null) {
+        return dateError;
       }
 
-      String dateColumn = "acct".equals(p.dateType) ? "i.dateacct" : "i.dateinvoiced";
-
-      List<TaxRow> purchaseRows = new ArrayList<>();
-      List<TaxRow> salesRows    = new ArrayList<>();
-
-      if ("B".equals(p.transactionType) || "P".equals(p.transactionType)) {
-        purchaseRows = queryRows(dateColumn, "N", p);
+      // ETP-6618: evaluated once, at request entry. Off, nothing below differs from before.
+      boolean dynamic = dynamicViewEnabled();
+      ReportParams p = parseParams(body, dynamic);
+      if (dynamic) {
+        // An unknown groupBy / sort / sortDirection is refused with the accepted values, so an
+        // agent can correct it, instead of silently answering the default.
+        NeoResponse invalid = TaxReportView.validateOptions(body);
+        if (invalid != null) {
+          return invalid;
+        }
+        // The dynamic view always shows the Razón Social (c_bpartner.name), and its tax filter is
+        // taxIds: the classic-only inputs are not declared, so they are not read either.
+        p.ignoreClassicOnlyInputs(BP_NAME_COMMERCIAL);
+        // One dateType set for screen and MCP (acct | operation); the legacy 'invoiced' still works.
+        p.dateType = TaxReportView.normalizeDateType(body.optString(PARAM_DATE_TYPE, ""));
       }
-      if ("B".equals(p.transactionType) || "S".equals(p.transactionType)) {
-        salesRows = queryRows(dateColumn, "Y", p);
+
+      SideRows rows = querySides(p);
+      TaxReportView.Options view = null;
+      if (dynamic) {
+        view = TaxReportView.Options.parse(body, p.dateType, p.transactionType);
+        rows.keep(view);
       }
 
       JSONObject data = new JSONObject();
-      data.put("purchase", buildSection(purchaseRows, p.showDetails, p.groupByBp));
-      data.put("sales",    buildSection(salesRows,    p.showDetails, p.groupByBp));
+      if (view != null) {
+        // ETP-6618: on, the answer is the dynamic view alone, the same for the screen and the MCP.
+        data.put("view", TaxReportView.build(rows.includePurchase ? rows.purchase : null,
+            rows.includeSales ? rows.sales : null, view, TaxReportView.catalogLabels()));
+      } else {
+        data.put("purchase", buildSection(rows.purchase, p.showDetails, p.groupByBp));
+        data.put("sales",    buildSection(rows.sales,    p.showDetails, p.groupByBp));
+      }
 
       JSONObject responseData = new JSONObject();
       responseData.put("data", data);
-      responseData.put("meta", buildMeta(p));
+      responseData.put("meta", buildMeta(p, dynamic));
 
       JSONObject wrapper = new JSONObject();
       wrapper.put("response", responseData);
       return NeoResponse.ok(wrapper);
 
     } catch (Exception e) {
-      log.error("Error executing tax report", e);
-      return NeoResponse.error(500, "Internal Server Error");
+      // ETP-6659: the failure is classified, so a missing exchange rate answers 422 business_rule,
+      // which the caller can fix. An unrecognised failure stays a 500 logged at ERROR with its stack.
+      return NeoErrorResponses.fromException(e, context.getHttpMethod(), "Tax report", null);
     }
   }
 
@@ -246,20 +316,28 @@ public class TaxReportHandler implements NeoHandler {
   // Parameter parsing
   // -------------------------------------------------------------------------
 
-  private ReportParams parseParams(JSONObject body) {
+  /**
+   * Reads the request body. With the dynamic view on ({@code dynamic}) {@code taxType} and
+   * {@code currencyId} are not declared, so a sent value is ignored: the report is always the
+   * deductible taxes, in the organization's currency (the same default an omitted
+   * {@code currencyId} resolves to off). {@code transactionType} defaults to {@code S} on, {@code B}
+   * off.
+   */
+  private ReportParams parseParams(JSONObject body, boolean dynamic) {
     ReportParams p     = new ReportParams();
     p.dateFrom         = body.optString(PARAM_DATE_FROM, "");
     p.dateTo           = body.optString(PARAM_DATE_TO, "");
     p.dateType         = body.optString(PARAM_DATE_TYPE, "acct");
-    p.transactionType  = body.optString(PARAM_TX_TYPE, "B");
-    p.taxType          = body.optString(PARAM_TAX_TYPE, "tax");
+    p.transactionType  = body.optString(PARAM_TX_TYPE,
+        dynamic ? TX_TYPE_SALES : TX_TYPE_BOTH);
+    p.taxType          = dynamic ? TAX_TYPE_TAX : body.optString(PARAM_TAX_TYPE, TAX_TYPE_TAX);
     p.taxId            = body.optString(PARAM_TAX_ID, "");
     p.bPartnerRaw      = body.optString(PARAM_BP_ID, "");
     p.showDetails      = body.optBoolean(PARAM_SHOW_DETAILS, false);
     p.groupByBp        = body.optBoolean(PARAM_GROUP_BY_BP, false);
-    p.bpNameType       = body.optString(PARAM_BP_NAME_TYPE, "commercial");
+    p.bpNameType       = body.optString(PARAM_BP_NAME_TYPE, BP_NAME_COMMERCIAL);
     p.orgId            = resolveOrgId(body);
-    p.currencyId       = body.optString(PARAM_CURRENCY_ID, "");
+    p.currencyId       = dynamic ? "" : body.optString(PARAM_CURRENCY_ID, "");
     if (p.currencyId.isEmpty()) {
       // Without a target currency nothing is converted and a USD invoice is added to a EUR
       // one as if they were the same money. The SPA always sends one; an MCP caller that
@@ -276,7 +354,23 @@ public class TaxReportHandler implements NeoHandler {
   // SQL query
   // -------------------------------------------------------------------------
 
-  private List<TaxRow> queryRows(String dateColumn, String isSOTrx, ReportParams p)
+  /** The rows of each side the transaction type asks for; a side left out stays empty. */
+  private static SideRows querySides(ReportParams p) throws JSONException, SQLException {
+    String dateColumn = TaxReportView.DATE_TYPE_ACCT.equals(p.dateType) ? "i.dateacct"
+        : "i.dateinvoiced";
+    SideRows rows = new SideRows();
+    rows.includePurchase = "B".equals(p.transactionType) || "P".equals(p.transactionType);
+    rows.includeSales    = "B".equals(p.transactionType) || "S".equals(p.transactionType);
+    if (rows.includePurchase) {
+      rows.purchase = queryRows(dateColumn, "N", p);
+    }
+    if (rows.includeSales) {
+      rows.sales = queryRows(dateColumn, "Y", p);
+    }
+    return rows;
+  }
+
+  private static List<TaxRow> queryRows(String dateColumn, String isSOTrx, ReportParams p)
       throws JSONException, SQLException {
 
     String bpNameCol = resolveBpNameCol(p.bpNameType);
@@ -287,7 +381,9 @@ public class TaxReportHandler implements NeoHandler {
     appendOptionalFilters(sql, params, p);
     sql.append("ORDER BY t.name, bp.name, i.documentno");
 
-    return executeQuery(sql.toString(), params);
+    int scale = cc.convertCurrency ? NeoCurrencyPrecision.scaleOfCurrencyId(p.currencyId)
+        : TaxRow.NO_ROUNDING;
+    return executeQuery(sql.toString(), params, scale);
   }
 
   private static String resolveBpNameCol(String bpNameType) {
@@ -302,28 +398,38 @@ public class TaxReportHandler implements NeoHandler {
     String  taxBaseCol  = "it.taxbaseamt";
     String  taxAmtCol   = "it.taxamt";
     String  totalCol    = "i.grandtotal";
-    String  rateDocJoin = "";
+    String  rateJoin    = "";
   }
 
   // Amounts are stored in the DOCUMENT's currency, so invoices issued in a foreign
   // currency have to be converted to the currency the user picked before they can be
   // summed together. Without this, a USD invoice and a EUR invoice were added up raw.
   //
-  // Mirrors Etendo Classic's OBMTR30 Invoice Tax Report
-  // (com.etendoerp.verifactu.report.OBMTR30_InvoiceTaxReportJRCustom -> MTRRecord):
-  // same function, same arguments, and the same preference for an invoice-specific
-  // rate (c_conversion_rate_document) over the general one (c_conversion_rate).
-  // The conversion date is the report's own date column — accounting date by default —
-  // which is what Classic uses too, NOT dateinvoiced.
+  // ETP-6618 / ETP-6744 (CP-7): this is a deliberate divergence from the Etendo Classic
+  // Invoice Tax Report (module OBMTR30, class Utility). Classic rounds every converted line
+  // to the currency precision and then sums the rounded rows. Here the conversion is not
+  // rounded per line. The SQL returns the exact converted amount and the rounding happens
+  // once per aggregate in Java, as the Modelo 303 does per box (see TaxRow.rounded and sum).
+  // Example: two 21 percent taxes of an invoice in USD, worth 21.03 and 36.14 at a rate of
+  // 1.0754 USD per EUR, convert to 19.5555 and 33.6061, which add up to 53.1616 and round to
+  // 53.16. Rounding each line first gives 19.56 plus 33.61, which is 53.17.
+  // The rate lookup is the same as in Classic. The rate stored for the invoice itself wins
+  // over the general one, which is the Spot rate of the client level, with no rate type and
+  // organization zero, as OBMTR30 asks for it from the rate function. The conversion date
+  // is the report's own date column, the accounting date by default, and never the invoice
+  // date, as in Classic.
+  // The conversion keeps the shortcuts of the Classic convert function. A zero or NULL
+  // amount, or an invoice already in the target currency, is returned untouched, so no rate
+  // is looked up and none can be missing. The rate function raises the same no conversion
+  // rate error the old call did, so a missing rate still fails the side with a 422
+  // business_rule (ETP-6659).
   //
-  // Two behaviours of C_CURRENCY_CONVERT_RATE this relies on:
-  //   - source == target returns the amount untouched (invoices already in the target
-  //     currency keep their exact value, no rounding), and
-  //   - a NULL rate delegates to the standard c_conversion_rate lookup ('S'/Spot).
+  // Follow-up: decide the tax report behaviour when an exchange rate is missing. Today a
+  // missing rate fails the side with a 422 business_rule (ETP-6659).
   // A NULL target currency would blank out every amount, so the raw columns are only
-  // emitted when there is truly no currency to convert to — parseParams already fell back
-  // to the org's general-ledger currency, then the client's, so in practice that is only the
-  // System client (which has neither).
+  // emitted when there is truly no currency to convert to. The parameter parsing already
+  // fell back to the org general ledger currency, then the client one, so in practice that
+  // is only the System client, which has neither.
   private static ConversionClauses buildConversionClauses(String dateColumn, ReportParams p) {
     ConversionClauses cc = new ConversionClauses();
     cc.convertCurrency = !p.currencyId.isEmpty();
@@ -331,15 +437,18 @@ public class TaxReportHandler implements NeoHandler {
       cc.taxBaseCol = currencyConvert("it.taxbaseamt", dateColumn);
       cc.taxAmtCol  = currencyConvert("it.taxamt",     dateColumn);
       cc.totalCol   = currencyConvert("i.grandtotal",  dateColumn);
-      // Constrained to this invoice's exact currency pair so the join can never match
-      // more than one row and silently duplicate the invoice (which would inflate every
-      // total). Classic instead lets the join fan out and filters afterwards in its
+      // cv carries the target currency and the client ONCE (two placeholders), so the three
+      // converted columns and the document-rate join read them instead of binding them again.
+      // The document-rate join is constrained to this invoice's exact currency pair so it can
+      // never match more than one row and silently duplicate the invoice (which would inflate
+      // every total). Classic instead lets the join fan out and filters afterwards in its
       // WHERE; restricting it here is equivalent for a matching rate and safer.
-      cc.rateDocJoin =
+      cc.rateJoin =
+          "  CROSS JOIN (SELECT CAST(? AS VARCHAR) AS cur_to, CAST(? AS VARCHAR) AS client_id) cv " +
           "  LEFT JOIN c_conversion_rate_document crd " +
           "    ON crd.c_invoice_id      = i.c_invoice_id " +
           "   AND crd.c_currency_id     = i.c_currency_id " +
-          "   AND crd.c_currency_id_to  = ? " +
+          "   AND crd.c_currency_id_to  = cv.cur_to " +
           "   AND crd.isactive          = 'Y' ";
     }
     return cc;
@@ -377,6 +486,14 @@ public class TaxReportHandler implements NeoHandler {
         // Entries' fact_acct case. COALESCE falls back to the base
         // ad_ref_list name, then the raw c_doctype name, never blank.
         "  COALESCE(dbtt.name, dbt.name, dt.name) AS doc_type, " +
+        // ETP-6618: what the dynamic view needs to name the document the Etendo way (Factura
+        // [rectificativa] de venta / de compra). Neither column carries a '?', so the positional
+        // bindings below are unchanged. EM_Etsg_Isrectificative belongs to the OPTIONAL module
+        // com.etendoerp.sif.general: it is read only when RectificativeSupport says the column exists
+        // (a SELECT on a missing column aborts the whole shared transaction; COALESCE does not help),
+        // else the literal 'N' (rectificative then comes from the ARC / APC doc base type only).
+        "  dt.docbasetype        AS doc_base_type, " +
+        "  " + RectificativeSupport.isRectificativeSql("dt") + " AS doc_is_rectificative, " +
         "  TO_CHAR(i.dateinvoiced,'YYYY-MM-DD') AS doc_date, " +
         "  TO_CHAR(i.dateacct,   'YYYY-MM-DD') AS acct_date, " +
         "  " + cc.taxBaseCol + "    AS tax_base_amt, " +
@@ -393,11 +510,11 @@ public class TaxReportHandler implements NeoHandler {
         "  LEFT JOIN c_location loc ON loc.c_location_id = bpl.c_location_id " +
         "  LEFT JOIN c_country ctry ON ctry.c_country_id = loc.c_country_id " +
         "  LEFT JOIN c_region reg   ON reg.c_region_id = loc.c_region_id " +
-        cc.rateDocJoin +
-        // Placed AFTER rateDocJoin on purpose: placeholders are positional (see
+        cc.rateJoin +
+        // Placed AFTER rateJoin on purpose: placeholders are positional (see
         // appendBaseParams' comment), so this '?' must land between the conversion
         // params and the WHERE params. Putting the join up next to c_country instead
-        // would silently shift every conversion binding by one.
+        // would silently shift every conversion binding by two.
         "  LEFT JOIN c_country_trl ctryt ON ctryt.c_country_id = ctry.c_country_id " +
         "    AND ctryt.ad_language = ? " +
         // Same positional-param discipline as ctryt above — this join and its
@@ -415,19 +532,16 @@ public class TaxReportHandler implements NeoHandler {
     );
   }
 
-  // Placeholders are positional, and the conversion ones live in the SELECT list and
-  // the join — both of which come BEFORE the WHERE — so they must be bound first.
-  // Order: (currency, client) per converted column, in SELECT order, then the join's
-  // target currency, then the c_country_trl language, then the WHERE params.
+  // Placeholders are positional, and the conversion ones live in the FROM clause (the cv
+  // derived table, the SELECT list has none) — which comes BEFORE the WHERE — so they must be
+  // bound first. Order: (target currency, client) once, then the c_country_trl language, then
+  // the ad_ref_list_trl language, then the WHERE params.
   private static void appendBaseParams(ConversionClauses cc, String isSOTrx, ReportParams p,
       List<Object> params) {
     String clientId = OBContext.getOBContext().getCurrentClient().getId();
     if (cc.convertCurrency) {
-      for (int i = 0; i < CONVERTED_AMOUNT_COLUMNS; i++) {
-        params.add(p.currencyId);
-        params.add(clientId);
-      }
       params.add(p.currencyId);
+      params.add(clientId);
     }
 
     // c_country_trl's language (ETP-5013) — the GO locale NeoAuthenticator already
@@ -467,14 +581,12 @@ public class TaxReportHandler implements NeoHandler {
       sql.append(") ");
     }
 
-    if ("withholding".equals(p.taxType)) {
-      sql.append("  AND t.istaxundeductable = 'Y' ");
-    } else {
-      sql.append("  AND (t.istaxundeductable IS NULL OR t.istaxundeductable = 'N') ");
-    }
+    sql.append(p.taxTypePredicate());
   }
 
-  private static List<TaxRow> executeQuery(String sql, List<Object> params) throws SQLException, JSONException {
+
+  private static List<TaxRow> executeQuery(String sql, List<Object> params, int scale)
+      throws SQLException, JSONException {
     Connection conn = OBDal.getInstance().getConnection();
     List<TaxRow> rows = new ArrayList<>();
 
@@ -484,14 +596,14 @@ public class TaxReportHandler implements NeoHandler {
       }
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          rows.add(mapRow(rs));
+          rows.add(mapRow(rs, scale));
         }
       }
     }
     return rows;
   }
 
-  private static TaxRow mapRow(ResultSet rs) throws JSONException, SQLException {
+  private static TaxRow mapRow(ResultSet rs, int scale) throws JSONException, SQLException {
     TaxRow row         = new TaxRow();
     row.taxId          = rs.getString("tax_id");
     row.taxName        = rs.getString("tax_name");
@@ -506,11 +618,14 @@ public class TaxReportHandler implements NeoHandler {
     row.invoiceId      = rs.getString("invoice_id");
     row.docNo          = rs.getString("doc_no");
     row.docType        = rs.getString("doc_type");
+    row.docBaseType    = rs.getString("doc_base_type");
+    row.docIsRectificative = rs.getString("doc_is_rectificative");
     row.docDate        = rs.getString("doc_date");
     row.acctDate       = rs.getString("acct_date");
     row.taxBaseAmt     = nullSafe(rs.getBigDecimal("tax_base_amt"));
     row.taxAmt         = nullSafe(rs.getBigDecimal("tax_amt"));
     row.totalAmt       = nullSafe(rs.getBigDecimal("total_amt"));
+    row.scale          = scale;
     return row;
   }
 
@@ -590,9 +705,9 @@ public class TaxReportHandler implements NeoHandler {
       doc.put(F_PARTNER,   r.bPartner);
       doc.put("bpCountry", r.bpCountry);
       doc.put("bpRegion",  r.bpRegion);
-      doc.put(F_TAX_BASE,  r.taxBaseAmt);
-      doc.put(F_TAX_AMT,   r.taxAmt);
-      doc.put(F_TOTAL_AMT, r.totalAmt);
+      doc.put(F_TAX_BASE,  r.rounded(r.taxBaseAmt));
+      doc.put(F_TAX_AMT,   r.rounded(r.taxAmt));
+      doc.put(F_TOTAL_AMT, r.rounded(r.totalAmt));
       docs.put(doc);
     }
     return docs;
@@ -669,21 +784,30 @@ public class TaxReportHandler implements NeoHandler {
   // Meta
   // -------------------------------------------------------------------------
 
-  private static JSONObject buildMeta(ReportParams p) throws JSONException {
+  /**
+   * The answer's {@code meta}: the parameters the report ran with. With the dynamic view on
+   * ({@code dynamic}) {@code showDetails}, {@code groupByBp} and {@code bpNameType} are left out:
+   * the view neither offers nor reads them (the contact is always the Razón Social).
+   */
+  private static JSONObject buildMeta(ReportParams p, boolean dynamic) throws JSONException {
     JSONObject meta = new JSONObject();
     meta.put(PARAM_DATE_FROM,    p.dateFrom);
     meta.put(PARAM_DATE_TO,      p.dateTo);
     meta.put(PARAM_DATE_TYPE,    p.dateType);
     meta.put(PARAM_TX_TYPE,      p.transactionType);
-    meta.put(PARAM_TAX_TYPE,     p.taxType);
+    if (!dynamic) {
+      meta.put(PARAM_TAX_TYPE,   p.taxType);
+    }
     // The currency every amount was converted to (the caller's, or the resolved default —
     // the org's general-ledger currency, else the client's), so a caller can tell which
     // money the figures are in without guessing from the symbol.
     meta.put(PARAM_CURRENCY_ID,  p.currencyId);
     meta.put("currencySymbol",   p.currencySymbol);
-    meta.put(PARAM_SHOW_DETAILS, p.showDetails);
-    meta.put(PARAM_GROUP_BY_BP,  p.groupByBp);
-    meta.put(PARAM_BP_NAME_TYPE, p.bpNameType);
+    if (!dynamic) {
+      meta.put(PARAM_SHOW_DETAILS, p.showDetails);
+      meta.put(PARAM_GROUP_BY_BP,  p.groupByBp);
+      meta.put(PARAM_BP_NAME_TYPE, p.bpNameType);
+    }
     return meta;
   }
 
@@ -751,24 +875,25 @@ public class TaxReportHandler implements NeoHandler {
   }
 
   /**
-   * Wraps an amount column in the standard Openbravo currency conversion, from the
-   * invoice's own currency to the currency selected in the report filter.
+   * Converts an amount column from the invoice's own currency to the report's target currency
+   * WITHOUT rounding (ETP-6618): the exact {@code amount * rate}, so the aggregates can be rounded
+   * once. Same rate as {@code C_CURRENCY_CONVERT_RATE} (see the comment above
+   * {@link #buildConversionClauses}), same shortcuts: a NULL or zero amount, or an invoice already
+   * in the target currency, is returned untouched and looks up no rate.
    *
-   * <p>Argument order is fixed by the function's signature
-   * (src-db/database/model/functions/C_CURRENCY_CONVERT_RATE.xml):
-   * {@code (amount, currencyFrom, currencyTo, date, rateType, client, org, rate)}.
-   * {@code rateType} is NULL so the lookup falls back to Spot, and {@code org} is '0'
-   * (client level) — both matching what Classic's OBMTR30 report passes.
-   *
-   * <p>Emits two positional placeholders: the target currency and the client id.
+   * <p>Reads {@code cv.cur_to} and {@code cv.client_id} from the derived table of
+   * {@link #buildConversionClauses} and the document rate from {@code crd}; emits no placeholder.
    *
    * @param amountExpr column holding the amount in the document's currency
    * @param dateColumn date the exchange rate is looked up at — the report's own date
    *                   column, so it follows the "Date Type" filter just like Classic
    */
   private static String currencyConvert(String amountExpr, String dateColumn) {
-    return "C_CURRENCY_CONVERT_RATE(" + amountExpr + ", i.c_currency_id, ?, "
-        + dateColumn + ", NULL, ?, '0', crd.rate)";
+    return "CASE WHEN COALESCE(" + amountExpr + ", 0) = 0 OR i.c_currency_id = cv.cur_to "
+        + "THEN " + amountExpr + " "
+        + "ELSE " + amountExpr + " * COALESCE(crd.rate, "
+        + "C_CURRENCY_RATE(i.c_currency_id, cv.cur_to, " + dateColumn
+        + ", NULL, cv.client_id, '0')) END";
   }
 
   /**
@@ -889,7 +1014,9 @@ public class TaxReportHandler implements NeoHandler {
       }
       total = total.add(val);
     }
-    return total;
+    // ETP-6618: the rows hold the exact converted amounts; the aggregate is rounded ONCE here.
+    // Every row of one report shares the same scale, so it is read from the first row.
+    return rows.isEmpty() ? total : TaxRow.roundOnce(total, rows.get(0).scale);
   }
 
   private static BigDecimal nullSafe(BigDecimal v) {
@@ -914,9 +1041,53 @@ public class TaxReportHandler implements NeoHandler {
     String  orgId;
     String  currencyId;
     String  currencySymbol;
+
+    /**
+     * The SQL predicate of {@code taxType}: 'withholding' keeps the taxes flagged
+     * {@code istaxundeductable}, anything else the rest. Kept as it has always been (ETP-6618 open
+     * question with QA: real withholdings such as IRPF are {@code iswithholdingtax}, not
+     * {@code istaxundeductable}); isolated here so that, if it changes, it changes in one line.
+     *
+     * @return the {@code AND ...} fragment, with a trailing space
+     */
+    String taxTypePredicate() {
+      if ("withholding".equals(taxType)) {
+        return "  AND t.istaxundeductable = 'Y' ";
+      }
+      return "  AND (t.istaxundeductable IS NULL OR t.istaxundeductable = 'N') ";
+    }
+    /**
+     * Drops what only the classic answer reads (ETP-6618, {@code dynamic-tax-report} on): the
+     * single {@code taxId} filter, the detail and per-contact sections, and the contact name
+     * choice, which becomes {@code bpNameType}. A caller that still sends them gets the dynamic
+     * answer as if it had not.
+     *
+     * @param bpNameType the contact name column the dynamic view always shows
+     */
+    void ignoreClassicOnlyInputs(String bpNameType) {
+      this.taxId = "";
+      this.showDetails = false;
+      this.groupByBp = false;
+      this.bpNameType = bpNameType;
+    }
   }
 
-  private static class TaxRow {
+  /** The query's rows per side, and which sides the transaction type asked for. */
+  private static final class SideRows {
+    boolean      includePurchase;
+    boolean      includeSales;
+    List<TaxRow> purchase = new ArrayList<>();
+    List<TaxRow> sales    = new ArrayList<>();
+
+    /** Keeps only the rows the dynamic view's filters and search keep (ETP-6618). */
+    void keep(TaxReportView.Options view) {
+      purchase = TaxReportView.filter(purchase, view);
+      sales    = TaxReportView.filter(sales, view);
+    }
+  }
+
+  /** One invoice x tax row of the query; package-private so {@link TaxReportView} reads it. */
+  static final class TaxRow {
     String     taxId;
     String     taxName;
     BigDecimal rate;
@@ -930,10 +1101,37 @@ public class TaxReportHandler implements NeoHandler {
     String     invoiceId;
     String     docNo;
     String     docType;
+    String     docBaseType;
+    String     docIsRectificative;
     String     docDate;
     String     acctDate;
+    /** Exact converted amounts (ETP-6618): never rounded per row; see {@link #rounded}. */
     BigDecimal taxBaseAmt;
     BigDecimal taxAmt;
     BigDecimal totalAmt;
+    /** Decimals the amounts are shown / totalled at: the target currency's, or no rounding. */
+    int        scale = NO_ROUNDING;
+
+    /** {@link #scale} of a report with no target currency: amounts are left as they are. */
+    static final int NO_ROUNDING = Integer.MAX_VALUE;
+
+    /**
+     * {@code v} rounded to the report currency's precision, HALF_UP. An amount with no more
+     * decimals than that precision is left exactly as it is; anything beyond is rounded once,
+     * whether or not it was converted. Every total is
+     * the rounded sum of the exact amounts. A detail row is shown with this too.
+     *
+     * @param v the exact amount, or {@code null}
+     * @param scale decimals to round to, or {@link #NO_ROUNDING}
+     * @return the rounded amount, {@code null} when {@code v} is
+     */
+    static BigDecimal roundOnce(BigDecimal v, int scale) {
+      return v != null && v.scale() > scale ? v.setScale(scale, RoundingMode.HALF_UP) : v;
+    }
+
+    /** This row's amount {@code v} as shown: see {@link #roundOnce}. */
+    BigDecimal rounded(BigDecimal v) {
+      return roundOnce(v, scale);
+    }
   }
 }

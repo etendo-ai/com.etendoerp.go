@@ -17,12 +17,18 @@
 
 package com.etendoerp.go.schemaforge;
 
+
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import javax.servlet.http.HttpServletResponse;
+
 import org.apache.commons.lang3.StringUtils;
+import org.openbravo.service.json.DefaultJsonDataService;
+import org.openbravo.service.json.JsonConstants;
 
 /**
  * Resolves the {@link NeoHandler#readPredicates} an entity's customization declares, as one HQL
@@ -98,6 +104,81 @@ public final class NeoReadPredicates {
         .channel(channel)
         .context(context)
         .build());
+  }
+
+  /**
+   * The page an entity customization took over for a REST list {@code GET} ({@link NeoHandler#listPage}).
+   *
+   * @param context the REST list read context
+   * @return the page, or {@code null} when there is no customization or it declines
+   */
+  static NeoListPage resolveListPage(NeoContext context) {
+    if (context == null || context.getRecordId() != null) {
+      return null;
+    }
+    NeoHandler customization = customization(context, NeoExtensionChannel.REST_SINGLE);
+    NeoListPage customized = customization == null ? null : customization.listPage(context);
+    return customized != null ? customized : NeoListContributors.listPage(context,
+        resolve(context, NeoExtensionChannel.REST_SINGLE));
+  }
+
+  /**
+   * The body of a REST {@code GET}: core's fetch, the page a list customization took over
+   * ({@link #resolveListPage}), or, for a {@code _summary} fetch a list contributor narrows (a custom-field filter,
+   * ETP-6833), the summary over the narrowed set ({@link NeoListAggregateQuery#summaryResponse}). Core's summary
+   * cannot see a contributor's parameters, and the contributor's page does not apply to an aggregate.
+   *
+   * @param context     the REST read context
+   * @param jsonService core's data service
+   * @param params      the DAL params of the read
+   * @return core's response JSON, as a string
+   * @throws NeoRefusalException when the list page refuses its parameters: the keyed, translated refusal it threw
+   *     (ETP-6591), or a plain 400 with the message of an {@link IllegalArgumentException}
+   * @throws Exception when core's fetch fails
+   */
+  static String fetchRead(NeoContext context, DefaultJsonDataService jsonService, Map<String, String> params)
+      throws Exception {
+    String summary = narrowedSummary(context, params);
+    if (summary != null) {
+      return summary;
+    }
+    NeoListPage customPage;
+    try {
+      customPage = resolveListPage(context);
+    } catch (IllegalArgumentException e) {
+      // a plain IAE has no catalog key: getMessageKey() is null here
+      throw new NeoRefusalException(NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, e.getMessage()), null);
+    }
+    boolean contributed = NeoContributedCriteria.of(context) != null;
+    if (customPage == null) {
+      if (contributed) {
+        // Core cannot resolve a contributed condition (ETP-6828): refused, never answered with a wrong list.
+        throw NeoQueryParamGuard.refusalException(NeoQueryParamGuard.CRITERIA);
+      }
+      return jsonService.fetch(params);
+    }
+    Map<String, String> rowParams = params;
+    if (contributed) {
+      // The page's ids already meet the criteria, whose markers would match no row here.
+      rowParams = new HashMap<>(params);
+      rowParams.remove(NeoQueryParamGuard.CRITERIA);
+    }
+    return NeoCustomListPage.fetch(jsonService, rowParams, customPage);
+  }
+
+  /**
+   * The {@code _summary} body over the set the list contributors narrow, or {@code null} when the read is not a
+   * summary or no contributor narrows it (core answers it then, unchanged).
+   *
+   * @throws NeoRefusalException when a contributor refuses a parameter it owns
+   */
+  private static String narrowedSummary(NeoContext context, Map<String, String> params) throws Exception {
+    if (context == null || StringUtils.isBlank(params.get(JsonConstants.SUMMARY_PARAMETER))) {
+      return null;
+    }
+    NeoListNarrowing narrowing = NeoListContributors.listNarrowing(context);
+    return narrowing.getPredicate() == null && NeoContributedCriteria.of(context) == null ? null
+        : NeoListAggregateQuery.forParams(params, context).summaryResponse(narrowing);
   }
 
   /**

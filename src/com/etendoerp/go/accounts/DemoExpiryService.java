@@ -142,7 +142,14 @@ public class DemoExpiryService {
     return SystemContext.call(OPERATION, () -> !demoClientIds(account).isEmpty());
   }
 
-  private List<String> demoClientIds(Account account) {
+  /**
+   * The running demos an account owns. Package-visible: {@code AccessGrantAdmin} lists them next to
+   * its productive environments. The caller runs as system.
+   *
+   * @param account the account
+   * @return their {@code AD_Client_ID}s, oldest first
+   */
+  List<String> demoClientIds(Account account) {
     List<String> demos = new ArrayList<>();
     for (String clientId : demoExpiry.findOwnedClientIds(account.getEmail())) {
       if (isDemo(lifecycle.resolve(clientId))) {

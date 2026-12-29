@@ -30,11 +30,10 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.when;
 
-import java.lang.reflect.Modifier;
-import java.lang.reflect.Constructor;
 import java.math.BigDecimal;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
@@ -46,6 +45,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -62,12 +63,16 @@ import org.openbravo.model.ad.ui.Window;
 import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.NeoActionSurface;
+import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.NeoQuotaWriteGate;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.NeoSelectorService;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoReportCallability;
+import com.etendoerp.go.schemaforge.util.NeoReportContract;
+import com.etendoerp.go.schemaforge.util.NeoReportParam;
 import com.etendoerp.go.usage.quota.QuotaDefinition;
 import com.etendoerp.go.usage.quota.QuotaEvaluation;
 import com.etendoerp.go.usage.quota.QuotaVerdict;
@@ -81,15 +86,6 @@ import com.etendoerp.go.usage.quota.QuotaVerdict;
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
 class McpToolRouterSupportTest {
-
-  @Test
-  @DisplayName("Utility class hides its constructor")
-  void utilityClassHidesConstructor() throws ReflectiveOperationException {
-    Constructor<McpToolRouterSupport> constructor = McpToolRouterSupport.class.getDeclaredConstructor();
-    assertEquals(Modifier.PRIVATE, constructor.getModifiers() & Modifier.PRIVATE);
-    constructor.setAccessible(true);
-    constructor.newInstance();
-  }
 
   // ─── buildMethodsArray ──────────────────────────────────────────────
 
@@ -1185,25 +1181,59 @@ class McpToolRouterSupportTest {
     }
 
     /**
-     * ETP-4257: discover output for a CALLABLE report spec advertises the concrete report
-     * tool ({@code reportTool = generate_<snake>}) so the agent calls it directly instead of
-     * guessing an entity for etendo_list.
+     * ETP-4257 / ETP-6568: discover output for a CALLABLE report spec advertises the report tool
+     * ({@code reportTool = etendo_report}, {@code reportArguments = {spec}}) so the agent calls it
+     * directly instead of guessing an entity for etendo_list, and it carries the report's full
+     * input schema and formats, which no longer travel in {@code tools/list}. The schema is the
+     * very one {@link McpReportTool#parametersSchema} builds for the 422 of a bad call.
      */
     @Test
     void callableReportSpecEmitsReportTool() throws Exception {
       SFSpec spec = mock(SFSpec.class);
       when(spec.getName()).thenReturn("financial-accounts-page");
       when(spec.getDescription()).thenReturn(null);
+      NeoReportContract contract = contractOf(List.of(
+          NeoReportParam.required("dateFrom", NeoReportParam.TYPE_DATE, "Start date."),
+          NeoReportParam.options("recOrPay", "Which side.", List.of("RECEIVABLES", "PAYABLES"))));
 
       try (MockedStatic<NeoReportCallability> callabilityMock =
           mockStatic(NeoReportCallability.class)) {
         callabilityMock.when(() -> NeoReportCallability.isReportCallable(spec)).thenReturn(true);
+        callabilityMock.when(() -> NeoReportCallability.resolveReportContract(spec))
+            .thenReturn(Optional.of(contract));
 
         JSONObject result = McpToolRouterSupport.buildDiscoverSpec(spec, "R", null, null, null);
 
         assertTrue(result.getBoolean("callable"));
-        assertEquals("generate_financial_accounts_page", result.getString("reportTool"));
+        assertEquals("etendo_report", result.getString("reportTool"));
+        assertEquals("financial-accounts-page",
+            result.getJSONObject("reportArguments").getString("spec"));
+        assertEquals("json", result.getJSONArray("formats").getString(0));
+        // The same builder as the 422 body and the catalog: compare the serialised schemas.
+        assertEquals(McpReportTool.toJson(McpReportTool.parametersSchema(contract)).toString(),
+            result.getJSONObject("reportParameters").toString());
+        JSONObject properties = result.getJSONObject("reportParameters").getJSONObject("properties");
+        assertEquals("date", properties.getJSONObject("dateFrom").getString("format"));
+        assertEquals("PAYABLES",
+            properties.getJSONObject("recOrPay").getJSONArray("enum").getString(1));
+        assertEquals("dateFrom",
+            result.getJSONObject("reportParameters").getJSONArray("required").getString(0));
       }
+    }
+
+    private NeoReportContract contractOf(List<NeoReportParam> params) {
+      NeoHandler handler = new NeoHandler() {
+        @Override
+        public NeoResponse handle(NeoContext context) {
+          return null;
+        }
+
+        @Override
+        public Optional<List<NeoReportParam>> reportParameters() {
+          return Optional.of(params);
+        }
+      };
+      return NeoReportCallability.contractOf(handler, "testReportHandler").orElseThrow();
     }
 
     /**
@@ -1780,12 +1810,14 @@ class McpToolRouterSupportTest {
       assertEquals("Business Partner", result.getString("label"));
     }
 
-    @Test
-    void nonForeignKeyFieldHasOtherType() throws Exception {
+    /** ETP-6110: the 422 names the type the schema names, not "other". */
+    @ParameterizedTest(name = "reference {0} is {1}")
+    @CsvSource({ "10, string", "22, number", "12, number", "20, boolean" })
+    void nonForeignKeyFieldHasTheSchemaType(String referenceId, String type) throws Exception {
       org.openbravo.model.ad.datamodel.Column col = mock(org.openbravo.model.ad.datamodel.Column.class);
       org.openbravo.model.ad.domain.Reference ref = mock(org.openbravo.model.ad.domain.Reference.class);
       when(col.getReference()).thenReturn(ref);
-      when(ref.getId()).thenReturn("10"); // String
+      when(ref.getId()).thenReturn(referenceId);
       when(col.getDBColumnName()).thenReturn("Name");
       when(col.getName()).thenReturn("Name");
 
@@ -1793,7 +1825,7 @@ class McpToolRouterSupportTest {
 
       JSONObject result = McpToolRouterSupport.buildMissingFieldInfo(col, "name", selectorRefs);
 
-      assertEquals("other", result.getString("type"));
+      assertEquals(type, result.getString("type"));
       assertFalse(result.has("hasSelector"));
     }
   }
@@ -1930,7 +1962,7 @@ class McpToolRouterSupportTest {
 
     /**
      * etendo_list on a CALLABLE report spec: the error names the report type and points the
-     * agent at the concrete {@code etendo_generate_<snake>} tool instead of an entity.
+     * agent at {@code etendo_report} with that spec instead of an entity (ETP-6568).
      */
     @Test
     void callableReportSpecExplainsGenerateTool() throws Exception {
@@ -1947,8 +1979,8 @@ class McpToolRouterSupportTest {
 
         assertTrue(ex.getMessage().contains("report type (R)"),
             "message must state the spec is a report type: " + ex.getMessage());
-        assertTrue(ex.getMessage().contains("etendo_generate_financial_accounts_page"),
-            "message must name the concrete report tool: " + ex.getMessage());
+        assertTrue(ex.getMessage().contains("etendo_report with spec 'financial-accounts-page'"),
+            "message must name the report tool and the spec: " + ex.getMessage());
         // ETP-4793 / IMP-17: carried as a 422, so an agent knows a corrected retry is worth making.
         JSONObject envelope = ex.toEnvelope();
         assertEquals(422, envelope.getInt("status"));

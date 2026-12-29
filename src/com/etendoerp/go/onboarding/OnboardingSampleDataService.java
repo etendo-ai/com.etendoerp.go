@@ -16,9 +16,10 @@
  */
 package com.etendoerp.go.onboarding;
 
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Objects;
-import java.util.function.Supplier;
+import java.util.function.Function;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -166,22 +167,33 @@ public class OnboardingSampleDataService {
       "SELECT COUNT(*) FROM c_bpartner"
       + " WHERE ad_client_id = :" + PARAM_CLIENT_ID + " AND em_etgo_identifier = :" + PARAM_PENDING;
 
-  private final Supplier<OnboardingDatasetNormalizer> normalizerSupplier;
+  private final Function<LocalDate, OnboardingDatasetNormalizer> normalizerFactory;
   private final OnboardingAccountingWiringService accountingWiringService;
+  private final OnboardingPeriodControlService periodControlService;
 
   /**
-   * Creates the service with the production sample-data normalizer and accounting wiring.
+   * Creates the service with the production sample-data normalizer, accounting wiring and period
+   * control.
    */
   public OnboardingSampleDataService() {
-    this(OnboardingDatasetNormalizer::forSampleData, new OnboardingAccountingWiringService());
+    this(OnboardingDatasetNormalizer::forSampleData, new OnboardingAccountingWiringService(),
+        new OnboardingPeriodControlService());
   }
 
-  OnboardingSampleDataService(Supplier<OnboardingDatasetNormalizer> normalizerSupplier,
-      OnboardingAccountingWiringService accountingWiringService) {
-    this.normalizerSupplier = Objects.requireNonNull(normalizerSupplier,
-        "normalizerSupplier is required");
+  /**
+   * @param normalizerFactory       builds the sample-data normalizer for an import date (ETP-6495)
+   * @param accountingWiringService provisions the sample data's posting accounts
+   * @param periodControlService    makes the calendar cover the shifted dates (ETP-6495)
+   */
+  OnboardingSampleDataService(Function<LocalDate, OnboardingDatasetNormalizer> normalizerFactory,
+      OnboardingAccountingWiringService accountingWiringService,
+      OnboardingPeriodControlService periodControlService) {
+    this.normalizerFactory = Objects.requireNonNull(normalizerFactory,
+        "normalizerFactory is required");
     this.accountingWiringService = Objects.requireNonNull(accountingWiringService,
         "accountingWiringService is required");
+    this.periodControlService = Objects.requireNonNull(periodControlService,
+        "periodControlService is required");
   }
 
   /**
@@ -247,7 +259,10 @@ public class OnboardingSampleDataService {
       return Outcome.ALREADY_PRESENT;
     }
 
-    String xml = normalizerSupplier.get().buildDatasetXml(orgId);
+    // ETP-6495: one import date for both the date shift and the calendar it must fit in.
+    LocalDate importDate = currentDate();
+    coverShiftedDates(clientId, orgId, importDate);
+    String xml = normalizerFactory.apply(importDate).buildDatasetXml(orgId);
     ImportResult result = importXml(client, organization, xml);
     if (result == null) {
       throw new OBException("Sample data import returned no result");
@@ -321,6 +336,22 @@ public class OnboardingSampleDataService {
             new ArrayList<>(OnboardingSampleDataDefinition.PRESENCE_MARKER_BUSINESS_PARTNER_IDS))
         .uniqueResult();
     return count instanceof Number && ((Number) count).longValue() > 0;
+  }
+
+  /** Seam for tests: the day the sample data is imported, which its latest date moves to. */
+  protected LocalDate currentDate() {
+    return LocalDate.now();
+  }
+
+  /**
+   * ETP-6495 — before the import, makes the tenant's calendar hold, with open periods, every year
+   * the shifted sample dates fall in: from {@link OnboardingSampleDataDefinition#EARLIEST_DATE}
+   * after the shift to the import date.
+   */
+  protected void coverShiftedDates(String clientId, String orgId, LocalDate importDate) {
+    long shift = OnboardingSampleDataDefinition.dateShiftDays(importDate);
+    periodControlService.openPeriodsCovering(clientId, orgId,
+        OnboardingSampleDataDefinition.EARLIEST_DATE.plusDays(shift), importDate);
   }
 
   protected ImportResult importXml(Client client, Organization organization, String xml) {

@@ -20,6 +20,7 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -238,6 +239,25 @@ class Fiscal390IncidentsSupport {
     return out;
   }
 
+  /**
+   * Box [112] of the boxes payload, for the PAR016 hint only: {@code null} when absent or not a
+   * number (the hint is then skipped; it never turns the payload into a compute error, which
+   * would hide every other incident).
+   */
+  static BigDecimal fuelAdvancePayment(JSONObject payload) {
+    JSONObject boxes = payload.optJSONObject(Fiscal390BoxesHandler.BOXES);
+    String box112 = boxes != null ? boxes.optString("112", null) : null;
+    if (StringUtils.isBlank(box112)) {
+      return null;
+    }
+    try {
+      return new BigDecimal(box112.trim());
+    } catch (NumberFormatException e) {
+      AbstractFiscalHandler.log.warn("Modelo 390 incidents: box [112] is not a number: " + box112);
+      return null;
+    }
+  }
+
   /** The boxes payload's calculator warnings and result; a failure is {@code computeError}. */
   void loadBoxes(Fiscal390IncidentRules.Facts f, String orgId, int year) {
     try {
@@ -246,11 +266,17 @@ class Fiscal390IncidentsSupport {
       JSONArray arr = payload.optJSONArray("warnings");
       for (int i = 0; arr != null && i < arr.length(); i++) {
         JSONObject w = arr.getJSONObject(i);
-        warnings.add(Map.of("code", w.optString("code", ""), "parameter",
-            w.optString("parameter", ""), "rate", w.optString("rate", "")));
+        Map<String, String> warning = new HashMap<>(Map.of("code", w.optString("code", ""),
+            "parameter", w.optString("parameter", ""), "rate", w.optString("rate", "")));
+        String taxes = w.optString(Fiscal390BoxesCalculator.WARNING_TAXES, "");
+        if (StringUtils.isNotBlank(taxes)) {
+          warning.put(Fiscal390BoxesCalculator.WARNING_TAXES, taxes);
+        }
+        warnings.add(warning);
       }
       f.calculatorWarnings = warnings;
       f.territoryMode = Fiscal390DerivedBoxes.MODE_TERRITORY.equals(payload.optString("mode"));
+      f.fuelAdvancePayment = fuelAdvancePayment(payload);
       JSONObject summary = payload.optJSONObject("summary");
       if (summary != null && StringUtils.isNotBlank(summary.optString("annualResult", null))) {
         f.annualResult = new BigDecimal(summary.getString("annualResult"));
@@ -276,6 +302,7 @@ class Fiscal390IncidentsSupport {
           "Y".equals(f.inputs.get("ISMONTHLYRETURN")));
       f.missing303Periods = new ArrayList<>(r.missingPeriods);
       f.expected303Result = r.expectedResult;
+      f.preload303FuelAdvancePayment = r.fuelAdvancePayment;
     } catch (Exception e) {
       AbstractFiscalHandler.log.warn("Modelo 390 incidents: the 303s could not be read", e);
     }

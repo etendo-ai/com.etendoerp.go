@@ -158,6 +158,43 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
   private static final String STATUS_SCHEDULED = org.openbravo.scheduling.Process.SCHEDULED;
   private static final String STATUS_PROCESSING = org.openbravo.scheduling.Process.PROCESSING;
 
+  private static final String SQL_CLIENT_IDS = "clientIds";
+  private static final String SQL_PROCESS_ID = "processId";
+
+  /**
+   * Ids of the newest visible runs of a process. {@code LATERAL} makes PostgreSQL go request by
+   * request through the runs' foreign-key index; with a plain join it scans the whole run table,
+   * which holds every scheduled process of the instance (ETP-6484).
+   */
+  static final String RECENT_RUN_IDS_SQL = "SELECT x.ad_process_run_id"
+      + " FROM ad_process_request r"
+      + " CROSS JOIN LATERAL ("
+      + "SELECT pr.ad_process_run_id, pr.start_time"
+      + " FROM ad_process_run pr"
+      + " WHERE pr.ad_process_request_id = r.ad_process_request_id"
+      + " AND pr.ad_client_id IN (:clientIds)"
+      + " ORDER BY pr.start_time DESC LIMIT :maxRows) x"
+      + " WHERE r.ad_process_id = :processId"
+      + " ORDER BY x.start_time DESC LIMIT :maxRows";
+
+  /**
+   * One row when a visible run of a process is in {@code :status} and started after
+   * {@code :cutoff}. {@code status} must stay OUTSIDE the {@code OFFSET 0} fence: every run is born
+   * {@code PRC}, so the status index is full of dead entries, and PostgreSQL always picks it when
+   * the filter is reachable (ETP-6484).
+   */
+  static final String RUN_IN_PROGRESS_SQL = "SELECT 1"
+      + " FROM ad_process_request r"
+      + " CROSS JOIN LATERAL ("
+      + "SELECT pr.status"
+      + " FROM ad_process_run pr"
+      + " WHERE pr.ad_process_request_id = r.ad_process_request_id"
+      + " AND pr.ad_client_id IN (:clientIds)"
+      + " AND pr.start_time > :cutoff"
+      + " OFFSET 0) x"
+      + " WHERE r.ad_process_id = :processId"
+      + " AND x.status = :status LIMIT 1";
+
   /** ISO-8601 without a zone: these are wall-clock server timestamps, formatted by the browser. */
   private static final String TIMESTAMP_FORMAT = "yyyy-MM-dd'T'HH:mm:ss";
 
@@ -292,18 +329,22 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
   }
 
   private List<ProcessRun> findRuns(Process process, int limit) {
-    OBCriteria<ProcessRun> criteria = OBDal.getInstance().createCriteria(ProcessRun.class);
-    criteria.createAlias(ProcessRun.PROPERTY_PROCESSREQUEST, "request");
-    criteria.add(Restrictions.eq("request." + ProcessRequest.PROPERTY_PROCESS + ".id",
-        process.getId()));
     // Client filtering is explicit, not DAL's: admin mode is on (needed to read the System
     // recurring request at all), which disables the readable-clients filter this would otherwise
     // rely on. Stating the restriction here means the scope does not depend on ambient context.
-    criteria.add(Restrictions.in(ProcessRun.PROPERTY_CLIENT + ".id", visibleClientIds()));
+    List<?> ids = OBDal.getInstance().getSession().createNativeQuery(RECENT_RUN_IDS_SQL)
+        .setParameterList(SQL_CLIENT_IDS, visibleClientIds())
+        .setParameter(SQL_PROCESS_ID, process.getId())
+        .setParameter("maxRows", limit)
+        .list();
+    if (ids.isEmpty()) {
+      return List.of();
+    }
+    OBCriteria<ProcessRun> criteria = OBDal.getInstance().createCriteria(ProcessRun.class);
+    criteria.add(Restrictions.in(ProcessRun.PROPERTY_ID, ids));
     criteria.addOrder(Order.desc(ProcessRun.PROPERTY_STARTTIME));
     criteria.setFilterOnReadableClients(false);
     criteria.setFilterOnReadableOrganization(false);
-    criteria.setMaxResults(limit);
     return criteria.list();
   }
 
@@ -319,21 +360,15 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
    * never mistaken for an orphan, short enough that an orphan does not outlive the working day.</p>
    */
   private boolean hasRunInProgress(Process process) {
-    OBCriteria<ProcessRun> criteria = OBDal.getInstance().createCriteria(ProcessRun.class);
-    criteria.createAlias(ProcessRun.PROPERTY_PROCESSREQUEST, "request");
-    criteria.add(Restrictions.eq("request." + ProcessRequest.PROPERTY_PROCESS + ".id",
-        process.getId()));
-    criteria.add(Restrictions.eq(ProcessRun.PROPERTY_STATUS, STATUS_PROCESSING));
-    criteria.add(Restrictions.gt(ProcessRun.PROPERTY_STARTTIME,
-        new Date(System.currentTimeMillis() - STALE_RUN_MS)));
     // Same scope as the history. Including System is the conservative half: while the instance-wide
     // automatic run is mid-flight it is posting THIS client's documents too, so starting a manual
     // run on top of it would have two jobs contending for the same unposted rows.
-    criteria.add(Restrictions.in(ProcessRun.PROPERTY_CLIENT + ".id", visibleClientIds()));
-    criteria.setFilterOnReadableClients(false);
-    criteria.setFilterOnReadableOrganization(false);
-    criteria.setMaxResults(1);
-    return !criteria.list().isEmpty();
+    return !OBDal.getInstance().getSession().createNativeQuery(RUN_IN_PROGRESS_SQL)
+        .setParameterList(SQL_CLIENT_IDS, visibleClientIds())
+        .setParameter(SQL_PROCESS_ID, process.getId())
+        .setParameter("cutoff", new Date(System.currentTimeMillis() - STALE_RUN_MS))
+        .setParameter(FIELD_STATUS, STATUS_PROCESSING)
+        .list().isEmpty();
   }
 
   // ---------------------------------------------------------------------------------------------

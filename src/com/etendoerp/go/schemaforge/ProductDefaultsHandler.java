@@ -45,6 +45,7 @@ import org.openbravo.model.materialmgmt.cost.Costing;
 import org.openbravo.model.pricing.pricelist.PriceListVersion;
 import org.openbravo.model.pricing.pricelist.ProductPrice;
 
+
 /**
  * NeoHandler for the {@code product} header entity (ETP-4670).
  *

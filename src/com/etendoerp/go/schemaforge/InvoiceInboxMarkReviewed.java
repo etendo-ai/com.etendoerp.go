@@ -118,6 +118,8 @@ final class InvoiceInboxMarkReviewed {
           InvoiceInboxEditGate.details(InvoiceInboxEditGate.KEY_DOCUMENT_STATUS, status),
           "status", status);
     }
+    // ETP-6843: the vendor's address is asked again; the stored stamp follows what the vendor has now
+    InvoiceInboxVendorAddressRefresh.refreshLocked(row);
     InvoiceInboxValidator.Result verdict = InvoiceInboxLiveChecks.verdict(document(row), row);
     if (!verdict.isValid()) {
       return notValid(row, verdict);
@@ -149,6 +151,9 @@ final class InvoiceInboxMarkReviewed {
         .put(KEY_MISSING, new JSONArray(verdict.getMissing()))
         .put(KEY_UPDATED, NeoDateFormat.toAuditToken(row.getUpdated()))
         .put(InvoiceInboxEditGate.KEY_DOCUMENT_STATUS, row.getStatus());
+    if (verdict.getDetails().length() > 0) {
+      details.put(InvoiceInboxAddressGap.MISSING_DETAIL, verdict.getDetails());
+    }
     return InvoiceInboxEditGate.refuse(422, CODE_NOT_VALID, InvoiceInboxMessages.NOT_VALID,
         details, KEY_MISSING, StringUtils.join(verdict.getMissing(), ", "));
   }

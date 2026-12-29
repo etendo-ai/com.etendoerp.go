@@ -100,6 +100,19 @@ final class RectificativeSupport {
   }
 
   /**
+   * The rectificative flag of a {@code C_DocType} as a native SELECT expression ('Y' / 'N'): the
+   * column when SIF General installed it, else the literal {@code 'N'}, so a query never names a
+   * missing column (ETP-6618, Tax Report). {@code COALESCE} alone would not help: PostgreSQL
+   * rejects the statement before evaluating it.
+   *
+   * @param docTypeAlias the SQL alias of {@code c_doctype} in the query (a constant, never input)
+   * @return an expression with no bind parameter
+   */
+  static String isRectificativeSql(String docTypeAlias) {
+    return isColumnPresent() ? "COALESCE(" + docTypeAlias + ".em_etsg_isrectificative,'N')" : "'N'";
+  }
+
+  /**
    * Whether the document type is a corrective one — flagged rectificative or {@code IsReturn}
    * (ETP-6179). An ordinary invoice must never be generated with such a type: it would be sent
    * to the fiscal systems as a correction of nothing.

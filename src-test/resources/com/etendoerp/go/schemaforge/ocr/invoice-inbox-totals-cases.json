@@ -1,5 +1,5 @@
 {
-  "_comment": "ETP-6050 S2 — shared by the SPA (invoiceInboxReviewModel.test.js) and the backend (InvoiceInboxTotals JUnit). Formula: unit6 = round6(unitPrice*(1-discount/100)); net = round2(quantity*unit6); tax per rate = round2(sum(net)*rate/100); HALF_UP away from zero. Lines without taxRate add to the base only. Expected values are exact decimal STRINGS (unit6 with 6 decimals, money with 2). Rate rule (both sides): effective rate = the line's taxRate, else tax.rate of its resolved tax block; rounded HALF_UP to 2 decimals BEFORE grouping by rate and computing the tax; no rate at all = base only. Optional per case: `scale` (decimals of the document currency, default 2: money strings, nets, bases and amounts use it; unit6 stays 6). Optional per line: tax.docTaxAmount 'D' (default: tax once per rate on the sum of the nets) or 'L' (tax of each line rounded and summed). Expected taxes rows: one per (rate, mode), ascending by rate, D before L, with `docTaxAmount` when 'L'.",
+  "_comment": "ETP-6050 S2 — shared by the SPA (invoiceInboxReviewModel.test.js) and the backend (InvoiceInboxTotals JUnit). Formula: unit6 = round6(unitPrice*(1-discount/100)); net = round2(quantity*unit6); tax per rate = round2(sum(net)*rate/100); HALF_UP away from zero. Lines without taxRate add to the base only. Expected values are exact decimal STRINGS (unit6 with 6 decimals, money with 2). Rate rule (both sides): effective rate = the line's taxRate, else tax.rate of its resolved tax block; rounded HALF_UP to 2 decimals BEFORE grouping by rate and computing the tax; no rate at all = base only. Optional per case: `scale` (decimals of the document currency, default 2: money strings, nets, bases and amounts use it; unit6 stays 6). Optional per line: tax.docTaxAmount 'D' (default: tax once per rate on the sum of the nets) or 'L' (tax of each line rounded and summed). Expected taxes rows: one per (rate, mode), ascending by rate, D before L, with `docTaxAmount` when 'L'. Optional per case: `globalDiscount` (percent 0..100, the document-level discount of ETP-6361): per rate/mode group D = round(sum(net) x pct / 100, scale), base' = sum(net) - D; D mode tax = round(base' x rate / 100); L mode tax = sum(round(lineNet x rate / 100)) - round(D x rate / 100); lines without a rate are not discounted. With it, `expected` adds `discount` (total D), `linesBase` (sum of the nets, before it), and `base` / `taxes[].base` / `linesTotal` are AFTER the discount.",
   "cases": [
     {
       "name": "no discount, one rate",
@@ -973,6 +973,287 @@
         "base": "0",
         "taxes": [],
         "linesTotal": "0"
+      }
+    },
+    {
+      "name": "global discount 10 percent, one rate",
+      "globalDiscount": "10",
+      "lines": [
+        {
+          "quantity": 2,
+          "unitPrice": 50,
+          "taxRate": 21
+        }
+      ],
+      "expected": {
+        "lines": [
+          {
+            "unit6": "50.000000",
+            "net": "100.00"
+          }
+        ],
+        "discount": "10.00",
+        "linesBase": "100.00",
+        "base": "90.00",
+        "taxes": [
+          {
+            "rate": 21,
+            "base": "90.00",
+            "amount": "18.90"
+          }
+        ],
+        "linesTotal": "108.90"
+      }
+    },
+    {
+      "name": "global discount 5 percent, two rates, each group discounted on its own",
+      "globalDiscount": "5",
+      "lines": [
+        {
+          "quantity": 1,
+          "unitPrice": 100,
+          "taxRate": 21
+        },
+        {
+          "quantity": 1,
+          "unitPrice": 50,
+          "taxRate": 10
+        }
+      ],
+      "expected": {
+        "lines": [
+          {
+            "unit6": "100.000000",
+            "net": "100.00"
+          },
+          {
+            "unit6": "50.000000",
+            "net": "50.00"
+          }
+        ],
+        "discount": "7.50",
+        "linesBase": "150.00",
+        "base": "142.50",
+        "taxes": [
+          {
+            "rate": 10,
+            "base": "47.50",
+            "amount": "4.75"
+          },
+          {
+            "rate": 21,
+            "base": "95.00",
+            "amount": "19.95"
+          }
+        ],
+        "linesTotal": "167.20"
+      }
+    },
+    {
+      "name": "global discount with tax per line (L): tax of the lines minus the tax of the discount",
+      "globalDiscount": "10",
+      "lines": [
+        {
+          "quantity": 1,
+          "unitPrice": 10.05,
+          "taxRate": 21,
+          "tax": {
+            "state": "resolved",
+            "docTaxAmount": "L"
+          }
+        },
+        {
+          "quantity": 1,
+          "unitPrice": 10.05,
+          "taxRate": 21,
+          "tax": {
+            "state": "resolved",
+            "docTaxAmount": "L"
+          }
+        }
+      ],
+      "expected": {
+        "lines": [
+          {
+            "unit6": "10.050000",
+            "net": "10.05"
+          },
+          {
+            "unit6": "10.050000",
+            "net": "10.05"
+          }
+        ],
+        "discount": "2.01",
+        "linesBase": "20.10",
+        "base": "18.09",
+        "taxes": [
+          {
+            "rate": 21,
+            "base": "18.09",
+            "amount": "3.80",
+            "docTaxAmount": "L"
+          }
+        ],
+        "linesTotal": "21.89"
+      }
+    },
+    {
+      "name": "global discount amount rounds HALF_UP (1.2345 -> 1.23)",
+      "globalDiscount": "12.345",
+      "lines": [
+        {
+          "quantity": 1,
+          "unitPrice": 10,
+          "taxRate": 10
+        }
+      ],
+      "expected": {
+        "lines": [
+          {
+            "unit6": "10.000000",
+            "net": "10.00"
+          }
+        ],
+        "discount": "1.23",
+        "linesBase": "10.00",
+        "base": "8.77",
+        "taxes": [
+          {
+            "rate": 10,
+            "base": "8.77",
+            "amount": "0.88"
+          }
+        ],
+        "linesTotal": "9.65"
+      }
+    },
+    {
+      "name": "global discount 100 percent leaves nothing",
+      "globalDiscount": "100",
+      "lines": [
+        {
+          "quantity": 2,
+          "unitPrice": 50,
+          "taxRate": 21
+        }
+      ],
+      "expected": {
+        "lines": [
+          {
+            "unit6": "50.000000",
+            "net": "100.00"
+          }
+        ],
+        "discount": "100.00",
+        "linesBase": "100.00",
+        "base": "0.00",
+        "taxes": [
+          {
+            "rate": 21,
+            "base": "0.00",
+            "amount": "0.00"
+          }
+        ],
+        "linesTotal": "0.00"
+      }
+    },
+    {
+      "name": "global discount does not touch a line without tax rate",
+      "globalDiscount": "10",
+      "lines": [
+        {
+          "quantity": 2,
+          "unitPrice": 50,
+          "taxRate": 21
+        },
+        {
+          "quantity": 1,
+          "unitPrice": 50
+        }
+      ],
+      "expected": {
+        "lines": [
+          {
+            "unit6": "50.000000",
+            "net": "100.00"
+          },
+          {
+            "unit6": "50.000000",
+            "net": "50.00"
+          }
+        ],
+        "discount": "10.00",
+        "linesBase": "150.00",
+        "base": "140.00",
+        "taxes": [
+          {
+            "rate": 21,
+            "base": "90.00",
+            "amount": "18.90"
+          }
+        ],
+        "linesTotal": "158.90"
+      }
+    },
+    {
+      "name": "global discount zero is no discount",
+      "globalDiscount": "0",
+      "lines": [
+        {
+          "quantity": 2,
+          "unitPrice": 50,
+          "taxRate": 21
+        }
+      ],
+      "expected": {
+        "lines": [
+          {
+            "unit6": "50.000000",
+            "net": "100.00"
+          }
+        ],
+        "discount": "0.00",
+        "linesBase": "100.00",
+        "base": "100.00",
+        "taxes": [
+          {
+            "rate": 21,
+            "base": "100.00",
+            "amount": "21.00"
+          }
+        ],
+        "linesTotal": "121.00"
+      }
+    },
+    {
+      "name": "global discount on whole units (scale 0)",
+      "globalDiscount": "10",
+      "scale": 0,
+      "lines": [
+        {
+          "quantity": 3,
+          "unitPrice": 35,
+          "taxRate": 21
+        }
+      ],
+      "expected": {
+        "lines": [
+          {
+            "unit6": "35.000000",
+            "net": "105"
+          }
+        ],
+        "discount": "11",
+        "linesBase": "105",
+        "base": "94",
+        "taxes": [
+          {
+            "rate": 21,
+            "base": "94",
+            "amount": "20"
+          }
+        ],
+        "linesTotal": "114"
       }
     }
   ]

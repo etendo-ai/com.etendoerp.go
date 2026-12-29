@@ -42,6 +42,15 @@ final class StripeInvoiceTaxes {
   private StripeInvoiceTaxes() {
   }
 
+  /**
+   * Whether Stripe Tax computed the invoice ({@code automatic_tax.enabled}). Told by each invoice,
+   * so it holds for a renewal of a subscription sold before Stripe Tax was asked for.
+   */
+  static boolean isAutomaticTax(JSONObject invoice) {
+    JSONObject automaticTax = invoice.optJSONObject("automatic_tax");
+    return automaticTax != null && automaticTax.optBoolean("enabled", false);
+  }
+
   /** {@code total_taxes} on current API versions, {@code tax} on older ones; null if neither. */
   static BigDecimal taxOf(JSONObject invoice, int exponent) {
     JSONArray taxes = invoice.optJSONArray("total_taxes");

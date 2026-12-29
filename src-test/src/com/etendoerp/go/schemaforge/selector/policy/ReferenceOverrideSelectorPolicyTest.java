@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.schemaforge.selector.policy;
 
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -25,6 +26,8 @@ import org.junit.Test;
 
 /**
  * Unit tests for {@link ReferenceOverrideSelectorPolicy#resolveFilter}.
+ *
+ * @covers com.etendoerp.go.schemaforge.selector.policy.ReferenceOverrideSelectorPolicy
  *
  * <p>All branches exercised without any external dependencies — the class
  * contains only a static map and a simple lookup, so pure-JUnit is enough.</p>
@@ -105,7 +108,41 @@ public class ReferenceOverrideSelectorPolicyTest {
   }
 
   /**
-   * All four configured overrides must return non-null, non-empty strings.
+   * Reference 22F546D49D3A48E1B2B4F50446A8DE58 (document type, C_DocType_Trx) must hide the
+   * auto-generated reversal types, written as plain HQL: a backtick made every query on this
+   * reference fail with a QueryException.
+   */
+  @Test
+  public void resolveFilter_docTypeRef_isPlainHqlExcludingReversals() {
+    String filter = ReferenceOverrideSelectorPolicy.resolveFilter(
+        "22F546D49D3A48E1B2B4F50446A8DE58");
+    assertNotNull(filter);
+    assertTrue("Expected the ARI/API category exclusion", filter.contains("'ARI'")
+        && filter.contains("'API'"));
+    assertTrue("Expected the return = false clause", filter.contains("e.return = false"));
+    assertFalse("HQL has no backtick quoting", filter.contains("`"));
+  }
+
+  /**
+   * No override may contain a backtick: it is not valid HQL and fails the whole selector query.
+   */
+  @Test
+  public void resolveFilter_noKnownOverrideContainsBacktick() {
+    String[] knownRefs = {
+        "166",
+        "800031",
+        "EED0EF97D4A7421687F3B365D009E7A6",
+        "DF1CEA94B3564A33AFDB37C07E1CE353",
+        "22F546D49D3A48E1B2B4F50446A8DE58"
+    };
+    for (String ref : knownRefs) {
+      assertFalse("Override for " + ref + " must be valid HQL, without backticks",
+          ReferenceOverrideSelectorPolicy.resolveFilter(ref).contains("`"));
+    }
+  }
+
+  /**
+   * All five configured overrides must return non-null, non-empty strings.
    */
   @Test
   public void resolveFilter_allKnownRefs_returnNonEmptyFilters() {
@@ -113,7 +150,8 @@ public class ReferenceOverrideSelectorPolicyTest {
         "166",
         "800031",
         "EED0EF97D4A7421687F3B365D009E7A6",
-        "DF1CEA94B3564A33AFDB37C07E1CE353"
+        "DF1CEA94B3564A33AFDB37C07E1CE353",
+        "22F546D49D3A48E1B2B4F50446A8DE58"
     };
     for (String ref : knownRefs) {
       String filter = ReferenceOverrideSelectorPolicy.resolveFilter(ref);

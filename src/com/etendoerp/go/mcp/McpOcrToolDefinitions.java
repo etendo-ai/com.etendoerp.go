@@ -65,7 +65,9 @@ final class McpOcrToolDefinitions {
       + "or apply the number/date without the user's explicit OK, and create the invoice with "
       + "etendo_batch only after they confirmed the whole summary. Once the user has chosen or "
       + "created the vendor, call this tool again with vendor_id: the address, duplicates and "
-      + "taxes are recomputed for that vendor from the cached reading. The vendor is matched by "
+      + "taxes are recomputed for that vendor from the cached reading, and a product the vendor "
+      + "already bought with the same printed text comes back auto_matched (matchedBy history), "
+      + "provisional (basedOnSuggestedVendor) while the vendor is only an exact-name suggestion. The vendor is matched by "
       + "name only. No totals are compared. If it answers ocr_unavailable (503) nothing happened: "
       + "tell the user and retry later. Requires write access to the document's window.";
 
@@ -84,7 +86,10 @@ final class McpOcrToolDefinitions {
   }
 
   /**
-   * The link request.
+   * The pre-ETP-6568 {@code etendo_request_document_extraction_upload} definition. No longer
+   * published ({@link McpUploadTools} offers this flow as {@code purpose:"invoice_extraction"}); it
+   * stays so the unknown-argument guard of the old name keeps judging calls against the schema the
+   * tool always had.
    *
    * @param offeredSpecs the specs to offer, already reduced by {@link #supportedSpecs}
    * @return the definition
@@ -110,10 +115,10 @@ final class McpOcrToolDefinitions {
     Map<String, Object> props = new LinkedHashMap<>();
     props.put(McpConstants.PARAM_SPEC, enumProp(McpConstants.LABEL_SPEC_NAME, offeredSpecs));
     props.put(McpOcrTools.PARAM_STAGED_DOCUMENT_ID, stringProp("The stagedDocumentId returned by "
-        + McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD + ", after the file was "
-        + "uploaded."));
+        + McpConstants.TOOL_NEO_REQUEST_UPLOAD + " (purpose:'" + McpConstants.PURPOSE_INVOICE_EXTRACTION
+        + "'), after the file was uploaded."));
     props.put(McpOcrTools.PARAM_VENDOR_ID, stringProp("Optional. The vendor the USER chose or "
-        + "created: the review is recomputed for it (address, duplicates, taxes) without reading "
+        + "created: the review is recomputed for it (address, duplicates, taxes, products) without reading "
         + "the document again."));
     return new McpToolDefinition(McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT,
         EXTRACT_DESCRIPTION, buildObjectSchema(props,

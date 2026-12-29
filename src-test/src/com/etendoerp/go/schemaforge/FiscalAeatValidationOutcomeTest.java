@@ -149,6 +149,73 @@ public class FiscalAeatValidationOutcomeTest {
     assertEquals(Outcome.REJECTED, rejectedWith("E00 - x").outcome());
   }
 
+  /** The validator's text when it has not loaded the model/exercise yet (QA, 390 of 2026). */
+  private static final String MODEL_NOT_LOADED = "EV0 - Error al obtener la respuesta de la"
+      + " impresión OSGI.Mensaje del error: Error al cargar el modelo: No existe información del"
+      + " modelo: 390, 2026.Error al generar el PDF 071-02  26/11/2026 19:27:58.";
+
+  /**
+   * ETP-5716: the validator saying it has no information about the model is no verdict about the
+   * file — {@code not_validated}, nothing to store — but its code still reaches the attempt log.
+   */
+  @Test
+  public void theValidatorWithoutTheModelIsNotValidated() {
+    FiscalAeatValidationOutcome outcome = rejectedWith(MODEL_NOT_LOADED);
+
+    assertEquals(Outcome.NOT_VALIDATED, outcome.outcome());
+    assertFalse(outcome.answered());
+    assertEquals(Arrays.asList("EV0"), outcome.loggedErrorCodes());
+  }
+
+  /**
+   * The validator's own outage, as answered by prewww2 during ETP-5716 live QA: its database
+   * connection was down, so it could not build an answer. A statement about the AEAT service,
+   * not about the file: {@code not_validated}, nothing to store, the code still logged.
+   */
+  private static final String VALIDATOR_DATABASE_DOWN = "EV0 - Error al obtener la respuesta de"
+      + " la impresión OSGI.Mensaje del error: Conexión a jdbc/Conexion_Oracle no disponible."
+      + "Error al generar el PDF 071-02  09/12/2026 10:12:41.";
+
+  @Test
+  public void theValidatorOutageIsNotValidated() {
+    FiscalAeatValidationOutcome outcome = rejectedWith(VALIDATOR_DATABASE_DOWN);
+
+    assertEquals(Outcome.NOT_VALIDATED, outcome.outcome());
+    assertFalse(outcome.answered());
+    assertEquals(Arrays.asList("EV0"), outcome.loggedErrorCodes());
+  }
+
+  /**
+   * Every AEAT-internal failure marker under EV0 means "not validated", tolerant of case, accents
+   * and mis-decoding; code AND marker are both required, on every error.
+   */
+  @Test
+  public void serviceFailureNeedsTheCodeAndAMarkerOnEveryError() {
+    for (String raw : List.of(
+        "ev0 - ... NO EXISTE INFORMACION DEL MODELO: 303, 2027",
+        "EV0 - No existe informaciÃ³n del modelo: 390, 2026",
+        "EV0 - Error al obtener la respuesta de la impresion OSGI",
+        "EV0 - Conexion a jdbc/Conexion_Oracle no disponible",
+        "EV0 - Conexión con el servidor no disponible",
+        "EV0 - Error al generar el PDF",
+        "EV0 - Se ha producido un error interno",
+        "EV0 - Servicio no disponible temporalmente")) {
+      assertTrue(raw, FiscalAeatValidationOutcome.isAeatServiceFailure(List.of(raw)));
+      assertEquals(raw, Outcome.NOT_VALIDATED, rejectedWith(raw).outcome());
+    }
+    // An EV0 that names no service failure, a marker under another code, or a real error next
+    // to a service failure: a rejection.
+    assertEquals(Outcome.REJECTED, rejectedWith("EV0 - El fichero no es correcto").outcome());
+    assertEquals(Outcome.REJECTED,
+        rejectedWith("E00 - No existe información del modelo: 390, 2026").outcome());
+    assertEquals(Outcome.REJECTED, rejectedWith("PAR016 - Error al generar el PDF").outcome());
+    assertEquals(Outcome.REJECTED, rejectedWith(MODEL_NOT_LOADED, "PAR016 - x").outcome());
+    assertEquals(Outcome.REJECTED,
+        rejectedWith(VALIDATOR_DATABASE_DOWN, "E0100803 - Razon social").outcome());
+    assertFalse(FiscalAeatValidationOutcome.isAeatServiceFailure(List.of()));
+    assertFalse(FiscalAeatValidationOutcome.isAeatServiceFailure(null));
+  }
+
   // ── Path ────────────────────────────────────────────────────────────
 
   @Test

@@ -17,6 +17,7 @@ import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.accounts.AccessPasses;
 import com.etendoerp.go.schemaforge.data.CheckoutRequest;
 import com.etendoerp.go.schemaforge.data.Plan;
 
@@ -43,6 +44,7 @@ public class HostedCheckoutService {
   private static final String REQUEST_ID_FIELD = "requestId";
   private static final String SUBSCRIPTION_FIELD = "subscription";
   private static final String STATUS_FIELD = "status";
+  private static final String CHECKOUT_URL_FIELD = "checkoutUrl";
   private static final String CHECKOUT_KEY_PREFIX = "checkout:";
 
   CheckoutRequestStore checkoutRequestStore = new CheckoutRequestStore();
@@ -56,6 +58,8 @@ public class HostedCheckoutService {
    * the implementation, not to this class.
    */
   StripeApiClient stripeApiClient = new HttpUrlConnectionStripeApiClient();
+  /** ETP-6515 — the passes that replace the card; package-visible for test doubles. */
+  AccessPasses accessPasses = new AccessPasses();
 
   /** A persisted purchase cannot be resumed when its original Stripe Price ID is missing. */
   public static final class OriginalPriceUnavailableException extends IllegalStateException {
@@ -275,7 +279,7 @@ public class HostedCheckoutService {
     // first month.
     JSONObject terms = promotionTerms.recordIntent(requestId, price,
         sessionOptions.reactivatedClientId == null && !PlanCatalogService.namesLegacyPlan(planKey)
-            && checkoutRequestStore.findForAccount(accountId, accountEmail).isEmpty(),
+            && !hasPaidPurchase(accountId, accountEmail),
         sessionOptions.language);
     CheckoutRequest predecessor = null;
     if (StringUtils.isNotBlank(replacePurchaseId)) {
@@ -320,6 +324,83 @@ public class HostedCheckoutService {
     return createProviderSession(requestId, accountEmail, clientName, origin, price,
         plan.getSearchKey(), initialIdempotencyKey(requestId), null,
         sessionOptions.reactivatedClientId != null, terms);
+  }
+
+  /**
+   * Whether the account already paid a purchase, which spends its free trial. ETP-6515 — a
+   * purchase made with an access pass is not a payment: an internal account that got an
+   * environment for free still gets the trial when it buys for real.
+   */
+  private boolean hasPaidPurchase(String accountId, String accountEmail) {
+    return hasPaidWithoutPass(checkoutRequestStore.findForAccount(accountId, accountEmail),
+        accessPasses, accountId);
+  }
+
+  /**
+   * ETP-6515 — whether a list of paid purchases holds one that was really paid, not made with a
+   * access pass. Shared by the checkout and the plan list, so the trial they offer agrees.
+   *
+   * @param paid the account's paid, provisioning or provisioned purchases
+   * @param passes the access passes
+   * @param accountId the account's id
+   * @return true when the account paid at least once
+   */
+  public static boolean hasPaidWithoutPass(java.util.List<CheckoutRequest> paid,
+      AccessPasses passes, String accountId) {
+    if (paid == null || paid.isEmpty()) {
+      return false;
+    }
+    java.util.Set<String> passRequests = passes.passRequestIds(accountId);
+    return paid.stream().anyMatch(request -> !passRequests.contains(request.getId()));
+  }
+
+  /**
+   * ETP-6515 — a purchase paid with an access pass instead of a card: Stripe is never contacted.
+   *
+   * <p>The request is recorded as for any purchase (plan, demo source, transfer choices and the
+   * onboarding inputs through {@code beforeProvider}), the pass is reserved for it and it is marked
+   * {@code PAID}. The answer has the shape of a started checkout whose URL is the success page the
+   * provider would have sent the buyer back to, so the browser follows its usual path into the paid
+   * onboarding without knowing a pass was used.
+   *
+   * @param accountId authenticated account id
+   * @param accountEmail authenticated account email
+   * @param clientName requested environment name
+   * @param origin public application origin for the return URL
+   * @param planKey plan catalog key; blank asks for the grandfathered plan
+   * @param options demo source, transfer selection and pre-provider callback
+   * @param passId the pass {@link AccessPasses#usablePassId} found for the account
+   * @return checkout request id, URL and mode {@code pass}
+   * @throws PlanNotAvailableException when the key names no active plan catalog row
+   * @throws IllegalStateException when another purchase took the pass first
+   * @throws JSONException never in practice
+   */
+  public JSONObject createPassSession(String accountId, String accountEmail,
+      String clientName, String origin, String planKey, SessionOptions options, String passId)
+      throws JSONException {
+    SessionOptions sessionOptions = options == null ? SessionOptions.none() : options;
+    String key = StringUtils.isBlank(planKey) ? PlanCatalogService.LEGACY_PLAN_KEY : planKey;
+    Plan plan = planCatalogService.findPurchasablePlan(key)
+        .orElseThrow(() -> new PlanNotAvailableException(planKey));
+    String requestId = UUID.randomUUID().toString();
+    checkoutRequestStore.recordRequested(requestId, accountId, accountEmail, clientName,
+        new CheckoutRequestStoreQuerySupport.RequestOptions(sessionOptions.demoClientId, true,
+            sessionOptions.transferProducts, sessionOptions.transferContacts, null,
+            sessionOptions.reactivatedClientId),
+        plan);
+    CheckoutRequest request = checkoutRequestStore.find(requestId, accountId, accountEmail);
+    if (request == null || !accessPasses.reserve(passId, request.getId())) {
+      throw new IllegalStateException("The access pass was used by another purchase");
+    }
+    sessionOptions.beforeProvider.accept(requestId);
+    checkoutRequestStore.recordPaid(requestId, null, null);
+    log.info("Purchase {} for environment '{}' was paid with an access pass", requestId,
+        clientName);
+    JSONObject result = new JSONObject();
+    result.put(REQUEST_ID_FIELD, requestId);
+    result.put(CHECKOUT_URL_FIELD, origin + "/upgrade?checkout=success&requestId=" + requestId);
+    result.put("mode", "pass");
+    return result;
   }
 
   /**
@@ -552,9 +633,13 @@ public class HostedCheckoutService {
     for (Map.Entry<String, String> field : CheckoutPromotionTerms.formFields(terms).entrySet()) {
       add(promotedForm, field.getKey(), field.getValue());
     }
+    boolean stripeTax = StripeTaxCheckoutFlag.isEnabled(accountEmail);
+    if (stripeTax) {
+      addStripeTax(promotedForm);
+    }
     form = promotedForm.toString();
     StripeResponse response = stripeApiClient.postForm("/v1/checkout/sessions", form,
-        idempotencyKey);
+        stripeTax ? stripeTaxIdempotencyKey(idempotencyKey) : idempotencyKey);
     if (!response.isSuccess()) {
       log.error("Checkout provider refused a session for plan '{}' with status {} and code '{}'",
           planKey, response.status(), response.errorCode());
@@ -571,7 +656,7 @@ public class HostedCheckoutService {
     checkoutRequestStore.recordSessionCreated(requestId, expectedSessionId, providerSessionId);
     JSONObject result = new JSONObject();
     result.put(REQUEST_ID_FIELD, requestId);
-    result.put("checkoutUrl", providerUrl);
+    result.put(CHECKOUT_URL_FIELD, providerUrl);
     result.put("mode", mode);
     addPublicTerms(result, terms);
     // ETP-5049: no provider price id in a browser-facing answer. The browser names a plan, never a
@@ -605,7 +690,7 @@ public class HostedCheckoutService {
     }
     JSONObject result = new JSONObject();
     result.put(REQUEST_ID_FIELD, requestId);
-    result.put("checkoutUrl", checkoutUrl);
+    result.put(CHECKOUT_URL_FIELD, checkoutUrl);
     result.put("mode", mode);
     return result;
   }
@@ -616,6 +701,34 @@ public class HostedCheckoutService {
 
   static String replacementIdempotencyKey(String requestId, String expiredSessionId) {
     return CHECKOUT_KEY_PREFIX + requestId + ":after:" + expiredSessionId;
+  }
+
+  /**
+   * The key of a session that asks for Stripe Tax. Stripe refuses a key it has already seen with
+   * other parameters, so a retry made after the flag changed needs a key of its own.
+   */
+  static String stripeTaxIdempotencyKey(String idempotencyKey) {
+    return idempotencyKey + ":tax";
+  }
+
+  /**
+   * Asks Stripe Tax to charge the VAT, and the buyer for the data it and the invoice need.
+   *
+   * <p>The prices are net of VAT, and the tax depends on where the buyer is, which only the
+   * billing address tells. A subscription keeps automatic tax for its renewals. Needs Stripe Tax
+   * active with a registration, a tax code and a tax behavior on the price; without them the
+   * session is refused or charges 0 %, which is why {@link StripeTaxCheckoutFlag} gates it.
+   *
+   * <p>The name and tax id are printed on the invoice, and give the reverse charge to a business
+   * from another EU country. They are required wherever Stripe can collect a tax id (Spain among
+   * them): the buyer is a company or a self-employed person, both with one, and the checkout is
+   * the only source of the invoice's fiscal data. Where Stripe collects none, nothing is asked.
+   */
+  private static void addStripeTax(StringBuilder form) throws UnsupportedEncodingException {
+    add(form, "automatic_tax[enabled]", "true");
+    add(form, "billing_address_collection", "required");
+    add(form, "tax_id_collection[enabled]", "true");
+    add(form, "tax_id_collection[required]", "if_supported");
   }
 
   /**
@@ -709,18 +822,6 @@ public class HostedCheckoutService {
     // The sandbox product is not configured for Stripe Managed Payments. Keep the
     // Checkout contract explicit until Product selects an eligible tax code.
     add(form, "managed_payments[enabled]", "false");
-    // VAT is computed and charged by Stripe Tax: the prices are net of VAT, and the tax depends on
-    // where the buyer is, which only the billing address tells. A subscription keeps automatic
-    // tax for its renewals. Needs Stripe Tax active with a registration, a tax code and a tax
-    // behavior on the price; without them the session is refused or charges 0 %.
-    add(form, "automatic_tax[enabled]", "true");
-    add(form, "billing_address_collection", "required");
-    // The name and tax id printed on the invoice, and the reverse charge for a business from
-    // another EU country. Required wherever Stripe can collect one (Spain among them): the buyer
-    // is a company or a self-employed person, both with a tax id, and the checkout is the only
-    // source of the invoice's fiscal data. Where Stripe collects none, nothing is asked.
-    add(form, "tax_id_collection[enabled]", "true");
-    add(form, "tax_id_collection[required]", "if_supported");
     if (SUBSCRIPTION_FIELD.equals(mode)) {
       add(form, "subscription_data[metadata][request_id]", requestId);
       if (StringUtils.isNotBlank(planKey)) {

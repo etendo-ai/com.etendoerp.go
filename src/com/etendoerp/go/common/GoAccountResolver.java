@@ -18,6 +18,7 @@
 package com.etendoerp.go.common;
 
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -28,6 +29,7 @@ import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.ad.access.User;
 
 import com.etendoerp.go.schemaforge.data.Account;
+import com.etendoerp.go.schemaforge.util.OwnerSupport;
 
 /**
  * Resolves the platform account ({@code ETGO_ACCOUNT}) that owns an environment user.
@@ -52,9 +54,8 @@ import com.etendoerp.go.schemaforge.data.Account;
  * <p>Both lookups are exact-match on the email, so no LIKE pattern is built from user-controlled
  * text and there are no wildcards to escape.
  *
- * <p>Every method is null-safe and returns an empty {@link Optional} rather than throwing: an AD_User
- * with no platform account behind it (a hand-created ERP user, a system user) is an ordinary case,
- * not an error.
+ * <p>An AD_User without a platform account, such as a manually created ERP user or system user,
+ * resolves to an empty account result.
  */
 public final class GoAccountResolver {
 
@@ -71,15 +72,20 @@ public final class GoAccountResolver {
    * Resolves the platform account behind an environment username.
    *
    * @param username the AD_User username, which onboarding derives from the account email
-   * @return the owning account, or empty when the username maps to no active account
+   * @return the owning account, or empty when no active account matches or the lookup fails
    */
   public static Optional<Account> findAccountByUsername(String username) {
+    return findAccountByUsername(username, OBDal::getReadOnlyInstance);
+  }
+
+  private static Optional<Account> findAccountByUsername(String username, Supplier<OBDal> dalSupplier) {
     String normalized = StringUtils.trimToNull(username);
     if (normalized == null) {
       return Optional.empty();
     }
     try {
-      Account exact = findActiveAccountByEmail(normalized);
+      OBDal dal = dalSupplier.get();
+      Account exact = findActiveAccountByEmail(dal, normalized);
       if (exact != null) {
         return Optional.of(exact);
       }
@@ -89,9 +95,8 @@ public final class GoAccountResolver {
       if (suffixStart <= 0) {
         return Optional.empty();
       }
-      return Optional.ofNullable(findActiveAccountByEmail(normalized.substring(0, suffixStart)));
+      return Optional.ofNullable(findActiveAccountByEmail(dal, normalized.substring(0, suffixStart)));
     } catch (RuntimeException e) {
-      // Identity enrichment must never break the caller that asked for it.
       log.warn("Could not resolve the platform account for username {}: {}",
           maskUsername(normalized), e.getMessage(), e);
       return Optional.empty();
@@ -102,14 +107,15 @@ public final class GoAccountResolver {
    * Resolves the {@code ETGO_ACCOUNT} email of the user bound to the current {@link OBContext} —
    * the identity a per-account feature flag targets on. Every channel (REST single, REST batch,
    * MCP) binds the authenticated AD user to the OBContext, so every channel resolves the same
-   * account for the same person.
+   * account for the same person. The lookup uses the request's default DAL session to share its
+   * database connection.
    *
    * <p>Runs in admin mode because {@code ETGO_ACCOUNT} is a platform table the caller's own role
    * has no reason to be able to read; the account looked up is the caller's own.
    *
-   * <p>Never throws: no context, no user, no account behind the user (a hand-created ERP user, a
-   * system user) or any failure resolving it all answer {@code null}, which a flag evaluation turns
-   * into "not this account", never into "everyone".
+   * <p>A missing context, user, or active account yields {@code null}. Lookup failures also yield
+   * {@code null}. Flag evaluation then has no account identity for targeting. A database error in
+   * this read can mark the request transaction for rollback.
    *
    * @return the account email, or {@code null} when no active account resolves
    */
@@ -124,7 +130,8 @@ public final class GoAccountResolver {
       if (user == null) {
         return null;
       }
-      return findAccountByUsername(user.getUsername()).map(Account::getEmail).orElse(null);
+      return findAccountByUsername(user.getUsername(), OBDal::getInstance)
+          .map(Account::getEmail).orElse(null);
     } catch (RuntimeException e) {
       log.warn("Could not resolve the platform account of the current user: {}", e.getMessage(), e);
       return null;
@@ -133,9 +140,53 @@ public final class GoAccountResolver {
     }
   }
 
-  private static Account findActiveAccountByEmail(String email) {
-    OBQuery<Account> query = OBDal.getReadOnlyInstance().createQuery(Account.class,
-        ACCOUNT_BY_EMAIL_QUERY);
+  /**
+   * ETP-6831 — resolves the {@code ETGO_ACCOUNT} email of a tenant's owner: the one
+   * {@code AD_User} of the client flagged {@code EM_ETGO_IS_OWNER} ({@link
+   * OwnerSupport#findOwnerUserId(String)}), mapped to its account like
+   * {@link #currentAccountEmail()} maps the request user. It is the identity a per-account flag
+   * targets when the decision belongs to the tenant rather than to the person calling (the
+   * {@code custom-fields} flag), so that every user and API key of the tenant gets the same answer.
+   *
+   * <p>Runs in admin mode: the owner is another user of the caller's tenant and
+   * {@code ETGO_ACCOUNT} is a platform table. A blank client, a tenant with no owner, an inactive
+   * owner user, an owner without an active account and any lookup failure all yield {@code null};
+   * the caller must then evaluate with no account, which no per-account rule matches. It never
+   * falls back to the request user.
+   *
+   * <p>{@link OwnerSupport#findOwnerUserId(String)} is a native {@code SELECT} on the request's
+   * default DAL session, and the account lookup shares it too. A database error in either read can
+   * mark the request transaction for rollback, as with {@link #currentAccountEmail()}.
+   *
+   * @param clientId the {@code AD_Client_ID} of the tenant
+   * @return the owner's account email, or {@code null} when none resolves
+   */
+  public static String tenantOwnerAccountEmail(String clientId) {
+    if (StringUtils.isBlank(clientId)) {
+      return null;
+    }
+    try {
+      OBContext.setAdminMode(true);
+      String ownerUserId = OwnerSupport.findOwnerUserId(clientId);
+      if (ownerUserId == null) {
+        return null;
+      }
+      User owner = OBDal.getInstance().get(User.class, ownerUserId);
+      if (owner == null || !Boolean.TRUE.equals(owner.isActive())) {
+        return null;
+      }
+      return findAccountByUsername(owner.getUsername(), OBDal::getInstance)
+          .map(Account::getEmail).orElse(null);
+    } catch (RuntimeException e) {
+      log.warn("Could not resolve the owner account of tenant {}: {}", clientId, e.getMessage(), e);
+      return null;
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  private static Account findActiveAccountByEmail(OBDal dal, String email) {
+    OBQuery<Account> query = dal.createQuery(Account.class, ACCOUNT_BY_EMAIL_QUERY);
     query.setNamedParameter(PARAM_EMAIL, email.toLowerCase());
     query.setFilterOnReadableClients(false);
     query.setFilterOnReadableOrganization(false);

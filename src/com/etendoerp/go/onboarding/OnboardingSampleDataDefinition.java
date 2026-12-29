@@ -16,6 +16,8 @@
  */
 package com.etendoerp.go.onboarding;
 
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -57,6 +59,10 @@ import java.util.stream.Stream;
  *   <li>Every row goes to the tenant's business organization, including GOClient's client-level
  *       ({@code '0'}) partners, products, warehouse and locator — see
  *       {@link OnboardingDatasetProfile#keepsClientLevelOrganization()}.</li>
+ *   <li>ETP-6495 — every date is moved by the same number of days, so that
+ *       {@link #DATE_ANCHOR}, the dataset's latest business date, lands on the import date (see
+ *       {@link #shiftDate}). The documents keep their spacing and always end "today", so the
+ *       dashboard widgets, which measure windows ending now, keep showing them.</li>
  *   <li>Per-entity posting accounts ({@code C_BP_CUSTOMER_ACCT}, {@code M_PRODUCT_ACCT},
  *       {@code FIN_FINANCIAL_ACCOUNT_ACCT}, …) are NOT taken from GOClient — they are provisioned
  *       by {@link OnboardingAccountingWiringService}, exactly as for the base master data, so they
@@ -168,7 +174,52 @@ final class OnboardingSampleDataDefinition {
   static final String SUPPORTED_COUNTRY_CODE = "ES";
   static final String SUPPORTED_CURRENCY_ISO = "EUR";
 
+  /**
+   * ETP-6495 — the latest business date of the sample documents. It lands on the import date; every
+   * other date moves by the same number of days. A dataset change that adds a later document must
+   * move it too.
+   */
+  static final LocalDate DATE_ANCHOR = LocalDate.of(2026, 4, 16);
+
+  /**
+   * ETP-6495 — the earliest business date of the sample documents. The tenant's calendar must cover
+   * it after the shift (see {@link OnboardingPeriodControlService#openPeriodsCovering}); a dataset
+   * change that adds an earlier document must move it too.
+   */
+  static final LocalDate EARLIEST_DATE = LocalDate.of(2025, 4, 11);
+
+  /**
+   * Dates from this year on are "no end" sentinels ({@code M_COSTING.DATETO = 9999-12-31}), not
+   * business dates, and are never moved.
+   */
+  static final int SENTINEL_YEAR = 9999;
+
   private OnboardingSampleDataDefinition() {
+  }
+
+  /**
+   * @param importDate the day the sample data is imported
+   * @return the number of days every sample date moves so that {@link #DATE_ANCHOR} lands on
+   *     {@code importDate}
+   */
+  static long dateShiftDays(LocalDate importDate) {
+    return ChronoUnit.DAYS.between(DATE_ANCHOR, importDate);
+  }
+
+  /**
+   * Moves an ISO {@code yyyy-MM-dd} date by {@code days}, leaving sentinel dates
+   * ({@link #SENTINEL_YEAR} onward) untouched.
+   *
+   * @param isoDate an ISO local date
+   * @param days    the shift, see {@link #dateShiftDays}
+   * @return the shifted ISO date
+   */
+  static String shiftDate(String isoDate, long days) {
+    LocalDate date = LocalDate.parse(isoDate);
+    if (days == 0 || date.getYear() >= SENTINEL_YEAR) {
+      return isoDate;
+    }
+    return date.plusDays(days).toString();
   }
 
   static boolean includesTable(String tableName) {

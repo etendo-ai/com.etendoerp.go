@@ -56,9 +56,26 @@ final class OcrBatchTemplate {
    * @throws JSONException when the object cannot be built
    */
   static JSONObject header(String spec, String vendorId, String locationId) throws JSONException {
+    return header(spec, vendorId, locationId, null);
+  }
+
+  /**
+   * The header operation with the payment method (ETP-6890).
+   *
+   * @param paymentMethodId the resolved method id, {@code ""} when the decision is still open,
+   *                        {@code null} to leave the payment method out of the template
+   * @return the operation
+   * @throws JSONException when the object cannot be built
+   */
+  static JSONObject header(String spec, String vendorId, String locationId,
+      String paymentMethodId) throws JSONException {
     JSONObject body = new JSONObject()
         .put("businessPartner", vendorId != null ? vendorId : "{decision vendor}")
         .put("partnerAddress", locationId != null ? locationId : ADDRESS_PLACEHOLDER);
+    if (paymentMethodId != null) {
+      body.put("paymentMethod", paymentMethodId.isEmpty() ? "{decision payment_method}"
+          : paymentMethodId);
+    }
     JSONObject optional = new JSONObject()
         .put("orderReference", "{documentData.documentNo} — only if apply_documentNo was accepted")
         .put("invoiceDate", "{documentData.invoiceDateIso} — only if apply_invoiceDate was accepted");

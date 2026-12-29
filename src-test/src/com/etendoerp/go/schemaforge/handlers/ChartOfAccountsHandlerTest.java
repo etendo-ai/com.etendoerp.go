@@ -42,7 +42,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
-import javax.inject.Named;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -67,6 +66,7 @@ import org.openbravo.service.json.JsonUtils;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
+import com.etendoerp.go.schemaforge.NeoExtension;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 import com.etendoerp.go.schemaforge.util.NeoRecordVersion;
@@ -95,13 +95,14 @@ public class ChartOfAccountsHandlerTest {
 
   private final ChartOfAccountsHandler handler = new ChartOfAccountsHandler();
 
-  // ── @Named annotation ──────────────────────────────────────────────────────
+  // ── @NeoExtension binding (ETP-6104) ─────────────────────────────────────────
 
   @Test
-  public void handlerCarriesChartOfAccountsNamedQualifier() {
-    Named named = ChartOfAccountsHandler.class.getAnnotation(Named.class);
-    assertNotNull("ChartOfAccountsHandler must be annotated @Named", named);
-    assertEquals("chart-of-accounts", named.value());
+  public void handlerIsBoundToTheChartOfAccountsElementValuePair() {
+    NeoExtension binding = ChartOfAccountsHandler.class.getAnnotation(NeoExtension.class);
+    assertNotNull("ChartOfAccountsHandler must be annotated @NeoExtension", binding);
+    assertEquals("chart-of-accounts", binding.spec());
+    assertEquals("elementValue", binding.entity());
   }
 
   // ── handle() routing ──────────────────────────────────────────────────────
@@ -1341,6 +1342,92 @@ public class ChartOfAccountsHandlerTest {
   }
 
   /**
+   * ETP-6104: the list post-hook must not drop rows from a page core already paged and counted. It
+   * used to remove the summary accounts of the page and overwrite {@code totalRows} with what was
+   * left, so an MCP list whose page began with summary accounts answered 0 rows and totalRows 0.
+   * Summary accounts are kept out of the list by the read predicate instead, before paging.
+   */
+  @SuppressWarnings("unchecked")
+  @Test
+  public void afterHandleKeepsThePageAndItsTotalWhenThePageHoldsSummaryAccounts() throws Exception {
+    JSONArray dataArray = new JSONArray()
+        .put(new JSONObject().put("id", "SUM1"))
+        .put(new JSONObject().put("id", "LEAF1"));
+    JSONObject responseJson = new JSONObject().put("data", dataArray).put("totalRows", 1797);
+    JSONObject body = new JSONObject().put("response", responseJson);
+
+    NeoResponse prevResult = mock(NeoResponse.class);
+    when(prevResult.getBody()).thenReturn(body);
+
+    OBContext obCtxInstance = mock(OBContext.class);
+    Client clientMock = mock(Client.class);
+    when(clientMock.getId()).thenReturn("TEST_CLIENT");
+    when(obCtxInstance.getCurrentClient()).thenReturn(clientMock);
+
+    NeoContext ctx = mock(NeoContext.class);
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CRUD);
+    when(ctx.getHttpMethod()).thenReturn("GET");
+    when(ctx.getRecordId()).thenReturn(null);
+    when(ctx.getPreviousResult()).thenReturn(prevResult);
+    when(ctx.getObContext()).thenReturn(obCtxInstance);
+
+    ElementValue summary = mock(ElementValue.class);
+    when(summary.getId()).thenReturn("SUM1");
+    when(summary.isSummaryLevel()).thenReturn(Boolean.TRUE);
+    ElementValue leaf = mock(ElementValue.class);
+    when(leaf.getId()).thenReturn("LEAF1");
+    when(leaf.isSummaryLevel()).thenReturn(Boolean.FALSE);
+
+    OBDal dalMock = mock(OBDal.class);
+    OBQuery<ElementValue> summaryQry = mock(OBQuery.class);
+    when(dalMock.createQuery(any(Class.class), anyString())).thenReturn(summaryQry);
+    when(summaryQry.setNamedParameter(anyString(), any())).thenReturn(summaryQry);
+    when(summaryQry.list()).thenReturn(java.util.Arrays.asList(summary, leaf));
+
+    Session sessionMock = mock(Session.class);
+    when(dalMock.getSession()).thenReturn(sessionMock);
+    NativeQuery<Object> treeQry = mock(NativeQuery.class);
+    when(treeQry.list()).thenReturn(Collections.emptyList()); // no EV tree
+    NativeQuery<Object> yearQry = mock(NativeQuery.class);
+    when(yearQry.list()).thenReturn(Collections.emptyList()); // no fiscal year
+    when(sessionMock.createNativeQuery(anyString())).thenReturn(treeQry).thenReturn(yearQry);
+
+    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+         MockedStatic<OBContext> obCtxStatic = mockStatic(OBContext.class)) {
+      obDalStatic.when(OBDal::getInstance).thenReturn(dalMock);
+
+      NeoResponse result = handler.afterHandle(ctx);
+
+      JSONObject response = result.getBody().getJSONObject("response");
+      assertEquals("the page keeps every row core returned", 2,
+          response.getJSONArray("data").length());
+      assertEquals("totalRows stays core's count", 1797, response.getInt("totalRows"));
+      assertFalse(response.getJSONArray("data").getJSONObject(0).getBoolean("isLeaf"));
+      assertTrue(response.getJSONArray("data").getJSONObject(1).getBoolean("isLeaf"));
+    }
+  }
+
+  /**
+   * ETP-6104: summary accounts are excluded in the list query itself, so the page and its count
+   * agree; an explicit {@code summaryLevel} filter is the caller's choice and is left alone.
+   */
+  @Test
+  public void readPredicatesExcludeSummaryAccountsUnlessTheCallerFiltersOnSummaryLevel() {
+    NeoContext plain = mock(NeoContext.class);
+    when(plain.getQueryParams()).thenReturn(new HashMap<>());
+    assertEquals(List.of("e.summaryLevel = false"), handler.readPredicates(plain));
+
+    for (String key : new String[] { "summaryLevel", "IsSummary", "issummary" }) {
+      NeoContext filtered = mock(NeoContext.class);
+      Map<String, String> params = new HashMap<>();
+      params.put(key, "true");
+      when(filtered.getQueryParams()).thenReturn(params);
+      assertTrue("filter key " + key + " must lift the predicate",
+          handler.readPredicates(filtered).isEmpty());
+    }
+  }
+
+  /**
    * ETP-5399: the per-row {@code insertionChildren} field is resolved from the row's DIRECT
    * PARENT, not the row's own id — every GET list row is a leaf, and a leaf's direct parent is
    * always the Breakdown-level grouping node. Fixture: {@code LEAF1 -> 4300A-ID (D) -> 430A-ID
@@ -1937,6 +2024,120 @@ public class ChartOfAccountsHandlerTest {
       verify(sessionMock).refresh(subaccount);
       verify(dal).flush();
     }
+  }
+
+  // ── list afterHandle: which YTD query runs ────────────────────────────────
+
+  /** Native queries the list afterHandle created, by a marker of their SQL. */
+  private static final class ListRun {
+    final Map<String, NativeQuery<Object>> queries = new HashMap<>();
+    JSONArray data;
+  }
+
+  /**
+   * Runs the list afterHandle over a page of {@code id -> isSummary} rows, with an active fiscal
+   * year, a tree {@code LEAF -> SUM} and one posted balance on {@code LEAF}.
+   */
+  @SuppressWarnings("unchecked")
+  private ListRun runListAfterHandle(Map<String, Boolean> page) throws Exception {
+    ListRun run = new ListRun();
+    run.data = new JSONArray();
+    for (String id : page.keySet()) {
+      run.data.put(new JSONObject().put("id", id));
+    }
+    NeoContext ctx = mock(NeoContext.class);
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CRUD);
+    when(ctx.getHttpMethod()).thenReturn("GET");
+    when(ctx.getRecordId()).thenReturn(null);
+    when(ctx.getPreviousResult()).thenReturn(NeoResponse.ok(
+        new JSONObject().put("response", new JSONObject().put("data", run.data))));
+    OBContext obCtx = mock(OBContext.class);
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn("CLIENT");
+    when(obCtx.getCurrentClient()).thenReturn(client);
+    when(ctx.getObContext()).thenReturn(obCtx);
+
+    List<ElementValue> accounts = new java.util.ArrayList<>();
+    page.forEach((id, summary) -> {
+      ElementValue ev = mock(ElementValue.class);
+      when(ev.getId()).thenReturn(id);
+      when(ev.isSummaryLevel()).thenReturn(summary);
+      accounts.add(ev);
+    });
+    OBQuery<ElementValue> evQuery = mock(OBQuery.class);
+    when(evQuery.list()).thenReturn(accounts);
+    OBDal dal = mock(OBDal.class);
+    when(dal.createQuery(any(Class.class), anyString())).thenReturn(evQuery);
+    Session session = mock(Session.class);
+    when(dal.getSession()).thenReturn(session);
+    when(session.createNativeQuery(anyString())).thenAnswer(inv -> {
+      String sql = inv.getArgument(0);
+      NativeQuery<Object> q = mock(NativeQuery.class);
+      List<Object> rows = new java.util.ArrayList<>();
+      String key;
+      if (sql.contains("FROM c_year")) {
+        key = "year";
+        rows.add("YEAR");
+      } else if (sql.contains("FROM ad_tree ")) {
+        key = "tree";
+        rows.add("TREE");
+      } else if (sql.contains("FROM ad_treenode")) {
+        key = "nodes";
+        rows.add(new Object[] { "LEAF", "SUM" });
+        rows.add(new Object[] { "SUM", "0" });
+      } else if (sql.contains("FROM c_elementvalue WHERE")) {
+        key = "values";
+      } else {
+        key = sql.contains(":accountIds") ? "balancesOfAccounts" : "balances";
+        rows.add(new Object[] { "LEAF", bd("10"), bd("2"), bd("8") });
+      }
+      when(q.list()).thenReturn(rows);
+      run.queries.put(key, q);
+      return q;
+    });
+
+    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<OBContext> obCtxStatic = mockStatic(OBContext.class)) {
+      obDalStatic.when(OBDal::getInstance).thenReturn(dal);
+      handler.afterHandle(ctx);
+    }
+    return run;
+  }
+
+  @Test
+  public void listPageOfPostingAccountsReadsOnlyTheirOwnBalancesWithoutRollup() throws Exception {
+    Map<String, Boolean> page = new java.util.LinkedHashMap<>();
+    page.put("LEAF", false);
+    page.put("OTHER", false);
+
+    ListRun run = runListAfterHandle(page);
+
+    assertNull("the client-wide balance query must not run for a page of posting accounts",
+        run.queries.get("balances"));
+    NativeQuery<Object> scoped = run.queries.get("balancesOfAccounts");
+    assertNotNull("the account-scoped balance query must run", scoped);
+    verify(scoped).setParameterList("accountIds", java.util.Arrays.asList("LEAF", "OTHER"));
+    assertEquals(bd("8"), run.data.getJSONObject(0).get("ytdBalance"));
+    assertEquals("an account without postings stays at zero", bd("0"),
+        run.data.getJSONObject(1).get("ytdBalance"));
+  }
+
+  @Test
+  public void listPageHoldingASummaryAccountReadsTheWholeClientAndRollsUp() throws Exception {
+    Map<String, Boolean> page = new java.util.LinkedHashMap<>();
+    page.put("SUM", true);
+    page.put("LEAF", false);
+
+    ListRun run = runListAfterHandle(page);
+
+    assertNull("the account-scoped query must not run when a summary account is listed",
+        run.queries.get("balancesOfAccounts"));
+    NativeQuery<Object> full = run.queries.get("balances");
+    assertNotNull("the client-wide balance query must run", full);
+    verify(full, never()).setParameterList(anyString(), any(java.util.Collection.class));
+    assertEquals("the summary account carries its child's balance", bd("8"),
+        run.data.getJSONObject(0).get("ytdBalance"));
+    assertEquals(bd("8"), run.data.getJSONObject(1).get("ytdBalance"));
   }
 
   // ── helpers ───────────────────────────────────────────────────────────────

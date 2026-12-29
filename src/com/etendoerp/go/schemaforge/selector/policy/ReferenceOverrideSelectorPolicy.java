@@ -36,8 +36,11 @@ public final class ReferenceOverrideSelectorPolicy {
             + " where fapm.account = e and fapm.active = true)");
     // C_DocType_Trx (C_DocTypeTarget_ID on invoices/orders): exclude reversed copies.
     // ARI/API with isReturn=Y are auto-generated reversal documents, never user-selectable.
+    // The filter is HQL, where "return" is a plain property name: backticks are not valid HQL and
+    // made every query on this reference fail with a QueryException (ETP-6262).
+    // follow-up: Document type selector offers reversed invoice types on the core combo route
     overrides.put("22F546D49D3A48E1B2B4F50446A8DE58",
-        "(e.documentCategory NOT IN ('ARI', 'API') OR e.`return` = false)");
+        "(e.documentCategory NOT IN ('ARI', 'API') OR e.return = false)");
     REFERENCE_OVERRIDE_FILTERS = java.util.Collections.unmodifiableMap(overrides);
   }
 

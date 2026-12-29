@@ -38,7 +38,6 @@ import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
 import org.openbravo.model.financialmgmt.payment.FinAccPaymentMethod;
 import org.openbravo.model.financialmgmt.payment.PaymentExecutionProcess;
-import org.openbravo.model.financialmgmt.payment.PaymentExecutionProcessParameter;
 import org.openbravo.module.remittance.Remittance;
 import org.openbravo.module.remittance.RemittanceType;
 import org.openbravo.module.remittance.RemittanceTypeParameter;
@@ -89,7 +88,13 @@ import org.openbravo.module.remittance.RemittanceTypeParameter;
  * document type with the same name at the same instant) is answered 409 by
  * {@link FinancialAccountRemittanceSupport}, never 500.
  *
- * <p>Callers run in admin mode. Plain static utility; the DAL is the only collaborator.
+ * <p><b>Permissions.</b> Callers run in admin mode with the organization/client check on
+ * ({@code setAdminMode(true)}). The client setup lives in organization {@code 0}, which many roles
+ * cannot write, so its writes run in {@link RemittanceClientSetupWrites#writeClientSetup}, the only
+ * place that lifts that check (ETP-6933). The account links live in the account's own organization
+ * and keep it.
+ *
+ * <p>Plain static utility; the DAL is the only collaborator.
  */
 public final class RemittanceSepaProvisioning {
 
@@ -99,6 +104,11 @@ public final class RemittanceSepaProvisioning {
   public static final String PARAM_SCHEME = "ETGO_SEPA_SCHEME";
   /** HQL parameter the {@link #activeRemittanceLinkExists} fragment binds the marker name to. */
   public static final String PARAM_MARKER = "marker";
+  /**
+   * ETP-6247: {@code C_Currency_ID} of the euro, the only currency of a SEPA remittance account
+   * ({@link #isEurAccount}); for HQL filters outside this package.
+   */
+  public static final String EUR_CURRENCY_ID = RemittanceFileReadiness.EUR_ID;
   /** HQL parameter names shared by the lookups of this class. */
   private static final String Q_CLIENT = "client";
   private static final String Q_ACCOUNT = "account";
@@ -131,15 +141,15 @@ public final class RemittanceSepaProvisioning {
   static final String REMITTANCE_TABLE_ID = "FF8080812E6C2859012E6D0271E1009D";
 
   private static final String ORG_STAR = "0";
+  /** {@code FIN_Financial_Account.Type} of a Bank account. */
+  static final String TYPE_BANK = "B";
   private static final String EXECUTION_AUTOMATIC = "A";
   private static final String EXECUTION_MANUAL = "M";
   /** The module's return method: deposit and withdrawal use of its reference data. */
   private static final String RETURN_UPON_DEPOSIT_USE = "DEP";
   private static final String RETURN_UPON_WITHDRAWAL_USE = "WIT";
-  private static final String PARAM_TYPE_IN = "IN";
-  private static final String INPUT_CHECK = "CHECK";
   private static final long SEQUENCE_START = 1000000L;
-  private static final List<String> SCHEMES = Arrays.asList(SCHEME_CORE, SCHEME_SCT);
+  static final List<String> SCHEMES = Arrays.asList(SCHEME_CORE, SCHEME_SCT);
   private static final int MAX_NAME_ATTEMPTS = 20;
 
   private RemittanceSepaProvisioning() {
@@ -155,16 +165,22 @@ public final class RemittanceSepaProvisioning {
    * @param client the tenant
    */
   public static void ensureClient(Client client) {
-    lockClient(client);
+    RemittanceClientSetupWrites.writeClientSetup(client, () -> createMissingClientSetup(client));
+  }
+
+  private static void createMissingClientSetup(Client client) {
+    RemittanceClientSetupWrites.lockClient(client);
     Organization star = OBDal.getInstance().getProxy(Organization.class, ORG_STAR);
     boolean spanish = isSpanish(client);
-    PaymentExecutionProcess process = ensureExecutionProcess(client, star);
+    PaymentExecutionProcess process =
+        RemittanceClientSetupWrites.ensureExecutionProcess(client, star);
     ensureDocumentType(client, star, spanish);
     for (String scheme : SCHEMES) {
       ensureType(client, star, scheme, process, spanish);
     }
-    ensureReturnPaymentMethod(client);
-    OBDal.getInstance().flush();
+    if (findReturnPaymentMethod(client) == null) {
+      createReturnPaymentMethod(client, star);
+    }
   }
 
   /**
@@ -174,7 +190,8 @@ public final class RemittanceSepaProvisioning {
    * ships it only as reference data, which a GO tenant never loads, so without this row no return
    * could ever be registered. Idempotent and never overwriting; found by the flag, never by name.
    * Called by {@link #ensureClient} and, as a backfill for clients provisioned earlier, before every
-   * return ({@link RemittanceReturnAction}). The caller runs in admin mode.
+   * return ({@link RemittanceReturnAction}). A created method is flushed. The caller runs in admin
+   * mode.
    *
    * @param client the tenant
    * @return the client's return payment method (existing or created)
@@ -184,7 +201,14 @@ public final class RemittanceSepaProvisioning {
     if (existing != null) {
       return existing;
     }
-    Organization star = OBDal.getInstance().getProxy(Organization.class, ORG_STAR);
+    FIN_PaymentMethod[] created = new FIN_PaymentMethod[1];
+    RemittanceClientSetupWrites.writeClientSetup(client,
+        () -> created[0] = createReturnPaymentMethod(client,
+            OBDal.getInstance().getProxy(Organization.class, ORG_STAR)));
+    return created[0];
+  }
+
+  private static FIN_PaymentMethod createReturnPaymentMethod(Client client, Organization star) {
     FIN_PaymentMethod method = OBProvider.getInstance().get(FIN_PaymentMethod.class);
     method.setNewOBObject(true);
     method.setClient(client);
@@ -227,67 +251,6 @@ public final class RemittanceSepaProvisioning {
     query.setFilterOnReadableOrganization(false);
     query.setMaxResult(1);
     return query.uniqueResult();
-  }
-
-  /**
-   * Serializes the provisioning of one client: a PostgreSQL transaction-level advisory lock keyed on
-   * the client, released at commit or rollback. Two first-time enables of the same client (two
-   * accounts saved at once) would otherwise both see nothing, both insert, and the second would
-   * either duplicate the methods and types or hit {@code c_doctype_name}. With the lock the second
-   * waits for the first to commit and its lookups then find the committed rows. {@code
-   * com.etendoerp.go} targets PostgreSQL only.
-   */
-  private static void lockClient(Client client) {
-    OBDal.getInstance().getSession()
-        .createNativeQuery("select 1 from (select pg_advisory_xact_lock(hashtext(:key))) as l")
-        .setParameter("key", "etgo-remittance-provisioning:" + client.getId())
-        .getSingleResult();
-  }
-
-  private static PaymentExecutionProcess ensureExecutionProcess(Client client, Organization star) {
-    OBQuery<PaymentExecutionProcess> query = OBDal.getInstance().createQuery(
-        PaymentExecutionProcess.class,
-        "as p where p.client.id = :client and p.javaClassName = :className order by p.creationDate");
-    query.setNamedParameter(Q_CLIENT, client.getId());
-    query.setNamedParameter("className", IN_REMITTANCE_CLASS);
-    query.setFilterOnReadableClients(false);
-    query.setFilterOnReadableOrganization(false);
-    query.setFilterOnActive(false);
-    query.setMaxResult(1);
-    PaymentExecutionProcess existing = query.uniqueResult();
-    if (existing != null) {
-      return existing;
-    }
-    PaymentExecutionProcess process = OBProvider.getInstance().get(PaymentExecutionProcess.class);
-    process.setNewOBObject(true);
-    process.setClient(client);
-    process.setOrganization(star);
-    process.setName("In Remittance");
-    process.setDescription("It creates remittances for selected payments.");
-    process.setJavaClassName(IN_REMITTANCE_CLASS);
-    OBDal.getInstance().save(process);
-    saveExecutionParameter(process, "Include in existing remittance or create a new one", 10L, "Y",
-        "IsInRemittance");
-    saveExecutionParameter(process, "Write off total amount", 20L, "N", "IsWriteOff");
-    return process;
-  }
-
-  private static void saveExecutionParameter(PaymentExecutionProcess process, String name,
-      long sequence, String defaultFlag, String searchKey) {
-    PaymentExecutionProcessParameter parameter =
-        OBProvider.getInstance().get(PaymentExecutionProcessParameter.class);
-    parameter.setNewOBObject(true);
-    parameter.setClient(process.getClient());
-    parameter.setOrganization(process.getOrganization());
-    parameter.setPaymentExecutionProcess(process);
-    parameter.setName(name);
-    parameter.setSequenceNumber(sequence);
-    parameter.setInputType(INPUT_CHECK);
-    parameter.setMandatory(true);
-    parameter.setDefaultValueForFlag(defaultFlag);
-    parameter.setParameterType(PARAM_TYPE_IN);
-    parameter.setSearchKey(searchKey);
-    OBDal.getInstance().save(parameter);
   }
 
   private static void ensureDocumentType(Client client, Organization star, boolean spanish) {
@@ -411,7 +374,7 @@ public final class RemittanceSepaProvisioning {
     }
     // ETP-6247 — the Classic SEPA generator and its parameters; also backfills a type provisioned
     // before ETP-6247 the next time the client is provisioned.
-    RemittanceSepaFileSetup.ensure(type, scheme);
+    RemittanceSepaFileSetup.fill(type, scheme);
   }
 
   private static FIN_PaymentMethod createMethod(Client client, Organization star, String scheme,
@@ -525,6 +488,16 @@ public final class RemittanceSepaProvisioning {
     query.setFilterOnActive(false);
     query.setMaxResult(1);
     return query.uniqueResult() != null;
+  }
+
+  /**
+   * Whether {@code method} is the remittance return method ({@code EM_Etar_IsReturn}).
+   *
+   * @param method the payment method, may be {@code null}
+   * @return {@code true} for a method flagged as the return method
+   */
+  public static boolean isReturnMethod(FIN_PaymentMethod method) {
+    return method != null && Boolean.TRUE.equals(method.isEtarIsreturn());
   }
 
   /**
@@ -679,6 +652,35 @@ public final class RemittanceSepaProvisioning {
         + " where rl.account.id = " + accountAlias + ".id and rl.active = true"
         + " and rp.remittanceType.paymentMethod.id = rl.paymentMethod.id"
         + " and rp.name = :" + PARAM_MARKER + ")";
+  }
+
+  /**
+   * ETP-6247 — whether {@code account} is in euros ({@code C_Currency_ID}
+   * {@value RemittanceFileReadiness#EUR_ID}), the only currency a SEPA remittance account may have
+   * (product decision of 2026-11-30). The one predicate every remittance rule reads: the account
+   * selector (as HQL, {@code a.currency.id = :eur}), the header write and the
+   * {@code prepareRemittanceAccount} / {@code sepaFileData} refusals
+   * ({@link RemittanceHeaderHandler#eligibilityRefusal}), the lazy and the creation-time
+   * provisioning, the «Procesar» / «Confirmar» guard and the file readiness. No currency, or no
+   * account, is not euros.
+   *
+   * @param account the financial account, may be {@code null}
+   * @return whether its currency is the euro
+   */
+  public static boolean isEurAccount(FIN_FinancialAccount account) {
+    return account != null && account.getCurrency() != null
+        && isEurCurrency(account.getCurrency().getId());
+  }
+
+  /**
+   * ETP-6247 — whether {@code currencyId} is the euro ({@value #EUR_CURRENCY_ID}): the string form of
+   * {@link #isEurAccount}, for a caller that holds only the currency id (an account create body).
+   *
+   * @param currencyId a {@code C_Currency_ID}, may be {@code null}
+   * @return whether it is the euro; {@code null} is not
+   */
+  public static boolean isEurCurrency(String currencyId) {
+    return EUR_CURRENCY_ID.equals(currencyId);
   }
 
   /**

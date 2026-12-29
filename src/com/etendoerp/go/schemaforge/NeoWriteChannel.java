@@ -35,6 +35,11 @@ package com.etendoerp.go.schemaforge;
  * <p>MCP is marked by {@link #enter(String)} around the call ({@code McpServlet} for a tool call,
  * the async-job row runner for an MCP job, which runs on a worker thread); everything else is
  * REST. Being inside a batch is read from {@link NeoBatchScope#current()}.</p>
+ *
+ * <p>ETP-6557: an MCP call also binds its {@link Caller} — the client name the MCP client gave
+ * and the agent chat conversation it belongs to — with {@link #enterCaller(Caller)}, so the
+ * business write usage event ({@link NeoWriteUsage}) tells the Etendo copilot apart from an
+ * external agent and joins a copilot turn to its writes.</p>
  */
 public final class NeoWriteChannel {
 
@@ -48,6 +53,20 @@ public final class NeoWriteChannel {
   public static final String MCP_BATCH = "mcp_batch";
 
   private static final ThreadLocal<String> BASE = new ThreadLocal<>();
+
+  private static final ThreadLocal<Caller> CALLER = new ThreadLocal<>();
+
+  /**
+   * Who is behind an MCP write, as far as telemetry needs it (ETP-6557). Shape only: a client name
+   * and an opaque conversation key, never anything the user typed.
+   *
+   * @param clientName      the MCP client name ({@code clientInfo.name}), or null
+   * @param conversationKey the agent chat conversation ({@code X-Etendo-Conversation}), or null
+   */
+  public record Caller(String clientName, String conversationKey) {
+    /** A caller that named nothing. */
+    public static final Caller NONE = new Caller(null, null);
+  }
 
   private NeoWriteChannel() {
   }
@@ -86,5 +105,42 @@ public final class NeoWriteChannel {
       return mcp ? MCP_BATCH : REST_BATCH;
     }
     return mcp ? MCP : REST;
+  }
+
+  /**
+   * Binds the caller of the MCP work running on this thread. <b>Must be paired with
+   * {@link #restoreCaller(Caller)} in a finally block</b>, for the same pooled-thread reason as
+   * {@link #enter(String)}.
+   *
+   * @param caller the caller, or null for none
+   * @return the previous caller, to restore
+   */
+  public static Caller enterCaller(Caller caller) {
+    Caller previous = CALLER.get();
+    if (caller == null) {
+      CALLER.remove();
+    } else {
+      CALLER.set(caller);
+    }
+    return previous;
+  }
+
+  /**
+   * Restores the caller {@link #enterCaller(Caller)} replaced.
+   *
+   * @param previous the value {@link #enterCaller(Caller)} returned
+   */
+  public static void restoreCaller(Caller previous) {
+    if (previous == null) {
+      CALLER.remove();
+    } else {
+      CALLER.set(previous);
+    }
+  }
+
+  /** @return the caller bound on this thread, {@link Caller#NONE} when there is none */
+  public static Caller currentCaller() {
+    Caller caller = CALLER.get();
+    return caller == null ? Caller.NONE : caller;
   }
 }

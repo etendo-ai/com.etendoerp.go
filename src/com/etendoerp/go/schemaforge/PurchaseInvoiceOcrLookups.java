@@ -18,12 +18,8 @@
 package com.etendoerp.go.schemaforge;
 
 import java.math.BigDecimal;
-import java.time.LocalDate;
-import java.time.ZoneId;
-import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -35,11 +31,11 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
-import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
+import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.businesspartner.Location;
 import org.openbravo.model.common.currency.Currency;
@@ -51,7 +47,6 @@ import org.openbravo.model.financialmgmt.tax.TaxRate;
 
 import com.etendoerp.go.schemaforge.DefaultTaxResolver.Determination;
 import com.etendoerp.go.schemaforge.DefaultTaxResolver.Result;
-import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups;
 import com.etendoerp.go.schemaforge.ocr.OcrUnitMatcher;
 import com.etendoerp.go.schemaforge.ocr.TaxIdNormalizer;
@@ -79,36 +74,26 @@ import com.etendoerp.go.schemaforge.util.NeoTrl;
  * a lookup that fails is logged (class name only, never document text) and answers "nothing found" or
  * "unknown".</p>
  */
-public final class PurchaseInvoiceOcrLookups implements OcrLookups {
+public final class PurchaseInvoiceOcrLookups extends PurchaseInvoiceVendorAddressLookups {
 
   /** The name the OCR configuration uses to bind a document type to these lookups. */
   public static final String RESOLVER = "purchase-invoice";
 
+  private static final String SYSTEM_CLIENT = "0";
   private static final Logger log = LogManager.getLogger(PurchaseInvoiceOcrLookups.class);
 
-  private static final String SPEC = "purchase-invoice";
-  private static final String HEADER = "header";
   private static final String COLUMN_VENDOR = "C_BPartner_ID";
   private static final String COLUMN_ADDRESS = "C_BPartner_Location_ID";
   private static final int DUPLICATE_LIMIT = 10;
-  private static final int PRODUCT_CANDIDATES = 3;
-  private static final String PRODUCT_MIN_SIMILARITY = "50";
   private static final String KEY_ID = "id";
-  private static final String KEY_NAME = "name";
-  private static final String KEY_DATA = "data";
   private static final String VOIDED = "VO";
   /** The translation entity of a tax: {@code C_Tax_Trl}, not the {@code <Base>Trl} convention. */
   private static final String TAX_TRL = "FinancialMgmtTaxTrl";
 
-  /** What the invoice form hands the vendor selectors. */
-  private static Map<String, String> vendorContext() {
-    return new HashMap<>(Map.of("isSOTrx", "N", "isVendor", "Y"));
-  }
-
   @Override
   public List<Party> searchVendors(String name, int limit) {
     List<Party> parties = new ArrayList<>();
-    for (JSONObject item : selectorItems(COLUMN_VENDOR, name, limit, vendorContext())) {
+    for (JSONObject item : PurchaseInvoiceOcrSelectors.selectorItems(COLUMN_VENDOR, name, limit, PurchaseInvoiceOcrSelectors.vendorContext())) {
       parties.add(new Party(item.optString(KEY_ID), OcrLookupRows.labelOf(item)));
     }
     return parties;
@@ -123,8 +108,8 @@ public final class PurchaseInvoiceOcrLookups implements OcrLookups {
     try {
       OBQuery<BusinessPartner> query = OBDal.getInstance().createQuery(BusinessPartner.class,
           "as bp where bp.vendor = true and bp.active = true and bp.client.id = :clientId"
-              + " and upper(replace(replace(replace(replace(bp.taxID, '-', ''), ' ', ''),"
-              + " '.', ''), '/', '')) in (:spellings) order by bp.name");
+              + " and " + TaxIdNormalizer.cleanedExpression("bp.taxID")
+              + " in (:spellings) order by bp.name");
       query.setNamedParameter("clientId", OBContext.getOBContext().getCurrentClient().getId());
       query.setNamedParameter("spellings", spellings);
       query.setMaxResult(limit);
@@ -139,6 +124,29 @@ public final class PurchaseInvoiceOcrLookups implements OcrLookups {
       log.warn("OCR vendor lookup by tax id failed: {}", e.getClass().getSimpleName());
       return List.of();
     }
+  }
+
+  @Override
+  public List<ScoredParty> similarVendors(String name, int minPercent, int limit) {
+    return PurchaseInvoiceOcrVendorSimilarity.similar(name, minPercent, limit);
+  }
+
+  /** An active region the tenant can read, with the country it belongs to (ETP-6361). */
+  @Override
+  public Optional<RegionRef> regionById(String id) {
+    return PurchaseInvoiceOcrVendorSimilarity.regionById(id);
+  }
+
+  /** The ISO code and EU flag of the country {@link #countryIdByPrinted} resolves (ETP-6843 tax id key). */
+  @Override
+  public Optional<CountryFacts> countryFactsByPrinted(String printed) {
+    return PurchaseInvoiceOcrVendorSimilarity.countryFactsByPrinted(printed);
+  }
+
+  /** The country a new vendor's address is created with: Spain when blank, else by ISO code or name. */
+  @Override
+  public Optional<String> countryIdByPrinted(String printed) {
+    return PurchaseInvoiceOcrVendorSimilarity.countryIdByPrinted(printed);
   }
 
   @Override
@@ -256,7 +264,7 @@ public final class PurchaseInvoiceOcrLookups implements OcrLookups {
           "as t where t.id = :id and t.active = true and t.validFromDate <= :date"
               + " and t.salesPurchaseType in ('P', 'B') and t.client.id in (:clients)");
       query.setNamedParameter("id", id);
-      query.setNamedParameter("date", dateOf(invoiceDate));
+      query.setNamedParameter("date", PurchaseInvoiceOcrHelpers.dateOf(invoiceDate));
       query.setNamedParameter("clients",
           List.of(OBContext.getOBContext().getCurrentClient().getId(), "0"));
       query.setMaxResult(1);
@@ -299,9 +307,12 @@ public final class PurchaseInvoiceOcrLookups implements OcrLookups {
   }
 
   /**
-   * The currency of a purchase invoice for this vendor: the vendor's purchase price list currency
-   * (what the invoice header takes from the business partner), else the organization's, else the
-   * client's. The scale is {@link NeoCurrencyPrecision}, the one every document line of GO rounds to.
+   * The default currency of a new purchase invoice: the organization's, else the client's (the AD
+   * default {@code @C_Currency_ID@} of {@code C_Invoice}). The vendor and its price list infer
+   * NOTHING: in Etendo GO a price list's own currency is a Classic leftover (a list only dictates a
+   * price in the organization currency) and the invoice header never moves its currency on a
+   * business-partner or price-list change (ETP-4029, {@code blockCalloutCurrencyUpdate}); the user
+   * changes it directly. {@code vendorId} is kept for the interface and ignored. The scale is {@link NeoCurrencyPrecision}, the one every document line of GO rounds to.
    */
   @Override
   public Optional<DocCurrency> documentCurrency(String vendorId) {
@@ -309,65 +320,108 @@ public final class PurchaseInvoiceOcrLookups implements OcrLookups {
   }
 
   /**
-   * As {@link #documentCurrency(String)}; the organization fallback is the one of the document
+   * As {@link #documentCurrency(String)}; the organization is the one of the document
    * ({@code organizationId}, tenant-checked), the session's when it is {@code null} or not visible.
    */
   @Override
   public Optional<DocCurrency> documentCurrency(String vendorId, String organizationId) {
     try {
-      Currency currency = null;
-      BusinessPartner vendor = StringUtils.isBlank(vendorId) ? null
-          : OBDal.getInstance().get(BusinessPartner.class, vendorId);
-      if (vendor != null && TenantOwnership.isVisibleToCurrentTenant(vendor)
-          && vendor.getPurchasePricelist() != null) {
-        currency = vendor.getPurchasePricelist().getCurrency();
+      OBContext context = OBContext.getOBContext();
+      Organization organization = PurchaseInvoiceOcrHelpers.documentOrganization(organizationId, context);
+      Currency currency = organization == null ? null : organization.getCurrency();
+      if (currency == null && context.getCurrentClient() != null) {
+        currency = context.getCurrentClient().getCurrency();
       }
-      if (currency == null) {
-        OBContext context = OBContext.getOBContext();
-        Organization organization = documentOrganization(organizationId, context);
-        currency = organization == null ? null : organization.getCurrency();
-        if (currency == null && context.getCurrentClient() != null) {
-          currency = context.getCurrentClient().getCurrency();
-        }
-      }
-      return Optional.ofNullable(currency).map(PurchaseInvoiceOcrLookups::describe);
+      return Optional.ofNullable(currency).map(PurchaseInvoiceOcrHelpers::describe);
     } catch (RuntimeException e) {
       log.warn("OCR document currency lookup failed: {}", e.getClass().getSimpleName());
       return Optional.empty();
     }
   }
 
-  /** The document's organization when given and visible to the tenant, else the session's. */
-  private static Organization documentOrganization(String organizationId, OBContext context) {
-    if (!StringUtils.isBlank(organizationId)) {
-      Organization organization = OBDal.getInstance().get(Organization.class, organizationId);
-      if (organization != null && TenantOwnership.isVisibleToCurrentTenant(organization)) {
-        return organization;
-      }
-    }
-    return context.getCurrentOrganization();
-  }
-
   /**
-   * A currency by id, with its scale. Currencies are shared reference data with no tenant of their
-   * own, so there is no tenant fence here; the id only ever comes from the server-stored
-   * {@code header.currencyId}, never from a request.
+   * A currency by id, with its scale. A currency belongs to the System client or to a tenant, so it
+   * must be visible to the current tenant ({@link TenantOwnership#isVisibleToCurrentTenant}); the id
+   * only ever comes from the server-stored {@code header.currencyId}, never from a request.
    */
   @Override
   public Optional<DocCurrency> currencyById(String currencyId) {
     try {
       Currency currency = StringUtils.isBlank(currencyId) ? null
           : OBDal.getInstance().get(Currency.class, currencyId);
-      return Optional.ofNullable(currency).map(PurchaseInvoiceOcrLookups::describe);
+      return Optional.ofNullable(currency).filter(TenantOwnership::isVisibleToCurrentTenant)
+          .map(PurchaseInvoiceOcrHelpers::describe);
     } catch (RuntimeException e) {
       log.warn("OCR currency lookup failed: {}", e.getClass().getSimpleName());
       return Optional.empty();
     }
   }
 
-  private static DocCurrency describe(Currency currency) {
-    return new DocCurrency(currency.getId(), currency.getISOCode(), currency.getSymbol(),
-        NeoCurrencyPrecision.forCurrencyId(currency.getId()).getAsInt());
+  /**
+   * The active currency with this ISO code, among those of the current client and of System
+   * ({@code 0}) only: in admin mode the DAL filter can be wider than the tenant, so the clients are
+   * named in the query and each row is checked with {@link TenantOwnership}. When both the tenant
+   * and System define the code, the tenant's own wins, then the lowest id: deterministic.
+   */
+  @Override
+  public Optional<DocCurrency> currencyByCode(String isoCode) {
+    if (StringUtils.isBlank(isoCode)) {
+      return Optional.empty();
+    }
+    try {
+      String ownClient = OBContext.getOBContext().getCurrentClient().getId();
+      OBQuery<Currency> query = OBDal.getInstance().createQuery(Currency.class,
+          "as c where c.iSOCode = :iso and c.active = true and c.client.id in (:clients)");
+      query.setNamedParameter("iso", isoCode);
+      query.setNamedParameter("clients", List.of(ownClient, SYSTEM_CLIENT));
+      return query.list().stream().filter(TenantOwnership::isVisibleToCurrentTenant)
+          .min(java.util.Comparator
+              .comparingInt((Currency c) -> ownClient.equals(c.getClient().getId()) ? 0 : 1)
+              .thenComparing(Currency::getId))
+          .map(PurchaseInvoiceOcrHelpers::describe);
+    } catch (RuntimeException e) {
+      log.warn("OCR currency by code lookup failed: {}", e.getClass().getSimpleName());
+      return Optional.empty();
+    }
+  }
+
+  /**
+   * The active currencies whose symbol is {@code symbol}, among the ones the invoice currency
+   * selector offers ({@link CurrencyOptionsHandler#selectableCurrencies}) plus the organization's
+   * own currency.
+   */
+  @Override
+  public List<DocCurrency> currenciesBySymbol(String symbol, String organizationId) {
+    if (StringUtils.isBlank(symbol)) {
+      return List.of();
+    }
+    try {
+      OBContext context = OBContext.getOBContext();
+      Organization organization = PurchaseInvoiceOcrHelpers.documentOrganization(organizationId, context);
+      String orgId = organization == null ? null : organization.getId();
+      String orgCurrencyId = orgId == null ? null : OBCurrencyUtils.getOrgCurrency(orgId);
+      if (orgCurrencyId == null) {
+        return List.of();
+      }
+      String clientId = organization.getClient().getId();
+      Map<String, String> offered = new java.util.LinkedHashMap<>();
+      offered.put(orgCurrencyId, null);
+      offered.putAll(CurrencyOptionsHandler.selectableCurrencies(
+          OBDal.getInstance().getConnection(), orgCurrencyId, clientId, orgId));
+      List<DocCurrency> out = new ArrayList<>();
+      for (String currencyId : offered.keySet()) {
+        Currency currency = OBDal.getInstance().get(Currency.class, currencyId);
+        if (currency != null && Boolean.TRUE.equals(currency.isActive())
+            && TenantOwnership.isVisibleToCurrentTenant(currency)
+            && symbol.equals(currency.getSymbol())) {
+          out.add(PurchaseInvoiceOcrHelpers.describe(currency));
+        }
+      }
+      return out;
+    } catch (java.sql.SQLException | RuntimeException e) {
+      log.warn("OCR currency by symbol lookup failed: {}", e.getClass().getSimpleName());
+      return List.of();
+    }
   }
 
   @Override
@@ -428,9 +482,14 @@ public final class PurchaseInvoiceOcrLookups implements OcrLookups {
 
   /**
    * The city of each partner's first (oldest) active address, one query for all of them. A failure
-   * only costs the cities: the caller keeps name and tax id.
+   * only costs the cities: the caller keeps name and tax id. Also used by the vendor selector's
+   * tax id and city (ETP-6361, {@code VendorSelectorDetailsPolicy}).
+   *
+   * @param partners the business partners whose city is wanted
+   * @return the city by partner id; a partner with no active address maps to nothing, and the map is
+   *         empty when there are no partners or the lookup failed
    */
-  private static Map<String, String> firstCities(List<BusinessPartner> partners) {
+  public static Map<String, String> firstCities(List<BusinessPartner> partners) {
     Map<String, String> cities = new HashMap<>();
     if (partners.isEmpty()) {
       return cities;
@@ -501,9 +560,9 @@ public final class PurchaseInvoiceOcrLookups implements OcrLookups {
 
   @Override
   public Address vendorAddress(String vendorId) {
-    Map<String, String> context = vendorContext();
+    Map<String, String> context = PurchaseInvoiceOcrSelectors.vendorContext();
     context.put(COLUMN_VENDOR, vendorId);
-    NeoResponse response = selector(COLUMN_ADDRESS, null, 1, context);
+    NeoResponse response = PurchaseInvoiceOcrSelectors.selector(COLUMN_ADDRESS, null, 1, context);
     if (response == null) {
       return new Address(AddressState.UNKNOWN, null);
     }
@@ -547,66 +606,48 @@ public final class PurchaseInvoiceOcrLookups implements OcrLookups {
   public List<List<Candidate>> productCandidates(List<String> descriptions) {
     List<List<Candidate>> out = new ArrayList<>();
     for (String description : descriptions) {
-      out.add(similarProducts(description));
+      out.add(PurchaseInvoiceOcrProductSearch.search(description));
     }
     return out;
   }
 
-  private static List<Candidate> similarProducts(String description) {
-    List<Candidate> candidates = new ArrayList<>();
-    try {
-      JSONObject found = NeoSimSearchEndpoint.searchTerm("Product", description,
-          PRODUCT_CANDIDATES, PRODUCT_MIN_SIMILARITY);
-      JSONArray rows = OcrLookupRows.rowsOf(found);
-      for (int i = 0; rows != null && i < rows.length(); i++) {
-        JSONObject row = rows.getJSONObject(i);
-        if (StringUtils.isBlank(row.optString(KEY_ID, ""))) {
-          continue;
-        }
-        candidates.add(new Candidate(row.optString(KEY_ID), row.optString(KEY_NAME,
-            row.optString("_identifier", row.optString(KEY_ID))),
-            row.has("similarity_percent") ? row.optString("similarity_percent").replaceAll("%\\s*$",
-                "") : null));
-      }
-    } catch (JSONException | ClassNotFoundException | RuntimeException e) {
-      log.warn("OCR product similarity search failed: {}", e.getClass().getSimpleName());
+  @Override
+  public List<List<Candidate>> productCandidates(List<String> descriptions, int limit) {
+    List<List<Candidate>> out = new ArrayList<>();
+    for (String description : descriptions) {
+      out.add(PurchaseInvoiceOcrProductSearch.searchForRanking(description, limit));
     }
-    return candidates;
+    return out;
+  }
+
+  @Override
+  public Optional<List<List<HistoryProduct>>> productHistory(String vendorId,
+      List<String> descriptions) {
+    return PurchaseInvoiceProductHistory.find(vendorId, descriptions);
+  }
+
+  @Override
+  public Optional<List<List<HistoryProduct>>> productHistoryNear(String vendorId,
+      List<String> descriptions) {
+    return PurchaseInvoiceProductHistory.findSimilar(vendorId, descriptions);
   }
 
   @Override
   public TaxAnswer defaultTax(String locationId, String invoiceDate, BigDecimal rate) {
     try {
-      Result result = PurchaseInvoiceLineHandler.resolveOwned(locationId, null, dateOf(invoiceDate),
+      Result result = PurchaseInvoiceLineHandler.resolveOwned(locationId, null, PurchaseInvoiceOcrHelpers.dateOf(invoiceDate),
           rate);
       if (result == null) {
         return new TaxAnswer(false, null, List.of());
       }
       List<Tax> candidates = new ArrayList<>();
       for (Determination candidate : result.candidates()) {
-        candidates.add(tax(candidate));
+        candidates.add(PurchaseInvoiceOcrHelpers.tax(candidate));
       }
-      return new TaxAnswer(true, result.chosen() == null ? null : tax(result.chosen()), candidates);
+      return new TaxAnswer(true, result.chosen() == null ? null : PurchaseInvoiceOcrHelpers.tax(result.chosen()), candidates);
     } catch (RuntimeException e) {
       log.warn("OCR default tax lookup failed: {}", e.getClass().getSimpleName());
       return new TaxAnswer(false, null, List.of());
-    }
-  }
-
-  private static Tax tax(Determination determination) {
-    return new Tax(determination.taxId(), determination.taxName(), determination.rate());
-  }
-
-  /** Start of day in the server timezone, as {@code defaultTax} reads {@code invoiceDate}; today when blank. */
-  private static Date dateOf(String isoDate) {
-    if (StringUtils.isBlank(isoDate)) {
-      return new Date();
-    }
-    try {
-      return Date.from(LocalDate.parse(isoDate.trim()).atStartOfDay(ZoneId.systemDefault())
-          .toInstant());
-    } catch (DateTimeParseException e) {
-      return new Date();
     }
   }
 
@@ -619,47 +660,6 @@ public final class PurchaseInvoiceOcrLookups implements OcrLookups {
       return info == null ? null : info.getTaxID();
     } catch (RuntimeException e) {
       log.warn("OCR organization tax id lookup failed: {}", e.getClass().getSimpleName());
-      return null;
-    }
-  }
-
-  private static List<JSONObject> selectorItems(String column, String search, int limit,
-      Map<String, String> context) {
-    List<JSONObject> out = new ArrayList<>();
-    NeoResponse response = selector(column, search, limit, context);
-    JSONArray items = response == null || response.getBody() == null ? null
-        : response.getBody().optJSONArray("items");
-    for (int i = 0; items != null && i < items.length(); i++) {
-      JSONObject item = items.optJSONObject(i);
-      if (item != null && !StringUtils.isBlank(item.optString(KEY_ID, ""))) {
-        out.add(item);
-      }
-    }
-    return out;
-  }
-
-  /**
-   * The invoice header's own selector, or {@code null} when it cannot be asked or answers a failure.
-   * Every failure is logged with its kind only (spec missing, HTTP status, exception class): never
-   * document text, names or ids.
-   */
-  private static NeoResponse selector(String column, String search, int limit,
-      Map<String, String> context) {
-    try {
-      SFSpec spec = NeoServletSupport.findSpec(SPEC);
-      if (spec == null) {
-        log.warn("OCR selector {} not asked: spec {} not found", column, SPEC);
-        return null;
-      }
-      NeoResponse response = NeoSelectorService.querySelector(spec.getId(), HEADER, column, search,
-          limit, 0, context);
-      if (response.getHttpStatus() >= 400) {
-        log.warn("OCR selector {} answered HTTP {}", column, response.getHttpStatus());
-        return null;
-      }
-      return response;
-    } catch (RuntimeException e) {
-      log.warn("OCR selector {} lookup failed: {}", column, e.getClass().getSimpleName());
       return null;
     }
   }

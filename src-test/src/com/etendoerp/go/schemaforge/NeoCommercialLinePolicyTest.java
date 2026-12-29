@@ -28,6 +28,7 @@ import static org.mockito.Mockito.when;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.List;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
@@ -38,6 +39,7 @@ import org.openbravo.base.model.ModelProvider;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.uom.UOM;
+import org.openbravo.model.financialmgmt.tax.TaxRate;
 
 /**
  * Unit tests for {@link NeoCommercialLinePolicy}.
@@ -62,12 +64,18 @@ public class NeoCommercialLinePolicyTest {
 
   private static final double DELTA = 0.001;
 
-  // ── injectLineGrossAmountIfMissing ────────────────────────────────────────
-
+  /** Every entry point treats a missing body as nothing to do, without an NPE. */
   @Test
-  public void testInjectLineGross_nullBody_doesNotThrow() {
+  public void testEveryEntryPointToleratesANullBody() {
     NeoCommercialLinePolicy.injectLineGrossAmountIfMissing(null);
+    NeoCommercialLinePolicy.normalizeOrderLineSelectorPriceMapping(null, false, "Net PL");
+    NeoCommercialLinePolicy.injectGrossAmountIfMissing(null);
+    NeoCommercialLinePolicy.injectLineNetAmountIfMissing(null);
+    NeoCommercialLinePolicy.injectCommercialAmounts(null);
+    NeoCommercialLinePolicy.injectProductDerivedUomIfMissing(null, mockTransactionalLineEntity(), false);
   }
+
+  // ── injectLineGrossAmountIfMissing ────────────────────────────────────────
 
   /**
    * Client already sent a non-zero lineGrossAmount → must not be overwritten.
@@ -197,11 +205,6 @@ public class NeoCommercialLinePolicyTest {
   // ── normalizeOrderLineSelectorPriceMapping ────────────────────────────────
 
   @Test
-  public void testNormalize_nullBody_doesNotThrow() {
-    NeoCommercialLinePolicy.normalizeOrderLineSelectorPriceMapping(null, false, "Net PL");
-  }
-
-  @Test
   public void testNormalize_taxIncludedPriceList_grossUnitPricePreserved() throws Exception {
     JSONObject body = new JSONObject().put("grossUnitPrice", 12.10);
 
@@ -229,11 +232,6 @@ public class NeoCommercialLinePolicyTest {
   }
 
   // ── injectGrossAmountIfMissing (invoice lines) ────────────────────────────
-
-  @Test
-  public void testInjectGross_nullBody_doesNotThrow() {
-    NeoCommercialLinePolicy.injectGrossAmountIfMissing(null);
-  }
 
   /** Non-numeric quantity → NumberFormatException is swallowed, nothing injected. */
   @Test
@@ -321,11 +319,6 @@ public class NeoCommercialLinePolicyTest {
   }
 
   // ── injectLineNetAmountIfMissing ──────────────────────────────────────────
-
-  @Test
-  public void testInjectLineNet_nullBody_doesNotThrow() {
-    NeoCommercialLinePolicy.injectLineNetAmountIfMissing(null);
-  }
 
   /** Non-numeric quantity → NumberFormatException swallowed, nothing injected. */
   @Test
@@ -466,11 +459,6 @@ public class NeoCommercialLinePolicyTest {
 
   // ── ETP-4855: injectCommercialAmounts ordering ────────────────────────────
 
-  @Test
-  public void testInjectCommercialAmounts_nullBody_doesNotThrow() {
-    NeoCommercialLinePolicy.injectCommercialAmounts(null);
-  }
-
   /**
    * ETP-4855 regression guard — THE ordering test.
    *
@@ -563,12 +551,73 @@ public class NeoCommercialLinePolicyTest {
   }
 
   /**
+   * ETP-6323 repro (QA CP-12): under a summary withholding tax the line «Total» took the parent's
+   * own {@code c_tax.rate} — 21 on «21% -15%R» — so 100.00 showed 121.00 instead of 106.00, on
+   * REST and MCP (server derivation) and in the UI (the client derives it from the callout's
+   * {@code taxRate}). The parent's rate is stubbed at that wrong 21 here: only its children count.
+   * The order line ({@code lineGrossAmount}), the invoice line ({@code grossAmount}) and the
+   * published {@code taxRate} agree; a cascading child applies on the base plus the taxes before
+   * it (10 %, then 5 % of 110.00 → 115.50).
+   */
+  @Test
+  public void testSummaryTax_lineGrossAndCalloutRateComeFromItsChildren() throws Exception {
+    TaxRate vat21 = OrderInvoicePendingAmountTest.childTax("vat21", "21", 10L, false);
+    TaxRate ret15 = OrderInvoicePendingAmountTest.childTax("ret15", "-15", 20L, false);
+    TaxRate vat0 = OrderInvoicePendingAmountTest.childTax("vat0", "0", 10L, false);
+    TaxRate first10 = OrderInvoicePendingAmountTest.childTax("f10", "10", 10L, false);
+    TaxRate cascade5 = OrderInvoicePendingAmountTest.childTax("c5", "5", 20L, true);
+    Object[][] cases = {
+        // summary tax, expected line gross on 1 × 100.00, expected published taxRate
+        { OrderInvoicePendingAmountTest.summaryTax("w21-15", List.of(vat21, ret15)), 106.0, 6.0 },
+        { OrderInvoicePendingAmountTest.summaryTax("w0-15", List.of(vat0, ret15)), 85.0, -15.0 },
+        { OrderInvoicePendingAmountTest.summaryTax("casc", List.of(cascade5, first10)), 115.5,
+            15.5 },
+    };
+    for (Object[] c : cases) {
+      TaxRate tax = (TaxRate) c[0];
+      String taxId = tax.getId();
+      JSONObject orderLine = new JSONObject().put("orderedQuantity", "1").put("unitPrice", 100.0)
+          .put("tax", taxId);
+      JSONObject invoiceLine = new JSONObject().put("invoicedQuantity", "1")
+          .put("unitPrice", 100.0).put("tax", taxId);
+      JSONObject calloutUpdates = new JSONObject()
+          .put("tax", new JSONObject().put("value", taxId));
+
+      withSummaryTax(tax, () -> {
+        NeoCommercialLinePolicy.injectCommercialAmounts(orderLine);
+        NeoCommercialLinePolicy.injectCommercialAmounts(invoiceLine);
+        NeoCommercialLinePolicy.injectTaxRateIfPresent(calloutUpdates);
+      });
+
+      assertEquals(taxId + " lineGrossAmount", (double) c[1],
+          orderLine.getDouble("lineGrossAmount"), DELTA);
+      assertEquals(taxId + " grossAmount", (double) c[1], invoiceLine.getDouble("grossAmount"),
+          DELTA);
+      assertEquals(taxId + " taxRate", (double) c[2],
+          calloutUpdates.getJSONObject("taxRate").getDouble("value"), DELTA);
+    }
+  }
+
+  /**
    * Run {@code action} with {@code NeoCommercialLinePolicy#fetchTaxRate} resolving to
    * {@code rate}. The rate lookup goes straight to JDBC through
    * {@code OBDal.getInstance().getConnection(false)}, so the whole chain down to the
    * ResultSet is stubbed — no DB, no DAL initialisation.
    */
   private void withTaxRate(double rate, Runnable action) throws Exception {
+    withTaxRow(rate, null, action);
+  }
+
+  /**
+   * {@link #withTaxRate} for the summary tax {@code tax} (ETP-6323): its row reads as
+   * {@code IsSummary} with the wrong own rate 21, and the DAL answers {@code tax} for its id.
+   */
+  private void withSummaryTax(TaxRate tax, Runnable action) throws Exception {
+    withTaxRow(21.0, tax, action);
+  }
+
+  /** The JDBC chain of {@link #withTaxRate}; a non-null {@code summaryTax} is a summary row. */
+  private void withTaxRow(double rate, TaxRate summaryTax, Runnable action) throws Exception {
     try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
       OBDal dal = mock(OBDal.class);
       Connection conn = mock(Connection.class);
@@ -581,10 +630,16 @@ public class NeoCommercialLinePolicyTest {
       when(ps.executeQuery()).thenReturn(rs);
       when(rs.next()).thenReturn(true);
       when(rs.getDouble(1)).thenReturn(rate);
+      if (summaryTax != null) {
+        String taxId = summaryTax.getId();
+        when(rs.getString(2)).thenReturn("Y");
+        when(dal.get(TaxRate.class, taxId)).thenReturn(summaryTax);
+      }
 
       action.run();
     }
   }
+
 
   // ── injectProductDerivedUomIfMissing (IMP-15, four-attempt bug) ───────────
   //
@@ -748,12 +803,6 @@ public class NeoCommercialLinePolicyTest {
       assertEquals(CENTIMETER_GUESS_UOM_ID, body.getString("uOM"));
       obDal.verifyNoInteractions();
     }
-  }
-
-  /** {@code body == null} must not throw. */
-  @Test
-  public void testInjectProductDerivedUom_nullBody_doesNotThrow() {
-    NeoCommercialLinePolicy.injectProductDerivedUomIfMissing(null, mockTransactionalLineEntity(), false);
   }
 
   /**

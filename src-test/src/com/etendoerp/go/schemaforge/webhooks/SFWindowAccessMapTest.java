@@ -18,6 +18,7 @@ package com.etendoerp.go.schemaforge.webhooks;
 
 import static com.etendoerp.go.schemaforge.TestConstants.*;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
@@ -47,6 +48,7 @@ import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.access.WindowAccess;
 import org.openbravo.model.ad.ui.Window;
 
+import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.common.GoAccountResolver;
 import com.etendoerp.go.featureflags.FeatureFlagContext;
 import com.etendoerp.go.featureflags.GoFeatureFlags;
@@ -54,6 +56,8 @@ import com.etendoerp.go.schemaforge.InvoiceInboxFlag;
 import com.etendoerp.go.schemaforge.SepaRemittancesFlag;
 import com.etendoerp.go.schemaforge.data.Account;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.util.GoFeature;
+import com.etendoerp.go.schemaforge.util.GoFeatureAccess;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.OwnerSupport;
 
@@ -76,6 +80,9 @@ import com.etendoerp.go.schemaforge.util.OwnerSupport;
  * Likewise {@code sepaRemittances} (ETP-6148), from {@link SepaRemittancesFlag}: present in both
  * branches, {@code true} or {@code false}, never folded into the admin's blanket trues.
  *
+ * <p>And {@code customFields} (ETP-6882): per tenant, so it follows {@link CustomFieldsFlag#isEnabled()} in both
+ * branches and never the request account, which the per-account capabilities keep receiving.
+ *
  * @covers com.etendoerp.go.schemaforge.webhooks.SFWindowAccessMap
  */
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -90,10 +97,18 @@ class SFWindowAccessMapTest {
     private Map<String, String> parameters;
     private Map<String, String> responseVars;
 
+    private MockedStatic<GoFeatureAccess> goFeatureAccessMock;
+
     @BeforeEach
     void setUp() {
         obDalMock = mockStatic(OBDal.class);
         obContextMock = mockStatic(OBContext.class);
+        // ETP-4802: the real GoFeatureAccess runs; no role has a GO Access row here, so every
+        // answer stays the classic one.
+        goFeatureAccessMock = mockStatic(GoFeatureAccess.class, CALLS_REAL_METHODS);
+        goFeatureAccessMock.when(() -> GoFeatureAccess.grantedTiers(any())).thenReturn(Map.of());
+        // no feature tier by default: the feature-id keys are covered by their own tests below
+        goFeatureAccessMock.when(() -> GoFeatureAccess.effectiveTiers(any())).thenReturn(Map.of());
 
         mockDal = mock(OBDal.class);
         mockSession = mock(Session.class);
@@ -112,6 +127,7 @@ class SFWindowAccessMapTest {
     void tearDown() {
         obDalMock.close();
         obContextMock.close();
+        goFeatureAccessMock.close();
     }
 
     // ── role helpers ──────────────────────────────────────────────────────
@@ -628,6 +644,38 @@ class SFWindowAccessMapTest {
         }
     }
 
+    /**
+     * The support flags target by tenant too (Epic ETP-3504): the capabilities are evaluated with the client of
+     * the request, as the support servlet does, so the browser and the servlet cannot disagree.
+     */
+    @Test
+    @DisplayName("The unified-support and native-support capabilities are evaluated with the request's client id")
+    void testSupportCapabilitiesAreTargetedOnTheRequestClient() throws Exception {
+        givenRestrictedRole("role-support-target");
+        stubWindowAccessRows(Collections.emptyList());
+        stubShowAcctFieldsQuery(Collections.singletonList("N"));
+        org.openbravo.model.ad.system.Client client = mock(org.openbravo.model.ad.system.Client.class);
+        when(client.getId()).thenReturn("CLIENT-9");
+        when(mockContext.getCurrentClient()).thenReturn(client);
+
+        try (MockedStatic<com.etendoerp.go.support.SupportFeatureFlags> support =
+                 mockStatic(com.etendoerp.go.support.SupportFeatureFlags.class);
+             MockedStatic<GoAccountResolver> resolver = mockStatic(GoAccountResolver.class)) {
+            resolver.when(GoAccountResolver::currentAccountEmail).thenReturn("owner@example.com");
+            support.when(() -> com.etendoerp.go.support.SupportFeatureFlags.unifiedSupportCopilot(any(), any()))
+                    .thenReturn(true);
+
+            webhook.get(parameters, responseVars);
+
+            support.verify(() -> com.etendoerp.go.support.SupportFeatureFlags.unifiedSupportCopilot(
+                    "owner@example.com", "CLIENT-9"));
+            support.verify(() -> com.etendoerp.go.support.SupportFeatureFlags.copilotNativeSupport(
+                    "owner@example.com", "CLIENT-9"));
+            assertTrue(new JSONObject(responseVars.get(RESULT)).getJSONObject("capabilities")
+                    .getBoolean("unifiedSupportCopilot"));
+        }
+    }
+
     /** Admin bypass: productMovements still follows the flag (it is not folded into the blanket trues). */
     @Test
     @DisplayName("Admin bypass resolves productMovements from the flag, on and off")
@@ -811,6 +859,60 @@ class SFWindowAccessMapTest {
         JSONObject capabilities = capabilitiesWithSepaRemittances(null, false);
 
         assertFalse(capabilities.getBoolean("sepaRemittances"));
+    }
+
+    // ── customFields capability (ETP-6882) ──────────────────────────────────
+
+    /**
+     * Runs the webhook with the tenant's custom-fields answer stubbed to {@code on}, next to a per-account flag
+     * (sepaRemittances) answering the opposite for the request account, and returns {@code capabilities}.
+     */
+    private JSONObject capabilitiesWithCustomFields(boolean on) throws Exception {
+        try (MockedStatic<CustomFieldsFlag> customFields = mockStatic(CustomFieldsFlag.class);
+             MockedStatic<SepaRemittancesFlag> remittances = mockStatic(SepaRemittancesFlag.class);
+             MockedStatic<GoAccountResolver> resolver = mockStatic(GoAccountResolver.class)) {
+            resolver.when(GoAccountResolver::currentAccountEmail).thenReturn("employee@example.com");
+            customFields.when(CustomFieldsFlag::isEnabled).thenReturn(on);
+            remittances.when(() -> SepaRemittancesFlag.isEnabledFor("employee@example.com")).thenReturn(!on);
+
+            webhook.get(parameters, responseVars);
+
+            assertNull(responseVars.get(ERROR));
+            customFields.verify(CustomFieldsFlag::isEnabled);
+            remittances.verify(() -> SepaRemittancesFlag.isEnabledFor("employee@example.com"));
+            return new JSONObject(responseVars.get(RESULT)).getJSONObject("capabilities");
+        }
+    }
+
+    @Test
+    @DisplayName("Restricted role resolves customFields from the tenant evaluation, other flags stay per account")
+    void testCustomFieldsFollowsTheTenantEvaluationForRestrictedRole() throws Exception {
+        for (boolean on : new boolean[] {true, false}) {
+            givenRestrictedRole("role-custom-fields-" + on);
+            stubWindowAccessRows(Collections.emptyList());
+            stubShowAcctFieldsQuery(Collections.singletonList("N"));
+
+            JSONObject capabilities = capabilitiesWithCustomFields(on);
+
+            assertEquals(on, capabilities.getBoolean("customFields"));
+            assertEquals(!on, capabilities.getBoolean("sepaRemittances"));
+        }
+    }
+
+    @Test
+    @DisplayName("Admin bypass resolves customFields from the tenant evaluation, not a fixed true")
+    void testCustomFieldsFollowsTheTenantEvaluationForAdminBypass() throws Exception {
+        for (boolean on : new boolean[] {true, false}) {
+            givenSystemAdminRole();
+            stubSpecRows(Collections.emptyList());
+            stubWindowAccessRows(Collections.emptyList());
+
+            JSONObject capabilities = capabilitiesWithCustomFields(on);
+
+            assertEquals(on, capabilities.getBoolean("customFields"));
+            assertEquals(!on, capabilities.getBoolean("sepaRemittances"));
+            assertTrue(capabilities.getBoolean("isAdminOrClientAdmin"));
+        }
     }
 
     // ── structuredAddressForSepa capability (ETP-5806) ──────────────────────
@@ -997,5 +1099,94 @@ class SFWindowAccessMapTest {
         webhook.get(parameters, responseVars);
 
         assertEquals(originalParams, parameters);
+    }
+
+    // ── ETP-4802: GO Access rows on the SPA windowAccess map ─────────────────────────────
+
+    @Test
+    @DisplayName("A read-only GO Access row restricts a role with a legacy read-write grant")
+    void testReadOnlyGoAccessRowRestrictsLegacyFullGrant() throws Exception {
+        givenRestrictedRole("role-go-ro");
+        stubWindowAccessRows(Arrays.asList(windowAccessRow(GoFeature.FISCAL_MODELS.legacyId, true)));
+        stubShowAcctFieldsQuery(Collections.singletonList("N"));
+        goFeatureAccessMock.when(() -> GoFeatureAccess.grantedTiers(any()))
+                .thenReturn(Map.of(GoFeature.FISCAL_MODELS.id, "read-only"));
+
+        webhook.get(parameters, responseVars);
+
+        JSONObject windowAccess = new JSONObject(responseVars.get(RESULT)).getJSONObject("windowAccess");
+        assertEquals("read-only", windowAccess.getString(GoFeature.FISCAL_MODELS.legacyId));
+    }
+
+    @Test
+    @DisplayName("A GO Access row makes the anchor appear for a role with no legacy grant")
+    void testGoAccessRowGrantsARoleWithoutLegacyGrant() throws Exception {
+        givenRestrictedRole("role-go-only");
+        stubWindowAccessRows(Collections.emptyList());
+        stubShowAcctFieldsQuery(Collections.singletonList("N"));
+        goFeatureAccessMock.when(() -> GoFeatureAccess.grantedTiers(any()))
+                .thenReturn(Map.of(GoFeature.SMART_SCAN.id, "full"));
+
+        webhook.get(parameters, responseVars);
+
+        JSONObject windowAccess = new JSONObject(responseVars.get(RESULT)).getJSONObject("windowAccess");
+        assertEquals(1, windowAccess.length());
+        assertEquals("full", windowAccess.getString(GoFeature.SMART_SCAN.legacyId));
+    }
+
+    @Test
+    @DisplayName("A fiscal-monitor GO Access row never changes the real SII Monitor window entry")
+    void testFiscalMonitorRowDoesNotTouchSiiMonitor() throws Exception {
+        givenRestrictedRole("role-go-monitor");
+        stubWindowAccessRows(Arrays.asList(windowAccessRow(GoFeature.FISCAL_MONITOR.legacyId, true)));
+        stubShowAcctFieldsQuery(Collections.singletonList("N"));
+        goFeatureAccessMock.when(() -> GoFeatureAccess.grantedTiers(any()))
+                .thenReturn(Map.of(GoFeature.FISCAL_MONITOR.id, "read-only"));
+
+        webhook.get(parameters, responseVars);
+
+        JSONObject windowAccess = new JSONObject(responseVars.get(RESULT)).getJSONObject("windowAccess");
+        assertEquals("full", windowAccess.getString(GoFeature.FISCAL_MONITOR.legacyId));
+    }
+
+    @Test
+    @DisplayName("The GO feature ids are published as windowAccess keys next to the window ids")
+    void testFeatureIdsArePublishedInTheWindowAccessMap() throws Exception {
+        givenRestrictedRole("role-features");
+        stubWindowAccessRows(Arrays.asList(windowAccessRow("win-1", true)));
+        stubShowAcctFieldsQuery(Collections.singletonList("N"));
+        goFeatureAccessMock.when(() -> GoFeatureAccess.effectiveTiers(any()))
+                .thenReturn(Map.of(GoFeature.FISCAL_MODELS.id, "read-only",
+                        GoFeature.SMART_SCAN.id, "full"));
+
+        webhook.get(parameters, responseVars);
+
+        JSONObject windowAccess = new JSONObject(responseVars.get(RESULT)).getJSONObject("windowAccess");
+        assertEquals("read-only", windowAccess.getString("fiscal-models"));
+        assertEquals("full", windowAccess.getString("smart-scan"));
+        assertEquals("full", windowAccess.getString("win-1"));
+        // a feature the role cannot use has no key, which the SPA reads as "none"
+        assertFalse(windowAccess.has("financial-reports"));
+    }
+
+    @Test
+    @DisplayName("An admin role gets every feature id with the full tier")
+    void testAdminGetsEveryFeatureIdAsFull() throws Exception {
+        givenSystemAdminRole();
+        stubSpecRows(Collections.emptyList());
+        stubWindowAccessRows(Collections.emptyList());
+        Map<String, String> all = new HashMap<>();
+        for (GoFeature feature : GoFeature.values()) {
+            all.put(feature.id, "full");
+        }
+        goFeatureAccessMock.when(() -> GoFeatureAccess.effectiveTiers(any())).thenReturn(all);
+
+        webhook.get(parameters, responseVars);
+
+        JSONObject windowAccess = new JSONObject(responseVars.get(RESULT)).getJSONObject("windowAccess");
+        assertEquals(GoFeature.values().length, windowAccess.length());
+        for (GoFeature feature : GoFeature.values()) {
+            assertEquals("full", windowAccess.getString(feature.id));
+        }
     }
 }

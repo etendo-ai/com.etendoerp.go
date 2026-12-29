@@ -39,7 +39,8 @@ public final class NeoSelectorPolicy {
           new ProductCategorySystemFlagSelectorPolicy(), new SupportUserSelectorPolicy(),
           new PostingAccountCombinationSelectorPolicy()),
       List.of(new ProductPriceSelectorPolicy(), new InventoryProductSelectorPolicy(),
-          new InvoiceLineTaxSifSelectorPolicy(), new ProductSystemCategorySelectorPolicy()));
+          new InvoiceLineTaxSifSelectorPolicy(), new ProductSystemCategorySelectorPolicy(),
+          new VendorSelectorDetailsPolicy()));
 
 
   private static final List<SelectorSearchPolicy> SEARCH_POLICIES =
@@ -164,6 +165,30 @@ public final class NeoSelectorPolicy {
    */
   public static String publishedNameOverride(String dbColumnName) {
     return AddressVirtualSelectorPolicy.publishedNameOverride(dbColumnName);
+  }
+
+  /**
+   * The {@code maxLength} {@code etendo_schema} should publish for a DB column whose enforced cap
+   * is narrower than the column itself (ETP-5806 CP-6b — see
+   * {@code AddressVirtualSelectorPolicy#MAX_LENGTH_OVERRIDES}).
+   *
+   * @param dbColumnName AD column DB name (any case)
+   * @return the enforced maximum length, or {@code null} when the AD column's own length applies
+   */
+  public static Integer maxLengthOverride(String dbColumnName) {
+    return AddressVirtualSelectorPolicy.maxLengthOverride(dbColumnName);
+  }
+
+  /**
+   * Whether the structured-address composer owns this column's value on write, so the schema must
+   * publish it read-only rather than as something a caller may set (ETP-5806 CP-13 — see
+   * {@code AddressVirtualSelectorPolicy#COMPOSER_OWNED_COLUMNS}).
+   *
+   * @param dbColumnName AD column DB name (any case)
+   * @return {@code true} when a caller's value for this column is replaced by the composer
+   */
+  public static boolean isComposerOwnedColumn(String dbColumnName) {
+    return AddressVirtualSelectorPolicy.isComposerOwnedColumn(dbColumnName);
   }
 
   /**

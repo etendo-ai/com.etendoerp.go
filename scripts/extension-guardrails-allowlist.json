@@ -1,7 +1,5 @@
 {
   "legacyHandlers": [
-    "AgingPayableReportHandler",
-    "AgingReportHandler",
     "AmortizationHeaderHandler",
     "AmortizationLineHandler",
     "AssetsHandler",
@@ -9,8 +7,6 @@
     "BankStatementEntityHandler",
     "BusinessPartnerCategoryAccountingHandler",
     "CashCloseHandler",
-    "ChartOfAccountsHandler",
-    "ContactHandler",
     "ContactsBpStatsHandler",
     "ContactsBpTrendHandler",
     "CorrectInvoiceHandler",
@@ -27,7 +23,6 @@
     "FactAcctHandler",
     "FinancialAccountAccountingHandler",
     "FinancialAccountTransactionsHandler",
-    "GeneralLedgerConfigurationHandler",
     "GeneralLedgerReportHandler",
     "GlJournalHeaderHandler",
     "GoodsMovementLineHandler",
@@ -39,7 +34,6 @@
     "InternalConsumptionLineHandler",
     "InventoryHandler",
     "InventoryLineHandler",
-    "InventoryStockReportHandler",
     "InvoiceExchangeRateHandler",
     "InvoiceLineHandler",
     "JournalEntriesReportHandler",
@@ -58,10 +52,8 @@
     "ProductAccountingHandler",
     "ProductCategoryAccountingHandler",
     "ProductCategoryDefaultHandler",
-    "ProductCostingHandler",
     "ProductDefaultsHandler",
     "ProductPriceHandler",
-    "ProductStockWarehouseHandler",
     "ProfitLossReportHandler",
     "RegisterPaymentHandler",
     "RegisterPaymentOutHandler",
@@ -70,7 +62,6 @@
     "ReturnToVendorShipmentLineHandler",
     "SiiSendHandler",
     "TaxAccountingHandler",
-    "TaxReportHandler",
     "TbaiXmlgeneratorHandler",
     "TransactionTypeHandler",
     "TrialBalanceReportHandler",
@@ -84,8 +75,7 @@
     "WidgetRecentInvoicesHandler",
     "WidgetRevenueTrendHandler",
     "WidgetTopClientsHandler",
-    "YearAccountingHandler",
-    "YearCloseHandler"
+    "YearAccountingHandler"
   ],
   "qualifierReads": {
     "src/com/etendoerp/go/mcp/McpHookExecutor.java": 2,
@@ -112,9 +102,6 @@
     ],
     "src/com/etendoerp/go/schemaforge/NeoBuiltInEndpointHandler.java": [
       "amortization"
-    ],
-    "src/com/etendoerp/go/schemaforge/NeoCrudHandler.java": [
-      "contacts"
     ]
   }
 }

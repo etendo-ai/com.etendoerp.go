@@ -55,6 +55,14 @@ import org.codehaus.jettison.json.JSONObject;
  * and what Etendo's tax rates carry in practice: 21, 10, 4, 5.2). A line with no rate at all adds
  * to the base only. A line without quantity or without price contributes
  * nothing. A discount outside 0-100 is ignored (read as no discount).</p>
+ *
+ * <p><b>Global (document) discount (ETP-6361).</b> The header's {@code discount} percent is applied the
+ * way {@code TotalDiscountService} does when the invoice is completed: one negative amount per tax
+ * group, {@code D = round(sumNet x pct / 100)} (HALF_UP, at the currency scale) of the group's net,
+ * so the group's base becomes {@code sumNet - D} and its tax is computed on that base. A line-rounded
+ * ({@code L}) group keeps the tax of each line and subtracts the tax of {@code D}. Lines with no rate
+ * belong to no tax group and are not discounted (the service skips lines without a tax). An
+ * out-of-range global discount is ignored, like a line's.</p>
  */
 public final class InvoiceInboxTotals {
 
@@ -126,20 +134,40 @@ public final class InvoiceInboxTotals {
     private final BigDecimal base;
     private final BigDecimal tax;
     private final List<TaxRow> rows;
+    private final BigDecimal discount;
 
-    Totals(BigDecimal base, BigDecimal tax, List<TaxRow> rows) {
+    Totals(BigDecimal base, BigDecimal tax, List<TaxRow> rows, BigDecimal discount) {
       this.base = base;
       this.tax = tax;
       this.rows = rows;
+      this.discount = discount;
     }
 
     /**
-     * Returns the sum of the line nets.
+     * Returns the sum of the line nets after the global discount.
      *
-     * @return the sum of the line nets
+     * @return the sum of the line nets after the global discount
      */
     public BigDecimal base() {
       return base;
+    }
+
+    /**
+     * Returns the sum of the line nets before the global discount.
+     *
+     * @return the sum of the line nets before the global discount
+     */
+    public BigDecimal linesBase() {
+      return base.add(discount);
+    }
+
+    /**
+     * Returns the amount of the global discount (positive; zero when there is none).
+     *
+     * @return the amount of the global discount
+     */
+    public BigDecimal discount() {
+      return discount;
     }
 
     /**
@@ -231,6 +259,40 @@ public final class InvoiceInboxTotals {
    * @return the totals, or {@code null} when no line carries both quantity and price
    */
   public static Totals totals(JSONArray lines, int scale) {
+    return totals(lines, scale, null);
+  }
+
+  /**
+   * The global discount percent of a document header, as stored ({@code header.discount}).
+   *
+   * @param header the {@code header} of the document, may be {@code null}
+   * @return the percent as stored (it may be out of range), {@code null} when absent
+   */
+  public static BigDecimal headerDiscount(JSONObject header) {
+    return OcrJson.decimal(header, K_DISCOUNT);
+  }
+
+  /**
+   * Whether a global discount percent is usable: within 0 to 100 inclusive (the range of the total
+   * discount of the invoice and order windows).
+   *
+   * @param percent the percent, may be {@code null}
+   * @return {@code true} when it is a number from 0 to 100
+   */
+  public static boolean isValidGlobalDiscount(BigDecimal percent) {
+    return percent != null && percent.signum() >= 0 && percent.compareTo(HUNDRED) <= 0;
+  }
+
+  /**
+   * The totals of a document's lines at the scale of the document currency, with the document's global
+   * discount applied (see the class comment).
+   *
+   * @param lines          the {@code lines} array of the document, may be {@code null}
+   * @param scale          the decimals of the document currency
+   * @param globalDiscount the header's discount percent, {@code null} or out of range for none
+   * @return the totals, or {@code null} when no line carries both quantity and price
+   */
+  public static Totals totals(JSONArray lines, int scale, BigDecimal globalDiscount) {
     Map<RowKey, BigDecimal[]> rows = new TreeMap<>();
     BigDecimal base = BigDecimal.ZERO;
     boolean any = false;
@@ -241,7 +303,7 @@ public final class InvoiceInboxTotals {
         base = base.add(net);
       }
     }
-    return any ? summarize(rows, base, scale) : null;
+    return any ? summarize(rows, base, scale, validDiscount(globalDiscount)) : null;
   }
 
   /**
@@ -270,19 +332,28 @@ public final class InvoiceInboxTotals {
   }
 
   /** The totals from the accumulated rows: the tax of each row by its mode, and their sum. */
-  private static Totals summarize(Map<RowKey, BigDecimal[]> rows, BigDecimal base, int scale) {
+  private static Totals summarize(Map<RowKey, BigDecimal[]> rows, BigDecimal base, int scale,
+      BigDecimal percent) {
     BigDecimal tax = BigDecimal.ZERO;
+    BigDecimal discount = BigDecimal.ZERO;
     List<TaxRow> out = new ArrayList<>();
     for (Map.Entry<RowKey, BigDecimal[]> entry : rows.entrySet()) {
       BigDecimal[] row = entry.getValue();
       boolean lineBased = entry.getKey().lineBased();
-      BigDecimal amount = lineBased ? row[2] : taxOf(row[1], row[0], scale);
+      // One negative line per tax group, as TotalDiscountService: D = round(net x pct / 100).
+      BigDecimal groupDiscount = row[1].multiply(percent).movePointLeft(2).setScale(scale,
+          RoundingMode.HALF_UP);
+      BigDecimal groupBase = row[1].subtract(groupDiscount);
+      BigDecimal amount = lineBased ? row[2].subtract(taxOf(groupDiscount, row[0], scale))
+          : taxOf(groupBase, row[0], scale);
       tax = tax.add(amount);
-      out.add(new TaxRow(row[0], lineBased, row[1].setScale(scale, RoundingMode.HALF_UP),
+      discount = discount.add(groupDiscount);
+      out.add(new TaxRow(row[0], lineBased, groupBase.setScale(scale, RoundingMode.HALF_UP),
           amount.setScale(scale, RoundingMode.HALF_UP)));
     }
-    return new Totals(base.setScale(scale, RoundingMode.HALF_UP),
-        tax.setScale(scale, RoundingMode.HALF_UP), out);
+    return new Totals(base.subtract(discount).setScale(scale, RoundingMode.HALF_UP),
+        tax.setScale(scale, RoundingMode.HALF_UP), out,
+        discount.setScale(scale, RoundingMode.HALF_UP));
   }
 
   /**

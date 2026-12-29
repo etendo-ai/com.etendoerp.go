@@ -22,7 +22,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 import org.codehaus.jettison.json.JSONObject;
@@ -234,6 +236,90 @@ class McpSupersededDefaultsReportTest {
     assertFalse(superseded.has("paymentTerms"));
   }
 
+  /**
+   * ETP-5806 QA pass 3 (repro): a pre-hook that removes a key BECAUSE it has taken over the write
+   * must not be reported as having dropped the value. Every MCP create on {@code bp-location}
+   * answered {@code "streetName": {"sent": "...", "persisted": null}} for values the post-hook
+   * saved a moment later, and {@code adjustedFieldsHint} told the agent that {@code persisted} is
+   * what was stored — i.e. data loss, reported on a correct write.
+   */
+  @Test
+  @DisplayName("reconcile: a removed key the customization declared it persists is not adjusted")
+  void aRemovedKeyWithADeclaredDeferredValueIsNotAdjusted() throws Exception {
+    JSONObject body = recon(null, new JSONObject().put("streetName", "Calle Retest P3"),
+        new JSONObject(), deferring(Map.of("streetName", "Calle Retest P3")));
+
+    assertFalse(body.has("adjustedFields"), "the value WAS persisted, by the customization itself");
+    assertFalse(body.has("adjustedFieldsHint"));
+  }
+
+  /**
+   * ETP-5806 QA pass 3 — the fix corrects the diagnostic, it does not silence it: a customization
+   * that genuinely rewrote the caller's value (a blank Building Number stored as {@code "s/n"})
+   * is still reported, now with what was really saved instead of {@code null}.
+   */
+  @Test
+  @DisplayName("reconcile: a declared deferred value that differs is still adjusted, with the real value")
+  void aDeclaredDeferredValueThatDiffersIsStillReported() throws Exception {
+    JSONObject body = recon(null, new JSONObject().put("buildingNumber", ""),
+        new JSONObject(), deferring(Map.of("buildingNumber", "s/n")));
+
+    JSONObject adjusted = body.getJSONObject("adjustedFields").getJSONObject("buildingNumber");
+    assertEquals("", adjusted.getString("sent"));
+    assertEquals("s/n", adjusted.getString("persisted"));
+  }
+
+  /**
+   * ETP-5806 QA pass 3 — a declaration can only answer for a key the pre-hook REMOVED. A key the
+   * body still carries is persisted from the body, so the body always wins.
+   */
+  @Test
+  @DisplayName("reconcile: a key still in the final body ignores the declaration")
+  void theFinalBodyWinsOverADeclaration() throws Exception {
+    JSONObject body = recon(null, new JSONObject().put("streetName", "Sent"),
+        new JSONObject().put("streetName", "Rewritten"),
+        deferring(Map.of("streetName", "Sent")));
+
+    JSONObject adjusted = body.getJSONObject("adjustedFields").getJSONObject("streetName");
+    assertEquals("Rewritten", adjusted.getString("persisted"));
+  }
+
+  /**
+   * ETP-5806 QA pass 3 — a customization that declares nothing, returns {@code null}, or throws
+   * keeps the pre-existing answer: a removed key reports {@code persisted: null}. A diagnostic
+   * correction must never turn a successful create into a failure.
+   */
+  @Test
+  @DisplayName("reconcile: a null or throwing declaration falls back to persisted null")
+  void anAbsentOrFailingDeclarationKeepsTheOldAnswer() throws Exception {
+    NeoHandler silent = mock(NeoHandler.class);
+    when(silent.deferredCreateValues(org.mockito.ArgumentMatchers.any())).thenReturn(null);
+    JSONObject fromNull = recon(null, new JSONObject().put("streetName", "Sent"),
+        new JSONObject(), silent);
+    assertTrue(fromNull.getJSONObject("adjustedFields").getJSONObject("streetName")
+        .isNull("persisted"));
+
+    NeoHandler failing = mock(NeoHandler.class);
+    when(failing.deferredCreateValues(org.mockito.ArgumentMatchers.any()))
+        .thenThrow(new IllegalStateException("boom"));
+    JSONObject fromThrow = recon(null, new JSONObject().put("streetName", "Sent"),
+        new JSONObject(), failing);
+    assertTrue(fromThrow.getJSONObject("adjustedFields").getJSONObject("streetName")
+        .isNull("persisted"));
+  }
+
+  /**
+   * A customization declaring what it persists for the create-body keys it removed
+   * ({@link NeoHandler#deferredCreateValues}, ETP-5806 QA pass 3). {@code HashMap} rather than
+   * {@code Map.of} so a declared {@code null} — "I will persist nothing for this" — is expressible.
+   */
+  private static NeoHandler deferring(Map<String, Object> declared) {
+    NeoHandler handler = mock(NeoHandler.class);
+    when(handler.deferredCreateValues(org.mockito.ArgumentMatchers.any()))
+        .thenReturn(new HashMap<>(declared));
+    return handler;
+  }
+
   /** W3: a final value equal to the sent one is not an adjustment. */
   @Test
   @DisplayName("reconcile: a sent value equal to the final body value is not adjusted")
@@ -324,5 +410,87 @@ class McpSupersededDefaultsReportTest {
     assertFalse(update.contains("reportSupersededDefaults"),
         "handleUpdate has no defaults invitation behind it, so this report would be a warning"
             + " about a sequence the caller never ran");
+  }
+  /**
+   * ETP-6284: an update pre-hook that rewrites a value the caller sent (the purchase invoice tax
+   * line's taxAmount, brought back to base x rate: 5 sent, 210.00 saved) is reported as
+   * {@code adjustedFields}, as on create. An unchanged value and a key the pre-hook removed are not.
+   */
+  @Test
+  @DisplayName("an update pre-hook rewrite is reported as adjustedFields")
+  void updateRewriteIsReported() throws Exception {
+    JSONObject body = new JSONObject();
+    JSONObject pre = new JSONObject().put("taxAmount", 5).put("aeatsiiDua", "26ES1")
+        .put("owned", "x");
+    JSONObject fin = new JSONObject().put("taxAmount", new java.math.BigDecimal("210.00"))
+        .put("aeatsiiDua", "26ES1").put("updated", "2026-12-02T10:00:00");
+
+    McpSupersededReconciler.reportUpdateAdjustments(body, pre, fin);
+
+    JSONObject adjusted = body.getJSONObject("adjustedFields");
+    assertEquals(1, adjusted.length());
+    assertEquals(5, adjusted.getJSONObject("taxAmount").getInt("sent"));
+    assertEquals(0, new java.math.BigDecimal("210.00").compareTo(
+        new java.math.BigDecimal(adjusted.getJSONObject("taxAmount").getString("persisted"))));
+    assertTrue(body.has("adjustedFieldsHint"));
+  }
+
+  @Test
+  @DisplayName("an update the pre-hook left alone reports nothing")
+  void untouchedUpdateReportsNothing() throws Exception {
+    JSONObject body = new JSONObject();
+    JSONObject pre = new JSONObject().put("taxableAmount", 500);
+
+    McpSupersededReconciler.reportUpdateAdjustments(body, pre,
+        new JSONObject().put("taxableAmount", 500));
+    McpSupersededReconciler.reportUpdateAdjustments(body, null, pre);
+
+    assertFalse(body.has("adjustedFields"));
+  }
+
+  @Test
+  @DisplayName("a field the update pre-hook wrote without the caller sending it is reported")
+  void serverWrittenUpdateFieldIsReported() throws Exception {
+    JSONObject body = new JSONObject();
+    JSONObject pre = new JSONObject().put("etgoImportDua", false);
+    JSONObject fin = new JSONObject().put("etgoImportDua", false)
+        .put("aeatsiiClaveTipoFc", "F1");
+    NeoContext ctx = NeoContext.builder().specName("s").entityName("e").httpMethod("PUT")
+        .build();
+    ctx.markServerWritten("aeatsiiClaveTipoFc", "F5");
+
+    McpSupersededReconciler.reportUpdateAdjustments(body, pre, fin, ctx);
+
+    JSONObject entry = body.getJSONObject("adjustedFields").getJSONObject("aeatsiiClaveTipoFc");
+    assertTrue(entry.isNull("sent"));
+    assertEquals("F5", entry.getString("previous"));
+    assertEquals("F1", entry.getString("persisted"));
+    assertFalse(body.getJSONObject("adjustedFields").has("etgoImportDua"));
+    assertTrue(body.getString("adjustedFieldsHint").contains("\"previous\""));
+  }
+
+  @Test
+  @DisplayName("without a declared write, an unsent key the pre-hook added is not reported")
+  void undeclaredUnsentFieldIsNotReported() throws Exception {
+    JSONObject body = new JSONObject();
+    McpSupersededReconciler.reportUpdateAdjustments(body,
+        new JSONObject().put("etgoImportDua", false),
+        new JSONObject().put("etgoImportDua", false).put("aeatsiiClaveTipoFc", "F1"),
+        NeoContext.builder().specName("s").entityName("e").httpMethod("PUT").build());
+
+    assertFalse(body.has("adjustedFields"));
+  }
+
+  @Test
+  @DisplayName("handleUpdate snapshots before the pre-hook dispatch and reports after the write")
+  void updateSnapshotsBeforeDispatchAndReportsAfter() {
+    String update = McpSourceScanner.methodBody(
+        McpSourceScanner.read("com/etendoerp/go/mcp/McpToolRouter.java"), "handleUpdate");
+    int snapshot = update.indexOf("snapshotCallerValues");
+    int dispatch = update.indexOf("NeoExtensionDispatcher.dispatch(extensionRequest)");
+    int write = update.indexOf("jsonService.update(");
+    int report = update.indexOf("reportUpdateAdjustments");
+    assertTrue(snapshot > 0 && snapshot < dispatch && dispatch < write && write < report,
+        "snapshot < pre-hook dispatch < write < report");
   }
 }

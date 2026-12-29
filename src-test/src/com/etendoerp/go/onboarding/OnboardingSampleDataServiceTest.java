@@ -22,11 +22,13 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -41,7 +43,10 @@ import org.openbravo.service.db.ImportResult;
 
 /**
  * ETP-5426 — {@link OnboardingSampleDataService}, with its DAL seams replaced so the ordering and
- * the failure contract can be asserted without a database.
+ * the failure contract can be asserted without a database. ETP-6495 — the import date shared by
+ * the date shift and the calendar coverage.
+ *
+ * @covers com.etendoerp.go.onboarding.OnboardingSampleDataService
  */
 public class OnboardingSampleDataServiceTest {
 
@@ -55,6 +60,10 @@ public class OnboardingSampleDataServiceTest {
   private Client client;
   private Organization organization;
   private AcctSchema ledger;
+  private static final LocalDate IMPORT_DATE = LocalDate.of(2027, 4, 16);
+
+  private OnboardingPeriodControlService periodControl;
+  private LocalDate normalizerDate;
   private ImportResult importResult;
   private RecordingService service;
 
@@ -62,6 +71,7 @@ public class OnboardingSampleDataServiceTest {
   public void setUp() {
     normalizer = mock(OnboardingDatasetNormalizer.class);
     wiring = mock(OnboardingAccountingWiringService.class);
+    periodControl = mock(OnboardingPeriodControlService.class);
     client = mock(Client.class);
     organization = mock(Organization.class);
     ledger = mock(AcctSchema.class);
@@ -78,10 +88,41 @@ public class OnboardingSampleDataServiceTest {
         service.importSampleData(CLIENT_ID, ORG_ID, USER_ID, ROLE_ID);
 
     assertEquals(OnboardingSampleDataService.Outcome.IMPORTED, outcome);
-    assertEquals(List.of("context", "adminMode", "presence", "import", "flush", "identifiers",
-        "sequences", "flush", "exitAdminMode", "restoreContext"), service.calls);
+    assertEquals(List.of("context", "adminMode", "presence", "calendar", "import", "flush",
+        "identifiers", "sequences", "flush", "exitAdminMode", "restoreContext"), service.calls);
     assertEquals("<Openbravo/>", service.importedXml);
     verify(wiring).provisionSampleDataPostingAccounts(client, ledger);
+  }
+
+  @Test
+  public void testTheNormalizerAndTheCalendarShareTheImportDate() {
+    service.importSampleData(CLIENT_ID, ORG_ID, USER_ID, ROLE_ID);
+
+    assertEquals(IMPORT_DATE, normalizerDate,
+        "the dates are shifted to the day the sample data is imported");
+    // The anchor (2026-04-16) lands on the import date: a shift of 365 days.
+    verify(periodControl).openPeriodsCovering(CLIENT_ID, ORG_ID,
+        OnboardingSampleDataDefinition.EARLIEST_DATE.plusDays(365), IMPORT_DATE);
+  }
+
+  @Test
+  public void testAFailingCalendarCoverageStopsBeforeTheImport() {
+    doThrow(new OBException("no calendar")).when(periodControl)
+        .openPeriodsCovering(any(), any(), any(), any());
+
+    assertThrows(OBException.class,
+        () -> service.importSampleData(CLIENT_ID, ORG_ID, USER_ID, ROLE_ID));
+    assertFalse(service.calls.contains("import"));
+    assertTrue(service.calls.contains("restoreContext"));
+  }
+
+  @Test
+  public void testAnAlreadyImportedTenantGetsNoCalendarChange() {
+    service.alreadyImported = true;
+
+    service.importSampleData(CLIENT_ID, ORG_ID, USER_ID, ROLE_ID);
+
+    verify(periodControl, never()).openPeriodsCovering(any(), any(), any(), any());
   }
 
   @Test
@@ -161,7 +202,21 @@ public class OnboardingSampleDataServiceTest {
     private String importedXml;
 
     private RecordingService() {
-      super(() -> normalizer, wiring);
+      super(date -> {
+        normalizerDate = date;
+        return normalizer;
+      }, wiring, periodControl);
+    }
+
+    @Override
+    protected LocalDate currentDate() {
+      return IMPORT_DATE;
+    }
+
+    @Override
+    protected void coverShiftedDates(String clientId, String orgId, LocalDate importDate) {
+      calls.add("calendar");
+      super.coverShiftedDates(clientId, orgId, importDate);
     }
 
     @Override

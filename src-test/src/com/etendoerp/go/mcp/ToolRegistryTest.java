@@ -76,6 +76,16 @@ public class ToolRegistryTest {
     assertEquals(java.util.Set.of("spec"), declared.get());
   }
 
+  /** ETP-6421: the etendo_discover description tells the agent where the window data is. */
+  @Test
+  public void testDiscoverDescriptionMentionsWindowNameAndUrl() {
+    String description = new ToolRegistry().buildDiscoverTool().getDescription();
+
+    assertTrue(description.contains("windowName"));
+    assertTrue(description.contains("windowUrl"));
+    assertTrue(description.contains("differ from Openbravo/Etendo Classic"));
+  }
+
   /**
    * ETP-5714: {@code etendo_schema} declares an optional {@code id} (the record whose actions are
    * judged), next to its other arguments, so the unknown-argument guard accepts it.
@@ -171,6 +181,20 @@ public class ToolRegistryTest {
   }
 
   /**
+   * ETP-5810: the unknown-argument guard knows {@code etendo_batch}'s root arguments, so a
+   * mistyped {@code asyn} is refused instead of silently running the batch async.
+   */
+  @Test
+  public void testBatchDeclaresItsRootArguments() {
+    java.util.Optional<java.util.Set<String>> declared =
+        ToolRegistry.declaredArgumentNames("etendo_batch");
+
+    assertTrue(declared.isPresent());
+    assertEquals(java.util.Set.of("operations", "_onlyReturnIds", "_skipRedundantCallouts", "async"),
+        declared.get());
+  }
+
+  /**
    * The vector-search tool requires only {@code query} and remains read-only.
    *
    * <p>IMP-41: {@code targets} used to be required, which forced a caller to name an index before
@@ -250,6 +274,34 @@ public class ToolRegistryTest {
     assertEquals("boolean", async.get("type"));
     assertTrue(String.valueOf(async.get("description")).contains("ROW BY ROW"));
     assertTrue(String.valueOf(async.get("description")).contains("etendo_job_status"));
+  }
+
+  /**
+   * {@code etendo_batch} only has its operations form: {@code operations} is required, no key of a
+   * flow of steps is declared, and the description points flows to {@code etendo_routine} — only
+   * where the routine is offered (never on the directory connector, ETP-6583).
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testBatchToolHasOnlyTheOperationsForm() {
+    McpToolDefinition batch = new ToolRegistry().buildBatchTool();
+    Map<String, Object> schema = batch.getInputSchema();
+    Map<String, Object> props = (Map<String, Object>) schema.get("properties");
+    assertEquals(List.of("operations"), schema.get("required"));
+    for (String key : List.of("steps", "params", "return", "mode", "confirm")) {
+      assertFalse(key + " must not be declared", props.containsKey(key));
+    }
+    assertTrue(batch.getDescription().startsWith("Run a sequence of cross-spec create operations"));
+    assertTrue(batch.getDescription().contains("use etendo_routine with mode 'exec'"));
+    assertEquals("Create records in batch", McpToolTitles.resolve(batch, "en_US"));
+
+    McpToolProfile.enter(McpToolProfile.DIRECTORY);
+    try {
+      assertFalse(new ToolRegistry().buildBatchTool().getDescription()
+          .contains("etendo_routine"));
+    } finally {
+      McpToolProfile.clear();
+    }
   }
 
   /** ETP-5677: the job tools address a job, not a spec, and require a jobId. */
@@ -341,5 +393,16 @@ public class ToolRegistryTest {
     assertTrue(declared.isPresent());
     assertTrue(declared.get().toString(), declared.get().containsAll(
         java.util.Set.of("spec", "entity", "parentId", "assetId", "view", "recordContext")));
+  }
+
+  @Test
+  public void batchOperationKeysAreExactlyTheDeclaredOnes() {
+    assertEquals(List.of("id", "spec", "entity", "parentRef", "body"),
+        new java.util.ArrayList<>(McpBatchOperationKeys.declaredKeys()));
+  }
+
+  @Test(expected = IllegalStateException.class)
+  public void batchOperationKeysFailFastWhenSchemaHasNoOperationProperties() {
+    McpBatchOperationKeys.keysOf(Map.of("properties", Map.of("operations", Map.of())));
   }
 }

@@ -86,9 +86,11 @@ public final class EtendoGoJwtSupport {
       return false;
     }
     String username = user.getUsername();
-    return accountEmail.equalsIgnoreCase(user.getEmail())
+    boolean matchesAccount = accountEmail.equalsIgnoreCase(user.getEmail())
         || accountEmail.equalsIgnoreCase(username)
         || (username != null && username.startsWith(accountEmail + "+"));
+    // ETP-6733: an invitee is not a member of the company until the invitation is accepted.
+    return matchesAccount && !EtendoGoJwtDalHelper.isUnacceptedInvitee(userId);
   }
 
   /**

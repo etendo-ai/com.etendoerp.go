@@ -165,6 +165,13 @@ final class Fiscal390IncidentRules {
   private static final String PARAM_RESULT = "result";
   /** A cuadre parameter, and also the {@code status} of a cuadre that does not add up. */
   private static final String PARAM_DIFFERENCE = "difference";
+  /**
+   * {@link #BLOCK9_MISMATCH} hint: the 390 [112]; present only with the hint (the 390 [112] or the
+   * 303s' Σ[112] is not zero).
+   */
+  static final String PARAM_FUEL_ADVANCE_PAYMENT = "fuelAdvancePayment";
+  /** {@link #BLOCK9_MISMATCH} hint: Σ[112] of the year's 303s (the preload); with the hint only. */
+  static final String PARAM_FUEL_ADVANCE_PAYMENT_303 = "fuel303";
 
   private Fiscal390IncidentRules() {
   }
@@ -204,7 +211,7 @@ final class Fiscal390IncidentRules {
     boolean substituteFlag;
     /** {@code manualData.identification.formerStatement}. */
     String formerStatement;
-    /** {@code warnings} of the boxes payload ({@code code, parameter, rate}). */
+    /** {@code warnings} of the boxes payload ({@code code, parameter, rate} and any {@code taxes}). */
     List<Map<String, String>> calculatorWarnings = Collections.emptyList();
     /** Set when the boxes could not be computed. */
     String computeError;
@@ -216,6 +223,13 @@ final class Fiscal390IncidentRules {
     BigDecimal annualResult;
     /** {@code true} when {@link #annualResult} is [94]. */
     boolean territoryMode;
+    /**
+     * Box [112] of the boxes payload (taken off {@link #annualResult}); {@code null} when the
+     * payload has none (zero, or a design before 2026).
+     */
+    BigDecimal fuelAdvancePayment;
+    /** Σ[112] of the year's 303s (the preload); {@code null} when not loaded. */
+    BigDecimal preload303FuelAdvancePayment;
     /** {@code missingPeriods} of the 303 preload; {@code null} when not loaded. */
     List<String> missing303Periods;
     /** {@code expectedResult} of the 303 preload; {@code null} when not loaded / no 303. */
@@ -294,6 +308,10 @@ final class Fiscal390IncidentRules {
             .param(PARAM_PARAMETER, StringUtils.defaultString(w.get(PARAM_PARAMETER)))
             .param("rate", StringUtils.defaultString(w.get("rate"))));
       }
+      if (isNoBoxWithRate(w)) {
+        out.add(noBox(block(NO_BOX, "The file cannot be generated: rate " + w.get("rate")
+            + " % of " + w.get(PARAM_PARAMETER) + " has no box in the form"), w));
+      }
     }
     substitute(f, out);
     territory(f, out);
@@ -323,13 +341,27 @@ final class Fiscal390IncidentRules {
           .withAction(ACTION_BOX, PARAM_BOX, 98));
     }
     for (Map<String, String> w : f.calculatorWarnings) {
-      if (NO_BOX.equals(w.get("code"))) {
-        out.add(warn(NO_BOX, "A figure of " + w.get(PARAM_PARAMETER) + " has no box in the form")
-            .param(PARAM_PARAMETER, StringUtils.defaultString(w.get(PARAM_PARAMETER)))
-            .param("rate", StringUtils.defaultString(w.get("rate"))));
+      if (NO_BOX.equals(w.get("code")) && !isNoBoxWithRate(w)) {
+        out.add(noBox(warn(NO_BOX,
+            "A figure of " + w.get(PARAM_PARAMETER) + " has no box in the form"), w));
       }
     }
     return out;
+  }
+
+  /** A {@code NO_BOX} with a rate: the file cannot be generated (ETP-6933). */
+  private static boolean isNoBoxWithRate(Map<String, String> warning) {
+    return NO_BOX.equals(warning.get("code")) && StringUtils.isNotBlank(warning.get("rate"));
+  }
+
+  private static Incident noBox(Incident incident, Map<String, String> warning) {
+    incident.param(PARAM_PARAMETER, StringUtils.defaultString(warning.get(PARAM_PARAMETER)))
+        .param("rate", StringUtils.defaultString(warning.get("rate")));
+    String taxes = warning.get(Fiscal390BoxesCalculator.WARNING_TAXES);
+    if (StringUtils.isNotBlank(taxes)) {
+      incident.param(Fiscal390BoxesCalculator.WARNING_TAXES, taxes);
+    }
+    return incident;
   }
 
   // ── Blocking rules ───────────────────────────────────────────────────────
@@ -542,13 +574,37 @@ final class Fiscal390IncidentRules {
     if (diff.signum() == 0) {
       return null;
     }
-    return block(BLOCK9_MISMATCH, "Block 9 (" + block9.toPlainString() + ") does not add up to ["
-        + box + "] (" + annual.toPlainString() + ") (AEAT PAR016)")
+    BigDecimal fuel = fuelAdvancePayment(f);
+    BigDecimal fuel303 = Fiscal390PreloadAggregator.r2(f.preload303FuelAdvancePayment != null
+        ? f.preload303FuelAdvancePayment : BigDecimal.ZERO);
+    boolean fuelHint = fuel.signum() != 0 || fuel303.signum() != 0;
+    Incident incident = block(BLOCK9_MISMATCH, "Block 9 (" + block9.toPlainString()
+        + ") does not add up to [" + box + "] (" + annual.toPlainString() + ") (AEAT PAR016)"
+        + (fuelHint ? ". Check that box [112] (" + fuel.toPlainString()
+            + ") matches the sum of box [112] of the Modelo 303 declarations ("
+            + fuel303.toPlainString() + ")" : ""))
         .param(PARAM_DIFFERENCE, diff.toPlainString())
         .param("block9", block9.toPlainString())
         .param(PARAM_RESULT, annual.toPlainString())
         .param(PARAM_BOX, box)
         .withAction(ACTION_SETTLEMENTS, null, null);
+    if (fuelHint) {
+      incident.param(PARAM_FUEL_ADVANCE_PAYMENT, fuel.toPlainString());
+      incident.param(PARAM_FUEL_ADVANCE_PAYMENT_303, fuel303.toPlainString());
+    }
+    return incident;
+  }
+
+  /**
+   * Box [112] (pago a cuenta de entregas de gasolinas, gasóleos y biocarburantes) the annual
+   * result was computed with ({@link Facts#fuelAdvancePayment}), rounded to cents; zero when
+   * unknown or for a design without [112]. Block 9 carries each 303's result after its own [112],
+   * so a 390 [112] that differs from the 303s' is a likely cause of a {@link #BLOCK9_MISMATCH},
+   * which then names it as a hint ({@code params.fuelAdvancePayment}).
+   */
+  static BigDecimal fuelAdvancePayment(Facts f) {
+    return Fiscal390PreloadAggregator.r2(
+        f.fuelAdvancePayment != null ? f.fuelAdvancePayment : BigDecimal.ZERO);
   }
 
   private static void reconciliation(Facts f, List<Incident> out) {

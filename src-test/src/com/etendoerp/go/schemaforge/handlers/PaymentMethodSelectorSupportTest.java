@@ -65,6 +65,8 @@ import com.etendoerp.go.schemaforge.handlers.PaymentMethodSelectorSupport.Direct
  * (contacts — unchanged), the {@link DirectionFallback#WINDOW} policy (the 5 document windows —
  * the actual regression fix), and the fail-closed contract when {@code WINDOW} cannot resolve a
  * direction.
+ *
+ * @covers com.etendoerp.go.schemaforge.handlers.PaymentMethodSelectorSupport
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -146,6 +148,33 @@ class PaymentMethodSelectorSupportTest {
       org.mockito.InOrder order = org.mockito.Mockito.inOrder(criteria);
       order.verify(criteria).addOrderBy(FIN_PaymentMethod.PROPERTY_NAME, true);
       order.verify(criteria).addOrderBy(FIN_PaymentMethod.PROPERTY_ID, true);
+    }
+  }
+
+  /**
+   * ETP-6247 (CP-54): the remittance return method is applied by the return process, never picked,
+   * so BOTH directions of the selector exclude it by the {@code etarIsreturn} flag. Existing records
+   * keep showing their method: only the option list changes.
+   */
+  @Test
+  void testSelectorExcludesTheRemittanceReturnMethodInBothDirections() throws Exception {
+    for (String isSoTrx : new String[] {"Y", "N"}) {
+      NeoContext ctx = selectorCtx("paymentMethod");
+      try (MockedStatic<RequestContext> reqCtx = mockStatic(RequestContext.class);
+          MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+          MockedStatic<OBContext> obCtxMock = mockStatic(OBContext.class)) {
+        Map<String, String> params = new HashMap<>();
+        params.put("IsSOTrx", isSoTrx);
+        stubSelectorRequest(reqCtx, params);
+        OBCriteria<FIN_PaymentMethod> criteria = stubCriteria(obDal, Collections.emptyList());
+
+        PaymentMethodSelectorSupport.handleIfPaymentMethodSelector(ctx, DirectionFallback.WINDOW);
+
+        assertTrue(capturedRestrictions(criteria).stream().anyMatch(
+            r -> r.toString().toLowerCase().contains("etarisreturn")
+                && r.toString().contains("false")),
+            "IsSOTrx=" + isSoTrx + " must filter etarIsreturn=false");
+      }
     }
   }
 

@@ -28,8 +28,8 @@ import org.junit.jupiter.api.Test;
 
 /**
  * The fiscal data a payment is invoiced to (ETP-6322): what the buyer typed at the checkout, with
- * a Spanish tax id checked down to its check digit; the tenant's company only when the checkout
- * told nothing.
+ * a Spanish tax id checked down to its check digit; the tenant's company only for a payment
+ * without checkout data (no Stripe Tax).
  *
  * @covers com.etendoerp.go.payment.invoicing.FiscalSnapshot
  */
@@ -132,7 +132,7 @@ class FiscalSnapshotTest {
     assertTrue(snapshot.isNull("country"));
   }
 
-  /** A payment recorded before the checkout data were kept reads as it always did. */
+  /** A payment without Stripe Tax reads as it did before the checkout data were kept. */
   @Test
   void withoutCheckoutDataTheTenantsCompanyIsReturnedUnchanged() throws Exception {
     JSONObject environment = environment();

@@ -183,7 +183,8 @@ class NeoRequestRouter {
       return false;
     }
     if ("GET".equals(method)
-        && NeoCsvExportService.tryExport(handlerResult, handlerContext.getQueryParams(), response)) {
+        && NeoCsvExportService.tryExport(handlerResult, handlerContext.getQueryParams(),
+            response)) {
       return true;
     }
     servlet.writeResponse(response, handlerResult);

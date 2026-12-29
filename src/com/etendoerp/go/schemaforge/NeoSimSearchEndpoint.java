@@ -117,12 +117,28 @@ class NeoSimSearchEndpoint {
    */
   static JSONObject searchTerm(String entityName, String rawTerm, int qtyResults,
       String minSimPercent) throws JSONException, ClassNotFoundException {
+    return searchTerm(entityName, rawTerm, qtyResults, minSimPercent, false);
+  }
+
+  /**
+   * As {@link #searchTerm(String, String, int, String)}, optionally folding accents in the
+   * comparison (opt-in: only the OCR product search asks for it, ETP-6364; see
+   * {@link SimSearch#handleSimSearch(String, String, int, String, boolean)} for the index cost).
+   *
+   * @param foldAccents whether "Cérveza" must score like "Cerveza"
+   * @return as above
+   * @throws JSONException when the answer cannot be built
+   * @throws ClassNotFoundException when the entity is unknown
+   */
+  static JSONObject searchTerm(String entityName, String rawTerm, int qtyResults,
+      String minSimPercent, boolean foldAccents) throws JSONException, ClassNotFoundException {
     String searchTerm = rawTerm.replace("'", "");
     if (StringUtils.isBlank(searchTerm)) {
       return null;
     }
     String baseTerm = toBaseLanguageTerm(entityName, searchTerm);
-    WSResult result = SimSearch.handleSimSearch(baseTerm, entityName, qtyResults, minSimPercent);
+    WSResult result = SimSearch.handleSimSearch(baseTerm, entityName, qtyResults, minSimPercent,
+        foldAccents);
     return result.getJSONResponse();
   }
 

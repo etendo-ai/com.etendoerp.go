@@ -336,6 +336,15 @@ final class FinancialAccountCountrySupport {
   // ---------------------------------------------------------------------------
 
   /**
+   * Resolves a country id through {@code loader}, returning {@code null} for a blank id without
+   * calling the loader. Lives here (not in {@code FinancialAccountHandler}) to keep that class
+   * under java:S1448, like the other extractions in this class.
+   */
+  static Country countryOrNull(String countryId, java.util.function.Function<String, Country> loader) {
+    return StringUtils.isBlank(countryId) ? null : loader.apply(countryId);
+  }
+
+  /**
    * Reads a body string, treating an explicit JSON {@code null} the same as an absent key
    * ({@code null}) rather than the literal {@code "null"} string {@code JSONObject.optString}
    * would yield — see the bug this fixes at {@code FinancialAccountHandler}'s note on

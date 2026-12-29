@@ -17,6 +17,9 @@
 
 package com.etendoerp.go.schemaforge.handlers;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -24,6 +27,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import javax.servlet.http.HttpServletResponse;
 
@@ -45,6 +49,7 @@ import org.openbravo.service.json.JsonConstants;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoExtension;
 import com.etendoerp.go.schemaforge.NeoHandler;
+import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
@@ -92,6 +97,20 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  * otherwise the write is refused with {@code 404 Record not found} before anything is stored; on
  * a read it must be readable, otherwise it is ignored and the session organization is used, the
  * same as a request without the param.
+ *
+ * <p><b>ETP-6727 — E7/E8 only under IGIC.</b> A write setting {@code etvfacExemptionCause} to
+ * E7 or E8 is refused with a 400 ({@code ETGO_TaxExemptionCauseOnlyIgic}) before anything is
+ * stored when the VERI*FACTU configuration of the write organization's legal entity declares a
+ * tax type other than IGIC (AEAT Validaciones v1.2.2 §15.5). The UI never offers them there; the
+ * check closes the MCP and REST paths, which reach this same handler.
+ *
+ * <p><b>ETP-6727 — only the regime of the configured tax type.</b> By the same configuration, a
+ * write setting a non-blank VERI*FACTU regime of another tax type is refused with a 400 ({@code
+ * ETGO_TaxRegimeOtherTaxType}) before anything is stored: IVA ({@code 01}) takes {@code
+ * etvfacVatRegime}, IPSI ({@code 02}) {@code etvfacIPSIRegime} and IGIC ({@code 03}) {@code
+ * etvfacIGICRegime}. The UI shows only that field, so any other value would be stored unseen.
+ * Clearing a regime (blank or {@code null}) is always allowed. Neither rule refuses anything
+ * without a VERI*FACTU configuration or when it cannot be read, and a POST is not checked.
  *
  * <h3>GET afterHandle — effective value (D5)</h3>
  * <p>Overwrites the 8 properties on every row of a {@code tax} GET response (single or list)
@@ -152,6 +171,31 @@ public class TaxSifOverrideHandler implements NeoHandler {
   private static final String MSG_RECORD_NOT_FOUND = "Record not found";
   private static final String SYSTEM_ORG_ID = "0";
 
+  // ETP-6727: exemption causes AEAT accepts only with VERI*FACTU tax type 03 (IGIC), and the
+  // catalog key (neo_hints_<lang>.properties, no AD_MESSAGE) of the 400 refusing them elsewhere.
+  private static final String FIELD_EXEMPTION_CAUSE = "etvfacExemptionCause";
+  private static final Set<String> IGIC_ONLY_EXEMPTION_CAUSES = Set.of("E7", "E8");
+  private static final String TAX_TYPE_IVA = "01";
+  private static final String TAX_TYPE_IPSI = "02";
+  private static final String TAX_TYPE_IGIC = "03";
+  static final String MSG_CAUSE_ONLY_IGIC = "ETGO_TaxExemptionCauseOnlyIgic";
+
+  // ETP-6727: the only VERI*FACTU regime field each tax type uses, the same map as
+  // VERIFACTU_REGIME_BY_TAX_TYPE in schema_forge's TaxSifField.jsx, and the catalog key of the 400
+  // refusing the others.
+  private static final String FIELD_VAT_REGIME = "etvfacVatRegime";
+  private static final String FIELD_IGIC_REGIME = "etvfacIGICRegime";
+  private static final String FIELD_IPSI_REGIME = "etvfacIPSIRegime";
+  private static final Map<String, String> REGIME_FIELD_BY_TAX_TYPE = Map.of(
+      TAX_TYPE_IVA, FIELD_VAT_REGIME,
+      TAX_TYPE_IPSI, FIELD_IPSI_REGIME,
+      TAX_TYPE_IGIC, FIELD_IGIC_REGIME);
+  static final String MSG_REGIME_OTHER_TAX_TYPE = "ETGO_TaxRegimeOtherTaxType";
+
+  private static final String VERIFACTU_TAX_TYPE_SQL = "SELECT tax_type FROM "
+      + "etvfac_verifactu_config WHERE ad_org_id = ad_get_org_le_bu(?, 'LE')"
+      + " AND isactive = 'Y' LIMIT 1";
+
   // JSON field name (camelCase, as exposed on the `tax` entity contract) -> DB column, shared by
   // both c_tax and etsg_tax_sif_config (same column name on both tables). Confirmed against
   // artifacts/tax/contract.json in schema_forge, NOT guessed camelCase.
@@ -159,10 +203,10 @@ public class TaxSifOverrideHandler implements NeoHandler {
 
   static {
     Map<String, String> m = new LinkedHashMap<>();
-    m.put("etvfacVatRegime", "em_etvfac_vat_regime");
-    m.put("etvfacIGICRegime", "em_etvfac_igic_regime");
-    m.put("etvfacIPSIRegime", "em_etvfac_ipsi_regime");
-    m.put("etvfacExemptionCause", "em_etvfac_exemption_cause");
+    m.put(FIELD_VAT_REGIME, "em_etvfac_vat_regime");
+    m.put(FIELD_IGIC_REGIME, "em_etvfac_igic_regime");
+    m.put(FIELD_IPSI_REGIME, "em_etvfac_ipsi_regime");
+    m.put(FIELD_EXEMPTION_CAUSE, "em_etvfac_exemption_cause");
     m.put("etvfacCauseNotTaxable", "em_etvfac_cause_not_taxable");
     m.put("tbaiClaveregimeniva", "em_tbai_claveregimeniva");
     m.put("tbaiNonsubjectcause", "em_tbai_nonsubjectcause");
@@ -204,11 +248,17 @@ public class TaxSifOverrideHandler implements NeoHandler {
           + "caller, tax {} not saved", taxId);
       return NeoResponse.error(HttpServletResponse.SC_NOT_FOUND, MSG_RECORD_NOT_FOUND);
     }
+    // ETP-5229: resolve ONCE and reuse for the check, the write and the immediate read-back
+    // below, so a request carrying sifContextOrgId is fully self-consistent end to end.
+    String writeOrganizationId = resolveWriteOrganizationId(sifContextOrgId, obContext);
+    String refusalKey = findTaxTypeMismatch(body, writeOrganizationId);
+    if (refusalKey != null) {
+      log.warn("TaxSifOverrideHandler.handle: value of another VERI*FACTU tax type ({}), tax {} "
+          + "not saved", refusalKey, taxId);
+      return NeoMessageText.error(HttpServletResponse.SC_BAD_REQUEST, refusalKey);
+    }
     try {
       Map<String, String> overrideValues = extractAndStripOverrideFields(body);
-      // ETP-5229: resolve ONCE and reuse for both the write and the immediate read-back below,
-      // so a request carrying sifContextOrgId is fully self-consistent end to end.
-      String writeOrganizationId = resolveWriteOrganizationId(sifContextOrgId, obContext);
       OBContext.setAdminMode(true);
       try {
         upsertOverride(taxId, overrideValues, obContext, writeOrganizationId);
@@ -387,6 +437,69 @@ public class TaxSifOverrideHandler implements NeoHandler {
     }
   }
 
+  /**
+   * ETP-6727: the message key refusing a body that sets a VERI*FACTU value the tax type of the
+   * write organization's legal entity does not admit, or {@code null} when the save may proceed.
+   * The tax type is read at most once, and only for a body one of the two rules applies to.
+   * Without a VERI*FACTU configuration there is nothing to validate against, so nothing is refused.
+   */
+  private static String findTaxTypeMismatch(JSONObject body, String writeOrganizationId) {
+    boolean igicOnlyCause = IGIC_ONLY_EXEMPTION_CAUSES.contains(
+        StringUtils.defaultString(nonBlankValue(body, FIELD_EXEMPTION_CAUSE)));
+    boolean anyRegime = REGIME_FIELD_BY_TAX_TYPE.values().stream()
+        .anyMatch(field -> nonBlankValue(body, field) != null);
+    if (!igicOnlyCause && !anyRegime) {
+      return null;
+    }
+    String taxType = resolveVerifactuTaxType(writeOrganizationId);
+    if (taxType == null) {
+      return null;
+    }
+    // AEAT Validaciones v1.2.2 §15.5 accepts E7 and E8 only with Impuesto 03; saving them
+    // elsewhere only defers the rejection to the invoice send.
+    if (igicOnlyCause && !TAX_TYPE_IGIC.equals(taxType)) {
+      return MSG_CAUSE_ONLY_IGIC;
+    }
+    return setsRegimeOfAnotherTaxType(body, taxType) ? MSG_REGIME_OTHER_TAX_TYPE : null;
+  }
+
+  /**
+   * Whether the body sets a non-blank regime field other than the one of the tax type. A tax type
+   * outside the map is not judged.
+   */
+  private static boolean setsRegimeOfAnotherTaxType(JSONObject body, String taxType) {
+    String ownField = REGIME_FIELD_BY_TAX_TYPE.get(taxType);
+    return ownField != null && REGIME_FIELD_BY_TAX_TYPE.values().stream()
+        .anyMatch(field -> !field.equals(ownField) && nonBlankValue(body, field) != null);
+  }
+
+  /** The trimmed value of a body field; {@code null} when absent, JSON null or blank. */
+  private static String nonBlankValue(JSONObject body, String field) {
+    return body.isNull(field) ? null : StringUtils.trimToNull(body.optString(field, null));
+  }
+
+  /**
+   * The {@code tax_type} of the active VERI*FACTU configuration of the organization's legal
+   * entity (01 IVA, 02 IPSI, 03 IGIC), or {@code null} when there is none. Read by plain SQL on
+   * the read-only connection, like {@code SalesRectificativeFiscalDefaults#configExists}: the
+   * VERI*FACTU module is not a declared dependency, so a failed read is logged and answers
+   * {@code null}, which lets the save proceed.
+   */
+  private static String resolveVerifactuTaxType(String organizationId) {
+    try {
+      Connection conn = OBDal.getReadOnlyInstance().getConnection();
+      try (PreparedStatement ps = conn.prepareStatement(VERIFACTU_TAX_TYPE_SQL)) {
+        ps.setString(1, organizationId);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next() ? StringUtils.trimToNull(rs.getString(1)) : null;
+        }
+      }
+    } catch (Exception e) {
+      log.debug("TaxSifOverrideHandler: VERI*FACTU tax type lookup failed: {}", e.getMessage());
+      return null;
+    }
+  }
+
   private static boolean carriesSifField(JSONObject body) {
     for (String jsonKey : SIF_FIELD_TO_COLUMN.keySet()) {
       if (body.has(jsonKey)) {
@@ -441,8 +554,7 @@ public class TaxSifOverrideHandler implements NeoHandler {
     Map<String, String> values = new LinkedHashMap<>();
     for (String jsonKey : SIF_FIELD_TO_COLUMN.keySet()) {
       if (body.has(jsonKey)) {
-        String value = body.isNull(jsonKey) ? null : StringUtils.trimToNull(body.optString(jsonKey, null));
-        values.put(jsonKey, value);
+        values.put(jsonKey, nonBlankValue(body, jsonKey));
         body.remove(jsonKey);
       }
     }

@@ -37,7 +37,8 @@ import com.etendoerp.go.schemaforge.SepaRemittancesFlag;
  * <p><b>Which accounts.</b> The base dataset gives a tenant no financial account
  * ({@code OnboardingDemoMasterData#FINANCIAL_ACCOUNT_IDS}); only the opt-in sample data brings
  * «Cuenta de Banco» (type Bank, no IBAN). So the step runs after the sample-data import, on the
- * tenant's active Bank accounts at that moment — all of them new. Without sample data it finds
+ * tenant's Bank accounts in euros at that moment (ETP-6247: SEPA remittances are EUR only; an
+ * account in another currency is never linked) — all of them new. Without sample data it finds
  * none and does nothing, not even the client provisioning, which stays lazy. «Cuenta de Banco» has
  * no IBAN, so the remittance window offers it only once the user gives it a valid one.
  *
@@ -94,13 +95,20 @@ public class OnboardingRemittanceSetupService {
     return SepaRemittancesFlag.isEnabled(accountEmail, clientId);
   }
 
-  /** The tenant's active Bank accounts. */
+  /**
+   * The tenant's Bank accounts in euros. ETP-6247: SEPA remittances are EUR only, so an account in
+   * another currency never gets the remittance methods
+   * ({@link RemittanceSepaProvisioning#EUR_CURRENCY_ID}, the HQL form of
+   * {@link RemittanceSepaProvisioning#isEurAccount}).
+   */
   protected List<FIN_FinancialAccount> loadBankAccounts(String clientId) {
     OBQuery<FIN_FinancialAccount> query = OBDal.getInstance().createQuery(
         FIN_FinancialAccount.class,
-        "as a where a.client.id = :client and a.type = :bank order by a.id");
+        "as a where a.client.id = :client and a.type = :bank and a.currency.id = :eur"
+            + " order by a.id");
     query.setNamedParameter("client", clientId);
     query.setNamedParameter("bank", TYPE_BANK);
+    query.setNamedParameter("eur", RemittanceSepaProvisioning.EUR_CURRENCY_ID);
     query.setFilterOnReadableClients(false);
     query.setFilterOnReadableOrganization(false);
     return query.list();

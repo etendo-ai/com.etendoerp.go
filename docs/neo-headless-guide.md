@@ -616,8 +616,10 @@ El router MCP normaliza estos valores a los parametros que espera Classic:
 `C_BPartner_ID`, `C_BPartner_Location_ID`, `priceList`/`PriceList`/`M_PriceList_ID`,
 `isSOTrx`/`IsSOTrx`, `DateInvoiced` y `DateOrdered`. Las fechas ISO
 `YYYY-MM-DD` se convierten a `DD-MM-YYYY` porque varias validaciones Classic las
-consumen con ese formato. Si no se envia `isSOTrx`, se deriva desde la ventana y
-tambien se inyecta `isCustomer=Y` o `isVendor=Y` para selectors de terceros.
+consumen con ese formato. Si no se envia `isSOTrx`, se deriva desde la ventana.
+Tambien se inyecta `isCustomer=Y` o `isVendor=Y` para selectors de terceros si se
+envio `isSOTrx` o si la tabla tiene la columna `IsSOTrx` (pedidos, facturas,
+albaranes); un asiento o un pago lista todos los terceros (ETP-6510).
 
 Cuando el selector devuelve cero resultados, la respuesta MCP puede incluir
 `diagnostics.missingContext` con los parametros recomendados para reintentar la
@@ -940,9 +942,9 @@ El `recordId` de la URL se inyecta automaticamente como `inpRecordId` en los par
 >   en runtime por Etendo Go.
 >
 > **Comportamiento actual (NEO-native-handlers-only):** un spec `R` es invocable solo si
-> esta respaldado por un `NeoHandler` (bean CDI por `ETGO_SF_ENTITY.Java_Qualifier`) que
-> devuelve datos en JSON. Handlers disponibles: `agingReportHandler` (`aging-receivable`),
-> `inventoryStockReportHandler` (`inventory-stock-report`), `taxReportHandler`
+> esta respaldado por un `NeoHandler` (por `@NeoExtension(spec, entity)` o, legado, por `ETGO_SF_ENTITY.Java_Qualifier` + `@Named`) que
+> devuelve datos en JSON. Handlers disponibles: `AgingReportHandler` (`aging-receivable`) y `AgingPayableReportHandler` (`aging-payable`), ambos por `@NeoExtension` desde ETP-6741,
+> `InventoryStockReportHandler` (`inventory-stock-report`, por `@NeoExtension` desde ETP-6711), `TaxReportHandler` (por `@NeoExtension` desde ETP-6618)
 > (`tax-report`). Un `R` **sin** handler NEO-native no es invocable: GET y POST devuelven
 > **HTTP 200** con `{name, type:"report", callable:false, status:"not_configured_for_report_generation", message}`,
 > identico a `etendo_discover` y a la herramienta de reporte de MCP. La integracion de jsreport
@@ -1164,8 +1166,8 @@ por `CallProcess` en absoluto: son servlets `ad_actionButton` classname-based (`
 procedurename IS NULL`), cuya logica de negocio real vive en un metodo privado
 `processButton(...)`.
 
-`YearCloseHandler` (`com.etendoerp.go.schemaforge.YearCloseHandler`, `JAVA_QUALIFIER =
-'year-close'`, spec `calendar`) es el primer caso de este patron en el modulo: los AD Process
+`YearCloseHandler` (`com.etendoerp.go.schemaforge.YearCloseHandler`, `@NeoExtension(spec =
+"fiscal-calendar", entity = "year")`) es el primer caso de este patron en el modulo: los AD Process
 800036/800038 ("Close Year"/"Undo Close Year", clases `CreateRegFactAcct`/`DropRegFactAcct`)
 no tienen `procedurename`, y `CallProcess.callProcess()` no tiene ninguna rama de codigo para
 processes basados en `classname` — confirmado por spike, no asumido. Ir por el propio

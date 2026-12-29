@@ -57,6 +57,18 @@ final class InvoiceInboxFailureDetail {
   static final String TOTAL_MISMATCH = "total_mismatch";
   static final String STEP_FAILED = "step_failed";
   static final String SEARCH_KEY_EXISTS = "search_key_exists";
+  /** The chosen payment term does not generate the due date of the document (ETP-6360). */
+  static final String PAYMENT_TERM_MISMATCH = "payment_term_mismatch";
+  /** The payment method is empty or no longer usable (deactivated, cannot pay, other client) (ETP-6890). */
+  static final String PAYMENT_METHOD_UNUSABLE = "payment_method_unusable";
+  /**
+   * The new vendor's address lacks what the confirm requires (ETP-6361). {@code params.fields} names
+   * the fields as the keys of {@code vendor.extracted} ({@code address}, {@code city},
+   * {@code countryName}, ...), {@code params.require} is {@code all} or {@code any}.
+   */
+  static final String VENDOR_ADDRESS_INCOMPLETE = "vendor_address_incomplete";
+  /** A step the server refused without any message: the step and the HTTP status are all there is. */
+  static final String STEP_REFUSED_STATUS = "step_refused_status";
   /** Text that arrives already built from outside: it cannot be an identifier. */
   static final String REFUSED = "refused";
 
@@ -65,6 +77,7 @@ final class InvoiceInboxFailureDetail {
   static final String STEP_HEADER = "header";
   static final String STEP_LINE = "line";
   static final String STEP_PRODUCT = "product";
+  static final String STEP_PAYMENT_TERM = "paymentTerm";
   static final String STEP_CREATION = "creation";
 
   static final String K_CODE = "code";
@@ -76,6 +89,14 @@ final class InvoiceInboxFailureDetail {
   static final String P_NAME = "name";
   static final String P_REASON = "reason";
   static final String P_MISSING = "missing";
+  static final String P_FIELDS = "fields";
+  static final String P_REQUIRE = "require";
+  /**
+   * The AD message keys ({@code AD_MESSAGE.VALUE}) the refused step or completion named, e.g.
+   * {@code PeriodNotAvailable}: a stable identity the SPA translates by, instead of the prose.
+   */
+  static final String P_MESSAGE_KEYS = "messageKeys";
+  static final String P_STATUS = "status";
   static final String P_MESSAGE = "message";
   static final String P_INVOICE = "invoice";
   static final String P_DOCUMENT = "document";
@@ -257,9 +278,34 @@ final class InvoiceInboxFailureDetail {
     return new Detail(code, map, null);
   }
 
+  /**
+   * The non-empty AD message keys of a JSON array, in order; empty for {@code null} or an empty array.
+   * The one place that reads a {@code messageKeys} array (completion, confirm, batch failures).
+   */
+  static List<String> messageKeysOf(JSONArray keys) {
+    List<String> out = new java.util.ArrayList<>();
+    for (int i = 0; keys != null && i < keys.length(); i++) {
+      String key = keys.optString(i, "");
+      if (!key.isEmpty()) {
+        out.add(key);
+      }
+    }
+    return out;
+  }
+
   /** The reason of text that arrives already built from outside (completion, preset, pipeline). */
   static Detail ofRefusal(String message) {
-    return of(REFUSED, P_MESSAGE, StringUtils.defaultString(message));
+    return ofRefusal(message, List.of());
+  }
+
+  /**
+   * The reason of built text that also names the AD message keys behind it (a period refusal names
+   * {@code PeriodNotAvailable}); the keys are what the SPA translates by, the text stays the English
+   * default. An empty list is left out of the params.
+   */
+  static Detail ofRefusal(String message, List<String> messageKeys) {
+    return of(REFUSED, P_MESSAGE, StringUtils.defaultString(message), P_MESSAGE_KEYS,
+        messageKeys == null || messageKeys.isEmpty() ? null : List.copyOf(messageKeys));
   }
 
   /**
@@ -327,11 +373,20 @@ final class InvoiceInboxFailureDetail {
       case TOTAL_MISMATCH:
         return InvoiceInboxMessages.text(InvoiceInboxMessages.CONFIRM_TOTAL_MISMATCH,
             P_INVOICE, string(params, P_INVOICE), P_DOCUMENT, string(params, P_DOCUMENT));
+      case PAYMENT_TERM_MISMATCH:
+        return InvoiceInboxMessages.text(InvoiceInboxMessages.CONFIRM_PAYMENT_TERM_MISMATCH);
+      case PAYMENT_METHOD_UNUSABLE:
+        return InvoiceInboxMessages.text(InvoiceInboxMessages.CONFIRM_PAYMENT_METHOD_UNUSABLE);
+      case VENDOR_ADDRESS_INCOMPLETE:
+        return InvoiceInboxMessages.text(InvoiceInboxMessages.VENDOR_ADDRESS_INCOMPLETE);
       case SEARCH_KEY_EXISTS:
         return stepText(params) + ": "
             + InvoiceInboxMessages.text(InvoiceInboxMessages.CONFIRM_SEARCH_KEY_EXISTS);
       case STEP_FAILED:
         return stepText(params) + ": " + string(params, P_REASON) + missingText(params);
+      case STEP_REFUSED_STATUS:
+        return "step " + string(params, P_STEP) + " was refused by the server (HTTP "
+            + string(params, P_STATUS) + ")";
       case REFUSED:
         return string(params, P_MESSAGE);
       default:
@@ -353,6 +408,8 @@ final class InvoiceInboxFailureDetail {
         return "line " + string(params, P_N);
       case STEP_PRODUCT:
         return "new product '" + string(params, P_NAME) + "'";
+      case STEP_PAYMENT_TERM:
+        return "new payment term";
       default:
         return STEP_CREATION;
     }

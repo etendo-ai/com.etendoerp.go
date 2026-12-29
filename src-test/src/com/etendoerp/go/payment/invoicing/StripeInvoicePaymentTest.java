@@ -147,6 +147,7 @@ class StripeInvoicePaymentTest {
   @Test
   void aTaxedInvoiceRecordsItsBaseBreakdownAndBillingDetails() throws Exception {
     JSONObject invoice = currentInvoice("subscription_create", 3_025)
+        .put("automatic_tax", new JSONObject().put("enabled", true).put("status", "complete"))
         .put("subtotal", 2_500).put("total_excluding_tax", 2_500)
         .put("total_taxes", new JSONArray("[{\"amount\":525,\"taxable_amount\":2500,"
             + "\"taxability_reason\":\"standard_rated\",\"tax_behavior\":\"exclusive\","
@@ -179,6 +180,31 @@ class StripeInvoicePaymentTest {
     assertEquals("Madrid", billing.getString("city"));
     assertEquals("M", billing.getString("region"));
     assertEquals("ES", billing.getString("countryCode"));
+  }
+
+  /**
+   * Without Stripe Tax the checkout asks for no fiscal data, but Stripe still knows the cardholder
+   * and a country. They are not the party of the invoice, so the payment has no billing details.
+   */
+  @Test
+  void anInvoiceWithoutStripeTaxHasNoBillingDetails() throws Exception {
+    JSONObject invoice = currentInvoice("subscription_cycle", 2_500)
+        .put("total_excluding_tax", 2_500)
+        .put("customer_name", "Card Holder")
+        .put("customer_address", new JSONObject().put("country", "ES"));
+
+    assertUntaxed(invoice);
+    assertUntaxed(invoice.put("automatic_tax", JSONObject.NULL));
+    assertUntaxed(invoice.put("automatic_tax", new JSONObject().put("enabled", false)));
+  }
+
+  private static void assertUntaxed(JSONObject invoice) throws Exception {
+    StripeInvoicePayment payment = StripeInvoicePayment.from("invoice.paid",
+        event("invoice.paid", invoice)).orElseThrow();
+
+    assertNull(payment.billingDetails());
+    assertEquals(0, payment.taxes().length());
+    assertEquals(0, payment.amountPaid().compareTo(payment.taxBase()));
   }
 
   /** The base is after discounts: the subtotal is before them, so a coupon would overstate it. */

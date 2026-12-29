@@ -421,8 +421,9 @@ class McpDeclaredActionsTest {
       JSONObject out = McpToolRouterSupport.buildDiscoverSpec(spec, "R", null, null, null);
 
       assertTrue(out.getBoolean("callable"));
-      assertEquals(McpConstants.GENERATE_PREFIX
-          + ToolRegistry.kebabToSnake("inventory-stock-report"), out.getString("reportTool"));
+      assertEquals(McpConstants.TOOL_NEO_REPORT, out.getString("reportTool"));
+      assertEquals("inventory-stock-report",
+          out.getJSONObject("reportArguments").getString("spec"));
       assertFalse(out.has("status"));
       assertFalse(out.has("actions"));
       assertFalse(out.has("actionEntity"));
@@ -781,11 +782,11 @@ class McpDeclaredActionsTest {
           MockedStatic<NeoReportCallability> callability =
               mockStatic(NeoReportCallability.class, Mockito.CALLS_REAL_METHODS)) {
         java.lang.reflect.Method handleReport = McpToolRouter.class
-            .getDeclaredMethod("handleReport", String.class, JSONObject.class);
+            .getDeclaredMethod("handleReport", String.class, JSONObject.class, boolean.class);
         handleReport.setAccessible(true);
 
         JSONObject result = (JSONObject) handleReport.invoke(new McpToolRouter(), pair.spec(),
-            new JSONObject());
+            new JSONObject(), true);
 
         JSONObject body = new JSONObject(
             result.getJSONArray("content").getJSONObject(0).getString("text"));

@@ -57,7 +57,10 @@ ETGO_SIGNUP_API_KEYS=web:<sha256 hex>,crm:<sha256 hex>,agent:<sha256 hex>
 There is no CORS: the API is server to server.
 
 Out of this version, decided 2026-10-21: captcha, rate limiting, and hiding whether an address is
-already registered (the caller is told, `EMAIL_ALREADY_REGISTERED`).
+already registered (the caller is told, `EMAIL_ALREADY_REGISTERED`). That is acceptable here because
+this API sits behind an API key and is server to server. The public app registration
+(`POST /sws/go/session/register` and `/register`) does not tell: it answers the same `202` for every
+address (ETP-6782).
 
 ## Base URL
 
@@ -245,6 +248,78 @@ member). An unknown group is `404 GROUP_NOT_FOUND`, an unknown or inactive accou
 `404 ACCOUNT_NOT_FOUND`. A membership deactivated in Classic counts as none, and `PUT` reactivates
 it.
 
+## Extended access (ETP-6515)
+
+For internal environments (QA, demos for sales) that must not be blocked for not paying, and for
+creating a productive environment without a card. Only for accounts whose email is in one of the
+internal domains (`etendo.go.access.grant.allowedDomains`, default
+`smfconsulting.es,etendo.software,etendo.ai`, exact match) and already verified; checked when the
+access is granted and again when it is used. The same rules apply in Classic (window *Etendo GO
+Accounts*, tab *Extended Access*), which edits the same table, `ETGO_ENV_ACCESS_GRANT`.
+
+- **Extended access**: while it lasts, a productive environment is allowed whatever its subscription
+  says, for old environments (no subscription row, the R37 backfill not run yet) and new ones alike.
+  Dates are calendar days in UTC and **included**: access granted until `2026-12-31` ends at
+  `2027-01-01T00:00:00Z`. It never replaces membership: a user still has to belong to the
+  environment.
+- **Pass**: an extended access with no environment yet. The account's next purchase (`/upgrade`) does
+  not go to Stripe: the purchase is recorded as paid, the browser is sent straight to the success
+  page, and the environment it creates gets the pass as its extended access. Its subscription row
+  opens `canceled`, so once the extended access ends the environment is blocked like any unpaid one.
+  A purchase made with a pass does not count as the account having paid: the free trial is still offered.
+  **Known limit:** when the account already has an unpaid Stripe purchase under the same company
+  name, the checkout resumes that purchase and the pass is not used. Cancel the pending purchase,
+  or buy under another company name.
+- **Not shown in the app.** The billing section (*My companies* → subscription) does not mention
+  the extended access: such an environment reads as having no subscription. Deliberate for now, since
+  only internal accounts get it (decided 2026-12-01); the operator sees it in Classic and in
+  `GET /accounts/{id}/environments`.
+
+`grantedUntil` is optional everywhere: **30 days from today** when left out. No reason or grantor is
+recorded: the feature is internal-only (decided 2026-12-01).
+
+### `GET /accounts?email=qa@etendo.ai`
+
+`200 { accountId, email }` for the active account with that email, whichever way it was created;
+`404 ACCOUNT_NOT_FOUND` otherwise.
+
+### `GET /accounts/{id}/environments`
+
+The environments the account **owns** (an invited account sees none of its hosts'): its productive
+ones, old and new, then its running demos, with their access today:
+
+```json
+{ "accountId": "…",
+  "environments": [
+    { "clientId": "…", "name": "QA Prod", "type": "productive", "origin": "legacy",
+      "subscriptionStatus": "EXPIRED", "accessState": "ALLOWED",
+      "accessGrant": { "grantedUntil": "2026-12-31" }, "demoExpiresAt": null },
+    { "clientId": "…", "name": "QA Demo", "type": "demo", "origin": null,
+      "subscriptionStatus": "NONE", "accessState": "ALLOWED",
+      "accessGrant": null, "demoExpiresAt": "2026-12-20" } ],
+  "accessPass": null }
+```
+
+`type` is `productive` or `demo`. For a productive environment, `origin` is `subscription` when it
+has a subscription row and `legacy` when it predates them. A demo has no extended access: its
+`demoExpiresAt` is the day it expires, as [`PATCH /accounts/{id}`](#patch-accountsid-demo-expiry)
+reports and moves it (its access ends at the start of that day, in UTC; that date is the account's,
+shared by every demo it owns). `accessState` is the access check's decision for a member
+(`ALLOWED`, `SUBSCRIPTION_REQUIRED`, `DEMO_TRIAL_EXPIRED`, …); it does not apply the
+`environment-access-enforcement-off` switch.
+
+### `PUT /accounts/{id}/access-grants/{clientId}` and `DELETE …`
+
+Body (optional): `{ "grantedUntil": "YYYY-MM-DD" }`. `PUT` extends the access, or moves the
+date of the active one (an environment has one). `DELETE` deactivates it and keeps it as history; idempotent. Both answer
+`200 { accountId, clientId, accessGrant, changed }`.
+
+### `PUT /accounts/{id}/access-pass` and `DELETE …`
+
+Same body and answer, with `clientId: null`. One pending pass per account: `PUT` again moves its
+date. A pass already used by a purchase is that environment's extended access, revoked through
+`access-grants`.
+
 ## `POST /accounts/{id}/login-link`
 
 Body (optional): `{ "sendEmail": false, "language": "es_ES" }`. Answers `200`:
@@ -269,6 +344,39 @@ Runs a `failed` environment creation again: `202 { accountId, status: "provision
 state is `409 RETRY_NOT_ALLOWED`. The onboarding resumes a half-built client by its provisioning
 name, so a retry does not create a second one.
 
+## `POST /accounts/{id}/demo/replace` (ETP-6861)
+
+Replaces the account's demo with a new one, created in the background exactly as `POST /accounts`
+creates the first. Built for the KPI CI, which needs a fresh environment for every official run; any
+internal test account can use it. Answers `202 { accountId, status: "provisioning" }`; poll
+`GET /accounts/{id}` until `ready`, then ask for a `login-link` (it opens the new demo).
+
+Body (optional): `{ "companyName": "CI 2026-12-21", "includeSampleData": false }`. A field left out
+keeps the account's current value; country, currency, language and tax id are always the current
+ones.
+
+- **Only named channels.** `etendo.go.signup.replaceDemo.channels` (`ETGO_SIGNUP_REPLACE_DEMO_CHANNELS`)
+  lists the channels whose key may call it, comma-separated, e.g. `ci`; any other channel gets
+  `403 CHANNEL_NOT_ALLOWED`. **Unset, it is `agent`** — temporary, so the KPI CI can use the
+  `agent` key until production has a `ci` key; setting the property overrides it, and the default
+  goes back to none (no channel) once `ci` exists.
+- **Only internal accounts created by this API.** The email must be in the internal domains
+  (`etendo.go.access.grant.allowedDomains`, the extended-access list; `403 DOMAIN_NOT_ALLOWED`) and
+  verified, i.e. a login link was used once (`409 EMAIL_NOT_VERIFIED`).
+- **Only the demo, nothing else.** The account's environments must be exactly its demo: a
+  productive one, an invitation into another environment or a second demo is
+  `409 ACCOUNT_HAS_OTHER_ENVIRONMENTS`, never guessed at.
+- **The old demo stays until the new one is ready.** The creation leaves the old demo out of what
+  the account owns, so the paywall treats it as the account's only free demo. Once the new demo is
+  the account's environment, the old one's client is deactivated: it disappears from what the
+  account owns and enters, and its data stays for a later purge.
+- **A failure keeps the old demo.** The account is `failed` with the reason, still pointing at the
+  old demo, and `retry` runs the replacement again.
+- `409 PROVISIONING_IN_PROGRESS` while an environment is being created; `409 ENVIRONMENT_NOT_READY`
+  when the last creation failed (use `retry`).
+- A retired demo that cannot be deactivated is logged as an error and leaves the account on its new
+  demo with two environments, so the next replacement is refused until someone deactivates it.
+
 ## Errors
 
 ```json
@@ -289,21 +397,39 @@ are the contract: never rename one.
 | 400 | `INVALID_TAX_ID_CHECK_DIGIT` | `taxId` | check digit mismatch |
 | 400 | `INVALID_HUBSPOT_DEAL_ID` | `hubspotDealId` | not the id of a HubSpot deal (digits only, ≤ 30) |
 | 400 | `RESERVED_COMPANY_NAME` | `companyName` | the name of a client still being provisioned |
-| 400 | `INVALID_DATE` | `demoExpiresAt` | not a `YYYY-MM-DD` calendar date |
+| 400 | `INVALID_DATE` | `demoExpiresAt`, `grantedUntil` | not a `YYYY-MM-DD` calendar date, or a `grantedUntil` before today |
 | 400 | `INVALID_GROUP_KEY` | `key` | not a valid group key |
 | 401 | `INVALID_API_KEY` | — | missing or unknown `X-Api-Key` |
+| 403 | `DOMAIN_NOT_ALLOWED` | — | extended access, or a demo replacement, for an account outside the internal domains |
+| 403 | `CHANNEL_NOT_ALLOWED` | — | demo replacement with a key whose channel is not in `etendo.go.signup.replaceDemo.channels` |
 | 404 | `ACCOUNT_NOT_FOUND` | — | no account created through this API has that id (`PATCH` and group membership: no active account has it) |
 | 404 | `GROUP_NOT_FOUND` | — | no group has that key |
 | 404 | `NOT_FOUND` | — | unknown path |
 | 405 | `METHOD_NOT_ALLOWED` | — | wrong method for the path |
 | 409 | `EMAIL_ALREADY_REGISTERED` | `email` | the address already has an account |
 | 409 | `EMAIL_PENDING_VERIFICATION` | `email` | the address has an app account still waiting for its confirmation |
-| 409 | `ENVIRONMENT_NOT_READY` | — | login link before the environment is ready |
+| 409 | `EMAIL_NOT_VERIFIED` | — | extended access, or a demo replacement, for an account that has not verified its email |
+| 409 | `PROVISIONING_IN_PROGRESS` | — | demo replacement while an environment is being created |
+| 409 | `ACCOUNT_HAS_OTHER_ENVIRONMENTS` | — | demo replacement of an account that has environments besides its demo |
+| 409 | `NOT_OWNED_PRODUCTIVE` | — | the environment is not an active productive environment the account owns |
+| 409 | `PASS_ALREADY_PENDING` | — | the account already has a pending pass |
+| 409 | `ENVIRONMENT_NOT_READY` | — | login link before the environment is ready; demo replacement after a failed creation |
 | 409 | `RETRY_NOT_ALLOWED` | — | retry of a creation that did not fail |
 | 409 | `ACCOUNT_HAS_NO_DEMO` | — | demo expiry of an account that owns no running demo |
 | 409 | `GROUP_ALREADY_EXISTS` | `key` | a group with that key exists |
 | 503 | `LOGIN_LINK_UNAVAILABLE` | — | the server has no `etendo.go.app.baseUrl` |
 | 500 | `SIGNUP_SERVER_ERROR` | — | anything else; retry later |
+
+**Diagnosing a `SIGNUP_SERVER_ERROR`.** The answer never carries the cause; the server log does, in
+one `ERROR` line of `SignupApiServlet` that is enough without its stack trace (ETP-6959):
+
+```
+Signup request failed: method=POST route=/accounts/{id}/retry channel=web exception=<class> rootCause=<class> at=SignupAccountService.retry:214
+```
+
+`at` is the innermost Etendo module call of the root cause. The line has no ids, body, query string
+or exception message, because they can carry personal data; the message is only in the stack trace
+that follows it.
 
 ## The login link
 
@@ -312,6 +438,8 @@ are the contract: never rename one.
   "Enter Etendo" button.
 - **What the click does.** It calls `POST /sws/go/session/link {token}`, which:
   - spends the link (`LOGIN_LINK_INVALID` on reuse or after expiry);
+  - when the link is the token of the welcome/resend mail, also spends its email-verification copy,
+    so `POST /sws/go/verify-email` refuses it afterwards (`EMAIL_VERIFY_INVALID`, ETP-6791);
   - confirms the address, because receiving the link proved it;
   - opens a cookie session with `AUTH_METHOD = 'link'`;
   - answers like `POST /session`, plus `environment.userId`.
@@ -341,7 +469,8 @@ Groups (ETP-6223): `ETGO_GROUP` (`VALUE` = the key, unique; `NAME`; `DESCRIPTION
 (one row per account and group, unique per pair, deleted with either side).
 
 The company data travels as the account's `ONBOARDING_DRAFT` until the environment exists, so a
-retry finds it. The onboarding clears the draft on success.
+retry finds it. The onboarding clears the draft on success, except for a signup account of an
+internal domain: `demo/replace` builds each new environment from it, so it must survive.
 
 ## Operations
 

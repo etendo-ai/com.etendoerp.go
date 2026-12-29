@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+  <database name="MODIFIED TABLE C_ELEMENTVALUE">
+    <table name="C_ELEMENTVALUE" primaryKey="C_ELEMENTVALUE_KEY">
+      <index name="EM_ETGO_ELEMVAL_CLI_VAL_IDX" unique="false">
+        <index-column name="AD_CLIENT_ID"/>
+        <index-column name="VALUE"/>
+      </index>
+    </table>
+  </database>

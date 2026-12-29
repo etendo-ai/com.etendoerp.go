@@ -47,7 +47,7 @@ public class ReturnReceiptPrintableData extends MovementPrintableData {
   }
 
   @Override
-  String headerEntity() {
+  public String headerEntity() {
     return "returnMaterialReceipt";
   }
 

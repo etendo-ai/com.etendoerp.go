@@ -22,10 +22,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -34,9 +34,9 @@ import java.io.PrintWriter;
 import java.io.StringReader;
 import java.io.StringWriter;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 import javax.servlet.http.HttpServletRequest;
@@ -48,24 +48,28 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
-import org.openbravo.base.provider.OBProvider;
-import org.openbravo.base.structure.BaseOBObject;
-import org.openbravo.dal.core.OBContext;
-import org.openbravo.dal.service.OBCriteria;
-import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.enterprise.Organization;
 
+import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.schemaforge.data.Account;
 import com.etendoerp.go.schemaforge.data.SupportConversation;
 import com.etendoerp.go.schemaforge.data.SupportMessage;
 
 /**
- * Tests for {@link SupportJiraWebhookHandler}.
+ * Tests for {@link SupportJiraWebhookHandler}. Persistence goes through a mocked
+ * {@link SupportConversationStore}, so no test touches the DAL or its statics.
+ *
+ * @covers com.etendoerp.go.support.SupportJiraWebhookHandler
+ * @covers com.etendoerp.go.support.SupportAdfAttachmentCorrelator
  */
 class SupportJiraWebhookHandlerTest {
 
   private static final String IGNORED_BODY = "{\"status\":\"ignored\"}";
+
+  /** Unstubbed lookups answer {@code null} and unstubbed lists answer empty, as an empty table would. */
+  private final SupportConversationStore store = mock(SupportConversationStore.class);
 
   private static HttpServletResponse mockResponse(StringWriter capture) throws Exception {
     HttpServletResponse response = mock(HttpServletResponse.class);
@@ -73,16 +77,26 @@ class SupportJiraWebhookHandlerTest {
     return response;
   }
 
+  /** The webhook secret the tests configure; the requests carry it (an empty setting rejects every caller). */
+  private static final String TEST_SECRET = "test-webhook-secret";
+  private String previousSecret;
+
+  @org.junit.jupiter.api.BeforeEach
+  void configureWebhookSecret() {
+    previousSecret = SupportConversationsServlet.webhookSecret;
+    SupportConversationsServlet.webhookSecret = TEST_SECRET;
+  }
+
+  @org.junit.jupiter.api.AfterEach
+  void restoreWebhookSecret() {
+    SupportConversationsServlet.webhookSecret = previousSecret;
+  }
+
   private static HttpServletRequest mockRequestWithBody(String body) throws Exception {
     HttpServletRequest request = mock(HttpServletRequest.class);
     when(request.getReader()).thenReturn(new BufferedReader(new StringReader(body == null ? "" : body)));
+    when(request.getHeader("X-Webhook-Secret")).thenReturn(TEST_SECRET);
     return request;
-  }
-
-  private static OBDal mockObDal(MockedStatic<OBDal> dalMock) {
-    OBDal obDal = mock(OBDal.class);
-    dalMock.when(OBDal::getInstance).thenReturn(obDal);
-    return obDal;
   }
 
   private static SupportConversation mockConversation(String id) {
@@ -93,14 +107,17 @@ class SupportJiraWebhookHandlerTest {
     return conv;
   }
 
-  @SuppressWarnings("unchecked")
-  private static <T extends BaseOBObject> void mockCriteria(OBDal obDal, Class<T> clazz, List<T> results) {
-    OBCriteria<T> crit = mock(OBCriteria.class);
-    when(obDal.createCriteria(clazz)).thenReturn(crit);
-    when(crit.add(any())).thenReturn(crit);
-    when(crit.setMaxResults(anyInt())).thenReturn(crit);
-    when(crit.list()).thenReturn(results);
-    when(crit.uniqueResult()).thenReturn(results.isEmpty() ? null : results.get(0));
+  /** Stubs what {@code storeJiraWebhookComment} reads to persist a comment: {@code conv} linked to
+   * {@code jiraKey}, no message stored yet for the external id (the store answers {@code null}
+   * unstubbed), the system user, and the conversation re-read by id by {@code updateConvSummary}.
+   * Returns the new message the handler fills in, so callers can verify what was set on it. */
+  private SupportMessage stubPersistence(SupportConversation conv, String jiraKey) {
+    when(store.findConversationByJiraKey(jiraKey)).thenReturn(conv);
+    when(store.findUser(SupportConversationsServlet.SYSTEM_USER_ID)).thenReturn(mock(User.class));
+    when(store.findConversation(conv.getId())).thenReturn(conv);
+    SupportMessage msg = mock(SupportMessage.class);
+    when(store.newMessage()).thenReturn(msg);
+    return msg;
   }
 
   // -------------------------------------------------------------------------
@@ -396,7 +413,7 @@ class SupportJiraWebhookHandlerTest {
       JSONObject body = new JSONObject();
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseStandardJiraWebhook(response, body);
+          SupportJiraWebhookHandler.parseStandardJiraWebhook(store, response, body);
 
       assertNull(result);
       assertEquals(IGNORED_BODY, capture.toString());
@@ -410,7 +427,7 @@ class SupportJiraWebhookHandlerTest {
       JSONObject body = new JSONObject().put("issue", new JSONObject().put("key", ""));
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseStandardJiraWebhook(response, body);
+          SupportJiraWebhookHandler.parseStandardJiraWebhook(store, response, body);
 
       assertNull(result);
       assertEquals(IGNORED_BODY, capture.toString());
@@ -424,7 +441,7 @@ class SupportJiraWebhookHandlerTest {
       JSONObject body = new JSONObject().put("issue", new JSONObject().put("key", "SUP-1"));
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseStandardJiraWebhook(response, body);
+          SupportJiraWebhookHandler.parseStandardJiraWebhook(store, response, body);
 
       assertNull(result);
       assertEquals(IGNORED_BODY, capture.toString());
@@ -441,7 +458,7 @@ class SupportJiraWebhookHandlerTest {
           .put("comment", comment);
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseStandardJiraWebhook(response, body);
+          SupportJiraWebhookHandler.parseStandardJiraWebhook(store, response, body);
 
       assertNull(result);
       assertEquals("{\"status\":\"skipped_internal\"}", capture.toString());
@@ -463,7 +480,7 @@ class SupportJiraWebhookHandlerTest {
           .put("comment", comment);
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseStandardJiraWebhook(response, body);
+          SupportJiraWebhookHandler.parseStandardJiraWebhook(store, response, body);
 
       assertNotNull(result);
       assertEquals("SUP-7", result.jiraKey);
@@ -489,7 +506,7 @@ class SupportJiraWebhookHandlerTest {
           .put("comment", comment);
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseStandardJiraWebhook(response, body);
+          SupportJiraWebhookHandler.parseStandardJiraWebhook(store, response, body);
 
       assertNotNull(result);
       assertEquals("acc-123", result.authorAccountId);
@@ -507,7 +524,7 @@ class SupportJiraWebhookHandlerTest {
           .put("comment", comment);
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseStandardJiraWebhook(response, body);
+          SupportJiraWebhookHandler.parseStandardJiraWebhook(store, response, body);
 
       assertNotNull(result);
       assertEquals("", result.authorAccountId);
@@ -523,7 +540,7 @@ class SupportJiraWebhookHandlerTest {
           .put("comment", comment);
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseStandardJiraWebhook(response, body);
+          SupportJiraWebhookHandler.parseStandardJiraWebhook(store, response, body);
 
       assertNotNull(result);
       assertNotNull(result.commentId);
@@ -540,7 +557,7 @@ class SupportJiraWebhookHandlerTest {
           .put("comment", comment);
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseStandardJiraWebhook(response, body);
+          SupportJiraWebhookHandler.parseStandardJiraWebhook(store, response, body);
 
       assertNotNull(result);
       assertEquals("Agente de soporte", result.authorName);
@@ -563,7 +580,7 @@ class SupportJiraWebhookHandlerTest {
           .put("comment", comment);
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseStandardJiraWebhook(response, body);
+          SupportJiraWebhookHandler.parseStandardJiraWebhook(store, response, body);
 
       assertNotNull(result);
       assertTrue(result.text.contains("!Captura desde 2026-07-15 13-21-04.png"));
@@ -587,7 +604,7 @@ class SupportJiraWebhookHandlerTest {
       JSONObject issue = new JSONObject();
       JSONObject body = new JSONObject();
 
-      SupportJiraWebhookHandler.handleJiraNonCommentEvent(response, issue, body, "SUP-1");
+      SupportJiraWebhookHandler.handleJiraNonCommentEvent(store, response, issue, body, "SUP-1");
 
       assertEquals(IGNORED_BODY, capture.toString());
     }
@@ -605,16 +622,17 @@ class SupportJiraWebhookHandlerTest {
       // isBotEmail only recognizes the DEDICATED bot-email property (never the API-auth
       // username — see isBotEmail's javadoc for why) — configure it explicitly and restore
       // afterward.
+      SupportConversation conv = mockConversation("conv-1");
+      when(store.listConversationsByJiraKey("SUP-1")).thenReturn(List.of(conv));
       System.setProperty(JiraConfig.PROP_BOT_EMAIL, "info@smfconsulting.es");
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        mockCriteria(obDal, SupportConversation.class, List.of(mockConversation("conv-1")));
-
-        SupportJiraWebhookHandler.handleJiraNonCommentEvent(response, issue, body, "SUP-1");
+      try {
+        SupportJiraWebhookHandler.handleJiraNonCommentEvent(store, response, issue, body, "SUP-1");
       } finally {
         System.clearProperty(JiraConfig.PROP_BOT_EMAIL);
       }
+
+      verify(conv).setHumanTakeover(false);
+      verify(store).saveConversation(conv);
 
       assertTrue(capture.toString().contains("\"status\":\"ok\""));
       assertTrue(capture.toString().contains("SUP-1"));
@@ -635,13 +653,12 @@ class SupportJiraWebhookHandlerTest {
       JSONObject issue = new JSONObject().put("fields", fields);
       JSONObject body = new JSONObject();
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        mockCriteria(obDal, SupportConversation.class, List.of(mockConversation("conv-1")));
+      SupportConversation conv = mockConversation("conv-1");
+      when(store.listConversationsByJiraKey("SUP-1")).thenReturn(List.of(conv));
 
-        SupportJiraWebhookHandler.handleJiraNonCommentEvent(response, issue, body, "SUP-1");
-      }
+      SupportJiraWebhookHandler.handleJiraNonCommentEvent(store, response, issue, body, "SUP-1");
+
+      verify(conv).setHumanTakeover(false);
 
       assertTrue(capture.toString().contains("\"status\":\"ok\""));
       assertTrue(capture.toString().contains("SUP-1"));
@@ -658,13 +675,7 @@ class SupportJiraWebhookHandlerTest {
       JSONObject changelog = new JSONObject().put("items", items);
       JSONObject body = new JSONObject().put("changelog", changelog);
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        mockCriteria(obDal, SupportConversation.class, Collections.emptyList()); // no matching conversation
-
-        SupportJiraWebhookHandler.handleJiraNonCommentEvent(response, issue, body, "SUP-2");
-      }
+      SupportJiraWebhookHandler.handleJiraNonCommentEvent(store, response, issue, body, "SUP-2");
 
       assertTrue(capture.toString().contains("no_conversation"));
     }
@@ -679,7 +690,7 @@ class SupportJiraWebhookHandlerTest {
       JSONObject issue = new JSONObject().put("fields", fields);
       JSONObject body = new JSONObject();
 
-      SupportJiraWebhookHandler.handleJiraNonCommentEvent(response, issue, body, "SUP-3");
+      SupportJiraWebhookHandler.handleJiraNonCommentEvent(store, response, issue, body, "SUP-3");
 
       assertEquals(IGNORED_BODY, capture.toString());
     }
@@ -699,15 +710,15 @@ class SupportJiraWebhookHandlerTest {
       StringWriter capture = new StringWriter();
       HttpServletResponse response = mockResponse(capture);
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        mockCriteria(obDal, SupportConversation.class, List.of(mockConversation("conv-1")));
+      SupportConversation conv = mockConversation("conv-1");
+      when(store.listConversationsByJiraKey("SUP-1")).thenReturn(List.of(conv));
 
-        SupportJiraWebhookHandler.handleAssigneeReset(response, "SUP-1");
-      }
+      SupportJiraWebhookHandler.handleAssigneeReset(store, response, "SUP-1");
 
       assertTrue(capture.toString().contains("\"status\":\"ok\""));
+      verify(conv).setHumanTakeover(false);
+      verify(store).saveConversation(conv);
+      verify(store).restorePreviousMode();
     }
 
     @Test
@@ -716,14 +727,12 @@ class SupportJiraWebhookHandlerTest {
       StringWriter capture = new StringWriter();
       HttpServletResponse response = mockResponse(capture);
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        dalMock.when(OBDal::getInstance).thenThrow(new RuntimeException("db down"));
+      when(store.listConversationsByJiraKey("SUP-1")).thenThrow(new RuntimeException("db down"));
 
-        SupportJiraWebhookHandler.handleAssigneeReset(response, "SUP-1");
-      }
+      SupportJiraWebhookHandler.handleAssigneeReset(store, response, "SUP-1");
 
       verify(response).setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+      verify(store).restorePreviousMode();
     }
 
     @Test
@@ -732,13 +741,7 @@ class SupportJiraWebhookHandlerTest {
       StringWriter capture = new StringWriter();
       HttpServletResponse response = mockResponse(capture);
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        mockCriteria(obDal, SupportConversation.class, Collections.emptyList());
-
-        SupportJiraWebhookHandler.handleTicketClosed(response, "SUP-4");
-      }
+      SupportJiraWebhookHandler.handleTicketClosed(store, response, "SUP-4");
 
       assertTrue(capture.toString().contains("no_conversation"));
     }
@@ -749,14 +752,14 @@ class SupportJiraWebhookHandlerTest {
       StringWriter capture = new StringWriter();
       HttpServletResponse response = mockResponse(capture);
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        mockCriteria(obDal, SupportConversation.class, List.of(mockConversation("conv-99")));
+      SupportConversation conv = mockConversation("conv-99");
+      when(store.findConversationByJiraKey("SUP-5")).thenReturn(conv);
 
-        SupportJiraWebhookHandler.handleTicketClosed(response, "SUP-5");
-      }
+      SupportJiraWebhookHandler.handleTicketClosed(store, response, "SUP-5");
 
+      verify(conv).setStatus("closed");
+      verify(conv).setUnread(true);
+      verify(store).saveConversation(conv);
       assertTrue(capture.toString().contains("conv-99"));
       assertTrue(capture.toString().contains("\"status\":\"ok\""));
     }
@@ -767,14 +770,12 @@ class SupportJiraWebhookHandlerTest {
       StringWriter capture = new StringWriter();
       HttpServletResponse response = mockResponse(capture);
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        dalMock.when(OBDal::getInstance).thenThrow(new RuntimeException("db down"));
+      when(store.findConversationByJiraKey("SUP-6")).thenThrow(new RuntimeException("db down"));
 
-        SupportJiraWebhookHandler.handleTicketClosed(response, "SUP-6");
-      }
+      SupportJiraWebhookHandler.handleTicketClosed(store, response, "SUP-6");
 
       verify(response).setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+      verify(store).restorePreviousMode();
     }
   }
 
@@ -794,7 +795,7 @@ class SupportJiraWebhookHandlerTest {
       HttpServletRequest request = mock(HttpServletRequest.class);
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseAutomationJiraWebhook(request, response);
+          SupportJiraWebhookHandler.parseAutomationJiraWebhook(store, request, response);
 
       assertNull(result);
       assertEquals("{\"status\":\"ignored_no_key\"}", capture.toString());
@@ -813,19 +814,18 @@ class SupportJiraWebhookHandlerTest {
       // isBotEmail only recognizes the DEDICATED bot-email property (never the API-auth
       // username — see isBotEmail's javadoc for why) — configure it explicitly and restore
       // afterward.
+      SupportConversation conv = mockConversation("conv-1");
+      when(store.listConversationsByJiraKey("SUP-10")).thenReturn(List.of(conv));
       System.setProperty(JiraConfig.PROP_BOT_EMAIL, "info@smfconsulting.es");
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        mockCriteria(obDal, SupportConversation.class, List.of(mockConversation("conv-1")));
-
-        SupportJiraWebhookHandler.JiraWebhookComment result =
-            SupportJiraWebhookHandler.parseAutomationJiraWebhook(request, response);
-
-        assertNull(result);
+      SupportJiraWebhookHandler.JiraWebhookComment result;
+      try {
+        result = SupportJiraWebhookHandler.parseAutomationJiraWebhook(store, request, response);
       } finally {
         System.clearProperty(JiraConfig.PROP_BOT_EMAIL);
       }
+
+      assertNull(result);
+      verify(conv).setHumanTakeover(false);
       assertTrue(capture.toString().contains("\"status\":\"ok\""));
     }
 
@@ -840,16 +840,14 @@ class SupportJiraWebhookHandlerTest {
       when(request.getParameter("action")).thenReturn("assignee_reset");
       when(request.getParameter("authorName")).thenReturn("Information Etendo");
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        mockCriteria(obDal, SupportConversation.class, List.of(mockConversation("conv-1")));
+      SupportConversation conv = mockConversation("conv-1");
+      when(store.listConversationsByJiraKey("SUP-11")).thenReturn(List.of(conv));
 
-        SupportJiraWebhookHandler.JiraWebhookComment result =
-            SupportJiraWebhookHandler.parseAutomationJiraWebhook(request, response);
+      SupportJiraWebhookHandler.JiraWebhookComment result =
+          SupportJiraWebhookHandler.parseAutomationJiraWebhook(store, request, response);
 
-        assertNull(result);
-      }
+      assertNull(result);
+      verify(conv).setHumanTakeover(false);
       assertTrue(capture.toString().contains("\"status\":\"ok\""));
     }
 
@@ -864,7 +862,7 @@ class SupportJiraWebhookHandlerTest {
       when(request.getParameter("authorEmail")).thenReturn("someone@example.com");
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseAutomationJiraWebhook(request, response);
+          SupportJiraWebhookHandler.parseAutomationJiraWebhook(store, request, response);
 
       assertNull(result);
       assertEquals("{\"status\":\"ignored_not_bot\"}", capture.toString());
@@ -879,16 +877,10 @@ class SupportJiraWebhookHandlerTest {
       when(request.getParameter("issueKey")).thenReturn("SUP-12");
       when(request.getParameter("action")).thenReturn("ticket_closed");
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        mockCriteria(obDal, SupportConversation.class, Collections.emptyList());
+      SupportJiraWebhookHandler.JiraWebhookComment result =
+          SupportJiraWebhookHandler.parseAutomationJiraWebhook(store, request, response);
 
-        SupportJiraWebhookHandler.JiraWebhookComment result =
-            SupportJiraWebhookHandler.parseAutomationJiraWebhook(request, response);
-
-        assertNull(result);
-      }
+      assertNull(result);
       assertTrue(capture.toString().contains("no_conversation"));
     }
 
@@ -904,7 +896,7 @@ class SupportJiraWebhookHandlerTest {
       when(request.getParameter("commentText")).thenReturn("Hello from automation");
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseAutomationJiraWebhook(request, response);
+          SupportJiraWebhookHandler.parseAutomationJiraWebhook(store, request, response);
 
       assertNotNull(result);
       assertEquals("SUP-13", result.jiraKey);
@@ -922,7 +914,7 @@ class SupportJiraWebhookHandlerTest {
       when(request.getParameter("issueKey")).thenReturn("SUP-14");
 
       SupportJiraWebhookHandler.JiraWebhookComment result =
-          SupportJiraWebhookHandler.parseAutomationJiraWebhook(request, response);
+          SupportJiraWebhookHandler.parseAutomationJiraWebhook(store, request, response);
 
       assertNotNull(result);
       assertEquals("SUP-14", result.jiraKey);
@@ -1352,7 +1344,7 @@ class SupportJiraWebhookHandlerTest {
       JSONObject comment = new JSONObject().put("body", body);
 
       SupportJiraWebhookHandler.ResolvedAttachments result =
-          SupportJiraWebhookHandler.resolveCommentAttachments("SUP-1", comment);
+          SupportJiraWebhookHandler.resolveCommentAttachments(store, "SUP-1", comment);
 
       assertNull(result.attachments);
       assertTrue(result.resolvedWikiMarkupTokens.isEmpty());
@@ -1367,7 +1359,7 @@ class SupportJiraWebhookHandlerTest {
       JSONObject comment = new JSONObject().put("body", body);
 
       SupportJiraWebhookHandler.ResolvedAttachments result =
-          SupportJiraWebhookHandler.resolveCommentAttachments("SUP-2", comment);
+          SupportJiraWebhookHandler.resolveCommentAttachments(store, "SUP-2", comment);
 
       assertNull(result.attachments);
       assertTrue(result.resolvedWikiMarkupTokens.isEmpty());
@@ -1380,7 +1372,7 @@ class SupportJiraWebhookHandlerTest {
           "!screenshot.png|width=989,alt=\"screenshot.png\"!");
 
       SupportJiraWebhookHandler.ResolvedAttachments result =
-          SupportJiraWebhookHandler.resolveCommentAttachments("SUP-40", comment);
+          SupportJiraWebhookHandler.resolveCommentAttachments(store, "SUP-40", comment);
 
       assertNull(result.attachments);
       assertTrue(result.resolvedWikiMarkupTokens.isEmpty());
@@ -1393,7 +1385,7 @@ class SupportJiraWebhookHandlerTest {
       JSONObject comment = new JSONObject().put("body", "[^Hoja de cálculo sin título.xlsx]");
 
       SupportJiraWebhookHandler.ResolvedAttachments result =
-          SupportJiraWebhookHandler.resolveCommentAttachments("SUP-41", comment);
+          SupportJiraWebhookHandler.resolveCommentAttachments(store, "SUP-41", comment);
 
       assertNull(result.attachments);
       assertTrue(result.resolvedWikiMarkupTokens.isEmpty());
@@ -1732,37 +1724,28 @@ class SupportJiraWebhookHandlerTest {
     @Test
     @DisplayName("No matching conversation returns an empty set")
     void noConversation() {
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        mockCriteria(obDal, SupportConversation.class, Collections.emptyList());
+      Set<String> ids = SupportAdfAttachmentCorrelator.findAlreadyLinkedAttachmentIds(store, "SUP-30");
 
-        Set<String> ids = SupportAdfAttachmentCorrelator.findAlreadyLinkedAttachmentIds("SUP-30");
-
-        assertTrue(ids.isEmpty());
-      }
+      assertTrue(ids.isEmpty());
     }
 
     @Test
     @DisplayName("Collects attachment ids across multiple earlier messages, skipping malformed JSON")
     void collectsIdsAcrossMessages() {
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        mockCriteria(obDal, SupportConversation.class, List.of(mockConversation("conv-1")));
+      SupportConversation conv = mockConversation("conv-1");
+      when(store.findConversationByJiraKey("SUP-31")).thenReturn(conv);
 
-        SupportMessage msg1 = mock(SupportMessage.class);
-        when(msg1.getAttachments()).thenReturn("[{\"id\":\"att-1\"},{\"id\":\"att-2\"}]");
-        SupportMessage msg2 = mock(SupportMessage.class);
-        when(msg2.getAttachments()).thenReturn("not valid json");
-        SupportMessage msg3 = mock(SupportMessage.class);
-        when(msg3.getAttachments()).thenReturn("[{\"id\":\"att-3\"}]");
-        mockCriteria(obDal, SupportMessage.class, List.of(msg1, msg2, msg3));
+      SupportMessage msg1 = mock(SupportMessage.class);
+      when(msg1.getAttachments()).thenReturn("[{\"id\":\"att-1\"},{\"id\":\"att-2\"}]");
+      SupportMessage msg2 = mock(SupportMessage.class);
+      when(msg2.getAttachments()).thenReturn("not valid json");
+      SupportMessage msg3 = mock(SupportMessage.class);
+      when(msg3.getAttachments()).thenReturn("[{\"id\":\"att-3\"}]");
+      when(store.listMessagesWithAttachments("conv-1")).thenReturn(List.of(msg1, msg2, msg3));
 
-        Set<String> ids = SupportAdfAttachmentCorrelator.findAlreadyLinkedAttachmentIds("SUP-31");
+      Set<String> ids = SupportAdfAttachmentCorrelator.findAlreadyLinkedAttachmentIds(store, "SUP-31");
 
-        assertEquals(Set.of("att-1", "att-2", "att-3"), ids);
-      }
+      assertEquals(Set.of("att-1", "att-2", "att-3"), ids);
     }
   }
 
@@ -1781,7 +1764,7 @@ class SupportJiraWebhookHandlerTest {
       HttpServletResponse response = mockResponse(capture);
       HttpServletRequest request = mockRequestWithBody("");
 
-      SupportJiraWebhookHandler.handle(request, response);
+      SupportJiraWebhookHandler.handle(store, request, response);
 
       assertEquals("{\"status\":\"ignored_no_key\"}", capture.toString());
     }
@@ -1798,7 +1781,7 @@ class SupportJiraWebhookHandlerTest {
           .put("comment", comment);
       HttpServletRequest request = mockRequestWithBody(json.toString());
 
-      SupportJiraWebhookHandler.handle(request, response);
+      SupportJiraWebhookHandler.handle(store, request, response);
 
       assertTrue(capture.toString().contains("empty_body"));
     }
@@ -1816,22 +1799,15 @@ class SupportJiraWebhookHandlerTest {
           .put("comment", comment);
       HttpServletRequest request = mockRequestWithBody(json.toString());
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
-           MockedStatic<OBProvider> providerMock = mockStatic(OBProvider.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        SupportConversation conv = mockConversation("conv-77");
-        mockCriteria(obDal, SupportConversation.class, List.of(conv));
-        mockCriteria(obDal, SupportMessage.class, Collections.emptyList()); // no duplicate external_id
-        when(obDal.get(SupportConversation.class, "conv-77")).thenReturn(conv);
-        when(obDal.get(User.class, SupportConversationsServlet.SYSTEM_USER_ID)).thenReturn(mock(User.class));
+      SupportConversation conv = mockConversation("conv-77");
+      SupportMessage msg = stubPersistence(conv, "SUP-21");
 
-        OBProvider provider = mock(OBProvider.class);
-        providerMock.when(OBProvider::getInstance).thenReturn(provider);
-        when(provider.get(SupportMessage.class)).thenReturn(mock(SupportMessage.class));
+      SupportJiraWebhookHandler.handle(store, request, response);
 
-        SupportJiraWebhookHandler.handle(request, response);
-      }
+      verify(msg).setExternalId("jira:SUP-21:c2");
+      verify(msg).setText("Thanks for reaching out");
+      verify(store).saveMessage(msg);
+      verify(conv).setUnread(true);
 
       assertTrue(capture.toString().contains("\"status\":\"ok\""));
       assertTrue(capture.toString().contains("conv-77"));
@@ -1850,25 +1826,11 @@ class SupportJiraWebhookHandlerTest {
       SupportJiraWebhookHandler.JiraWebhookComment comment = new SupportJiraWebhookHandler.JiraWebhookComment(
           "SUP-23", "c4", "Agent Smith", "agent@example.com", "", "", attachments);
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
-           MockedStatic<OBProvider> providerMock = mockStatic(OBProvider.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        SupportConversation conv = mockConversation("conv-88");
-        mockCriteria(obDal, SupportConversation.class, List.of(conv));
-        mockCriteria(obDal, SupportMessage.class, Collections.emptyList()); // no duplicate external_id
-        when(obDal.get(SupportConversation.class, "conv-88")).thenReturn(conv);
-        when(obDal.get(User.class, SupportConversationsServlet.SYSTEM_USER_ID)).thenReturn(mock(User.class));
+      SupportMessage msg = stubPersistence(mockConversation("conv-88"), "SUP-23");
 
-        OBProvider provider = mock(OBProvider.class);
-        providerMock.when(OBProvider::getInstance).thenReturn(provider);
-        SupportMessage msg = mock(SupportMessage.class);
-        when(provider.get(SupportMessage.class)).thenReturn(msg);
+      SupportJiraWebhookHandler.storeJiraWebhookComment(store, response, comment);
 
-        SupportJiraWebhookHandler.storeJiraWebhookComment(response, comment);
-
-        verify(msg).setAttachments(attachments.toString());
-      }
+      verify(msg).setAttachments(attachments.toString());
 
       assertTrue(capture.toString().contains("\"status\":\"ok\""));
       assertTrue(capture.toString().contains("conv-88"));
@@ -1887,15 +1849,10 @@ class SupportJiraWebhookHandlerTest {
           .put("comment", comment);
       HttpServletRequest request = mockRequestWithBody(json.toString());
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        mockCriteria(obDal, SupportConversation.class, Collections.emptyList());
-
-        SupportJiraWebhookHandler.handle(request, response);
-      }
+      SupportJiraWebhookHandler.handle(store, request, response);
 
       assertTrue(capture.toString().contains("no_conversation"));
+      verify(store, never()).newMessage();
     }
   }
 
@@ -1916,24 +1873,6 @@ class SupportJiraWebhookHandlerTest {
           authorAccountId, text, null);
     }
 
-    /** Stubs the DB round-trip {@code storeJiraWebhookComment} needs to actually persist a
-     * message: a matching conversation, no existing message for the external id (dedupe check),
-     * the system user lookup, and a fresh {@code SupportMessage} mock handed back by
-     * {@code OBProvider}. Returns that message mock so callers can verify what was set on it. */
-    private SupportMessage stubPersistence(OBDal obDal, MockedStatic<OBProvider> providerMock,
-        SupportConversation conv) {
-      mockCriteria(obDal, SupportConversation.class, List.of(conv));
-      mockCriteria(obDal, SupportMessage.class, Collections.emptyList());
-      when(obDal.get(User.class, SupportConversationsServlet.SYSTEM_USER_ID)).thenReturn(mock(User.class));
-      // updateConvSummary (called after a successful insert) re-fetches the conversation by id.
-      when(obDal.get(SupportConversation.class, conv.getId())).thenReturn(conv);
-      OBProvider provider = mock(OBProvider.class);
-      providerMock.when(OBProvider::getInstance).thenReturn(provider);
-      SupportMessage msg = mock(SupportMessage.class);
-      when(provider.get(SupportMessage.class)).thenReturn(msg);
-      return msg;
-    }
-
     @Test
     @DisplayName("Bot comment recognized by display name when the author email is empty is skipped as "
         + "bot echo (JIRA_BOT_NAME defaults to 'Information Etendo'; JIRA_BOT_EMAIL defaults to empty in "
@@ -1945,7 +1884,7 @@ class SupportJiraWebhookHandlerTest {
       SupportJiraWebhookHandler.JiraWebhookComment comment =
           comment("SUP-60", "c60", "Information Etendo", "", "acc-bot", "Echo of our own comment");
 
-      SupportJiraWebhookHandler.storeJiraWebhookComment(response, comment);
+      SupportJiraWebhookHandler.storeJiraWebhookComment(store, response, comment);
 
       assertEquals("{\"status\":\"skipped_bot\"}", capture.toString());
     }
@@ -1959,14 +1898,9 @@ class SupportJiraWebhookHandlerTest {
       SupportJiraWebhookHandler.JiraWebhookComment comment =
           comment("SUP-61", "c61", "Agent Smith", "agent@example.com", "acc-agent", "Real human reply");
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
-           MockedStatic<OBProvider> providerMock = mockStatic(OBProvider.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        stubPersistence(obDal, providerMock, mockConversation("conv-61"));
+      stubPersistence(mockConversation("conv-61"), "SUP-61");
 
-        SupportJiraWebhookHandler.storeJiraWebhookComment(response, comment);
-      }
+      SupportJiraWebhookHandler.storeJiraWebhookComment(store, response, comment);
 
       assertFalse(capture.toString().contains("skipped_bot"));
       assertTrue(capture.toString().contains("\"status\":\"ok\""));
@@ -1983,18 +1917,13 @@ class SupportJiraWebhookHandlerTest {
       SupportJiraWebhookHandler.JiraWebhookComment comment =
           comment("SUP-62", "c62", "Jane Reporter", "jane@example.com", "reporter-acc-1", "Replying via email");
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
-           MockedStatic<OBProvider> providerMock = mockStatic(OBProvider.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        SupportConversation conv = mockConversation("conv-62");
-        when(conv.getJiraReporterAccountId()).thenReturn("reporter-acc-1");
-        SupportMessage msg = stubPersistence(obDal, providerMock, conv);
+      SupportConversation conv = mockConversation("conv-62");
+      when(conv.getJiraReporterAccountId()).thenReturn("reporter-acc-1");
+      SupportMessage msg = stubPersistence(conv, "SUP-62");
 
-        SupportJiraWebhookHandler.storeJiraWebhookComment(response, comment);
+      SupportJiraWebhookHandler.storeJiraWebhookComment(store, response, comment);
 
-        verify(msg).setSender("user");
-      }
+      verify(msg).setSender("user");
 
       assertTrue(capture.toString().contains("\"status\":\"ok\""));
       assertTrue(capture.toString().contains("conv-62"));
@@ -2009,18 +1938,13 @@ class SupportJiraWebhookHandlerTest {
       SupportJiraWebhookHandler.JiraWebhookComment comment =
           comment("SUP-63", "c63", "Agent Smith", "agent@example.com", "acc-agent", "Support reply");
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
-           MockedStatic<OBProvider> providerMock = mockStatic(OBProvider.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        SupportConversation conv = mockConversation("conv-63");
-        when(conv.getJiraReporterAccountId()).thenReturn("reporter-acc-1");
-        SupportMessage msg = stubPersistence(obDal, providerMock, conv);
+      SupportConversation conv = mockConversation("conv-63");
+      when(conv.getJiraReporterAccountId()).thenReturn("reporter-acc-1");
+      SupportMessage msg = stubPersistence(conv, "SUP-63");
 
-        SupportJiraWebhookHandler.storeJiraWebhookComment(response, comment);
+      SupportJiraWebhookHandler.storeJiraWebhookComment(store, response, comment);
 
-        verify(msg).setSender("human");
-      }
+      verify(msg).setSender("human");
     }
 
     @Test
@@ -2033,21 +1957,273 @@ class SupportJiraWebhookHandlerTest {
       SupportJiraWebhookHandler.JiraWebhookComment comment =
           comment("SUP-64", "c64", "Agent Smith", "agent@example.com", "", "Support reply via automation");
 
-      try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
-           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
-           MockedStatic<OBProvider> providerMock = mockStatic(OBProvider.class)) {
-        OBDal obDal = mockObDal(dalMock);
-        SupportConversation conv = mockConversation("conv-64");
-        // conv.getJiraReporterAccountId() defaults to null (not stubbed) — this is the case the
-        // null-safety matters for.
-        SupportMessage msg = stubPersistence(obDal, providerMock, conv);
+      SupportConversation conv = mockConversation("conv-64");
+      // conv.getJiraReporterAccountId() defaults to null (not stubbed) — this is the case the
+      // null-safety matters for.
+      SupportMessage msg = stubPersistence(conv, "SUP-64");
 
-        SupportJiraWebhookHandler.storeJiraWebhookComment(response, comment);
+      SupportJiraWebhookHandler.storeJiraWebhookComment(store, response, comment);
 
-        verify(msg).setSender("human");
-      }
+      verify(msg).setSender("human");
 
       assertTrue(capture.toString().contains("\"status\":\"ok\""));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Webhook events that match no conversation are logged (WARN): a ticket made without its link to the chat
+  // (as the async suggestions were) must show up in the logs, not be dropped silently.
+  // -------------------------------------------------------------------------
+
+  @Nested
+  @DisplayName("Unmatched webhook events log a WARN with the issue key and the reason, nothing personal")
+  class UnmatchedEventsAreLogged {
+
+    private final List<String> warnings = new ArrayList<>();
+    private org.apache.logging.log4j.core.config.LoggerConfig loggerConfig;
+    private org.apache.logging.log4j.core.appender.AbstractAppender appender;
+
+    @org.junit.jupiter.api.BeforeEach
+    void captureWarnings() {
+      String name = SupportJiraWebhookHandler.class.getName();
+      org.apache.logging.log4j.core.config.Configurator.setLevel(name, org.apache.logging.log4j.Level.WARN);
+      org.apache.logging.log4j.core.LoggerContext context =
+          (org.apache.logging.log4j.core.LoggerContext) org.apache.logging.log4j.LogManager.getContext(false);
+      loggerConfig = context.getConfiguration().getLoggerConfig(name);
+      appender = new org.apache.logging.log4j.core.appender.AbstractAppender("unmatched-capture", null, null, true,
+          org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY) {
+        @Override
+        public void append(org.apache.logging.log4j.core.LogEvent event) {
+          if (event.getLevel() == org.apache.logging.log4j.Level.WARN) {
+            warnings.add(event.getMessage().getFormattedMessage());
+          }
+        }
+      };
+      appender.start();
+      loggerConfig.addAppender(appender, org.apache.logging.log4j.Level.WARN, null);
+      context.updateLoggers();
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void stopCapturing() {
+      loggerConfig.removeAppender("unmatched-capture");
+      appender.stop();
+    }
+
+    @Test
+    @DisplayName("A comment on an issue no conversation is linked to: still no_conversation, plus a WARN with the key")
+    void commentWithoutConversationWarns() throws Exception {
+      StringWriter capture = new StringWriter();
+      HttpServletResponse response = mockResponse(capture);
+      SupportJiraWebhookHandler.JiraWebhookComment comment = new SupportJiraWebhookHandler.JiraWebhookComment(
+          "EGS-711", "c1", "Agente Secreto", "agente@secreto.test", "acc-1", "Texto privado del comentario", null);
+
+      SupportJiraWebhookHandler.storeJiraWebhookComment(store, response, comment);
+
+      assertTrue(capture.toString().contains("no_conversation"));
+      assertEquals(1, warnings.size());
+      assertTrue(warnings.get(0).contains("EGS-711"), warnings.get(0));
+      assertTrue(warnings.get(0).contains("no conversation is linked"), warnings.get(0));
+      assertTrue(warnings.get(0).contains("comment"), warnings.get(0));
+      assertFalse(warnings.get(0).contains("Agente Secreto") || warnings.get(0).contains("secreto.test")
+          || warnings.get(0).contains("Texto privado"), "nothing personal in the log");
+    }
+
+    @Test
+    @DisplayName("A closure and an assignee reset on an unlinked issue warn too")
+    void closureAndAssigneeResetWarn() throws Exception {
+      SupportJiraWebhookHandler.handleTicketClosed(store, mockResponse(new StringWriter()), "EGS-712");
+      SupportJiraWebhookHandler.handleAssigneeReset(store, mockResponse(new StringWriter()), "EGS-713");
+
+      assertEquals(2, warnings.size(), warnings.toString());
+      assertTrue(warnings.get(0).contains("EGS-712") && warnings.get(0).contains("ticket closed"));
+      assertTrue(warnings.get(1).contains("EGS-713") && warnings.get(1).contains("assignee reset"));
+    }
+
+    @Test
+    @DisplayName("A linked issue does not warn")
+    void linkedIssueDoesNotWarn() throws Exception {
+      StringWriter capture = new StringWriter();
+      SupportConversation conv = mockConversation("conv-ok");
+      when(store.findConversationByJiraKey("EGS-714")).thenReturn(conv);
+
+      SupportJiraWebhookHandler.handleTicketClosed(store, mockResponse(capture), "EGS-714");
+
+      assertTrue(capture.toString().contains("\"status\":\"ok\""));
+      assertTrue(warnings.isEmpty(), warnings.toString());
+    }
+
+    @Test
+    @DisplayName("The key is cleaned before it is logged (no line breaks or odd characters) and cut to a sane length")
+    void keyIsSanitised() {
+      SupportJiraWebhookHandler.warnUnmatched("EGS-1\nFORGED " + "X".repeat(100), "comment");
+
+      assertEquals(1, warnings.size());
+      assertFalse(warnings.get(0).contains("\n"));
+      assertFalse(warnings.get(0).contains("FORGED "));
+      assertTrue(warnings.get(0).length() < 200);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Flag support-human-turns: a support person's comment takes the chat over
+  // -------------------------------------------------------------------------
+
+  @Nested
+  @DisplayName("support-human-turns: a person's comment puts the open chat under takeover")
+  class HumanTurns {
+
+    private static final String OWNER_USERNAME = "ana@cliente.test+acme";
+    private static final String OWNER_EMAIL = "ana@cliente.test";
+    private static final String OWNER_CLIENT = "client-1";
+
+    private final SupportConversation conv = mockConversation("conv-9");
+    private final StringWriter capture = new StringWriter();
+    private boolean flagOn = true;
+    private RuntimeException accountFailure;
+    private boolean flagEvaluated;
+
+    @org.junit.jupiter.api.BeforeEach
+    void openCaseOfAnOwner() {
+      User owner = mock(User.class);
+      when(owner.getUsername()).thenReturn(OWNER_USERNAME);
+      Client client = mock(Client.class);
+      when(client.getId()).thenReturn(OWNER_CLIENT);
+      when(conv.getUser()).thenReturn(owner);
+      when(conv.getClient()).thenReturn(client);
+      when(conv.getStatus()).thenReturn("open");
+      when(conv.getJiraReporterAccountId()).thenReturn("acc-reporter");
+      stubPersistence(conv, "EGS-729");
+    }
+
+    private void deliver(String authorName, String authorAccountId) throws Exception {
+      SupportJiraWebhookHandler.JiraWebhookComment comment = new SupportJiraWebhookHandler.JiraWebhookComment(
+          "EGS-729", "c1", authorName, "", authorAccountId, "no entendemos, que quieres cambiar?", null);
+      HttpServletResponse response = mockResponse(capture);
+      whileFlagged(() -> SupportJiraWebhookHandler.storeJiraWebhookComment(store, response, comment));
+    }
+
+    private void whileFlagged(org.junit.jupiter.api.function.Executable action) throws Exception {
+      Account account = mock(Account.class);
+      when(account.getEmail()).thenReturn(OWNER_EMAIL);
+      try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+           MockedStatic<SupportFeatureFlags> flags = mockStatic(SupportFeatureFlags.class)) {
+        accounts.when(() -> GoAccountResolver.findAccountByUsername(OWNER_USERNAME)).thenAnswer(i -> {
+          if (accountFailure != null) {
+            throw accountFailure;
+          }
+          return Optional.of(account);
+        });
+        flags.when(() -> SupportFeatureFlags.supportHumanTurns(OWNER_EMAIL, OWNER_CLIENT)).thenAnswer(i -> {
+          flagEvaluated = true;
+          return flagOn;
+        });
+        action.execute();
+      } catch (Exception e) {
+        throw e;
+      } catch (Throwable t) {
+        throw new AssertionError(t);
+      }
+    }
+
+    @Test
+    @DisplayName("Flag on for the owner: a support person's comment on an open chat sets the takeover")
+    void personTakesTheChatOver() throws Exception {
+      deliver("Soporte Ana", "acc-agent");
+
+      verify(conv).setHumanTakeover(true);
+      verify(store).saveMessage(any());
+    }
+
+    @Test
+    @DisplayName("Flag off: the comment is stored and the chat stays with the agent")
+    void flagOff() throws Exception {
+      flagOn = false;
+
+      deliver("Soporte Ana", "acc-agent");
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      verify(store).saveMessage(any());
+    }
+
+    @Test
+    @DisplayName("The reporter's own reply does not take the chat over")
+    void reporterReply() throws Exception {
+      deliver("Ana", "acc-reporter");
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      assertFalse(flagEvaluated);
+    }
+
+    @Test
+    @DisplayName("The integration's own comment does not take the chat over")
+    void botComment() throws Exception {
+      deliver("Information Etendo", "acc-bot");
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      assertEquals("{\"status\":\"skipped_bot\"}", capture.toString());
+    }
+
+    @Test
+    @DisplayName("An internal comment does not take the chat over")
+    void internalComment() throws Exception {
+      JSONObject body = new JSONObject()
+          .put("issue", new JSONObject().put("key", "EGS-729"))
+          .put("comment", new JSONObject().put("id", "c2").put("jsdPublic", false).put("body", "nota interna")
+              .put("author", new JSONObject().put("displayName", "Soporte Ana")));
+      HttpServletRequest request = mockRequestWithBody(body.toString());
+      HttpServletResponse response = mockResponse(capture);
+
+      whileFlagged(() -> SupportJiraWebhookHandler.handle(store, request, response));
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      verify(store, never()).saveMessage(any());
+    }
+
+    @Test
+    @DisplayName("A Jira retry of a stored comment does not take the chat over again (e.g. after an assignee reset)")
+    void retry() throws Exception {
+      SupportMessage stored = mock(SupportMessage.class);
+      when(store.findMessageByExternalId("jira:EGS-729:c1")).thenReturn(stored);
+
+      deliver("Soporte Ana", "acc-agent");
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      verify(store, never()).saveMessage(any());
+    }
+
+    @Test
+    @DisplayName("A closed chat is not taken over")
+    void closedChat() throws Exception {
+      when(conv.getStatus()).thenReturn("closed");
+
+      deliver("Soporte Ana", "acc-agent");
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      verify(store).saveMessage(any());
+    }
+
+    @Test
+    @DisplayName("The flag cannot be evaluated: the comment is stored as without it and the webhook does not fail")
+    void evaluationFails() throws Exception {
+      accountFailure = new IllegalStateException("database down");
+
+      deliver("Soporte Ana", "acc-agent");
+
+      verify(conv, never()).setHumanTakeover(anyBoolean());
+      verify(store).saveMessage(any());
+      assertTrue(capture.toString().contains("\"status\":\"ok\""));
+    }
+
+    @Test
+    @DisplayName("The assignee-reset event still gives the chat back after a person's reply")
+    void assigneeResetStillWorks() throws Exception {
+      when(store.listConversationsByJiraKey("EGS-729")).thenReturn(List.of(conv));
+      HttpServletResponse response = mockResponse(capture);
+
+      whileFlagged(() -> SupportJiraWebhookHandler.handleAssigneeReset(store, response, "EGS-729"));
+
+      verify(conv).setHumanTakeover(false);
     }
   }
 }

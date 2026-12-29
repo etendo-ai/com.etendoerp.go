@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -690,6 +691,125 @@ public class CalloutRequestBuilderTest {
 
     // Pre-existing value must NOT be overwritten by formState id
     assertEquals("ALREADY-SET", params.get("inpcOrderId")[0]);
+  }
+
+  // ─────────────────────────────────────────────────────────────────────
+  // lacksParentRecord (ETP-6277)
+  // ─────────────────────────────────────────────────────────────────────
+
+  /** A child tab (level 1) under a C_Order parent tab; the child has no columns of its own. */
+  private Tab childTabUnderOrderParent() {
+    Tab parentTab = mockTab("parent", 10L, 0L);
+    Tab childTab = mockTab("child", 20L, 1L);
+    Window window = mock(Window.class);
+    when(childTab.getWindow()).thenReturn(window);
+    when(window.getADTabList()).thenReturn(Arrays.asList(parentTab, childTab));
+    Table parentTable = mock(Table.class);
+    when(parentTab.getTable()).thenReturn(parentTable);
+    when(parentTable.getDBTableName()).thenReturn("C_Order");
+    when(dal.get(Tab.class, "parent")).thenReturn(parentTab);
+    return childTab;
+  }
+
+  @Test
+  public void lacksParentRecord_topLevelTab_isFalse() throws Exception {
+    Tab tab = mock(Tab.class);
+    when(tab.getTabLevel()).thenReturn(0L);
+    assertFalse(CalloutRequestBuilder.lacksParentRecord(tab, new JSONObject()));
+  }
+
+  @Test
+  public void lacksParentRecord_nullTabLevel_isFalse() throws Exception {
+    Tab tab = mock(Tab.class);
+    when(tab.getTabLevel()).thenReturn(null);
+    assertFalse(CalloutRequestBuilder.lacksParentRecord(tab, new JSONObject()));
+  }
+
+  @Test
+  public void lacksParentRecord_childTabWithNoParentFound_isFalse() throws Exception {
+    Tab childTab = mockTab("child", 20L, 1L);
+    Window window = mock(Window.class);
+    when(childTab.getWindow()).thenReturn(window);
+    when(window.getADTabList()).thenReturn(Collections.singletonList(childTab));
+    assertFalse(CalloutRequestBuilder.lacksParentRecord(childTab, new JSONObject()));
+  }
+
+  @Test
+  public void lacksParentRecord_childTabWithOwnIdOnly_isFalse() throws Exception {
+    // Same as injectParentId: an update of an existing line carries its id, never skipped.
+    Tab childTab = childTabUnderOrderParent();
+    assertFalse(CalloutRequestBuilder.lacksParentRecord(childTab,
+        new JSONObject().put("id", "LINE-1")));
+  }
+
+  /** Gives the child tab a {@code C_Order_ID} column mapped to the {@code salesOrder} property. */
+  @SuppressWarnings("unchecked")
+  private void mapOrderColumnOnChildTab(Tab childTab) {
+    Table childTable = mock(Table.class);
+    when(childTab.getTable()).thenReturn(childTable);
+    when(childTable.getId()).thenReturn("C_ORDERLINE");
+    Column col = mock(Column.class);
+    when(col.getDBColumnName()).thenReturn("C_Order_ID");
+    OBCriteria<Column> criteria = mock(OBCriteria.class);
+    when(dal.createCriteria(Column.class)).thenReturn(criteria);
+    when(criteria.add(any())).thenReturn(criteria);
+    when(criteria.list()).thenReturn(Collections.singletonList(col));
+    Entity entity = mock(Entity.class);
+    Property property = mock(Property.class);
+    when(property.getName()).thenReturn("salesOrder");
+    when(entity.getPropertyByColumnName("C_Order_ID")).thenReturn(property);
+    when(modelProvider.getEntityByTableId("C_ORDERLINE")).thenReturn(entity);
+  }
+
+  @Test
+  public void lacksParentRecord_parentKeyMappedFromFormState_isFalse() throws Exception {
+    Tab childTab = childTabUnderOrderParent();
+    mapOrderColumnOnChildTab(childTab);
+    assertFalse(CalloutRequestBuilder.lacksParentRecord(childTab,
+        new JSONObject().put("salesOrder", "ORDER-1")));
+  }
+
+  @Test
+  public void lacksParentRecord_parentKeyMappedButBlank_isTrue() throws Exception {
+    Tab childTab = childTabUnderOrderParent();
+    mapOrderColumnOnChildTab(childTab);
+    assertTrue(CalloutRequestBuilder.lacksParentRecord(childTab,
+        new JSONObject().put("salesOrder", "")));
+  }
+
+  @Test
+  public void lacksParentRecord_agreesWithTheParentKeyTheRequestCarries() throws Exception {
+    Tab childTab = childTabUnderOrderParent();
+    mapOrderColumnOnChildTab(childTab);
+    for (String value : new String[] {"ORDER-1", ""}) {
+      JSONObject formState = new JSONObject().put("salesOrder", value);
+      Map<String, String[]> params = new HashMap<>();
+      CalloutRequestBuilder.mapFormStateToParams(formState, "",
+          CalloutRequestBuilder.buildColumnLookupMaps(childTab), params);
+      CalloutRequestBuilder.injectParentTabParams(childTab, formState, params);
+      String carried = params.containsKey("inpcOrderId") ? params.get("inpcOrderId")[0] : null;
+      assertEquals("for '" + value + "'", carried == null || carried.trim().isEmpty(),
+          CalloutRequestBuilder.lacksParentRecord(childTab, formState));
+    }
+  }
+
+  @Test
+  public void lacksParentRecord_nullTab_isFalse() {
+    assertFalse(CalloutRequestBuilder.lacksParentRecord(null, new JSONObject()));
+  }
+
+  @Test
+  public void lacksParentRecord_childTabWithNothing_isTrue() throws Exception {
+    Tab childTab = childTabUnderOrderParent();
+    assertTrue(CalloutRequestBuilder.lacksParentRecord(childTab, new JSONObject()));
+    assertTrue(CalloutRequestBuilder.lacksParentRecord(childTab, null));
+  }
+
+  @Test
+  public void lacksParentRecord_childTabWithBlankId_isTrue() throws Exception {
+    Tab childTab = childTabUnderOrderParent();
+    assertTrue(CalloutRequestBuilder.lacksParentRecord(childTab,
+        new JSONObject().put("id", "  ")));
   }
 
   // ─────────────────────────────────────────────────────────────────────

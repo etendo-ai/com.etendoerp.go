@@ -120,6 +120,10 @@ class UsageEventTest {
       assertTrue(UsageEvent.isValidSource(UsageEvent.SOURCE_UI));
       assertTrue(UsageEvent.isValidSource(UsageEvent.SOURCE_AI_BFF));
       assertTrue(UsageEvent.isValidSource(UsageEvent.SOURCE_MCP));
+      // ETP-6557: the write channels.
+      assertTrue(UsageEvent.isValidSource("rest"));
+      assertTrue(UsageEvent.isValidSource("rest_batch"));
+      assertTrue(UsageEvent.isValidSource("mcp_batch"));
       assertFalse(UsageEvent.isValidSource(null));
       assertFalse(UsageEvent.isValidSource("UI"));
       assertFalse(UsageEvent.isValidSource("browser"));

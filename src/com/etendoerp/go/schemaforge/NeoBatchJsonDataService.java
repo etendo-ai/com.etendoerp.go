@@ -75,9 +75,14 @@ import org.openbravo.service.json.JsonUtils;
  * </ul>
  * <p>Everything else (save, flush, the dirty-session loop, the session clear, the refresh of
  * computed columns, {@code doPreAction}/{@code doPostAction}, the error shapes) is byte-for-byte
- * core behaviour. The naming follows the module's existing convention for
- * "deliberately leaves the commit to the caller" — see
+ * core behaviour, except that a saved row the save removed is refused by key instead of failing
+ * with a {@code NullPointerException} (ETP-6247, see {@code refreshBobsFromDb}). The naming
+ * follows the module's existing convention for "deliberately leaves the commit to the caller" — see
  * {@code FiscalDeclCrudHandler#replaceIncidentsNoCommit} (ETP-4456).</p>
+ *
+ * <p><b>Deviation from core (ETP-6278).</b> Core's "Infinite loop in flushing" message appends the
+ * whole request content; here it does not. That message is logged by {@link NeoErrorResponses}
+ * with the throwable, and a request body must not reach the logs.</p>
  *
  * <h2>Single writes too, and why (ETP-5782)</h2>
  * <p>Every NEO write goes through this class ({@link BatchService#currentJsonService()}), not only
@@ -123,6 +128,12 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
 
   /** Duplicated from core's private constant — see the class javadoc on silent drift. */
   private static final String ADD_FLAG = "_doingAdd";
+
+  /**
+   * The refusal for a saved row that the save itself removed (ETP-6247); a catalog-only key of
+   * {@code messages/neo_hints_<lang>.properties}, see {@link NeoMessageText}.
+   */
+  static final String MSG_RECORD_REMOVED_ON_SAVE = "ETGO_RecordRemovedOnSave";
 
   private static NeoBatchJsonDataService instance;
 
@@ -201,7 +212,7 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
       Throwable localThrowable = DbUtility.getUnderlyingSQLException(t);
       // ETP-5782: core's body, plus the classification of the throwable it is about to lose.
       return NeoErrorResponses.writeFailure(t, localThrowable,
-          parameters.containsKey(ADD_FLAG) ? "POST" : "PUT");
+          parameters.containsKey(ADD_FLAG) ? "POST" : "PUT", parameters);
     } finally {
       OBContext.restorePreviousCrossOrgReferenceMode();
     }
@@ -318,7 +329,7 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
       return result;
     } catch (Throwable t) { // NOSONAR — core catches Throwable here and the shape must match
       // Core passes the original throwable to convertExceptionToJson here, not the unwrapped one.
-      return NeoErrorResponses.writeFailure(t, t, "DELETE");
+      return NeoErrorResponses.writeFailure(t, t, "DELETE", parameters);
     }
   }
 
@@ -363,7 +374,7 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
     }
     OBDal.getInstance().flush();
 
-    flushSessionUntilClean(content);
+    flushSessionUntilClean();
 
     // Objects might have been modified in DB through triggers, let's force them to be fetched from
     // DB again, to do so session is cleared (any possible modification is already persisted by the
@@ -403,11 +414,10 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
 
   /**
    * Core's dirty-session flush loop, verbatim. Extracted from {@link #persistWithoutCommitting}
-   * purely to reduce its cognitive complexity (Sonar).
-   *
-   * @param content the original request content, used only for the giving-up error message
+   * purely to reduce its cognitive complexity (Sonar). The request content is no longer part of
+   * the giving-up message (ETP-6278, see the class Javadoc).
    */
-  private void flushSessionUntilClean(String content) {
+  private void flushSessionUntilClean() {
     // business event handlers can change the data
     // flush again before refreshing, refreshing can
     // potentially remove any in-memory changes
@@ -417,23 +427,36 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
       countFlushes++;
       // arbitrary point to give up...
       if (countFlushes > 100) {
-        throw new OBException("Infinite loop in flushing when persisting json: " + content);
+        throw new OBException("Infinite loop in flushing when persisting json");
       }
     }
   }
 
   /**
-   * Core's post-clear refresh loop, verbatim. Extracted from {@link #persistWithoutCommitting}
-   * purely to reduce its cognitive complexity (Sonar).
+   * Core's post-clear refresh loop, verbatim except for the missing-row check below. Extracted
+   * from {@link #persistWithoutCommitting} purely to reduce its cognitive complexity (Sonar).
+   *
+   * <p><b>Deviation from core (ETP-6247).</b> Core dereferences the re-fetched object
+   * unconditionally, so a row that something in the save removed — an event observer that
+   * orphan-deletes it through its parent's collection, a trigger — failed with a
+   * {@code NullPointerException} ({@code "refreshedBob" is null}), answered as an unexplained
+   * server error. Here it is a keyed refusal ({@value #MSG_RECORD_REMOVED_ON_SAVE}); the rollback
+   * is unchanged — the catch of {@link #update(Map, String)} answers it through core's
+   * {@code JsonUtils.convertExceptionToJson}, which rolls the transaction back, and a batch rolls
+   * back the whole set, as for any other failed operation.
    *
    * @param bobs the objects to re-fetch from the database
    * @return the refreshed objects, in the same order as {@code bobs}
+   * @throws MessageKeyedException when an object saved by this write is no longer in the database
    */
   private List<BaseOBObject> refreshBobsFromDb(List<BaseOBObject> bobs) {
     final List<BaseOBObject> refreshedBobs = new ArrayList<>();
     for (BaseOBObject bob : bobs) {
       // forcing fetch from DB
       BaseOBObject refreshedBob = OBDal.getInstance().get(bob.getEntityName(), bob.getId());
+      if (refreshedBob == null) {
+        throw MessageKeyedException.withArgs(MSG_RECORD_REMOVED_ON_SAVE);
+      }
 
       // if object has computed columns refresh from the database too
       if (refreshedBob.getEntity().hasComputedColumns()) {

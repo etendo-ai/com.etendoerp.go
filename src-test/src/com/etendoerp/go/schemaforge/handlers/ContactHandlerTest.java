@@ -62,6 +62,7 @@ import com.etendoerp.go.schemaforge.util.OwnerSupport;
  * environment is required.
  *
  * @covers com.etendoerp.go.schemaforge.handlers.ContactHandler
+ * @covers com.etendoerp.go.schemaforge.AbstractPersonNameHandler
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -130,30 +131,88 @@ class ContactHandlerTest {
   }
 
   /**
-   * The handler is a pre-hook only: it always falls through to the default CRUD path.
+   * A valid create (first name given) falls through to the default CRUD path, with the name derived.
    */
   @Test
-  void testHandleAlwaysFallsThroughToDefaultCrud() {
+  void validPostFallsThroughToDefaultCrud() throws Exception {
     JSONObject body = new JSONObject();
+    body.put("firstName", "Jane");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+
+    assertNull(handler.handle(ctx));
+    assertEquals("Jane", body.getString("name"));
+    assertFalse(body.has("username"));
+  }
+
+  private void assertRefusedAsMissingName(JSONObject body) throws Exception {
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+
+    NeoResponse response = handler.handle(ctx);
+
+    assertNotNull(response, "a create with no name must be refused before any SQL");
+    assertEquals(400, response.getHttpStatus());
+    JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals("MISSING_REQUIRED_FIELDS", error.getString("code"));
+    assertEquals("name", error.getJSONArray("fields").getString(0));
+    assertEquals(1, error.getJSONArray("fields").length());
+  }
+
+  /**
+   * An empty create body (the production case) is refused with the 400 the database fallback gave,
+   * instead of reaching the insert.
+   */
+  @Test
+  void postWithNoNameAndNoNamePartsIsRefusedBeforeSql() throws Exception {
+    assertRefusedAsMissingName(new JSONObject());
+  }
+
+  /** Blank name parts derive a blank name, which is refused too. */
+  @Test
+  void postWithBlankNamePartsIsRefused() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("firstName", " ");
+    body.put("lastName", "");
+    assertRefusedAsMissingName(body);
+  }
+
+  /** A whitespace-only explicit name with no parts is refused. */
+  @Test
+  void postWithBlankExplicitNameAndNoPartsIsRefused() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "  ");
+    assertRefusedAsMissingName(body);
+  }
+
+  /** A JSON null name with no parts is refused. */
+  @Test
+  void postWithNullNameAndNoPartsIsRefused() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", JSONObject.NULL);
+    assertRefusedAsMissingName(body);
+  }
+
+  /** An explicit name needs no parts. */
+  @Test
+  void postWithExplicitNameFallsThrough() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "Acme Contact");
     when(ctx.getHttpMethod()).thenReturn("POST");
     when(ctx.getRequestBody()).thenReturn(body);
 
     assertNull(handler.handle(ctx));
   }
 
-  /**
-   * With neither name part in the body there is nothing to derive.
-   */
+  /** An update without name parts is never refused: a legacy blank name must not block edits. */
   @Test
-  void testHandlePostWithoutNamePartsLeavesBodyUntouched() {
+  void patchWithoutNamePartsIsNotRefused() {
     JSONObject body = new JSONObject();
-    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getHttpMethod()).thenReturn("PATCH");
     when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.getRecordId()).thenReturn("USER_001");
 
-    handler.handle(ctx);
-
-    assertFalse(body.has("name"));
-    assertFalse(body.has("username"));
+    assertNull(handler.handle(ctx));
   }
 
   // ── handle() — POST: name derivation ────────────────────────────────────────
@@ -439,6 +498,7 @@ class ContactHandlerTest {
   @Test
   void testHandlePostDoesNotRunTheEmailGuard() throws Exception {
     JSONObject body = new JSONObject();
+    body.put("name", "New Contact");
     body.put("email", "new.contact@example.com");
     when(ctx.getHttpMethod()).thenReturn("POST");
     when(ctx.getRequestBody()).thenReturn(body);

@@ -17,7 +17,7 @@ This module is installed as an Etendo module under `modules/com.etendoerp.go` in
 1. Clone into the Etendo `modules/` directory:
    ```bash
    cd /path/to/etendo_core/modules
-   git clone git@github.com:etendosoftware/com.etendoerp.go.git
+   git clone git@github.com:etendo-ai/com.etendoerp.go.git
    cd com.etendoerp.go
    git checkout <your-branch>
    ```
@@ -150,6 +150,19 @@ Read-only check that validates XML files without modifying them. Run this before
 git add src-db/database/sourcedata/
 git commit -m "Fix XML sourcedata order"
 ```
+
+## Copilot support: environment of the BFF-only endpoints
+
+The Copilot's support tools use endpoints that only the AI BFF may call, among them
+`POST /sws/support/roadmap` (flag `support-roadmap-tool`), `POST /sws/support/code-search` (flag
+`support-code-search`) and the user's own tickets, `GET /sws/support/tickets` and
+`POST /sws/support/tickets/{key}/comments` (flag `support-ticket-followup`). Besides the user's own
+credential they require a shared secret:
+
+| Variable (or property) | Purpose |
+|---|---|
+| `ETGO_SUPPORT_BFF_SECRET` (`support.bff.secret`) | Secret the BFF sends in the `X-Support-Bff-Secret` header (the same value is `ETGO_SUPPORT_BFF_SECRET` in the BFF). Not set: these endpoints answer 404. Missing or wrong header: 403. The browser never has it. |
+| `ETGO_SUPPORT_GITHUB_TOKEN` (`support.github.token`) | GitHub token of those lookups; the code search also needs `contents:read` on the organization. |
 
 ## Project Structure
 

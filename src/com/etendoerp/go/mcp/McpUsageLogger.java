@@ -153,8 +153,8 @@ final class McpUsageLogger {
           + "etgo_mcp_usage_id, ad_client_id, ad_org_id, isactive, created, createdby, "
           + "updated, updatedby, session_key, tool_name, verb, target_entity, fields_touched, "
           + "outcome, error_code, duration_ms, req_bytes, resp_bytes, client_name, "
-          + "client_version, row_type, payload) "
-          + "VALUES (?, ?, ?, 'Y', now(), ?, now(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+          + "client_version, row_type, payload, conversation_key) "
+          + "VALUES (?, ?, ?, 'Y', now(), ?, now(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
   /**
    * Single writer thread with a bounded queue and a caller-never-blocks rejection policy. Kept as a
@@ -389,6 +389,8 @@ final class McpUsageLogger {
       props.put("errorCode", row.errorCode());
       props.put("rowType", row.rowType());
       props.put("clientName", row.clientName());
+      // ETP-6557: joins a copilot turn's MCP calls; an opaque id, never message text.
+      props.put("conversationKey", row.conversationKey());
       props.put("durationMs", row.durationMs());
       props.put("reqBytes", row.reqBytes());
       props.put("respBytes", row.respBytes());
@@ -427,7 +429,9 @@ final class McpUsageLogger {
     setText(statement, i++, row.clientName());
     setText(statement, i++, row.clientVersion());
     setText(statement, i++, row.rowType());
-    setClob(statement, i, row.payload());
+    setClob(statement, i++, row.payload());
+    // VARCHAR(60), validated to at most 60 characters by McpUsageTelemetry.conversationKeyFrom.
+    setText(statement, i, row.conversationKey());
   }
 
   /** Bind a VARCHAR(200) column, clipping rather than letting an oversized value fail the insert. */

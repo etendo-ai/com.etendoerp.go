@@ -1,0 +1,84 @@
+<?xml version="1.0"?>
+  <database name="FUNCTION ETGO_PRODUCT_COST_AT">
+    <function name="ETGO_PRODUCT_COST_AT" type="NUMERIC" volatility="STABLE">
+      <parameter name="p_m_product_id" type="VARCHAR" mode="in">
+        <default/>
+      </parameter>
+      <parameter name="p_date" type="TIMESTAMP" mode="in">
+        <default/>
+      </parameter>
+      <body><![CDATA[v_cost NUMBER;
+  v_asof TIMESTAMP;
+BEGIN
+  -- ETP-6417. Cost of the product as the costing engine recorded it in M_Costing,
+  -- valid at the END of the calendar day p_date, or "now" when p_date is today (or later).
+  -- The "as of a date" twin of ETGO_PRODUCT_COST: the same cost types, the same predicates
+  -- and the SAME ORDER BY. For today it reads now() exactly like that function, so today's
+  -- values are identical to the old report; for a past date it reads the last instant of
+  -- that day.
+  --
+  -- WHAT "now()" MEANS HERE: Etendo's database build translates now() in a function body to
+  -- TO_DATE(NOW()) (see the deployed ETGO_PRODUCT_COST), which is the START of today (00:00),
+  -- not the current instant. So for today the cutoff is the start of the day: a cost that
+  -- starts later today is not yet in force, here and in ETGO_PRODUCT_COST alike (the same
+  -- translation applies to both, which is what keeps today's values identical). Feeds the dynamic Stock report (units at a
+  -- date x cost at that date); it is not a stored computed column, so it may be called with
+  -- any date, including one in the past.
+  --
+  -- Changing the selection rule means changing ETGO_PRODUCT_COST and this function
+  -- together: a date equal to today must answer what ETGO_PRODUCT_COST answers.
+  --
+  -- TOTAL FUNCTION. It is called from report SQL (a read), but it is kept as defensive as
+  -- its twin: every edge case below resolves to a value, never to an error.
+  --
+  -- Definition - v_asof is the instant the cost is read at: now() when p_date is today or
+  -- later, else the last instant of p_date (the day's end):
+  --   * cost types STA (standard) and AVA (average) only;
+  --   * non-null cost, datefrom and dateto;
+  --   * rows that have already started (datefrom <= v_asof) before later-dated ones, then
+  --     the most recent datefrom, then the longest-lived dateto, then an organization-wide
+  --     row (no warehouse) before a warehouse-specific one, then the newest row.
+  --   A cost starting later than p_date is only picked when no row of the product had
+  --   started by then (a scheduled cost beats an empty cell); a row closed with an expiry
+  --   date (dateto) and no successor still answers.
+  --
+  -- Edge case 1 - null product or null date: answer "no cost" rather than let the NULL
+  -- travel into a comparison.
+  IF p_m_product_id IS NULL OR p_date IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  IF p_date::date >= CURRENT_DATE THEN
+    v_asof := now();
+  ELSE
+    v_asof := date_trunc('day', p_date) + interval '1 day' - interval '1 microsecond';
+  END IF;
+
+  -- Edge case 2 - no cost row at all: SELECT ... INTO assigns NULL for zero rows and does
+  -- not raise (no INTO STRICT on purpose). The report shows the cost and value empty.
+  -- Edge case 3 - several rows: LIMIT 1 plus the deterministic tail of the ORDER BY.
+  SELECT c.cost INTO v_cost
+  FROM   m_costing c
+  WHERE  c.m_product_id = p_m_product_id
+    AND  c.costtype IN ('STA', 'AVA')
+    AND  c.cost IS NOT NULL
+    AND  c.datefrom IS NOT NULL
+    AND  c.dateto IS NOT NULL
+  ORDER  BY (c.datefrom <= v_asof) DESC,
+            c.datefrom DESC,
+            c.dateto DESC,
+            CASE WHEN c.m_warehouse_id IS NULL THEN 0 ELSE 1 END,
+            c.created DESC,
+            c.m_costing_id DESC
+  LIMIT 1;
+
+  RETURN v_cost;
+
+-- Belt and braces: an unforeseen runtime error must not take a report down.
+EXCEPTION
+  WHEN OTHERS THEN
+    RETURN NULL;
+END ETGO_PRODUCT_COST_AT
+]]></body>
+    </function>
+  </database>

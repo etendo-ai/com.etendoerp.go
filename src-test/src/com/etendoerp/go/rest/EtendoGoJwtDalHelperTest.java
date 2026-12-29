@@ -69,6 +69,7 @@ import com.auth0.jwt.interfaces.DecodedJWT;
 import com.etendoerp.go.payment.EnvironmentPlanCache;
 import com.etendoerp.go.payment.TenantEnvironmentLifecycleService;
 import com.etendoerp.go.payment.TenantPlanService;
+import com.etendoerp.go.portal.PortalLogoReference;
 import com.etendoerp.go.schemaforge.data.Account;
 import com.etendoerp.go.schemaforge.data.Subscription;
 import com.etendoerp.go.schemaforge.data.Invitation;
@@ -80,6 +81,7 @@ import com.smf.securewebservices.utils.SecureWebServicesUtils;
  * Unit tests for {@link EtendoGoJwtDalHelper}.
  *
  * @covers com.etendoerp.go.rest.EtendoGoJwtDalHelper
+ * @covers com.etendoerp.go.rest.EmailVerificationDalHelper
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -106,6 +108,42 @@ class EtendoGoJwtDalHelperTest {
     }
     if (obProviderMock != null) {
       obProviderMock.close();
+    }
+  }
+
+  @Nested
+  @DisplayName("EmailVerificationDalHelper.dropUnprovenCredentials (ETP-6778)")
+  class DropUnprovenCredentials {
+
+    @Test
+    @DisplayName("clears the password, the legacy token and the reset token, and stamps the change")
+    void clearsPasswordLegacyTokenAndResetToken() {
+      Account account = mock(Account.class);
+      when(account.getPasswordHash()).thenReturn("salt:hash");
+      Date provenAt = new Date();
+
+      EmailVerificationDalHelper.dropUnprovenCredentials(account, provenAt);
+
+      verify(account).setPasswordHash(null);
+      verify(account).setSessionToken(null);
+      verify(account).set(Account.PROPERTY_RESETTOKENHASH, null);
+      verify(account).set(Account.PROPERTY_RESETTOKENEXPIRES, null);
+      verify(account).set(Account.PROPERTY_PASSWORDCHANGED, provenAt);
+      verify(obDal).save(account);
+      // Saves only: the confirming call that follows commits, so a failure there drops nothing.
+      verify(obDal, never()).commitAndClose();
+    }
+
+    @Test
+    @DisplayName("a passwordless account keeps PASSWORD_CHANGED untouched")
+    void aPasswordlessAccountLeavesPasswordChangedAlone() {
+      Account account = mock(Account.class);
+      when(account.getPasswordHash()).thenReturn(null);
+
+      EmailVerificationDalHelper.dropUnprovenCredentials(account, new Date());
+
+      verify(account, never()).set(eq(Account.PROPERTY_PASSWORDCHANGED), any());
+      verify(account).setSessionToken(null);
     }
   }
 
@@ -472,6 +510,48 @@ class EtendoGoJwtDalHelperTest {
       verify(query).setNamedParameter("accountPrefix", "user@test.com+%");
       verify(query).setFilterOnReadableClients(false);
       verify(query).setFilterOnReadableOrganization(false);
+    }
+
+    @Test
+    @DisplayName("leaves out users whose invitation is not accepted (ETP-6733)")
+    void leavesOutUnacceptedInvitees() {
+      ArgumentCaptor<String> hql = ArgumentCaptor.forClass(String.class);
+      when(obDal.createQuery(eq(User.class), hql.capture())).thenReturn(query);
+      when(query.list()).thenReturn(Collections.emptyList());
+
+      EtendoGoJwtDalHelper.findEnvironmentUsersByAccountEmail("user@test.com");
+
+      assertTrue(hql.getValue().contains(EtendoGoJwtDalHelper.HQL_USER_IS_MEMBER));
+    }
+  }
+
+  @Nested
+  @DisplayName("isUnacceptedInvitee")
+  class IsUnacceptedInvitee {
+
+    @Mock private OBQuery<User> query;
+
+    @Test
+    @DisplayName("is true when the user matches the not-a-member query")
+    void trueWhenQueryFindsTheUser() {
+      ArgumentCaptor<String> hql = ArgumentCaptor.forClass(String.class);
+      when(obDal.createQuery(eq(User.class), hql.capture())).thenReturn(query);
+      when(query.list()).thenReturn(Collections.singletonList(mock(User.class)));
+
+      assertTrue(EtendoGoJwtDalHelper.isUnacceptedInvitee("user-1"));
+      assertTrue(hql.getValue().contains("not " + EtendoGoJwtDalHelper.HQL_USER_IS_MEMBER));
+      verify(query).setNamedParameter("userId", "user-1");
+      verify(query).setFilterOnReadableClients(false);
+      verify(query).setFilterOnReadableOrganization(false);
+    }
+
+    @Test
+    @DisplayName("is false when the user is a member")
+    void falseWhenQueryFindsNothing() {
+      when(obDal.createQuery(eq(User.class), anyString())).thenReturn(query);
+      when(query.list()).thenReturn(Collections.emptyList());
+
+      assertFalse(EtendoGoJwtDalHelper.isUnacceptedInvitee("user-1"));
     }
   }
 
@@ -844,9 +924,14 @@ class EtendoGoJwtDalHelperTest {
     // the same JVM (OBBaseTest.initializeDisabledTestCases -> Paths.get(null)).
     private MockedStatic<com.etendoerp.go.common.ConfigPropertyReader> configMock;
     private MockedStatic<org.openbravo.base.session.OBPropertiesProvider> propertiesMock;
+    // ETP-6610: the logo path is resolved from the AD image; default to "no logo".
+    private MockedStatic<PortalLogoReference> logoMock;
 
     @BeforeEach
     void isolateOwnerLookup() {
+      logoMock = mockStatic(PortalLogoReference.class);
+      logoMock.when(() -> PortalLogoReference.findPath(any(), any()))
+          .thenReturn(java.util.Optional.empty());
       ownerSupportMock = mockStatic(OwnerSupport.class);
       // buildEnvironmentJson reaches TenantEnvironmentLifecycleService.resolve/evaluateAccess,
       // which read runtime configuration (GoRuntimeProperties -> OBPropertiesProvider). The FIRST
@@ -873,12 +958,68 @@ class EtendoGoJwtDalHelperTest {
       obContextMock.close();
       configMock.close();
       propertiesMock.close();
+      logoMock.close();
     }
 
     @Mock private Client client;
     @Mock private Organization organization;
     @Mock private User environmentUser;
     @Mock private OBQuery<Preference> preferenceQuery;
+
+    private void givenEnvironmentIdentity() {
+      when(client.getId()).thenReturn("C-1");
+      when(client.getName()).thenReturn("Test Client");
+      when(environmentUser.getId()).thenReturn("U-1");
+      when(environmentUser.getUsername()).thenReturn("admin@test.com");
+      when(environmentUser.getName()).thenReturn("Admin User");
+    }
+
+    @Test
+    @DisplayName("logoUrl is the same-origin logo path of the client and organization")
+    void logoUrlCarriesTheLogoPath() throws Exception {
+      givenEnvironmentIdentity();
+      when(organization.getId()).thenReturn("O-1");
+      logoMock.when(() -> PortalLogoReference.findPath("C-1", "O-1"))
+          .thenReturn(java.util.Optional.of("/sws/portal/public-logo/abc.def"));
+      logoMock.when(() -> PortalLogoReference.findPath("C-1", null))
+          .thenReturn(java.util.Optional.of("/sws/portal/public-logo/noorg.sig"));
+
+      JSONObject withOrg = EtendoGoJwtDalHelper.buildEnvironmentJson(client, organization,
+          environmentUser, EnvironmentPlanCache.empty());
+      JSONObject withoutOrg = EtendoGoJwtDalHelper.buildEnvironmentJson(client, null,
+          environmentUser, EnvironmentPlanCache.empty());
+
+      assertEquals("/sws/portal/public-logo/abc.def", withOrg.getString("logoUrl"));
+      assertEquals("/sws/portal/public-logo/noorg.sig", withoutOrg.getString("logoUrl"));
+    }
+
+    @Test
+    @DisplayName("logoUrl is JSON null when the company has no servable logo")
+    void logoUrlIsNullWithoutLogo() throws Exception {
+      givenEnvironmentIdentity();
+
+      JSONObject result = EtendoGoJwtDalHelper.buildEnvironmentJson(client, null, environmentUser,
+          EnvironmentPlanCache.empty());
+
+      assertTrue(result.has("logoUrl"));
+      assertTrue(result.isNull("logoUrl"));
+    }
+
+    @Test
+    @DisplayName("a failing logo lookup never fails the environment: logoUrl is null")
+    void logoFailureDoesNotBreakTheEnvironment() throws Exception {
+      givenEnvironmentIdentity();
+      logoMock.when(() -> PortalLogoReference.findPath(any(), any()))
+          .thenThrow(new IllegalStateException("boom"));
+
+      JSONObject result = EtendoGoJwtDalHelper.buildEnvironmentJson(client, null, environmentUser,
+          EnvironmentPlanCache.empty());
+
+      assertTrue(result.isNull("logoUrl"));
+      assertEquals("C-1", result.getString("clientId"));
+      assertEquals("Test Client", result.getString("clientName"));
+      assertTrue(result.has("plan"));
+    }
 
     @Test
     @DisplayName("builds JSON with all fields when org is non-null")
@@ -927,7 +1068,7 @@ class EtendoGoJwtDalHelperTest {
     }
 
     @Test
-    @DisplayName("all fifteen fields are populated")
+    @DisplayName("all sixteen fields are populated")
     void allTwelveFieldsPopulated() throws Exception {
       when(client.getId()).thenReturn("C-2");
       when(client.getName()).thenReturn("Client Two");
@@ -942,9 +1083,10 @@ class EtendoGoJwtDalHelperTest {
 
       // Seven original fields, the plan badge (ETP-4686), the plan key (ETP-5046), the
       // relationship marker, the ownership flag (ETP-5743), the demo-association flag
-      // (ETP-5548), accessEnforced, quotas and renewalAt (ETP-5051). Lifecycle fields are
+      // (ETP-5548), accessEnforced, quotas and renewalAt (ETP-5051), and logoUrl (ETP-6610).
+      // Lifecycle fields are
       // conditional and absent here.
-      assertEquals(15, result.length());
+      assertEquals(16, result.length());
       // No subscription, so nothing renews: present, and JSON null.
       assertTrue(result.isNull("renewalAt"), result.toString());
       // The four-argument form evaluates no quota: quotas is always present, and empty.
@@ -1878,19 +2020,78 @@ class EtendoGoJwtDalHelperTest {
     }
 
     @Test
-    @DisplayName("consuming marks the address verified without clearing the token or the session")
+    @DisplayName("consuming a confirmation-only token marks the address verified and keeps the token")
     void consumeEmailVerification() {
       Account account = mock(Account.class);
+      when(account.get(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH)).thenReturn("other");
       Date verifiedAt = new Date();
 
-      EmailVerificationDalHelper.consumeEmailVerification(account, verifiedAt);
+      EmailVerificationDalHelper.consumeEmailVerification(account, verifiedAt, "h");
 
       verify(account).set(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED, verifiedAt);
       // Keeping the hash is what makes a second click on the link answer 200 instead of "invalid".
       verify(account, never()).set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH, null);
+      verify(account, never()).set(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH, null);
       // And the user stays signed in — they are usually mid-onboarding when they click.
       verify(account, never()).setSessionToken(any());
       verify(obDal).save(account);
+    }
+
+    @Test
+    @DisplayName("consuming a shared token spends the login link and the confirmation token in one commit")
+    void consumeSharedTokenSpendsBothPairs() {
+      Account account = mock(Account.class);
+      when(account.get(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH)).thenReturn("h");
+      Date verifiedAt = new Date();
+
+      EmailVerificationDalHelper.consumeEmailVerification(account, verifiedAt, "h");
+
+      verify(account).set(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED, verifiedAt);
+      verify(account).set(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH, null);
+      verify(account).set(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_EXPIRES, null);
+      verify(account).set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH, null);
+      verify(account).set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_EXPIRES, null);
+      verify(obDal, times(1)).save(account);
+      verify(obDal, times(1)).commitAndClose();
+    }
+
+    @Test
+    @DisplayName("an already verified account with a confirmation-only token is not written")
+    void consumeAlreadyVerifiedConfirmationOnlyTokenWritesNothing() {
+      Account account = mock(Account.class);
+      when(account.get(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED)).thenReturn(new Date(0));
+      when(account.get(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH)).thenReturn("other");
+
+      EmailVerificationDalHelper.consumeEmailVerification(account, new Date(), "h");
+
+      verify(obDal, never()).save(any());
+      verify(obDal, never()).commitAndClose();
+    }
+
+    @Test
+    @DisplayName("an already verified account still spends a shared token")
+    void consumeAlreadyVerifiedSharedTokenSpendsIt() {
+      Account account = mock(Account.class);
+      when(account.get(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED)).thenReturn(new Date(0));
+      when(account.get(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH)).thenReturn("h");
+
+      EmailVerificationDalHelper.consumeEmailVerification(account, new Date(), "h");
+
+      verify(account, never()).set(eq(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED), any());
+      verify(account).set(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_HASH, null);
+      verify(account).set(SignupAccountDalHelper.PROPERTY_LOGIN_LINK_HASH, null);
+      verify(obDal, times(1)).commitAndClose();
+    }
+
+    @Test
+    @DisplayName("a null token hash never matches an account without a login link")
+    void consumeNullTokenHashDoesNotMatchANullLoginLink() {
+      Account account = mock(Account.class);
+      when(account.get(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED)).thenReturn(new Date(0));
+
+      EmailVerificationDalHelper.consumeEmailVerification(account, new Date(), null);
+
+      verify(obDal, never()).save(any());
     }
 
     @Test
@@ -1929,11 +2130,11 @@ class EtendoGoJwtDalHelperTest {
      * null, because {@code InitialSetupUtility.insertUser} never sets it, so the account identity
      * lives entirely in {@code username}.
      */
-    private User environmentUser(String username) {
+    private User environmentUser(String username, Boolean active) {
       Client client = mock(Client.class);
       when(client.getId()).thenReturn(CLIENT_ID);
       User user = mock(User.class);
-      when(user.isActive()).thenReturn(Boolean.TRUE);
+      when(user.isActive()).thenReturn(active);
       when(user.getEmail()).thenReturn(null);
       when(user.getUsername()).thenReturn(username);
       when(user.getClient()).thenReturn(client);
@@ -1985,12 +2186,21 @@ class EtendoGoJwtDalHelperTest {
      */
     private Account resolve(String username, String registeredEmail, Account account,
         boolean clientOwned) {
+      return resolve(username, registeredEmail, account, clientOwned, Boolean.TRUE);
+    }
+
+    /**
+     * Same as {@link #resolve(String, String, Account, boolean)}, with the environment user's
+     * active flag under the caller's control.
+     */
+    private Account resolve(String username, String registeredEmail, Account account,
+        boolean clientOwned, Boolean userActive) {
       stubAccountLookups(obDal, registeredEmail, account);
       stubAccountLookups(readOnlyDal, registeredEmail, account);
       obDalMock.when(OBDal::getReadOnlyInstance).thenReturn(readOnlyDal);
       // Built before the stubbing call: environmentUser() stubs its own mocks, and Mockito forbids
       // that while an outer when(...) is still open.
-      User user = environmentUser(username);
+      User user = environmentUser(username, userActive);
       when(obDal.get(User.class, USER_ID)).thenReturn(user);
       when(account.getEmail()).thenReturn(registeredEmail);
       stubClientOwnership(clientOwned);
@@ -2054,21 +2264,21 @@ class EtendoGoJwtDalHelperTest {
     @Test
     @DisplayName("refuses an inactive environment user")
     void refusesInactiveUser() {
+      // Everything else on the happy path is in place (the account exists and owns the JWT's
+      // client), so the inactive flag is the only reason left to refuse the token.
       Account account = mock(Account.class);
-      stubAccountLookups(obDal, ACCOUNT_EMAIL, account);
-      User inactive = mock(User.class);
-      when(inactive.isActive()).thenReturn(Boolean.FALSE);
-      when(obDal.get(User.class, USER_ID)).thenReturn(inactive);
 
-      DecodedJWT jwt = mock(DecodedJWT.class);
-      Claim userClaim = mock(Claim.class);
-      when(userClaim.asString()).thenReturn(USER_ID);
-      when(jwt.getClaim("user")).thenReturn(userClaim);
+      assertNull(resolve(ACCOUNT_EMAIL, ACCOUNT_EMAIL, account, true, Boolean.FALSE));
+      verify(obDal, never()).createQuery(eq(User.class), anyString());
+    }
 
-      try (MockedStatic<SecureWebServicesUtils> swsMock = mockStatic(SecureWebServicesUtils.class)) {
-        swsMock.when(() -> SecureWebServicesUtils.decodeToken(ENVIRONMENT_JWT)).thenReturn(jwt);
-        assertNull(EtendoGoJwtDalHelper.findActiveAccountByBearerToken(ENVIRONMENT_JWT));
-      }
+    @Test
+    @DisplayName("refuses an environment user whose active flag is unset")
+    void refusesUserWithUnsetActiveFlag() {
+      Account account = mock(Account.class);
+
+      assertNull(resolve(ACCOUNT_EMAIL, ACCOUNT_EMAIL, account, true, null));
+      verify(obDal, never()).createQuery(eq(User.class), anyString());
     }
 
     @Test

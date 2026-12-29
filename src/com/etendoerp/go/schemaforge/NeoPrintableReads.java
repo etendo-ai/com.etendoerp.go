@@ -25,6 +25,7 @@ import javax.inject.Named;
 
 import org.apache.commons.lang3.StringUtils;
 import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.criterion.Restrictions;
 import org.openbravo.dal.core.OBContext;
@@ -33,7 +34,9 @@ import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
+import com.etendoerp.go.schemaforge.util.NeoMethodPolicy;
 
 /**
  * The NEO reads a printable's data builder makes, served by the very pipeline a REST GET goes
@@ -69,7 +72,18 @@ final class NeoPrintableReads {
    *         a non-2xx answer; the callers treat {@code null} as that failure)
    */
   static JSONObject readRecord(String specName, String entityName, String recordId) {
-    JSONObject body = get(specName, entityName, recordId, Collections.emptyMap());
+    return readRecord(specName, entityName, recordId, Collections.emptyMap());
+  }
+
+  /**
+   * One record with the extra query parameters the browser sends (e.g. the invoice's
+   * {@code _extraProperties=tbaiUrl,tbaiIdtbai}, ETP-6598).
+   *
+   * @return the record, or {@code null} when the read failed or found nothing
+   */
+  static JSONObject readRecord(String specName, String entityName, String recordId,
+      Map<String, String> extraParams) {
+    JSONObject body = get(specName, entityName, recordId, extraParams);
     return body == null ? null : unwrapOne(body);
   }
 
@@ -97,6 +111,33 @@ final class NeoPrintableReads {
     return body == null ? new JSONArray() : unwrapAll(body);
   }
 
+  /**
+   * A GET by ID alone cannot distinguish tabs sharing one table. Core's special
+   * single-record fetch does not apply the tab predicate. Require the exact ID in
+   * a one-row NEO list query, which also applies the handler's read predicates.
+   */
+  static boolean visibleInTab(String specName, String entityName, String recordId) {
+    try {
+      JSONObject body = get(specName, entityName, null, membershipQuery(recordId));
+      return body != null && containsOnlyRecord(unwrapAll(body), recordId);
+    } catch (JSONException | RuntimeException unavailable) {
+      // A failed lookup cannot prove membership. Do not expose upstream content.
+      return false;
+    }
+  }
+
+  static Map<String, String> membershipQuery(String recordId) throws JSONException {
+    JSONObject criterion = new JSONObject().put("fieldName", "id").put("operator", "equals")
+        .put("value", recordId);
+    return Map.of("criteria", new JSONArray().put(criterion).toString(),
+        "_startRow", "0", "_endRow", "1");
+  }
+
+  static boolean containsOnlyRecord(JSONArray rows, String recordId) {
+    JSONObject row = rows.length() == 1 ? rows.optJSONObject(0) : null;
+    return row != null && recordId.equals(row.optString("id", null));
+  }
+
   private static JSONObject get(String specName, String entityName, String recordId,
       Map<String, String> queryParams) {
     SFSpec spec;
@@ -105,7 +146,7 @@ final class NeoPrintableReads {
     try {
       spec = findSpec(specName);
       entity = spec == null ? null : findEntity(spec, entityName);
-      if (entity == null || entity.getADTab() == null) {
+      if (!canRead(spec, entity, recordId)) {
         return null;
       }
       NeoContext context = NeoContext.builder()
@@ -170,6 +211,20 @@ final class NeoPrintableReads {
     return rows == null ? new JSONArray() : rows;
   }
 
+  /**
+   * Servlet-less reads must enforce the normal NEO role and GET gates too. This matters
+   * when a printable follows a linked record in a different spec (e.g. an address).
+   */
+  static boolean canRead(SFSpec spec, SFEntity entity, String recordId) {
+    if (entity == null || entity.getADTab() == null || entity.getADTab().getTable() == null
+        || !NeoMethodPolicy.isMethodEnabled(entity, "GET")
+        || !NeoAccessHelper.hasWindowAccessForSpec(spec, "GET")) {
+      return false;
+    }
+    return recordId == null || NeoAttachmentAuthorizer.canAccessParent(
+        entity.getADTab().getTable().getId(), recordId, NeoAttachmentAuthorizer.Access.READ);
+  }
+
   private static SFSpec findSpec(String specName) {
     if (StringUtils.isBlank(specName)) {
       return null;
@@ -187,6 +242,7 @@ final class NeoPrintableReads {
     criteria.add(Restrictions.eq(SFEntity.PROPERTY_ETGOSFSPEC + ".id", spec.getId()));
     criteria.add(Restrictions.eq(SFEntity.PROPERTY_NAME, entityName));
     criteria.add(Restrictions.eq(SFEntity.PROPERTY_ISACTIVE, true));
+    criteria.add(Restrictions.eq(SFEntity.PROPERTY_ISINCLUDED, true));
     criteria.setMaxResults(1);
     List<SFEntity> found = criteria.list();
     return found.isEmpty() ? null : found.get(0);

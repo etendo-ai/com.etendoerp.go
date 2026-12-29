@@ -76,11 +76,14 @@ import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.featureflags.FeatureFlagContext;
 import com.etendoerp.go.featureflags.GoFeatureFlags;
 import com.etendoerp.go.hubspot.HubSpotOutbox;
+import com.etendoerp.go.payment.EnvironmentAccessGrants;
 import com.etendoerp.go.payment.TenantEnvironmentLifecycleService;
 import com.etendoerp.go.payment.TenantPaywallService;
 import com.etendoerp.go.payment.TenantPlanService;
 import com.etendoerp.go.payment.invoicing.PaymentLedger;
 import com.etendoerp.go.payment.HostedCheckoutService;
+import com.etendoerp.go.accounts.AccessPasses;
+import com.etendoerp.go.accounts.InternalAccounts;
 import com.etendoerp.go.payment.CheckoutConfiguration;
 import com.etendoerp.go.payment.BillingEventStore;
 import com.etendoerp.go.payment.BillingOfferConfiguration;
@@ -189,11 +192,12 @@ import com.smf.securewebservices.utils.SecureWebServicesUtils;
  * Mapped to /sws/go/* via AD_MODEL_OBJECT_MAPPING (ID: FB313FD86E7846F8992F4C61B7230066).
  *
  * Endpoints:
- *   POST /sws/go/register     — Create a new account (public, no auth)
+ *   POST /sws/go/register     — Register an account (public, no auth). 202 check_email for every
+ *                               well-formed request (ETP-6782); the session comes from the mailed link
  *   POST /sws/go/login        — Authenticate and get session token (public, no auth)
  *   POST /sws/go/sso/{provider} — Exchange a provider credential for a session token (public)
  *   POST /sws/go/password-reset/request — Request neutral password reset email (public)
- *   POST /sws/go/password-reset/confirm — Confirm password reset token (public)
+ *   POST /sws/go/password-reset/confirm — Confirm password reset token (public); ends the account's sessions
  *   POST /sws/go/change-password — Change local password (requires session token)
  *   POST /sws/go/onboarding   — Create a new environment (requires session token, streams NDJSON)
  *   GET  /sws/go/onboarding/draft  — Get the saved onboarding wizard draft (requires session token)
@@ -227,6 +231,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private final StripePriceService stripePriceService;
 
   private static final String HASH_ALGORITHM = "SHA-256";
+  /** Joins an environment's quoted name to its client id in an exception message. */
+  private static final String CLIENT_LABEL = "' (client ";
   private static final int SALT_BYTES = 16;
   // Heartbeat cadence for the onboarding NDJSON stream. Must stay well below the
   // CloudFront/proxy origin-response (inter-byte) timeout — default 30s — so a slow
@@ -259,6 +265,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private static final String FIELD_PASSWORD = "password";
   private static final String FIELD_SUCCESS = "success";
   private static final String CODE_INVITATION_ERROR = "INVITATION_ERROR";
+  private static final String MSG_ACCEPT_INVITATION_FAILED = "Could not accept invitation";
   private static final String FIELD_TIMESTAMP = "timestamp";
   private static final String FIELD_ACCOUNT = "account";
   private static final String FIELD_AUTH_METHOD = "authMethod";
@@ -287,6 +294,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private static final String FIELD_PLAN_KEY = "planKey";
   private static final String FIELD_REPLACE_PURCHASE_ID = "replacePurchaseId";
   private static final String STATUS_CHECKOUT_CREATED = "CREATED";
+  /** ETP-6782: the register answer, the same for a new address and for a taken one. */
+  private static final String STATUS_CHECK_EMAIL = "check_email";
   private static final String CODE_PURCHASE_SELECTION_CHANGED = "PURCHASE_SELECTION_CHANGED";
   private static final String PURCHASE_SELECTION_CHANGED_MESSAGE =
       "The pending checkout changed. Please review the purchase again.";
@@ -355,11 +364,22 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private static final String CODE_REGISTER_MISSING_FIELDS = "REGISTER_MISSING_FIELDS";
   private static final String CODE_REGISTER_EMPTY_FIELDS = "REGISTER_EMPTY_FIELDS";
   private static final String CODE_INVALID_EMAIL_FORMAT = "INVALID_EMAIL_FORMAT";
-  private static final String CODE_EMAIL_ALREADY_REGISTERED = "EMAIL_ALREADY_REGISTERED";
   private static final String CODE_REGISTER_SERVER_ERROR = "REGISTER_SERVER_ERROR";
+  /** ETP-6780: the caller is over the register/resend budget. */
+  private static final String CODE_RATE_LIMITED = "RATE_LIMITED";
+  /** {@code HttpServletResponse} has no constant for 429. */
+  private static final int HTTP_TOO_MANY_REQUESTS = 429;
+  private static final String RATE_LIMITED_MESSAGE = "Too many requests, try again later";
   private static final String CODE_LOGIN_MISSING_FIELDS = "LOGIN_MISSING_FIELDS";
   private static final String CODE_INVALID_CREDENTIALS = "INVALID_CREDENTIALS";
   private static final String CODE_LOGIN_SERVER_ERROR = "LOGIN_SERVER_ERROR";
+  // ETP-6781 — a locked account or a blocked IP; the answer carries Retry-After. The sign-in
+  // screen does not translate this code yet and shows its generic connection message.
+  // follow-up: Show a localized message for LOGIN_RATE_LIMITED on the GO sign-in screen
+  private static final String CODE_LOGIN_RATE_LIMITED = "LOGIN_RATE_LIMITED";
+  private static final String LOGIN_RATE_LIMITED =
+      "Too many failed sign-in attempts. Try again later.";
+  private static final String HEADER_RETRY_AFTER = "Retry-After";
   private static final String CODE_INTERNAL_ERROR = "INTERNAL_ERROR";
   // ETP-4575 — the 5-arg writeError repeats each message as both `message` and
   // `userMessage`, so every call site duplicated its literal twice (Sonar S1192).
@@ -471,6 +491,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private static final String FIELD_SECTOR_MISSING = "sectorMissing";
   /** ETP-6363 — the account's first qualification milestone, on {@code /me}. */
   static final String FIELD_FIRST_KEY_ACTION = "firstKeyAction";
+  /**
+   * Whether the account is the team's or a test account ({@link InternalAccounts}), so the browser
+   * marks its analytics as internal traffic. Only the answer leaves the server.
+   */
+  static final String FIELD_IS_INTERNAL = "isInternal";
   static final String FIELD_FIRST_KEY_ACTION_NAME = "action";
   static final String FIELD_FIRST_KEY_ACTION_AT = "at";
   /** ETP-6363 — the lead attribution a sign-up sends (HubSpot's visitor cookie and page). */
@@ -559,6 +584,10 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   SubscriptionService subscriptionService = new SubscriptionService();
   SubscriptionModelSwitch subscriptionModelSwitch = new SubscriptionModelSwitch();
   HostedCheckoutService hostedCheckoutService = new HostedCheckoutService();
+  /** ETP-6515 — access passes: a purchase without a card, and the environment it creates. */
+  AccessPasses accessPasses = new AccessPasses();
+  /** ETP-6878 — extended access, so the environment list sorts a granted environment as paid. */
+  EnvironmentAccessGrants accessGrants = new EnvironmentAccessGrants();
   PlanCatalogService planCatalogService = new PlanCatalogService();
   /** ETP-5053 — plan upgrades and downgrades; package-visible for tests. */
   PlanChangeService planChangeService = new PlanChangeService();
@@ -587,6 +616,10 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       new EnvironmentAccessGuard(() -> tenantEnvironmentLifecycleService);
   StripeCustomerPortalService stripeCustomerPortalService = new StripeCustomerPortalService();
   CompanyInvitationService companyInvitationService;
+  /** ETP-6733 — accept and decline an invitation from "Mis empresas". */
+  CompanyInvitationAnswers companyInvitationAnswers;
+  /** ETP-6733 — rename and leave from "Mis empresas". */
+  CompanyMembershipService companyMembershipService = new CompanyMembershipService();
   private final TransactionalAuthEmailSender authEmailSender;
   private final AccountRegistrationService accountRegistration;
   /** ETP-6081: the terms and conditions shown at registration and recorded on new accounts. */
@@ -597,6 +630,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private final GoSessionService goSessionService;
   // Package-visible so tests can swap the database-backed role lookups for a fake.
   GoSessionRoleReconciler sessionRoleReconciler = new GoSessionRoleReconciler();
+  /** ETP-6780: per-IP and per-target budgets of register and verification resend. */
+  SignupRateLimits signupRateLimits = new SignupRateLimits();
+  // ETP-6781 — throttling and temporary lockout of the password sign-in. Package-visible so tests
+  // can swap in one with a controllable clock.
+  LoginAttemptLimiter loginAttemptLimiter = new LoginAttemptLimiter();
   // ETP-5351 — support access. Package-visible so tests can replace them with mocks.
   SupportAccessService supportAccessService = new SupportAccessService();
   SupportHandoffService supportHandoffService;
@@ -636,6 +674,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     this.goSessionService = goSessionService;
     this.stripePriceService = stripePriceService;
     this.companyInvitationService = new CompanyInvitationService(authEmailSender);
+    this.companyInvitationAnswers = new CompanyInvitationAnswers(companyInvitationService);
     this.supportHandoffService = new SupportHandoffService(supportAccessService,
         new SupportUserProvisioner(), goSessionService);
     this.accountRegistration = new AccountRegistrationService(authEmailSender);
@@ -918,12 +957,29 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       handleCalendarReviewAction(request, response, true);
     } else if (isPath(path, "/checkout/sessions")) {
       handleCheckoutSession(request, response);
-    } else if (isPath(path, "/company-invitations")) {
+    } else {
+      return dispatchCompanyPost(path, request, response);
+    }
+    return true;
+  }
+
+  /** Company invitations and the per-company actions of "Mis empresas" (ETP-6733). */
+  private boolean dispatchCompanyPost(String path, HttpServletRequest request,
+      HttpServletResponse response) throws IOException {
+    if (isPath(path, "/company-invitations")) {
       handleCompanyInvitationCreate(request, response);
     } else if (isPath(path, "/company-invitations/accept")) {
       handleCompanyInvitationAccept(request, response);
     } else if (isPath(path, "/company-invitations/register-and-accept")) {
       handleCompanyInvitationRegisterAndAccept(request, response);
+    } else if (isPath(path, "/company-invitations/mine/accept")) {
+      handleCompanyInvitationAnswer(request, response, true);
+    } else if (isPath(path, "/company-invitations/mine/decline")) {
+      handleCompanyInvitationAnswer(request, response, false);
+    } else if (isPath(path, "/companies/rename")) {
+      handleCompanyMembershipAction(request, response, true);
+    } else if (isPath(path, "/companies/leave")) {
+      handleCompanyMembershipAction(request, response, false);
     } else {
       return false;
     }
@@ -976,8 +1032,10 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         }
       } else {
         // Paid, provisioning or provisioned purchases only: the once-per-account free trial.
-        boolean accountHasPaid = !checkoutRequestStore.findForAccount(account.getId(),
-            account.getEmail()).isEmpty();
+        // ETP-6515 — a purchase made with an access pass is not a payment.
+        boolean accountHasPaid = HostedCheckoutService.hasPaidWithoutPass(
+            checkoutRequestStore.findForAccount(account.getId(), account.getEmail()),
+            accessPasses, account.getId());
         for (Plan plan : planCatalogService.listPurchasablePlans()) {
           JSONObject item = buildPlanJson(plan, accountHasPaid);
           if (item != null) {
@@ -1276,6 +1334,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
                 recordDemoDataTransferSelection(body, requestId, selection);
               }).withLanguage(body.optString(FIELD_LANGUAGE, "es_ES"));
       String replaceId = StringUtils.trimToNull(body.optString(FIELD_REPLACE_PURCHASE_ID, ""));
+      // ETP-6515 — an internal account holding an access pass buys without a card: no Stripe
+      // session, the purchase is paid with the pass. Only for a new purchase, never for one that
+      // replaces an unpaid Stripe checkout.
+      String passId = replaceId == null ? accessPasses.usablePassId(account) : null;
+      if (passId != null) {
+        return hostedCheckoutService.createPassSession(account.getId(), account.getEmail(),
+            clientName, origin, planKey, options, passId);
+      }
       JSONObject result = replaceId == null
           ? hostedCheckoutService.createSession(account.getId(), account.getEmail(), clientName,
               origin, planKey, options)
@@ -2886,12 +2952,115 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       if (result.optBoolean(FIELD_ERROR, false)) {
         int httpStatus = result.optInt(FIELD_HTTP_STATUS, HttpServletResponse.SC_BAD_REQUEST);
         writeError(response, httpStatus, result.optString(FIELD_CODE, CODE_INVITATION_ERROR),
-            result.optString(FIELD_MESSAGE, "Could not accept invitation"),
-            result.optString(FIELD_MESSAGE, "Could not accept invitation"));
+            result.optString(FIELD_MESSAGE, MSG_ACCEPT_INVITATION_FAILED),
+            result.optString(FIELD_MESSAGE, MSG_ACCEPT_INVITATION_FAILED));
         return;
       }
       writeResponse(response, HttpServletResponse.SC_OK, result);
     });
+  }
+
+  /**
+   * ETP-6733 — answers, from "Mis empresas", an invitation addressed to the signed-in account.
+   *
+   * <pre>
+   * POST /sws/go/company-invitations/mine/accept   Body: { "invitationId": "..." }
+   * POST /sws/go/company-invitations/mine/decline  Body: { "invitationId": "..." }
+   * </pre>
+   *
+   * <p>Authenticated like its siblings (session cookie with its CSRF proof, or a bearer token). The
+   * invitation is named by id because the list cannot return the raw token of the email link.
+   */
+  private void handleCompanyInvitationAnswer(HttpServletRequest request,
+      HttpServletResponse response, boolean accept) throws IOException {
+    JSONObject body;
+    try {
+      body = readJsonBody(request);
+    } catch (JSONException e) {
+      writeError(response, HttpServletResponse.SC_BAD_REQUEST, CODE_INVALID_REQUEST,
+          INVALID_JSON_BODY, INVALID_JSON_BODY);
+      return;
+    }
+    String invitationId = body.optString("invitationId", "").trim();
+    String operation = accept ? "accept company invitation in app"
+        : "decline company invitation";
+    String fallbackMessage = accept ? MSG_ACCEPT_INVITATION_FAILED : "Could not decline invitation";
+    runWithAuthenticatedAccount(request, response, operation, account -> {
+      if (refuseWithoutCompanyActions(response, account)) {
+        return;
+      }
+      JSONObject result = accept
+          ? companyInvitationAnswers.accept(invitationId, account)
+          : companyInvitationAnswers.decline(invitationId, account);
+      if (result.optBoolean(FIELD_ERROR, false)) {
+        int httpStatus = result.optInt(FIELD_HTTP_STATUS, HttpServletResponse.SC_BAD_REQUEST);
+        writeError(response, httpStatus, result.optString(FIELD_CODE, CODE_INVITATION_ERROR),
+            result.optString(FIELD_MESSAGE, fallbackMessage),
+            result.optString(FIELD_MESSAGE, fallbackMessage));
+        return;
+      }
+      writeResponse(response, HttpServletResponse.SC_OK, result);
+    });
+  }
+
+  /**
+   * ETP-6733 — the per-company actions of "Mis empresas".
+   *
+   * <pre>
+   * POST /sws/go/companies/rename  Body: { "clientId": "...", "name": "..." }   (owner only)
+   * POST /sws/go/companies/leave   Body: { "clientId": "..." }                  (never the owner)
+   * </pre>
+   *
+   * <p>Authenticated like the invitation answers (session cookie with its CSRF proof, or a bearer
+   * token). See {@link CompanyMembershipService} for the rules and error codes.
+   */
+  private void handleCompanyMembershipAction(HttpServletRequest request,
+      HttpServletResponse response, boolean rename) throws IOException {
+    JSONObject body;
+    try {
+      body = readJsonBody(request);
+    } catch (JSONException e) {
+      writeError(response, HttpServletResponse.SC_BAD_REQUEST, CODE_INVALID_REQUEST,
+          INVALID_JSON_BODY, INVALID_JSON_BODY);
+      return;
+    }
+    String clientId = body.optString(FIELD_CLIENT_ID, "").trim();
+    String name = body.optString("name", "");
+    String operation = rename ? "rename company" : "leave company";
+    String fallbackMessage = rename ? "Could not rename the company" : "Could not leave the company";
+    runWithAuthenticatedAccount(request, response, operation, account -> {
+      if (refuseWithoutCompanyActions(response, account)) {
+        return;
+      }
+      JSONObject result = rename
+          ? companyMembershipService.renameCompany(clientId, name, account)
+          : companyMembershipService.leaveCompany(clientId, account);
+      if (result.optBoolean(FIELD_ERROR, false)) {
+        int httpStatus = result.optInt(FIELD_HTTP_STATUS, HttpServletResponse.SC_BAD_REQUEST);
+        writeError(response, httpStatus, result.optString(FIELD_CODE, CODE_INVALID_REQUEST),
+            result.optString(FIELD_MESSAGE, fallbackMessage),
+            result.optString(FIELD_MESSAGE, fallbackMessage));
+        return;
+      }
+      writeResponse(response, HttpServletResponse.SC_OK, result);
+    });
+  }
+
+  /**
+   * ETP-6733 — the {@code company-actions} gate of the in-app invitation answers and company
+   * actions: with the flag off for the caller's account they answer {@code 403}
+   * {@value CompanyActionsFlag#CODE_FEATURE_DISABLED}, as if they did not exist yet.
+   *
+   * @return {@code true} when the request was refused and nothing else must be written
+   */
+  private boolean refuseWithoutCompanyActions(HttpServletResponse response, Account account)
+      throws IOException {
+    if (CompanyActionsFlag.isEnabledFor(account == null ? null : account.getEmail())) {
+      return false;
+    }
+    writeError(response, HttpServletResponse.SC_FORBIDDEN, CompanyActionsFlag.CODE_FEATURE_DISABLED,
+        CompanyActionsFlag.MESSAGE_DISABLED, CompanyActionsFlag.MESSAGE_DISABLED);
+    return true;
   }
 
   /**
@@ -2929,25 +3098,10 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     }
   }
 
-  /**
-   * POST /sws/go/register
-   * Body: { "email": "...", "name": "...", "password": "...", "language": "es_ES" }
-   * Returns 201 with session token on success, 400 if email is taken.
-   *
-   * <p>ETP-6081: {@code password} is optional. Without it the account is created with no local
-   * password, like an account of the signup API: the session opened here keeps the onboarding
-   * going, the welcome mail carries a one-time login link for any other browser, and "forgot
-   * password" lets it create one later. A password that is sent is still validated and stored, so
-   * a client that still asks for one keeps working.
-   */
-  private void handleRegister(HttpServletRequest request, HttpServletResponse response)
-      throws IOException {
-    handleRegister(request, response, false);
-  }
-
+  /** POST /sws/go/session/register: the same handler as {@code /sws/go/register}. */
   private void handleSessionRegister(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
-    handleRegister(request, response, true);
+    handleRegister(request, response);
   }
 
   /**
@@ -2984,8 +3138,28 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     }
   }
 
-  private void handleRegister(HttpServletRequest request, HttpServletResponse response,
-      boolean createCookieSession) throws IOException {
+  /**
+   * POST /sws/go/register
+   * Body: { "email": "...", "name": "...", "password": "...", "language": "es_ES" }
+   * Returns 202 {@code {"status":"check_email"}} for every well-formed request (ETP-6782), whether
+   * or not the address already had an account, with no session and no account in the body: the
+   * session comes from the link in the mailed message.
+   *
+   * <p>ETP-6782: the answer must not tell a new address from a taken one, and a session can only be
+   * given to a new one, so none is given. A new address gets the welcome mail with its one-time
+   * login link; an address that still owes its confirmation gets a fresh link (at most once per
+   * 15 minutes for an anonymous caller); a confirmed account gets the {@code account-exists}
+   * notice; the support address gets nothing. Every send is best-effort and never changes the
+   * answer.
+   *
+   * <p>ETP-6782: {@code password} is optional and never stored. A stored one would let a later
+   * sign-in tell a new address (accepted) from a taken one (refused), so every account registered
+   * here has no local password, like an account of the signup API: the welcome mail carries the
+   * one-time login link that signs in, and "forgot password" creates a password later. A password
+   * that is sent is still validated, so the {@code 400} answers do not change.
+   */
+  private void handleRegister(HttpServletRequest request, HttpServletResponse response)
+      throws IOException {
     JSONObject body;
     try {
       body = readJsonBody(request);
@@ -3023,6 +3197,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
           "Invalid email format", "Invalid email format");
       return;
     }
+    // ETP-6780 (pentest PR291026.1 M2): the budget is charged before any lookup or mail, so a
+    // refused call costs nothing and answers the same whether or not the address exists.
+    SignupRateLimits.Decision budget = signupRateLimits.allowRegister(request.getRemoteAddr(),
+        email);
+    if (!budget.allowed()) {
+      writeRateLimited(response, budget.retryAfterSeconds());
+      return;
+    }
     // ETP-4665: the email later becomes AD_USER.USERNAME/NAME (60) during provisioning, so an
     // over-long address is only detected halfway through tenant creation. Reject it at signup.
     OnboardingFieldLimits.LengthViolation violation = OnboardingFieldLimits.firstViolation(
@@ -3042,17 +3224,21 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       OBContext.setOBContext("0", "0", "0", "0");
       OBContext.setAdminMode(true);
 
-      // ETP-5351: the support account's address is taken even though the lookup hides that account.
-      if (SupportAccessGuard.isSupportEmail(email)
-          || EtendoGoJwtDalHelper.findActiveAccountByEmail(email) != null) {
-        writeError(response, HttpServletResponse.SC_BAD_REQUEST, CODE_EMAIL_ALREADY_REGISTERED,
-            "Email already registered", "Email already registered");
+      String normalizedLanguage = StringUtils.trimToNull(language);
+      // ETP-5351: the support account's address counts as taken even though the lookup hides that
+      // account, and emailStatus keeps that rule in one place. ETP-6782: a taken address is
+      // answered exactly like a new one. Its owner learns about it by mail and nothing is
+      // created or changed.
+      if (accountRegistration.emailStatus(email)
+          != AccountRegistrationService.EmailStatus.AVAILABLE) {
+        accountRegistration.notifyExistingRegistration(email, normalizedLanguage);
+        writeRegisterAccepted(response);
         return;
       }
 
-      String passwordHash = registerPasswordHash(password);
       String legacySessionToken = generateToken();
-      Account account = EtendoGoJwtDalHelper.createAccount(email, passwordHash, name,
+      // ETP-6782: no password hash, whatever the body carried (see the method comment).
+      Account account = EtendoGoJwtDalHelper.createAccount(email, null, name,
           legacySessionToken);
       recordSignupMarketingData(account, body);
       // ETP-6081: the consent to promotional mail is a choice of its own; a body without it (an
@@ -3066,23 +3252,16 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       // createAccount committed the account; this commit carries its phone, sector and terms. Its
       // HubSpot event waits for the address to be confirmed (ETP-6082, handleVerifyEmail).
       EtendoGoDalHelper.commitDalChanges("account sign-up details", log);
-      String normalizedLanguage = StringUtils.trimToNull(language);
-      // ETP-4798: the session token below still comes back, so the user keeps filling in the
-      // onboarding form and their draft keeps saving. What the unconfirmed address blocks is the
-      // one irreversible, costly step — creating the tenant in handleOnboarding.
+      // ETP-4798: the welcome mail carries the one-time login link. Since ETP-6782 registering
+      // opens no session (see writeRegisterAccepted), that link is how the account gets in. What
+      // the unconfirmed address blocks is the one irreversible, costly step — creating the tenant
+      // in handleOnboarding.
+      // ETP-6778: the legacy token, and any password or session the account holds before the
+      // address is confirmed, only live until then; confirming revokes them all
+      // (endPreConfirmationAccess), so whoever typed somebody else's address does not keep access
+      // once its owner confirms.
       issueEmailVerification(account, normalizedLanguage, true);
-
-      if (createCookieSession) {
-        IssuedGoSession issued = goSessionService.create(account.getId(),
-            registerAuthMethod(passwordHash), request.getHeader(HEADER_USER_AGENT), null);
-        writeSessionResponse(response, HttpServletResponse.SC_CREATED, account, issued);
-      } else {
-        JSONObject result = new JSONObject();
-        result.put(FIELD_STATUS, STATUS_SUCCESS);
-        result.put(FIELD_TOKEN, legacySessionToken);
-        result.put(FIELD_ACCOUNT, buildAccountJson(account));
-        writeResponse(response, HttpServletResponse.SC_CREATED, result);
-      }
+      writeRegisterAccepted(response);
     } catch (RuntimeException e) {
       EtendoGoDalHelper.rollbackDalChanges("account registration", e, log);
       log.error("Database error during account registration", e);
@@ -3102,18 +3281,19 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     return password == null || PasswordPolicy.isStrong(password);
   }
 
-  /** The stored hash of the sign-up password, or {@code null} for a passwordless account. */
-  private static String registerPasswordHash(String password) {
-    return password == null ? null : PasswordHasher.hash(password);
-  }
-
   /**
-   * The method recorded on the sign-up session. A passwordless account is let in by the link it
-   * gets mailed, so its first session is recorded under that one; the stored values are a closed
-   * list ({@code ETGO_GOS_AUTHMETHOD}).
+   * ETP-6782: the one answer {@code /register} and {@code /session/register} give to a well-formed
+   * request, for a new address and for a taken one: {@code 202 {"status":"check_email"}}. No
+   * session, no account and no cookie, so nothing in the response says whether the address had an
+   * account.
+   *
+   * <p>follow-up: Equalize the register response time for new and existing addresses
    */
-  private static String registerAuthMethod(String passwordHash) {
-    return passwordHash == null ? AUTH_METHOD_LINK : FIELD_PASSWORD;
+  private void writeRegisterAccepted(HttpServletResponse response)
+      throws IOException, JSONException {
+    JSONObject result = new JSONObject();
+    result.put(FIELD_STATUS, STATUS_CHECK_EMAIL);
+    writeResponse(response, HttpServletResponse.SC_ACCEPTED, result);
   }
 
   /** Work done for an authenticated login/session-create request, still in admin mode. */
@@ -3149,6 +3329,18 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       return;
     }
 
+    // ETP-6781 — reserve the attempt before any lookup or password check, so a locked account or a
+    // blocked IP is refused even for the correct password and unknown emails behave like real ones.
+    LoginAttemptLimiter.Attempt attempt =
+        loginAttemptLimiter.tryAcquire(email, request.getRemoteAddr());
+    if (!attempt.isAllowed()) {
+      logIpBlockStart(attempt, request);
+      response.setHeader(HEADER_RETRY_AFTER, String.valueOf(attempt.getRetryAfterSeconds()));
+      writeError(response, 429, CODE_LOGIN_RATE_LIMITED, LOGIN_RATE_LIMITED,
+          LOGIN_RATE_LIMITED);
+      return;
+    }
+    boolean settled = false;
     try {
       OBContext.setOBContext("0", "0", "0", "0");
       OBContext.setAdminMode(true);
@@ -3156,10 +3348,18 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       Account account = EtendoGoJwtDalHelper.findActiveAccountByEmail(email);
       if (account == null || !EtendoGoJwtDalHelper.hasLocalPassword(account)
           || !verifyPassword(password, account.getPasswordHash())) {
+        settled = true;
+        if (loginAttemptLimiter.recordFailure(attempt)) {
+          log.warn("Login throttled: scope=account key={} lockSeconds={}", maskEmail(email),
+              attempt.getLockSeconds());
+        }
+        logIpBlockStart(attempt, request);
         writeError(response, HttpServletResponse.SC_UNAUTHORIZED, CODE_INVALID_CREDENTIALS,
             INVALID_CREDENTIALS, INVALID_CREDENTIALS);
         return;
       }
+      settled = true;
+      loginAttemptLimiter.recordSuccess(attempt);
       action.run(account);
     } catch (RuntimeException e) {
       EtendoGoDalHelper.rollbackDalChanges(label, e, log);
@@ -3171,14 +3371,30 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, CODE_INTERNAL_ERROR,
           INTERNAL_ERROR, INTERNAL_ERROR);
     } finally {
+      if (!settled) {
+        loginAttemptLimiter.release(attempt);
+      }
       OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * ETP-6781 — logs the start of an IP block once: only when the attempt that took the IP to its
+   * ceiling is kept as a failure or a refusal (a success gives its slot back, so no block).
+   */
+  private void logIpBlockStart(LoginAttemptLimiter.Attempt attempt, HttpServletRequest request) {
+    if (attempt.isIpCeilingReached()) {
+      log.warn("Login throttled: scope=ip key={} lockSeconds={}", request.getRemoteAddr(),
+          LoginAttemptLimiter.IP_WINDOW.getSeconds());
     }
   }
 
   /**
    * POST /sws/go/login
    * Body: { "email": "...", "password": "..." }
-   * Returns 200 with new session token on success, 401 on invalid credentials.
+   * Returns 200 with new session token on success, 401 on invalid credentials, 429
+   * ({@code LOGIN_RATE_LIMITED}, with {@code Retry-After}) while the account or the client IP is
+   * temporarily locked after repeated failures (ETP-6781).
    */
   private void handleLogin(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
@@ -3397,6 +3613,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       return new SsoAccount(created, true);
     }
     boolean confirming = EmailVerificationDalHelper.isEmailVerificationPending(account);
+    if (confirming) {
+      // ETP-6778: the provider vouched for the address; whatever was opened before that proof is
+      // closed. The session of this sign-in is created by the caller afterwards, so it survives.
+      endPreConfirmationAccess(account);
+    }
     EtendoGoJwtDalHelper.updateSsoSession(account, assertion.getEmail(), sessionToken, loginAt);
     if (confirming) {
       // ETP-6082: an account registered by the form and confirmed by signing in with its
@@ -3404,6 +3625,33 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       reportConfirmedAccount(account);
     }
     return new SsoAccount(account, false);
+  }
+
+  /**
+   * ETP-6778: ends every credential an account could hold before its address was proven: all its
+   * cookie sessions, and the legacy token, local password and reset token on the row. Called by the
+   * three confirming paths, only after the link token or the provider assertion has resolved to an
+   * account, so an invalid token never signs anybody out.
+   *
+   * <p>It commits nothing: the confirming call that follows commits it with the verification
+   * itself, and if that fails the handler's rollback leaves nothing revoked.
+   */
+  private void endPreConfirmationAccess(Account account) {
+    goSessionService.revokeAllForAccount(account.getId());
+    EmailVerificationDalHelper.dropUnprovenCredentials(account, new Date());
+  }
+
+  /**
+   * ETP-6778: true while the account's address is unproven. Environments are matched to an account
+   * by email only, so an {@code AD_User} invited before its person registered would otherwise be
+   * enterable by whoever typed that address, and the Etendo JWT, OAuth2 tokens and API keys minted
+   * from there outlive any session revocation. Entry is refused until the address is confirmed.
+   * Unlike the onboarding gate this fails closed: an error answers 500 inside each handler.
+   *
+   * <p>follow-up: Treat accepting a company invitation as proof of the address
+   */
+  private static boolean isAddressUnproven(Account account) {
+    return EmailVerificationDalHelper.isEmailVerificationPending(account);
   }
 
   /**
@@ -3475,6 +3723,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * Body: { "email": "..." }
    * Always returns neutral success for syntactically valid requests.
    */
+  // follow-up: Rate-limit the password reset request endpoint per IP
   private void handlePasswordResetRequest(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
     JSONObject body;
@@ -3531,6 +3780,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   /**
    * POST /sws/go/password-reset/confirm
    * Body: { "token": "...", "password": "..." }
+   *
+   * <p>ETP-6789: revokes every cookie session of the account (so a session opened before the reset
+   * answers 401). follow-up: Revoke OAuth2 and MCP tokens on password reset and change
    */
   private void handlePasswordResetConfirm(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
@@ -3572,7 +3824,13 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
             PASSWORD_RESET_INVALID_MESSAGE, PASSWORD_RESET_INVALID_MESSAGE);
         return;
       }
+      // ETP-6789 (pentest M11): a reset ends every session opened before it, refresh tokens
+      // included. Not committed here: consumePasswordReset commits it with the new password, and
+      // the rollback below undoes both.
+      goSessionService.revokeAllForAccount(account.getId());
       EtendoGoJwtDalHelper.consumePasswordReset(account, hashPassword(password), new Date());
+      // ETP-6781 — the owner proved control of the mailbox: do not keep them waiting out a lock.
+      loginAttemptLimiter.clearAccount(account.getEmail());
       // ETP-5003 — the security notice belongs to every password change, not only the one made
       // from inside the app. This is the path an attacker with a stolen reset link would take, so
       // it is the one where the owner most needs to be told.
@@ -3650,9 +3908,20 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * <p>Idempotent by design. Following the same link twice — which people do constantly, and which
    * mail clients do on their own when they prefetch — answers 200 both times instead of showing a
    * scary "invalid token" on the second click. That is why
-   * {@link EtendoGoJwtDalHelper#consumeEmailVerification} leaves the token hash in place: once the
-   * address is confirmed the token grants nothing, so replaying it within its TTL is a no-op rather
-   * than something worth defending against.
+   * {@link EmailVerificationDalHelper#consumeEmailVerification} leaves the token hash in place for
+   * a confirmation-only link: once the address is confirmed the token grants nothing, so replaying
+   * it within its TTL is a no-op rather than something worth defending against.
+   *
+   * <p>ETP-6791: the token of the welcome/resend mail is also the one-time login link, and is
+   * single-use for both endpoints. Spending it here clears the login link too, so a second call
+   * here answers {@code EMAIL_VERIFY_INVALID} and {@code /session/link} answers
+   * {@code LOGIN_LINK_INVALID}.
+   *
+   * <p>ETP-6778: the first confirmation revokes every session of the account and drops the
+   * credentials it held before the proof ({@link #endPreConfirmationAccess}), because whoever
+   * typed the address at sign-up held them. Since this endpoint opens no session, that includes the
+   * browser that clicked the link, which signs in again from the login screen. A repeated click
+   * on an already confirmed account revokes nothing.
    */
   private void handleVerifyEmail(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
@@ -3682,15 +3951,22 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     try {
       OBContext.setOBContext("0", "0", "0", "0");
       OBContext.setAdminMode(true);
-      Account account = EmailVerificationDalHelper.findAccountByVerifyTokenHash(
-          hashAuthToken(verifyToken), new Date());
+      String tokenHash = hashAuthToken(verifyToken);
+      Account account = EmailVerificationDalHelper.findAccountByVerifyTokenHash(tokenHash,
+          new Date());
       if (account == null) {
         writeError(response, HttpServletResponse.SC_BAD_REQUEST, CODE_EMAIL_VERIFY_INVALID,
             EMAIL_VERIFY_INVALID_MESSAGE, EMAIL_VERIFY_INVALID_MESSAGE);
         return;
       }
-      if (!EmailVerificationDalHelper.isEmailVerified(account)) {
-        EmailVerificationDalHelper.consumeEmailVerification(account, new Date());
+      boolean confirming = !EmailVerificationDalHelper.isEmailVerified(account);
+      if (confirming) {
+        // ETP-6778: the token is valid and the account resolved. This opens no session, so it
+        // signs out every browser of the account, the one that clicked included.
+        endPreConfirmationAccess(account);
+      }
+      EmailVerificationDalHelper.consumeEmailVerification(account, new Date(), tokenHash);
+      if (confirming) {
         reportConfirmedAccount(account);
       }
 
@@ -3719,7 +3995,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * confirmed, or nothing was pending, so the response carries no account state and a double-click
    * on "resend" is harmless. Neutrality here is about not restating what the caller already knows —
    * unlike the password-reset request, this endpoint is authenticated, so a genuine server failure
-   * is reported as one rather than hidden behind a success.
+   * is reported as one rather than hidden behind a success. The one exception is the rate limit
+   * (ETP-6780): over the per-account or per-IP budget it answers 429 {@code RATE_LIMITED} with
+   * {@code Retry-After}, and does not re-issue the token.
    *
    * <p>Only re-issues when a confirmation is genuinely pending. In particular it does not mint a
    * first token for an account that predates ETP-4798: doing so would move that account from
@@ -3728,6 +4006,13 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private void handleResendVerifyEmail(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
     runWithAuthenticatedAccount(request, response, "email verification resend", account -> {
+      // ETP-6780: per-account and per-IP budget, charged before the token is re-issued.
+      SignupRateLimits.Decision budget = signupRateLimits.allowResend(request.getRemoteAddr(),
+          account.getId());
+      if (!budget.allowed()) {
+        writeRateLimited(response, budget.retryAfterSeconds());
+        return;
+      }
       String language = StringUtils.trimToNull(request.getParameter(FIELD_LANGUAGE));
       if (EmailVerificationDalHelper.isEmailVerificationPending(account)) {
         issueEmailVerification(account, language, false);
@@ -3851,6 +4136,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       if (!enrolling && !currentPasswordAccepted(response, account, currentPassword)) {
         return;
       }
+      // ETP-6789 (pentest M11): every other session of the account ends; the caller's own is
+      // rotated below. Committed together with the password by changePassword.
+      goSessionService.revokeAllForAccountExcept(account.getId(), callerSessionId(authenticated));
       String sessionToken = generateToken();
       EtendoGoJwtDalHelper.changePassword(account, hashPassword(newPassword), sessionToken,
           new Date());
@@ -4030,6 +4318,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       }
     }
 
+    // follow-up: End other sessions when a sign-in method is removed
     String sessionToken = generateToken();
     if (removingPassword) {
       EtendoGoJwtDalHelper.removeLocalPassword(account, sessionToken, new Date());
@@ -4125,6 +4414,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       // ETP-6082: the onboarding asks the business sector only when the account has none yet.
       result.put(FIELD_SECTOR_MISSING, isSectorMissing(account));
       putFirstKeyAction(result, account.getId());
+      result.put(FIELD_IS_INTERNAL, InternalAccounts.isInternal(account.getEmail()));
 
       writeResponse(response, HttpServletResponse.SC_OK, result);
     } catch (RuntimeException e) {
@@ -4236,6 +4526,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       return null;
     }
     return new AuthenticatedAccount(account, null);
+  }
+
+  /** The caller's cookie-session id, or null for a legacy bearer (which has no session row). */
+  private static String callerSessionId(AuthenticatedAccount authenticated) {
+    return authenticated.sessionRecord == null ? null : authenticated.sessionRecord.getId();
   }
 
   private static final class AuthenticatedAccount {
@@ -5021,7 +5316,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * @param account the account that drove the onboarding, may be null
    */
   private void clearOnboardingDraftBestEffort(Account account) {
-    if (account == null) {
+    // Every demo replacement is built from the draft. Any other account must lose it: a later
+    // purchase would take the demo's company data from it (PaidProvisioningService).
+    if (account == null || SignupAccountDalHelper.isDemoReplaceable(account)) {
       return;
     }
     try {
@@ -5103,8 +5400,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    */
   void applyPaidUpgradeSideEffects(String clientId, String starOrgId, String clientName,
       String accountEmail, String paymentToken) {
+    // ETP-6515 — a purchase paid with an access pass: the environment is recorded as productive
+    // but not paying (its row opens canceled), so the pass, bound to it below, is what lets it in.
+    boolean passPurchase = accessPasses.isPassPurchase(paymentToken);
     PaymentRecord paymentRecord = recordPaymentAsSubscription(clientId, clientName, accountEmail,
-        paymentToken);
+        paymentToken, passPurchase);
     if (paymentRecord == PaymentRecord.SUBSCRIPTION) {
       // The subscription IS the record now, so the preference is retired rather than written.
       // ETP-5046-TRANSITIONAL-FALLBACK — remove this call in Phase F with the fallback itself.
@@ -5113,7 +5413,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       // ETP-5046-TRANSITIONAL-FALLBACK — the preference path: the subscription model is off in
       // this environment, or the row could not be opened. Either way this preference is the sole
       // record that the tenant paid, and TenantPlanPreferenceFallback is what will read it back.
-      throw new OBException("Paid environment '" + clientName + "' (client " + clientId
+      throw new OBException("Paid environment '" + clientName + CLIENT_LABEL + clientId
           + ") for account " + maskEmail(accountEmail)
           + (paymentRecord == PaymentRecord.PREFERENCE_BY_MODEL
               // No subscription was attempted: the pre-ETP-5046 failure, in develop's words.
@@ -5121,9 +5421,19 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
               : " has neither a subscription nor the fallback plan marker '")
           + TenantPlanService.PLAN_PRODUCTIVE + "'");
     }
-    if (!tenantEnvironmentLifecycleService.markProductive(clientId)) {
-      throw new OBException("Paid environment '" + clientName + "' (client " + clientId
+    boolean marked = passPurchase
+        ? tenantEnvironmentLifecycleService.markProductive(clientId,
+            EnvironmentAccessPolicy.SubscriptionStatus.EXPIRED)
+        : tenantEnvironmentLifecycleService.markProductive(clientId);
+    if (!marked) {
+      throw new OBException("Paid environment '" + clientName + CLIENT_LABEL + clientId
           + ") could not be marked in the lifecycle projection");
+    }
+    if (passPurchase && !accessPasses.bindToEnvironment(paymentToken, clientId)) {
+      // The purchase was made with a pass, so without it the new environment would be blocked
+      // from its first login: fail the onboarding rather than hand over a locked environment.
+      throw new OBException("Environment '" + clientName + CLIENT_LABEL + clientId
+          + ") bought with a pass could not get its extended access");
     }
     // A tenant must not commit with a productive plan and an active demo override.
     revertTestModeForProductiveTenant(clientId);
@@ -5189,7 +5499,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    *     means the caller must write the preference
    */
   private PaymentRecord recordPaymentAsSubscription(String clientId, String clientName,
-      String accountEmail, String paymentToken) {
+      String accountEmail, String paymentToken, boolean passPurchase) {
     if (!subscriptionModelSwitch.isOn() && !tenantHasSubscriptionRow(clientId, clientName,
         accountEmail)) {
       log.info("The subscription model is off in this environment ({} is not '{}'); paid "
@@ -5198,7 +5508,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
           clientId, maskEmail(accountEmail), TenantPlanService.PREFERENCE_ATTRIBUTE);
       return PaymentRecord.PREFERENCE_BY_MODEL;
     }
-    return openSubscriptionBestEffort(clientId, clientName, accountEmail, paymentToken)
+    return openSubscriptionBestEffort(clientId, clientName, accountEmail, paymentToken, passPurchase)
         ? PaymentRecord.SUBSCRIPTION
         : PaymentRecord.PREFERENCE_AFTER_FAILED_SUBSCRIPTION;
   }
@@ -5262,7 +5572,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * @return {@code true} when the subscription row was opened, {@code false} on any failure
    */
   private boolean openSubscriptionBestEffort(String clientId, String clientName,
-      String accountEmail, String paymentToken) {
+      String accountEmail, String paymentToken, boolean passPurchase) {
     try {
       CheckoutRequest checkoutRequest = findCheckoutRequestPreservingContext(paymentToken,
           accountEmail);
@@ -5281,9 +5591,17 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       }
       // The price the checkout actually charged, which under the legacy price fallback is the
       // configured legacy price rather than anything on the (priceless) grandfathered plan.
-      subscriptionService.openSubscription(clientId, plan, checkoutRequest.getEtendoGoAccount(),
-          checkoutRequest.getStripeCustomer(), checkoutRequest.getStripeSubscription(),
-          checkoutRequest.getStripePrice());
+      // ETP-6515 — a pass purchase opens its row canceled: nothing at Stripe would ever
+      // close an active one, so it would let the environment in for ever. The extended access
+      // decides instead, until its date.
+      if (passPurchase) {
+        subscriptionService.openSubscription(clientId, plan, checkoutRequest.getEtendoGoAccount(),
+            null, null, checkoutRequest.getStripePrice(), SubscriptionService.STATUS_CANCELED);
+      } else {
+        subscriptionService.openSubscription(clientId, plan, checkoutRequest.getEtendoGoAccount(),
+            checkoutRequest.getStripeCustomer(), checkoutRequest.getStripeSubscription(),
+            checkoutRequest.getStripePrice());
+      }
       return true;
     } catch (RuntimeException e) {
       log.error("Paid environment '{}' (client {}) for account {} could not have its subscription "
@@ -5362,8 +5680,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       List<User> environmentUsers = SupportAccessGuard.isSupportSession(
           authenticated.sessionRecord)
               ? supportEnvironmentUsers(authenticated.sessionRecord)
-              : new ArrayList<>(
-                  EtendoGoJwtDalHelper.findEnvironmentUsersByAccountEmail(account.getEmail()));
+              : environmentUsersOf(account);
       // One query for every tenant on the page, resolved before the sort rather than inside it.
       // Built per request and passed down as a parameter — never cached in a field or a
       // ThreadLocal, because Tomcat pools request threads and the next request on this thread
@@ -5386,9 +5703,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       // The first environment is entered automatically after account login. Prefer the paid
       // productive tenant so a demo tenant never unexpectedly becomes the active workspace when
       // an account owns both plans. The client repeats this ordering for older backends.
+      // ETP-6878 — a productive created with an access pass has its subscription closed on
+      // purpose (ETP-6515): only its grant pays for it, so a live grant counts as paid here too.
+      // A canceled productive still comes before a demo: it holds the account's real data.
+      Set<String> grantedClientIds =
+          accessGrants.findGrantedAmong(environmentClientIds, Instant.now());
       environmentUsers.sort(Comparator
-          .comparing((User user) -> planCache.isProductive(user.getClient().getId()))
-          .reversed()
+          .comparingInt((User user) -> environmentRank(user.getClient().getId(), planCache,
+              grantedClientIds))
           .thenComparing(user -> StringUtils.defaultString(user.getClient().getName()),
               String.CASE_INSENSITIVE_ORDER));
       Map<String, Date> unfinishedPaidClients = findUnfinishedPaidClients(account);
@@ -5417,6 +5739,39 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     } finally {
       OBContext.restorePreviousMode();
     }
+  }
+
+  /** ETP-6878 — sort rank of a paid tenant: a paying subscription or live extended access. */
+  static final int RANK_PAID = 0;
+  /** ETP-6878 — sort rank of a productive whose subscription was closed, with no live grant. */
+  static final int RANK_CLOSED_PRODUCTIVE = 1;
+  /** ETP-6878 — sort rank of a tenant that never had a subscription: a demo. */
+  static final int RANK_DEMO = 2;
+
+  /**
+   * ETP-6878 — where the environment list places a tenant: paid ones first (a productive
+   * subscription, or extended access that still lasts), then productives whose subscription was
+   * canceled, then demos. Only a paid checkout opens a subscription row, so a tenant with any row,
+   * open or closed, is a productive.
+   */
+  static int environmentRank(String clientId, EnvironmentPlanCache planCache,
+      Set<String> grantedClientIds) {
+    if (planCache.isProductive(clientId) || grantedClientIds.contains(clientId)) {
+      return RANK_PAID;
+    }
+    return planCache.status(clientId) != null ? RANK_CLOSED_PRODUCTIVE : RANK_DEMO;
+  }
+
+  /**
+   * ETP-6778: the environments of an ordinary account, matched by email. An account whose address
+   * is still unproven has none, however many {@code AD_User} rows carry that email.
+   */
+  private static List<User> environmentUsersOf(Account account) {
+    if (isAddressUnproven(account)) {
+      return new ArrayList<>();
+    }
+    return new ArrayList<>(
+        EtendoGoJwtDalHelper.findEnvironmentUsersByAccountEmail(account.getEmail()));
   }
 
   /**
@@ -5581,6 +5936,12 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         return;
       }
 
+      // ETP-6778: a raw Etendo JWT outlives every session, so it is not minted for an address
+      // nobody has proven. Fails closed: an error above answers 500, never a token.
+      if (isAddressUnproven(account)) {
+        writeEmailNotVerified(response);
+        return;
+      }
       if (!EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(accountEmail, userId)) {
         writeError(response, HttpServletResponse.SC_FORBIDDEN,
             "User does not belong to this account");
@@ -5852,6 +6213,20 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    */
   SignupProvisioningResult provisionSignupEnvironment(String accountId, String accountEmail,
       String accountName, JSONObject form, OnboardingStreamWriter progress) {
+    return provisionSignupEnvironment(accountId, accountEmail, accountName, form, progress, null);
+  }
+
+  /**
+   * ETP-6861 — the same creation, for a demo that replaces the account's current one
+   * ({@code POST /signup/v1/accounts/{id}/demo/replace}). The demo being replaced is still active
+   * until the new one is ready, so the paywall leaves it out of what the account owns: replacing
+   * the only demo is not asking for an additional environment.
+   *
+   * @param replacingClientId the demo this one replaces, or {@code null} for a first environment
+   */
+  SignupProvisioningResult provisionSignupEnvironment(String accountId, String accountEmail,
+      String accountName, JSONObject form, OnboardingStreamWriter progress,
+      String replacingClientId) {
     OnboardingRequestData onboardingRequest = new OnboardingRequestData();
     onboardingRequest.clientName = form.optString(FIELD_CLIENT_NAME, "").trim();
     onboardingRequest.currencyIso = form.optString(FIELD_CURRENCY, "EUR").trim();
@@ -5872,7 +6247,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
           "Unknown currency: " + onboardingRequest.currencyIso);
     }
     TenantPaywallService.Outcome paywall =
-        evaluatePaywall(accountId, accountEmail, onboardingRequest);
+        evaluatePaywall(accountId, accountEmail, onboardingRequest, replacingClientId);
     if (paywall.getDecision().isBlocked() || paywall.isProductive()) {
       return new SignupProvisioningResult(null,
           "The account cannot create a free demo environment");
@@ -6009,23 +6384,61 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     log.info("[ONBOARDING-PERF] phase=onboarding_residual mode={} correlationId={} clientId={} "
         + "elapsedMs={}", mode, correlationId, clientId,
         elapsedMillis(residualStartedAt));
+    // ETP-6482: each post-commit step is timed in a finally, so a failing step shows its time too.
+    // Timing only: the order and the exception handling of the steps are unchanged.
     // Before completeCommittedOnboarding and the sample data, which needs a demo's open periods.
-    applyInitialPeriodStateBestEffort(clientId);
+    long stepStartedAt = System.nanoTime();
+    try {
+      applyInitialPeriodStateBestEffort(clientId);
+    } finally {
+      logPerfPhase("initial_period_state", mode, correlationId, clientId, stepStartedAt);
+    }
     // ETP-5791: on both paths, after the commit, so the flag is read when the tenant is handed over.
-    applyDefaultContactCategoryBestEffort(clientId, accountEmail);
-    completeCommittedOnboarding(accountId, accountEmail, onboardingRequest, clientId, paidUpgrade,
-        preparation.provisioningClaim, demoSourceClientId);
+    stepStartedAt = System.nanoTime();
+    try {
+      applyDefaultContactCategoryBestEffort(clientId, accountEmail);
+    } finally {
+      logPerfPhase("default_contact_category", mode, correlationId, clientId, stepStartedAt);
+    }
+    stepStartedAt = System.nanoTime();
+    try {
+      completeCommittedOnboarding(accountId, accountEmail, onboardingRequest, clientId,
+          paidUpgrade, preparation.provisioningClaim, demoSourceClientId);
+    } finally {
+      logPerfPhase("complete_committed", mode, correlationId, clientId, stepStartedAt);
+    }
     if (paidUpgrade) {
       // ETP-5047: after the checkout is closed, never before — see the method.
-      fillSubscriptionPeriodBestEffort(clientId);
+      stepStartedAt = System.nanoTime();
+      try {
+        fillSubscriptionPeriodBestEffort(clientId);
+      } finally {
+        logPerfPhase("subscription_period", mode, correlationId, clientId, stepStartedAt);
+      }
     }
     // ETP-5426: after the commit (a failure here can no longer undo the tenant) and before the
     // costing schedule is activated (so the background costing never races the import).
-    importSampleDataBestEffort(writer, clientId, orgId, adminContext, onboardingRequest,
-        paidUpgrade);
+    stepStartedAt = System.nanoTime();
+    try {
+      importSampleDataBestEffort(writer, clientId, orgId, adminContext, onboardingRequest,
+          paidUpgrade);
+    } finally {
+      logPerfPhase("sample_data", mode, correlationId, clientId, stepStartedAt);
+    }
     // ETP-6148: after the sample data, the only source of a new tenant's bank account.
-    applyRemittanceSetupBestEffort(clientId, accountEmail);
-    onboardingCostingScheduleService.activateSchedule(clientId);
+    stepStartedAt = System.nanoTime();
+    try {
+      applyRemittanceSetupBestEffort(clientId, accountEmail);
+    } finally {
+      logPerfPhase("remittance_setup", mode, correlationId, clientId, stepStartedAt);
+    }
+    stepStartedAt = System.nanoTime();
+    try {
+      onboardingCostingScheduleService.activateSchedule(clientId);
+    } finally {
+      logPerfPhase("costing_schedule", mode, correlationId, clientId, stepStartedAt);
+    }
+    logPerfPhase("onboarding_total", mode, correlationId, clientId, onboardingStartedAt);
     sendProgress(writer, "finalize", PROGRESS_IN_PROGRESS, "Finalizing setup...");
     sendProgress(writer, "finalize", "done", "Environment ready");
     sendFinalResult(writer, true, "Environment created successfully");
@@ -6285,6 +6698,13 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         ? pooledTenantClaimService.claim(sink, claimRequest, correlationId)
         : pooledTenantClaimService.claim(sink, claimRequest, correlationId, fixtureClientId,
             request.paymentToken);
+  }
+
+  /** ETP-6482: one {@code [ONBOARDING-PERF]} line for a post-commit onboarding step. */
+  private static void logPerfPhase(String phase, String mode, String correlationId,
+      String clientId, long startedAt) {
+    log.info("[ONBOARDING-PERF] phase={} mode={} correlationId={} clientId={} elapsedMs={}",
+        phase, mode, correlationId, clientId, elapsedMillis(startedAt));
   }
 
   private static long elapsedMillis(long startedAt) {
@@ -6821,10 +7241,22 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    */
   private TenantPaywallService.Outcome evaluatePaywall(String accountId, String accountEmail,
       OnboardingRequestData onboardingRequest) {
+    return evaluatePaywall(accountId, accountEmail, onboardingRequest, null);
+  }
+
+  /**
+   * @param replacedClientId an environment the request replaces, left out of what the account owns
+   *     (ETP-6861); {@code null} counts every environment
+   */
+  private TenantPaywallService.Outcome evaluatePaywall(String accountId, String accountEmail,
+      OnboardingRequestData onboardingRequest, String replacedClientId) {
     OBContext.setOBContext(ZERO_ID, ZERO_ID, ZERO_ID, ZERO_ID);
     OBContext.setAdminMode(true);
     try {
-      boolean ownsEnvironment = EtendoGoJwtDalHelper.countTenantsOwnedByAccountEmail(accountEmail) > 0;
+      int owned = replacedClientId == null
+          ? EtendoGoJwtDalHelper.countTenantsOwnedByAccountEmail(accountEmail)
+          : EtendoGoJwtDalHelper.countTenantsOwnedByAccountEmail(accountEmail, replacedClientId);
+      boolean ownsEnvironment = owned > 0;
       boolean resuming = isResumingOwnedTenant(
           ProvisioningClientName.of(accountId, onboardingRequest.paymentToken), accountEmail);
       return tenantPaywallService.evaluate(ownsEnvironment, resuming, false,
@@ -7039,16 +7471,15 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     if (!addressBlockStarted) {
       return true;
     }
-    // ETP-5806 follow-up — Building Number is not independently mandatory: a blank value with a
-    // present Street Name falls back to "s/n" (StructuredAddressComposer#effectiveBuildingNumber),
-    // the same rule already applied by the 3 NEO handlers (Contacts/Warehouse/BpLocation) and by
-    // OnboardingOrgInfoService#applyAddressFields when it persists this same data a moment later.
-    // Reusing missingMandatoryFields here (instead of a 4th hand-rolled copy of the field list)
-    // keeps this validator from drifting out of sync with that rule again. Country is passed as
-    // the already-defaulted ISO code (never blank at this point) purely to satisfy the shared
-    // method's signature — it is validated independently elsewhere in this request.
+    // ETP-5806 follow-up, narrowed by CP-13 — Building Number is not part of this check at all
+    // any more: a blank value becomes "s/n" (StructuredAddressComposer#effectiveBuildingNumber)
+    // before it is persisted, by the 3 NEO handlers and by OnboardingOrgInfoService#applyAddressFields
+    // when it stores this same data a moment later, so it is never something the caller still has
+    // to supply. Reusing missingMandatoryFields here (instead of a 4th hand-rolled copy of the
+    // field list) keeps this validator from drifting out of sync with that rule again. Country is
+    // passed as the already-defaulted ISO code (never blank at this point) purely to satisfy the
+    // shared method's signature — it is validated independently elsewhere in this request.
     List<String> missing = StructuredAddressComposer.missingMandatoryFields(data.streetName,
-        StructuredAddressComposer.effectiveBuildingNumber(data.streetName, data.buildingNumber),
         data.city, data.countryCode);
     if (missing.isEmpty()) {
       return true;
@@ -7429,6 +7860,10 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   /**
    * Verify a plaintext password against a stored "salt:hash" string.
    * Returns true if the password matches.
+   *
+   * <p>The hash is a single salted SHA-256: online guessing is throttled by
+   * {@link LoginAttemptLimiter}, but a leaked hash can be cracked offline at GPU speed.
+   * follow-up: Hash GO account passwords with an adaptive KDF
    */
   private boolean verifyPassword(String password, String storedHash) {
     if (storedHash == null || !storedHash.contains(":")) {
@@ -7544,10 +7979,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       OBContext.restorePreviousMode();
     }
     if (pending) {
-      writeError(response, HttpServletResponse.SC_FORBIDDEN, CODE_EMAIL_NOT_VERIFIED,
-          EMAIL_NOT_VERIFIED_MESSAGE, EMAIL_NOT_VERIFIED_MESSAGE);
+      writeEmailNotVerified(response);
     }
     return pending;
+  }
+
+  private void writeEmailNotVerified(HttpServletResponse response) throws IOException {
+    writeError(response, HttpServletResponse.SC_FORBIDDEN, CODE_EMAIL_NOT_VERIFIED,
+        EMAIL_NOT_VERIFIED_MESSAGE, EMAIL_NOT_VERIFIED_MESSAGE);
   }
 
   private void sendAuthEmailBestEffort(String contractName, Runnable sendAction) {
@@ -7653,6 +8092,10 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    *
    * <p>Only this POST spends the link. The page the mail links to asks for a click first, so a
    * mail scanner that opens the URL spends nothing.
+   *
+   * <p>ETP-6778: when the link confirms a pending address, every other session of the account is
+   * revoked first (the sign-up session of whoever typed the address), and the new session of this
+   * request is the only one left.
    */
   private void handleSessionLink(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
@@ -7681,6 +8124,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       }
       String accountId = account.getId();
       boolean confirming = EmailVerificationDalHelper.isEmailVerificationPending(account);
+      if (confirming) {
+        // ETP-6778: end every session and credential issued before the proof. The clicker's own
+        // session is created below, after this, so it survives.
+        endPreConfirmationAccess(account);
+      }
       SignupAccountDalHelper.consumeLoginLink(account, new Date());
       Account consumed = EtendoGoJwtDalHelper.findActiveAccountById(accountId);
       if (confirming) {
@@ -7698,6 +8146,9 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       result.put(FIELD_STATUS, STATUS_SUCCESS);
       result.put(FIELD_ACCOUNT, buildAccountJson(consumed));
       result.put(FIELD_CSRF_TOKEN, issued.getCsrfToken());
+      // ETP-6782: registering opens no session, so this link is a new sign-up's first one and has
+      // to carry what register's answer used to (ETP-5806).
+      result.put(FIELD_CAPABILITIES, buildSessionCapabilities(consumed.getEmail()));
       result.put(FIELD_ENVIRONMENT, new JSONObject().put(FIELD_USER_ID,
           environmentUserId == null ? JSONObject.NULL : environmentUserId));
       writeResponse(response, HttpServletResponse.SC_OK, result);
@@ -7719,6 +8170,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * Creates a backend-managed session: verifies the password, issues an opaque {@code __Host-}
    * session cookie and returns { status, account, csrfToken }. The session token is never returned
    * in the body (SEC-10). Legacy /login stays available during the migration window.
+   * Repeated failures lock the account, or the client IP, temporarily: 429
+   * {@code LOGIN_RATE_LIMITED} with {@code Retry-After}, even for the correct password (ETP-6781).
    */
   private void handleSessionCreate(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
@@ -7899,6 +8352,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         return false;
       }
       writeSupportSessionForbidden(response);
+      return true;
+    }
+    // ETP-6778: no tenant before the address is proven (fails closed, see isAddressUnproven).
+    if (isAddressUnproven(account)) {
+      writeEmailNotVerified(response);
       return true;
     }
     if (EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(account.getEmail(), userId)) {
@@ -8389,6 +8847,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     accountJson.put("name", account.getName());
     // ETP-6082: the onboarding asks the business sector only when the account has none yet.
     accountJson.put(FIELD_SECTOR_MISSING, isSectorMissing(account));
+    accountJson.put(FIELD_IS_INTERNAL, InternalAccounts.isInternal(account.getEmail()));
     return accountJson;
   }
 
@@ -8457,6 +8916,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         FIELD_MESSAGE,
         FIELD_STATUS,
         PROGRESS_ERROR);
+  }
+
+  /** ETP-6780: 429 {@code RATE_LIMITED} with a {@code Retry-After} of the refusing window. */
+  private void writeRateLimited(HttpServletResponse response, long retryAfterSeconds)
+      throws IOException {
+    response.setHeader(HEADER_RETRY_AFTER, String.valueOf(retryAfterSeconds));
+    writeError(response, HTTP_TOO_MANY_REQUESTS, CODE_RATE_LIMITED, RATE_LIMITED_MESSAGE,
+        RATE_LIMITED_MESSAGE);
   }
 
   /**

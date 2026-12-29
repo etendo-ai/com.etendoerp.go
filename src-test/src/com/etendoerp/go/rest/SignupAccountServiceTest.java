@@ -47,6 +47,8 @@ import org.mockito.MockedStatic;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.access.User;
+import org.openbravo.model.ad.system.Client;
 
 import com.etendoerp.go.hubspot.HubSpotOutbox;
 import com.etendoerp.go.schemaforge.data.Account;
@@ -228,7 +230,8 @@ class SignupAccountServiceTest {
   void aCreatedEnvironmentMarksTheAccountReadyAndMailsTheLink() {
     accountIs("ready");
     signupDal.when(() -> SignupAccountDalHelper.sendsEmails(account)).thenReturn(true);
-    signupDal.when(() -> SignupAccountDalHelper.environment(account)).thenReturn(CLIENT_ID);
+    // No environment while the first one is created; the link then reads the new one.
+    signupDal.when(() -> SignupAccountDalHelper.environment(account)).thenReturn(null, CLIENT_ID);
     accountDal.when(() -> EtendoGoJwtDalHelper.findActiveAccountById(ACCOUNT_ID))
         .thenReturn(account);
     when(provisioner.provisionSignupEnvironment(eq(ACCOUNT_ID), eq("ana@empresa.es"), eq("Ana"),
@@ -276,6 +279,128 @@ class SignupAccountServiceTest {
     service.provisionInBackground(ACCOUNT_ID);
 
     signupDal.verify(() -> SignupAccountDalHelper.markFailed(account, "db down"));
+  }
+
+  // ===================== ETP-6861: replacing a demo =====================
+
+  private static final String OLD_DEMO = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  private static final SignupAccountService.DemoReplacement KEEP_ALL =
+      new SignupAccountService.DemoReplacement(null, null);
+
+  /** A ready internal account, verified, whose only environment is {@link #OLD_DEMO}. */
+  private void replaceableAccount() {
+    accountIs("ready");
+    when(account.getEmail()).thenReturn("mcp+ci@etendo.ai");
+    when(account.get(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED)).thenReturn(new Date());
+    signupDal.when(() -> SignupAccountDalHelper.environment(account)).thenReturn(OLD_DEMO);
+    environmentsAre(OLD_DEMO);
+  }
+
+  private void environmentsAre(String... clientIds) {
+    List<User> users = new ArrayList<>();
+    for (String clientId : clientIds) {
+      Client client = mock(Client.class);
+      when(client.getId()).thenReturn(clientId);
+      User user = mock(User.class);
+      when(user.getClient()).thenReturn(client);
+      users.add(user);
+    }
+    accountDal.when(() -> EtendoGoJwtDalHelper.findEnvironmentUsersByAccountEmail(anyString()))
+        .thenReturn(users);
+  }
+
+  private void assertRefused(SignupAccountService.ReplaceOutcome expected) {
+    assertEquals(expected, service.replaceDemo(ACCOUNT_ID, KEEP_ALL));
+    assertTrue(queued.isEmpty());
+    signupDal.verify(() -> SignupAccountDalHelper.markReplacing(any(), anyString()), never());
+  }
+
+  @Test
+  void aDemoIsReplacedOnlyForAReadyInternalVerifiedAccountWithNothingElse() {
+    assertRefused(SignupAccountService.ReplaceOutcome.NOT_FOUND);
+
+    replaceableAccount();
+    accountIs("provisioning");
+    assertRefused(SignupAccountService.ReplaceOutcome.IN_PROGRESS);
+    accountIs("failed");
+    assertRefused(SignupAccountService.ReplaceOutcome.FAILED);
+
+    replaceableAccount();
+    when(account.getEmail()).thenReturn("ana@empresa.es");
+    assertRefused(SignupAccountService.ReplaceOutcome.NOT_INTERNAL);
+
+    replaceableAccount();
+    when(account.get(EtendoGoJwtDalHelper.PROPERTY_EMAIL_VERIFIED)).thenReturn(null);
+    assertRefused(SignupAccountService.ReplaceOutcome.NOT_VERIFIED);
+
+    replaceableAccount();
+    environmentsAre(OLD_DEMO, CLIENT_ID);
+    assertRefused(SignupAccountService.ReplaceOutcome.OTHER_ENVIRONMENTS);
+
+    replaceableAccount();
+    environmentsAre(CLIENT_ID);
+    assertRefused(SignupAccountService.ReplaceOutcome.OTHER_ENVIRONMENTS);
+  }
+
+  @Test
+  void aReplacementStoresTheChangedCompanyDataAndQueuesTheNewDemo() throws Exception {
+    replaceableAccount();
+
+    assertEquals(SignupAccountService.ReplaceOutcome.STARTED, service.replaceDemo(ACCOUNT_ID,
+        new SignupAccountService.DemoReplacement("CI 21-12", true)));
+
+    ArgumentCaptor<String> draft = ArgumentCaptor.forClass(String.class);
+    signupDal.verify(() -> SignupAccountDalHelper.markReplacing(eq(account), draft.capture()));
+    JSONObject form = new JSONObject(draft.getValue()).getJSONObject("form");
+    assertEquals("CI 21-12", form.getString("clientName"));
+    assertTrue(form.getBoolean("includeSampleData"));
+    assertEquals("es_ES", form.getString("language"));
+    assertEquals(1, queued.size());
+  }
+
+  @Test
+  void theNewDemoIsCreatedBesideTheOldOneWhichIsRetiredOnlyOnceReady() {
+    accountIs("provisioning");
+    signupDal.when(() -> SignupAccountDalHelper.environment(account)).thenReturn(OLD_DEMO);
+    signupDal.when(() -> SignupAccountDalHelper.retireEnvironment(OLD_DEMO)).thenReturn(true);
+    when(provisioner.provisionSignupEnvironment(eq(ACCOUNT_ID), anyString(), anyString(),
+        any(JSONObject.class), any(), eq(OLD_DEMO))).thenReturn(
+            new EtendoGoJwtServlet.SignupProvisioningResult(CLIENT_ID, null));
+
+    service.provisionInBackground(ACCOUNT_ID);
+
+    signupDal.verify(() -> SignupAccountDalHelper.markReady(account, CLIENT_ID));
+    signupDal.verify(() -> SignupAccountDalHelper.retireEnvironment(OLD_DEMO));
+  }
+
+  @Test
+  void aFailedReplacementKeepsTheOldDemo() {
+    accountIs("provisioning");
+    signupDal.when(() -> SignupAccountDalHelper.environment(account)).thenReturn(OLD_DEMO);
+    when(provisioner.provisionSignupEnvironment(anyString(), anyString(), anyString(),
+        any(JSONObject.class), any(), eq(OLD_DEMO))).thenReturn(
+            new EtendoGoJwtServlet.SignupProvisioningResult(null, "Organization not found"));
+
+    service.provisionInBackground(ACCOUNT_ID);
+
+    signupDal.verify(() -> SignupAccountDalHelper.markFailed(account, "Organization not found"));
+    signupDal.verify(() -> SignupAccountDalHelper.retireEnvironment(anyString()), never());
+  }
+
+  @Test
+  void aDemoThatCannotBeRetiredLeavesTheAccountOnItsNewDemo() {
+    accountIs("provisioning");
+    signupDal.when(() -> SignupAccountDalHelper.environment(account)).thenReturn(OLD_DEMO);
+    signupDal.when(() -> SignupAccountDalHelper.retireEnvironment(OLD_DEMO))
+        .thenThrow(new IllegalStateException("locked"));
+    when(provisioner.provisionSignupEnvironment(anyString(), anyString(), anyString(),
+        any(JSONObject.class), any(), eq(OLD_DEMO))).thenReturn(
+            new EtendoGoJwtServlet.SignupProvisioningResult(CLIENT_ID, null));
+
+    service.provisionInBackground(ACCOUNT_ID);
+
+    signupDal.verify(() -> SignupAccountDalHelper.markReady(account, CLIENT_ID));
+    signupDal.verify(() -> SignupAccountDalHelper.markFailed(any(), anyString()), never());
   }
 
   @Test

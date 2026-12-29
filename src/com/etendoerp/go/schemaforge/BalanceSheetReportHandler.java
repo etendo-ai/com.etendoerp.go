@@ -17,12 +17,18 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Function;
 
 import javax.inject.Named;
 
-import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
+import org.openbravo.dal.service.OBDal;
+
+import com.etendoerp.go.schemaforge.util.GoFeature;
+import com.etendoerp.go.schemaforge.util.GoFeatureAccess;
 import com.etendoerp.go.schemaforge.util.NeoReportParam;
 import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
 
@@ -55,8 +61,9 @@ import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
  * <p><b>Org-filter semantics — an ORG TREE, unlike {@link TrialBalanceReportHandler}/{@link
  * JournalEntriesReportHandler}.</b> Those two siblings filter organization with plain equality
  * ({@code fa.ad_org_id = '__ORGID__'}). This report's own SQL is different: {@code
- * ad_isorgincluded(fa.ad_org_id, '__ORGID__', fa.ad_client_id) <> -1}, Etendo's own org-tree
- * membership function — so an explicit {@code orgId} includes that organization AND every
+ * fa.ad_org_id IN (SELECT o.ad_org_id FROM ad_org o WHERE ... ad_isorgincluded(o.ad_org_id,
+ * '__ORGID__', '__CLIENT_ID__') <> -1)}, Etendo's own org-tree membership function evaluated once
+ * per org (ETP-6147) — so an explicit {@code orgId} includes that organization AND every
  * descendant in its org tree, not just the one row. A blank {@code orgId} applies no organization
  * filter at all (every org of the client), and an OMITTED {@code orgId} defaults to the session's
  * current organization — same "default to the session's organization" convention the two siblings
@@ -81,6 +88,14 @@ import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
  * is {@code fa.dateacct <= MAX(c_period.enddate) WHERE c_year_id = yearId}, further narrowed by
  * {@code dateTo} when given. {@code yearId} is therefore a genuinely required parameter (matching
  * the contract), unlike {@code acctSchemaId}/{@code orgId} below.
+ *
+ * <p><b>Result of the year vs earlier years (ETP-6405).</b> The not-yet-regularized result is
+ * split by the first day of {@code yearId}'s fiscal year: the current year's goes on the
+ * income-summary account (129), the earlier years' on the schema's retained-earnings account
+ * ({@code c_acctschema_gl.retainedearning_acct}, 120), or on 129 too when that account is not
+ * set. Divide-up entries ('D', posted by the year close when that account is set) are treated
+ * like R/C. The contract also returns {@code result_scope}/{@code result_from} for the SPA's
+ * explanation panel; this MCP port returns amounts only, as before.
  */
 @Named("balanceSheetReportHandler")
 public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler {
@@ -98,7 +113,7 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
    */
   @Override
   public boolean isAccessibleForCurrentRole() {
-    return NeoAccessHelper.hasWindowAccess(ReportAccessCatalog.FINANCIAL_REPORTS_WINDOW_ID);
+    return GoFeatureAccess.hasReadAccess(GoFeature.FINANCIAL_REPORTS);
   }
 
   // -------------------------------------------------------------------------
@@ -107,14 +122,14 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
 
   @Override
   public Optional<List<NeoReportParam>> reportParameters() {
-    return accountTreeParameters(
+    List<NeoReportParam> params = new ArrayList<>(accountTreeParameters(
         "C_Year id whose fiscal period end bounds the report — the balance is a cumulative "
             + "snapshot as of that year's last period end date (further narrowed by dateTo, "
             + "if given), not a period-activity total.",
-        "Accepted for symmetry with the report's other date parameters, but has NO EFFECT: "
-            + "Balance Sheet is a cumulative snapshot, not a period-activity report, so there "
-            + "is no lower date bound to apply. See yearId/dateTo for what actually bounds "
-            + "the query.",
+        "NO EFFECT on the balance itself: Balance Sheet is a cumulative snapshot, not a "
+            + "period-activity report, so there is no lower date bound to apply (see "
+            + "yearId/dateTo). With breakdown, the first column's start (default: yearId's "
+            + "first period start).",
         "Upper bound (inclusive) on the snapshot date, narrowing yearId's own fiscal "
             + "year-end bound. Default: no narrowing (the full fiscal year through yearId's "
             + "last period end).",
@@ -126,7 +141,18 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
         "Accepted for symmetry, but has NO EFFECT — same reason as dateFrom above.",
         "Upper bound (inclusive) on the comparison snapshot date, narrowing "
             + "referenceYearId's own fiscal year-end bound. Only meaningful when compareTo "
-            + "is true.");
+            + "is true.").orElseThrow());
+    params.add(NeoReportParam.options(PARAM_BREAKDOWN,
+        "Balance per period, as the app's Month / Quarter views: 'month' or "
+            + "'quarter' adds byPeriod to every row (period key -> the balance as of that "
+            + "period's last day) and lists the columns in meta.periods (key, dateFrom, dateTo). "
+            + "The range runs from dateFrom (default: yearId's first period start) to dateTo "
+            + "(default: yearId's last period end) and may cross fiscal years: each column is "
+            + "the snapshot in the fiscal year of yearId's calendar that holds its end date. "
+            + "At most " + MAX_BREAKDOWN_PERIODS + " periods; not with compareTo. Default: none "
+            + "(the snapshot only).",
+        BREAKDOWNS));
+    return Optional.of(params);
   }
 
   @Override
@@ -138,7 +164,7 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
   String reportDescription() {
     return "Balance de Situación — Assets vs Liabilities + Equity, as an "
         + "indented account tree with roll-up and formula (computed total) rows, as of a "
-        + "fiscal year end.";
+        + "fiscal year end, optionally one column per month or quarter (breakdown).";
   }
 
   @Override
@@ -171,6 +197,47 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
     return false;
   }
 
+  /** A breakdown column is a snapshot as of its last day (ETP-6292), see {@link #slicePeriods}. */
+  @Override
+  boolean supportsBreakdown() {
+    return true;
+  }
+
+  /**
+   * Each column is this report as of the slice's last day, in the fiscal year that holds it: the
+   * SQL is bound to a year (its end caps the amounts, its start splits the result 129/120), so a
+   * range crossing a year end takes each column's year from {@code yearId}'s own calendar — a
+   * tenant may keep several calendars with years of the same dates. The years are read once.
+   */
+  @Override
+  Function<LocalDate[], Period> slicePeriods(TreeQuery q) {
+    List<Object[]> years = calendarYears(q.period.yearId);
+    return slice -> {
+      for (Object[] year : years) {
+        LocalDate start = toLocalDate(year[1]);
+        LocalDate end = toLocalDate(year[2]);
+        if (start != null && end != null && !slice[1].isBefore(start) && !slice[1].isAfter(end)) {
+          return new Period(PARAM_YEAR_ID, PARAM_DATE_FROM, PARAM_DATE_TO, (String) year[0], null,
+              slice[1]);
+        }
+      }
+      return null;
+    };
+  }
+
+  /** Every active year of {@code yearId}'s calendar with its period bounds: id, start, end. */
+  @SuppressWarnings("unchecked")
+  private static List<Object[]> calendarYears(String yearId) {
+    return OBDal.getInstance().getSession()
+        .createNativeQuery("SELECT y.c_year_id, MIN(p.startdate), MAX(p.enddate) FROM c_year y "
+            + "JOIN c_period p ON p.c_year_id = y.c_year_id "
+            + "WHERE y.isactive = 'Y' AND y.c_calendar_id = "
+            + "(SELECT c_calendar_id FROM c_year WHERE c_year_id = :yearId) "
+            + "GROUP BY y.c_year_id")
+        .setParameter(PARAM_YEAR_ID, yearId)
+        .list();
+  }
+
   /**
    * Cumulative snapshot: everything posted up to the year's last period end, further narrowed by
    * the optional upper bound. There is no lower bound (see {@link #hasLowerDateBounds()}), so
@@ -183,50 +250,97 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
   @Override
   String amountCase(String yearParam, boolean hasFrom, String fromParam, boolean hasTo,
       String toParam) {
-    return "CASE WHEN fa.dateacct <= (SELECT MAX(p.enddate) FROM c_period p "
-        + "WHERE p.c_year_id = :" + yearParam + ")"
+    String yearEnd = "(SELECT MAX(p.enddate) FROM c_period p WHERE p.c_year_id = :" + yearParam + ")";
+    // Closing-aware: an R/C entry counts only when it is dated before each end date in force, so a
+    // report as of the year end still shows the pre-close balances and a later one counts the
+    // regularization and closing once (ETP-6065). The divide-up entry (D: the result moved to the
+    // retained-earnings account by the close) belongs to the close too (ETP-6405). Mirrors
+    // report-contract.json.
+    return "CASE WHEN fa.dateacct <= " + yearEnd
         + (hasTo ? " AND fa.dateacct <= :" + toParam : "")
+        + " AND (fa.factaccttype NOT IN ('R', 'C', 'D') OR fa.dateacct < " + yearEnd + ")"
+        + (hasTo ? " AND (fa.factaccttype NOT IN ('R', 'C', 'D') OR fa.dateacct < :" + toParam + ")" : "")
         + " THEN fa.amtacctdr - fa.amtacctcr ELSE 0 END";
   }
 
   /**
-   * {@code posted} per account, plus the synthetic {@code net_income} row unioned onto the
-   * income-summary account so the balance sheet closes — which is why {@code facts} can carry two
-   * rows for one account and the outer query aggregates (see {@link #outerGroupBy()}).
+   * {@code posted} per account, plus the synthetic result rows the balance sheet needs to close:
+   * the current fiscal year's not-yet-regularized result on the income-summary account (129), and
+   * the earlier fiscal years' one on the retained-earnings account ({@code retainedearning_acct},
+   * 120; ETP-6405). Without a retained-earnings account both land on the income-summary account,
+   * as before. Which is which is decided by the first day of the year ({@code yearId} /
+   * {@code referenceYearId}): a fact dated before it belongs to an earlier year. {@code facts} can
+   * therefore carry several rows for one account and the outer query aggregates (see
+   * {@link #outerGroupBy()}).
    */
   @Override
   String factsCtes(String mainCase, String refCase, String orgFilter) {
+    String yearStart = yearStart(PARAM_YEAR_ID);
+    boolean compare = !NO_REFERENCE_AMOUNT.equals(refCase);
+    String refYearStart = compare ? yearStart(PARAM_REFERENCE_YEAR_ID) : null;
     return "income_summary AS ( "
         + "  SELECT vc.account_id AS node_id FROM c_acctschema_gl gl "
         + "  JOIN c_validcombination vc ON vc.c_validcombination_id = gl.incomesummary_acct "
         + "  WHERE gl.c_acctschema_id = :acctSchemaId LIMIT 1 "
+        + "), "
+        + "retained AS ( "
+        + "  SELECT COALESCE((SELECT vc.account_id FROM c_acctschema_gl gl "
+        + "    JOIN c_validcombination vc ON vc.c_validcombination_id = gl.retainedearning_acct "
+        + "    WHERE gl.c_acctschema_id = :acctSchemaId LIMIT 1), "
+        + "    (SELECT node_id FROM income_summary)) AS node_id "
         + "), "
         + "posted AS ( "
         + "  SELECT fa.account_id, "
         + "    SUM(" + mainCase + ") AS dr_minus_cr, "
         + "    SUM(" + refCase + ") AS dr_minus_cr_ref "
         + "  FROM fact_acct fa "
-        + "  WHERE fa.ad_client_id = :clientId AND fa.factaccttype NOT IN ('R', 'C') "
+        + "  WHERE fa.ad_client_id = :clientId "
         + orgFilter
         + "    AND fa.c_acctschema_id = :acctSchemaId "
         + "  GROUP BY fa.account_id "
         + "), "
         + "net_income AS ( "
         + "  SELECT "
-        + "    SUM(" + mainCase + ") AS dr_minus_cr, "
-        + "    SUM(" + refCase + ") AS dr_minus_cr_ref "
+        + "    SUM(" + yearPart(mainCase, yearStart, false) + ") AS dr_minus_cr, "
+        + "    SUM(" + yearPart(refCase, refYearStart, false) + ") AS dr_minus_cr_ref, "
+        + "    SUM(" + yearPart(mainCase, yearStart, true) + ") AS prior_dr_minus_cr, "
+        + "    SUM(" + yearPart(refCase, refYearStart, true) + ") AS prior_dr_minus_cr_ref "
         + "  FROM fact_acct fa JOIN c_elementvalue ev ON ev.c_elementvalue_id = fa.account_id "
-        + "  WHERE fa.ad_client_id = :clientId AND fa.factaccttype NOT IN ('R', 'C') "
+        + "  WHERE fa.ad_client_id = :clientId "
         + "    AND ev.accounttype IN ('R', 'E') "
         + orgFilter
         + "    AND fa.c_acctschema_id = :acctSchemaId "
         + "), "
-        + "facts AS ( "
+        // MATERIALIZED: with the org IN-list, an inlined facts is re-aggregated once per tree node
+        // (ETP-6147: 34 ms -> 316-514 ms on a 1.8k-account chart). Never drop it.
+        + "facts AS MATERIALIZED ( "
         + "  SELECT account_id, dr_minus_cr, dr_minus_cr_ref FROM posted "
         + "  UNION ALL "
         + "  SELECT (SELECT node_id FROM income_summary), (SELECT dr_minus_cr FROM net_income), "
         + "    (SELECT dr_minus_cr_ref FROM net_income) "
+        + "  UNION ALL "
+        + "  SELECT (SELECT node_id FROM retained), (SELECT prior_dr_minus_cr FROM net_income), "
+        + "    (SELECT prior_dr_minus_cr_ref FROM net_income) "
         + ") ";
+  }
+
+  /** First day of the fiscal year bound under {@code yearParam}. */
+  private static String yearStart(String yearParam) {
+    return "(SELECT MIN(p.startdate) FROM c_period p WHERE p.c_year_id = :" + yearParam + ")";
+  }
+
+  /**
+   * The part of {@code amountCase} dated in the fiscal year starting at {@code yearStart}
+   * ({@code prior} false) or before it ({@code prior} true). The constant {@code 0} of a report
+   * without comparison ({@code yearStart} null) stays {@code 0}.
+   */
+  private static String yearPart(String amountCase, String yearStart, boolean prior) {
+    if (yearStart == null) {
+      return NO_REFERENCE_AMOUNT;
+    }
+    return prior
+        ? "CASE WHEN fa.dateacct < " + yearStart + " THEN " + amountCase + " ELSE 0 END"
+        : "CASE WHEN fa.dateacct < " + yearStart + " THEN 0 ELSE " + amountCase + " END";
   }
 
   @Override

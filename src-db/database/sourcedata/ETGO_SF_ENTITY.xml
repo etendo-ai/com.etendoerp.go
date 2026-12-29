@@ -39,6 +39,7 @@
 <!--02A9BBD206C147E7BE90C52B0DE1B195-->  <SEQNO><![CDATA[60]]></SEQNO>
 <!--02A9BBD206C147E7BE90C52B0DE1B195--></ETGO_SF_ENTITY>
 
+
 <!--051AFABD08C64E17B6E0E764262091B5--><ETGO_SF_ENTITY>
 <!--051AFABD08C64E17B6E0E764262091B5-->  <ETGO_SF_ENTITY_ID><![CDATA[051AFABD08C64E17B6E0E764262091B5]]></ETGO_SF_ENTITY_ID>
 <!--051AFABD08C64E17B6E0E764262091B5-->  <AD_CLIENT_ID><![CDATA[0]]></AD_CLIENT_ID>
@@ -324,7 +325,7 @@
 <!--0D654005B02741A29A0491FD5AFEA6E8-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--0D654005B02741A29A0491FD5AFEA6E8-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
 <!--0D654005B02741A29A0491FD5AFEA6E8-->  <SEQNO><![CDATA[10]]></SEQNO>
-<!--0D654005B02741A29A0491FD5AFEA6E8-->  <AGENT_PROMPT><![CDATA[Import with DUA (aeatsiiClaveTipoFc F5 Import (DUA) or LC customs complementary settlement): with a single DUA set aeatsiiDua and aeatsiiFechaDua (yyyy-MM-dd, not later than aeatsiiFechaRegCont) on this header; with several DUAs set aeatsiiMultiDua=true and put the DUA and its date on each tax line instead. The import VAT goes as manual rows of the tax entity (see its agentPrompt), and such an invoice can be completed without invoice lines. With deferred VAT (header action siiDeferredVat, read-only, answers deferredVat=true) each import tax also needs its compensatory manual tax row (see the tax agentPrompt). When imports with DUA are not enabled for the account, siiDeferredVat and tax-line writes answer 403 feature_disabled.]]></AGENT_PROMPT>
+<!--0D654005B02741A29A0491FD5AFEA6E8-->  <AGENT_PROMPT><![CDATA[Import with DUA: set etgoImportDua=true (the 'Import with DUA' check, any organization, with or without SII; an invoice with aeatsiiClaveTipoFc F5 or LC counts as an import even without it, so to undo an F5 or LC import send etgoImportDua=false: on a draft not sent to SII of an organization that files SII for it the server then sets aeatsiiClaveTipoFc back to F1 in the same write, as the app does, reported under adjustedFields, unless you send another type yourself; for any other organization send the type yourself). With a single DUA set aeatsiiDua and aeatsiiFechaDua (yyyy-MM-dd, not later than aeatsiiFechaRegCont) on this header, in the same write: when the organization files SII for this invoice (an active AEATSII config 'Acogida al SII' whose adoption date is on or before accountingDate) and aeatsiiMultiDua is not true, the header save of an import is refused without both; otherwise they are optional. With several DUAs set aeatsiiMultiDua=true and put the DUA and its date on each tax line instead. For an organization in SII the invoice type aeatsiiClaveTipoFc must be F5 Import (DUA) or LC customs complementary settlement: while the invoice is a draft with the check on, the server sets F5 on every header write and before completion unless it is already F5 or LC, so send LC only when that is the type you want. The import VAT goes as manual rows of the tax entity (see its agentPrompt), and an invoice with etgoImportDua=true and such rows can be completed without invoice lines. When the organization declares IVA (its address is not in Canarias, Ceuta or Melilla) and the supplier is outside the EU or in Canarias, Ceuta or Melilla (header action siiDeferredVat, read-only, answers deferredVat=true) each import tax also needs its compensatory manual tax row (see the tax agentPrompt). When imports with DUA are not enabled for the account, setting etgoImportDua=true, siiDeferredVat and tax-line writes answer 403 feature_disabled.]]></AGENT_PROMPT>
 <!--0D654005B02741A29A0491FD5AFEA6E8-->  <NAMED_FILTERS><![CDATA[[{"name":"completed","where":"e.paymentComplete = true","label":"Paid","description":"Fully paid invoices (payment complete)."},{"name":"pending","where":"e.paymentComplete = false and abs(e.outstandingAmount) >= abs(e.grandTotalAmount)","label":"Unpaid","description":"Unpaid invoices with nothing paid yet (outstanding equals the total). Excludes partially paid invoices; use 'outstanding' for every invoice that still owes a balance."},{"name":"partial","where":"e.paymentComplete = false and abs(e.outstandingAmount) > 0 and abs(e.outstandingAmount) < abs(e.grandTotalAmount)","label":"Partially paid","description":"Invoices with a partial payment: some amount paid but a balance remains."},{"name":"outstanding","where":"e.paymentComplete = false and abs(e.outstandingAmount) > 0","label":"Pending payment","description":"Every invoice that still owes a balance: unpaid plus partially paid. Use this for 'what is still owed'; 'pending' alone excludes partially paid invoices."}]]]></NAMED_FILTERS>
 <!--0D654005B02741A29A0491FD5AFEA6E8-->  <MCP_CONFIG><![CDATA[{"pdf": {"reason": "a purchase invoice has no printable: its PDF is the supplier document the user uploads as the main attachment", "source": "supplier"}, "actions": {"hidden": ["pisSupplierAccounts", "pisTemplates", "pisPaymentStatus", "cancelPisPayment", "retryPisPayment", "psd2GenerateBankPayment", "posted", "etblkpBulkposting"], "reason": "Bank-initiated (PIS) payments need a person to authorize them at the bank (SCA), so they are excluded from MCP", "values": {"DocAction": ["CO", "RE"]}, "reasons": {"posted": "The posted button is a blind post/unpost toggle the invoice window never shows; book the invoice with this entity's post action and remove its accounting entries with its unpost action, which state their preconditions. The posted field itself stays readable", "CreateFrom": "The classic Create Lines From button has no process an agent can run; importOrderLines adds the pending lines of a completed purchase order to this draft invoice, and importReceiptLines does the same from a goods receipt On a rectificative invoice it does not apply: it takes its lines from a return (importReturnLines) or from the invoice it rectifies (importOriginInvoiceLines)", "Createfrominouts": "The classic Create From Receipts process is a pick-and-edit window an agent cannot run; importReceiptLines adds the pending lines of a completed goods receipt to this draft invoice, with availableReceipts and availableReceiptLines listing what can be imported On a rectificative invoice it does not apply: it takes its lines from a return (importReturnLines) or from the invoice it rectifies (importOriginInvoiceLines)", "Createfromorders": "The classic Create From Orders process is a pick-and-edit window an agent cannot run; importOrderLines adds the pending lines of a completed purchase order to this draft invoice, with availableOrders and availableOrderLines listing what can be imported On a rectificative invoice it does not apply: it takes its lines from a return (importReturnLines) or from the invoice it rectifies (importOriginInvoiceLines)", "etblkpBulkposting": "The Bulk Posting button is a classic mass-accounting toggle with no process an agent can run; book the document with this entity's post action and remove its accounting entries with its unpost action. The value itself stays readable"}, "redirect": {"CreateFrom": "importOrderLines", "aPRMAddpayment": "registerPayment", "Createfrominouts": "importReceiptLines", "Createfromorders": "importOrderLines"}, "valueReasons": {"DocAction": {"VO": "An issued invoice is not voided, and reactivating it (RE) does not void it either: it only reopens it as a draft. To void or cancel a supplier invoice, record its credit note (factura rectificativa) for the full amount: create a purchase-invoice whose transactionDocument is the corrective document type (find it with etendo_selectors on transactionDocument), take the original's lines with availableOriginInvoiceLines and importOriginInvoiceLines, then complete it with docAction CO."}}, "redirectReason": "The classic Add Payment button is not the Etendo payment flow; use registerPayment, which is what the invoice payment panel calls", "valuesByStatus": {"documentAction": {"values": {"CO": ["RE"], "DR": ["CO"], "IP": ["CO"], "VO": []}, "property": "documentStatus"}}}, "defaults": {"reason": "Payment terms, payment method and price list come from the business partner. To invoice an existing purchase order or goods receipt, call createPurchaseInvoice on it instead: it copies its terms, prices and pending lines.", "context": ["businessPartner"]}}]]></MCP_CONFIG>
 <!--0D654005B02741A29A0491FD5AFEA6E8--></ETGO_SF_ENTITY>
@@ -424,6 +425,7 @@
 <!--1211A620DEB64FCEBCDB32FDE7E956CB-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
 <!--1211A620DEB64FCEBCDB32FDE7E956CB-->  <JAVA_QUALIFIER><![CDATA[inventory]]></JAVA_QUALIFIER>
 <!--1211A620DEB64FCEBCDB32FDE7E956CB-->  <SEQNO><![CDATA[10]]></SEQNO>
+<!--1211A620DEB64FCEBCDB32FDE7E956CB-->  <MCP_CONFIG><![CDATA[{"actions":{"hidden":["posted","etblkpBulkposting"],"reason":"The posted button is a blind post/unpost toggle the app never uses; book the document with this entity's post action and remove its accounting entries with its unpost action, which state their preconditions and how to react to a cost that is not calculated yet. The posted field itself stays readable","reasons":{"posted":"The posted button is a blind post/unpost toggle the app never uses; book the document with this entity's post action and remove its accounting entries with its unpost action, which state their preconditions and how to react to a cost that is not calculated yet. The posted field itself stays readable","etblkpBulkposting":"The Bulk Posting button is a classic mass-accounting toggle with no process an agent can run; book the document with this entity's post action and remove its accounting entries with its unpost action. The value itself stays readable"}}}]]></MCP_CONFIG>
 <!--1211A620DEB64FCEBCDB32FDE7E956CB--></ETGO_SF_ENTITY>
 
 <!--1318775D8FB24AB7B974EB501DC7621B--><ETGO_SF_ENTITY>
@@ -463,7 +465,7 @@
 <!--1343B4002EE14A9896594655770261ED-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--1343B4002EE14A9896594655770261ED-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
 <!--1343B4002EE14A9896594655770261ED-->  <SEQNO><![CDATA[80]]></SEQNO>
-<!--1343B4002EE14A9896594655770261ED-->  <MCP_CONFIG><![CDATA[{"verbs":{"create":false,"update":false,"delete":false,"reason":"The installments are generated from the invoice's payment terms when it is completed and only change through its payments; the UI only reads them","instead":"etendo_action(spec:'purchase-invoice', entity:'header', id:'<invoiceId>', action:'registerPayment')"},"parent":{"allParents":true,"reason":"Agents look for installments by due date across invoices (what falls due this week, what is overdue); allParents keeps them to installments of purchase invoices, one row per installment with its invoice."}}]]></MCP_CONFIG>
+<!--1343B4002EE14A9896594655770261ED-->  <MCP_CONFIG><![CDATA[{"actions":{"hidden":["updatePaymentPlan"],"reason":"Update Payment Plan is a Classic process (UpdatePaymentPlan) that changes an installment's due date and payment priority, and the Classic Payment Plan tab does not display it. The installments change only through the invoice's payments"},"verbs":{"create":false,"update":false,"delete":false,"reason":"The installments are generated from the invoice's payment terms when it is completed and only change through its payments; the UI only reads them","instead":"etendo_action(spec:'purchase-invoice', entity:'header', id:'<invoiceId>', action:'registerPayment')"},"parent":{"allParents":true,"reason":"Agents look for installments by due date across invoices (what falls due this week, what is overdue); allParents keeps them to installments of purchase invoices, one row per installment with its invoice."}}]]></MCP_CONFIG>
 <!--1343B4002EE14A9896594655770261ED--></ETGO_SF_ENTITY>
 
 <!--13A91DF2974D4D1FB24E6E026C04BB66--><ETGO_SF_ENTITY>
@@ -524,6 +526,7 @@
 <!--18FDC6F8F6B04F7EA22758965290D51E-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
 <!--18FDC6F8F6B04F7EA22758965290D51E-->  <JAVA_QUALIFIER><![CDATA[internal-consumption]]></JAVA_QUALIFIER>
 <!--18FDC6F8F6B04F7EA22758965290D51E-->  <SEQNO><![CDATA[10]]></SEQNO>
+<!--18FDC6F8F6B04F7EA22758965290D51E-->  <MCP_CONFIG><![CDATA[{"actions":{"hidden":["posted","etblkpBulkposting"],"reason":"The posted button is a blind post/unpost toggle the app never uses; book the document with this entity's post action and remove its accounting entries with its unpost action, which state their preconditions and how to react to a cost that is not calculated yet. The posted field itself stays readable","reasons":{"posted":"The posted button is a blind post/unpost toggle the app never uses; book the document with this entity's post action and remove its accounting entries with its unpost action, which state their preconditions and how to react to a cost that is not calculated yet. The posted field itself stays readable","etblkpBulkposting":"The Bulk Posting button is a classic mass-accounting toggle with no process an agent can run; book the document with this entity's post action and remove its accounting entries with its unpost action. The value itself stays readable"}}}]]></MCP_CONFIG>
 <!--18FDC6F8F6B04F7EA22758965290D51E--></ETGO_SF_ENTITY>
 
 <!--192C8D44E7234C4EBCAEF6893E24AE10--><ETGO_SF_ENTITY>
@@ -779,6 +782,7 @@
 <!--2484EA3102BB48199758789E682F8EA8-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
 <!--2484EA3102BB48199758789E682F8EA8-->  <JAVA_QUALIFIER><![CDATA[invoiceLineHandler]]></JAVA_QUALIFIER>
 <!--2484EA3102BB48199758789E682F8EA8-->  <SEQNO><![CDATA[20]]></SEQNO>
+<!--2484EA3102BB48199758789E682F8EA8-->  <OCR_MEMORY_COLUMN_ID><![CDATA[1E6DFDD3A88C4558BD02526FB11ACB9F]]></OCR_MEMORY_COLUMN_ID>
 <!--2484EA3102BB48199758789E682F8EA8--></ETGO_SF_ENTITY>
 
 <!--24AA9991745E45ACBF2793550D0760B5--><ETGO_SF_ENTITY>
@@ -913,7 +917,7 @@
 <!--28A6378134714F1E8D3C0869C1C77438-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--28A6378134714F1E8D3C0869C1C77438-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
 <!--28A6378134714F1E8D3C0869C1C77438-->  <SEQNO><![CDATA[80]]></SEQNO>
-<!--28A6378134714F1E8D3C0869C1C77438-->  <MCP_CONFIG><![CDATA[{"verbs":{"create":false,"update":false,"delete":false,"reason":"The installments are generated from the invoice's payment terms when it is completed and only change through its payments; the UI only reads them","instead":"etendo_action(spec:'sales-invoice', entity:'header', id:'<invoiceId>', action:'registerPayment')"},"parent":{"allParents":true,"reason":"Agents look for installments by due date across invoices (what falls due this week, what is overdue); allParents keeps them to installments of sales invoices, one row per installment with its invoice."}}]]></MCP_CONFIG>
+<!--28A6378134714F1E8D3C0869C1C77438-->  <MCP_CONFIG><![CDATA[{"actions":{"hidden":["updatePaymentPlan"],"reason":"Update Payment Plan is a Classic process (UpdatePaymentPlan) that changes an installment's due date and payment priority, and the Classic Payment Plan tab does not display it. The installments change only through the invoice's payments"},"verbs":{"create":false,"update":false,"delete":false,"reason":"The installments are generated from the invoice's payment terms when it is completed and only change through its payments; the UI only reads them","instead":"etendo_action(spec:'sales-invoice', entity:'header', id:'<invoiceId>', action:'registerPayment')"},"parent":{"allParents":true,"reason":"Agents look for installments by due date across invoices (what falls due this week, what is overdue); allParents keeps them to installments of sales invoices, one row per installment with its invoice."}}]]></MCP_CONFIG>
 <!--28A6378134714F1E8D3C0869C1C77438--></ETGO_SF_ENTITY>
 
 <!--28F9B00E6D8F4E489D5EF594423072C8--><ETGO_SF_ENTITY>
@@ -951,7 +955,6 @@
 <!--296EE5752DA54E7880FECB13F5C7B40D-->  <ISPUT><![CDATA[N]]></ISPUT>
 <!--296EE5752DA54E7880FECB13F5C7B40D-->  <ISPATCH><![CDATA[N]]></ISPATCH>
 <!--296EE5752DA54E7880FECB13F5C7B40D-->  <ISDELETE><![CDATA[N]]></ISDELETE>
-<!--296EE5752DA54E7880FECB13F5C7B40D-->  <JAVA_QUALIFIER><![CDATA[productStockWarehouseHandler]]></JAVA_QUALIFIER>
 <!--296EE5752DA54E7880FECB13F5C7B40D-->  <SEQNO><![CDATA[170]]></SEQNO>
 <!--296EE5752DA54E7880FECB13F5C7B40D-->  <AGENT_PROMPT><![CDATA[Stock per product, warehouse and storage bin. Lots, serial numbers and expiry dates are not handled in Etendo GO, so a row says nothing about them and no product is lot-tracked here.]]></AGENT_PROMPT>
 <!--296EE5752DA54E7880FECB13F5C7B40D-->  <MCP_CONFIG><![CDATA[{"parent":{"field":"product","reason":"M_Storage_Detail's only isparent column is M_RefInventory_ID, which points at the referenced inventory, not at the M_Product parent tab. Auto-resolution would have picked the wrong column."}}]]></MCP_CONFIG>
@@ -1498,7 +1501,6 @@
 <!--43013672462C4A058B4BE270C58382A7-->  <ISPUT><![CDATA[N]]></ISPUT>
 <!--43013672462C4A058B4BE270C58382A7-->  <ISPATCH><![CDATA[N]]></ISPATCH>
 <!--43013672462C4A058B4BE270C58382A7-->  <ISDELETE><![CDATA[N]]></ISDELETE>
-<!--43013672462C4A058B4BE270C58382A7-->  <JAVA_QUALIFIER><![CDATA[agingReportHandler]]></JAVA_QUALIFIER>
 <!--43013672462C4A058B4BE270C58382A7-->  <SEQNO><![CDATA[10]]></SEQNO>
 <!--43013672462C4A058B4BE270C58382A7--></ETGO_SF_ENTITY>
 
@@ -1675,6 +1677,7 @@
 <!--495659D935FB48EAA6E796F9ED42CAE7-->  <JAVA_QUALIFIER><![CDATA[bankStatementEntityHandler]]></JAVA_QUALIFIER>
 <!--495659D935FB48EAA6E796F9ED42CAE7-->  <SEQNO><![CDATA[70]]></SEQNO>
 <!--495659D935FB48EAA6E796F9ED42CAE7-->  <AGENT_PROMPT><![CDATA[The `importedBankStatements` entity is a bank statement (FIN_BankStatement) of a financial account; `bankStatementLines` are its lines. Read both with etendo_list/etendo_get. Generic create/update/delete on both entities is refused with 405: change a statement with the `bank-statements` spec actions — `etendo_action {spec:"bank-statements", entity:"bank-statements", id:<statement id>, action:"updateStatement"|"processStatement"|"reactivateStatement"|"deleteStatement"}` — and create one with `createStatement`/`importStatement` (id = the financial account). Catalogue: `etendo_schema({spec:"bank-statements", view:"actions"})`.]]></AGENT_PROMPT>
+<!--495659D935FB48EAA6E796F9ED42CAE7-->  <MCP_CONFIG><![CDATA[{"actions":{"hidden":["aPRMProcessBankStatement"],"reason":"Process Bank Statement is the Classic process/reactivate button of a statement and not the agent path: its checks differ from the application's, so the same request could end differently. Process or reactivate a statement with the bank-statements spec, as the application does: etendo_action(spec:'bank-statements', entity:'bank-statements', id:'<statementId>', action:'processStatement' or 'reactivateStatement')"}}]]></MCP_CONFIG>
 <!--495659D935FB48EAA6E796F9ED42CAE7--></ETGO_SF_ENTITY>
 
 <!--496A6E939C5B432D9BBB1CD1B583F2FD--><ETGO_SF_ENTITY>
@@ -1872,6 +1875,25 @@
 <!--50C81BCD5A3948DAAC4669C4F6EF2F66-->  <SEQNO><![CDATA[50]]></SEQNO>
 <!--50C81BCD5A3948DAAC4669C4F6EF2F66--></ETGO_SF_ENTITY>
 
+<!--51181060852540C5AFC0CFB6337A5579--><ETGO_SF_ENTITY>
+<!--51181060852540C5AFC0CFB6337A5579-->  <ETGO_SF_ENTITY_ID><![CDATA[51181060852540C5AFC0CFB6337A5579]]></ETGO_SF_ENTITY_ID>
+<!--51181060852540C5AFC0CFB6337A5579-->  <AD_CLIENT_ID><![CDATA[0]]></AD_CLIENT_ID>
+<!--51181060852540C5AFC0CFB6337A5579-->  <AD_ORG_ID><![CDATA[0]]></AD_ORG_ID>
+<!--51181060852540C5AFC0CFB6337A5579-->  <ISACTIVE><![CDATA[Y]]></ISACTIVE>
+<!--51181060852540C5AFC0CFB6337A5579-->  <NAME><![CDATA[enumOption]]></NAME>
+<!--51181060852540C5AFC0CFB6337A5579-->  <ETGO_SF_SPEC_ID><![CDATA[7677D76F6B464195B91F708C9A3F5053]]></ETGO_SF_SPEC_ID>
+<!--51181060852540C5AFC0CFB6337A5579-->  <AD_TAB_ID><![CDATA[5D19E34D76E54BE0B200F54AA135C7FA]]></AD_TAB_ID>
+<!--51181060852540C5AFC0CFB6337A5579-->  <AD_MODULE_ID><![CDATA[94E1B433CF55451EABB764750AC5902A]]></AD_MODULE_ID>
+<!--51181060852540C5AFC0CFB6337A5579-->  <ISINCLUDED><![CDATA[Y]]></ISINCLUDED>
+<!--51181060852540C5AFC0CFB6337A5579-->  <ISGET><![CDATA[Y]]></ISGET>
+<!--51181060852540C5AFC0CFB6337A5579-->  <ISGETBYID><![CDATA[Y]]></ISGETBYID>
+<!--51181060852540C5AFC0CFB6337A5579-->  <ISPOST><![CDATA[Y]]></ISPOST>
+<!--51181060852540C5AFC0CFB6337A5579-->  <ISPUT><![CDATA[Y]]></ISPUT>
+<!--51181060852540C5AFC0CFB6337A5579-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
+<!--51181060852540C5AFC0CFB6337A5579-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
+<!--51181060852540C5AFC0CFB6337A5579-->  <SEQNO><![CDATA[30]]></SEQNO>
+<!--51181060852540C5AFC0CFB6337A5579--></ETGO_SF_ENTITY>
+
 <!--517CCEB51DC44138B2DA043F555F6DD3--><ETGO_SF_ENTITY>
 <!--517CCEB51DC44138B2DA043F555F6DD3-->  <ETGO_SF_ENTITY_ID><![CDATA[517CCEB51DC44138B2DA043F555F6DD3]]></ETGO_SF_ENTITY_ID>
 <!--517CCEB51DC44138B2DA043F555F6DD3-->  <AD_CLIENT_ID><![CDATA[0]]></AD_CLIENT_ID>
@@ -2065,6 +2087,7 @@
 <!--59B96B75153149EF993CD7FD3CE9439F-->  <JAVA_QUALIFIER><![CDATA[goodsMovementsHeaderHandler]]></JAVA_QUALIFIER>
 <!--59B96B75153149EF993CD7FD3CE9439F-->  <SEQNO><![CDATA[10]]></SEQNO>
 <!--59B96B75153149EF993CD7FD3CE9439F-->  <AGENT_PROMPT><![CDATA[Movements between warehouses or bins only. For everything that moved for one product (receipts, shipments, inventories, consumptions and these movements together), list spec product, entity transactions, with parentId = the product id.]]></AGENT_PROMPT>
+<!--59B96B75153149EF993CD7FD3CE9439F-->  <MCP_CONFIG><![CDATA[{"actions":{"hidden":["posted","etblkpBulkposting"],"reason":"The posted button is a blind post/unpost toggle the app never uses; book the document with this entity's post action and remove its accounting entries with its unpost action, which state their preconditions and how to react to a cost that is not calculated yet. The posted field itself stays readable","reasons":{"posted":"The posted button is a blind post/unpost toggle the app never uses; book the document with this entity's post action and remove its accounting entries with its unpost action, which state their preconditions and how to react to a cost that is not calculated yet. The posted field itself stays readable","etblkpBulkposting":"The Bulk Posting button is a classic mass-accounting toggle with no process an agent can run; book the document with this entity's post action and remove its accounting entries with its unpost action. The value itself stays readable"}}}]]></MCP_CONFIG>
 <!--59B96B75153149EF993CD7FD3CE9439F--></ETGO_SF_ENTITY>
 
 <!--59F6B08209AA48969DD26439762DE8D0--><ETGO_SF_ENTITY>
@@ -2273,9 +2296,9 @@
 <!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISINCLUDED><![CDATA[Y]]></ISINCLUDED>
 <!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISGET><![CDATA[Y]]></ISGET>
 <!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISGETBYID><![CDATA[Y]]></ISGETBYID>
-<!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISPOST><![CDATA[Y]]></ISPOST>
-<!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISPUT><![CDATA[Y]]></ISPUT>
-<!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
+<!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISPOST><![CDATA[N]]></ISPOST>
+<!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISPUT><![CDATA[N]]></ISPUT>
+<!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISPATCH><![CDATA[N]]></ISPATCH>
 <!--612D7AA586DC4B5BA58C1D960B3DB333-->  <ISDELETE><![CDATA[N]]></ISDELETE>
 <!--612D7AA586DC4B5BA58C1D960B3DB333-->  <SEQNO><![CDATA[10]]></SEQNO>
 <!--612D7AA586DC4B5BA58C1D960B3DB333--></ETGO_SF_ENTITY>
@@ -2916,10 +2939,10 @@
 <!--76050C1AF3374963A36F0CDE8D3BB085-->  <ISINCLUDED><![CDATA[Y]]></ISINCLUDED>
 <!--76050C1AF3374963A36F0CDE8D3BB085-->  <ISGET><![CDATA[Y]]></ISGET>
 <!--76050C1AF3374963A36F0CDE8D3BB085-->  <ISGETBYID><![CDATA[Y]]></ISGETBYID>
-<!--76050C1AF3374963A36F0CDE8D3BB085-->  <ISPOST><![CDATA[Y]]></ISPOST>
-<!--76050C1AF3374963A36F0CDE8D3BB085-->  <ISPUT><![CDATA[Y]]></ISPUT>
-<!--76050C1AF3374963A36F0CDE8D3BB085-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
-<!--76050C1AF3374963A36F0CDE8D3BB085-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
+<!--76050C1AF3374963A36F0CDE8D3BB085-->  <ISPOST><![CDATA[N]]></ISPOST>
+<!--76050C1AF3374963A36F0CDE8D3BB085-->  <ISPUT><![CDATA[N]]></ISPUT>
+<!--76050C1AF3374963A36F0CDE8D3BB085-->  <ISPATCH><![CDATA[N]]></ISPATCH>
+<!--76050C1AF3374963A36F0CDE8D3BB085-->  <ISDELETE><![CDATA[N]]></ISDELETE>
 <!--76050C1AF3374963A36F0CDE8D3BB085-->  <SEQNO><![CDATA[20]]></SEQNO>
 <!--76050C1AF3374963A36F0CDE8D3BB085--></ETGO_SF_ENTITY>
 
@@ -2977,7 +3000,6 @@
 <!--773A00DCAA1F467B93B6CA2078447C0C-->  <ISPUT><![CDATA[N]]></ISPUT>
 <!--773A00DCAA1F467B93B6CA2078447C0C-->  <ISPATCH><![CDATA[N]]></ISPATCH>
 <!--773A00DCAA1F467B93B6CA2078447C0C-->  <ISDELETE><![CDATA[N]]></ISDELETE>
-<!--773A00DCAA1F467B93B6CA2078447C0C-->  <JAVA_QUALIFIER><![CDATA[taxReportHandler]]></JAVA_QUALIFIER>
 <!--773A00DCAA1F467B93B6CA2078447C0C-->  <SEQNO><![CDATA[10]]></SEQNO>
 <!--773A00DCAA1F467B93B6CA2078447C0C--></ETGO_SF_ENTITY>
 
@@ -3272,6 +3294,25 @@
 <!--88BE9878B1B346E0896E2F564B064812-->  <SEQNO><![CDATA[20]]></SEQNO>
 <!--88BE9878B1B346E0896E2F564B064812--></ETGO_SF_ENTITY>
 
+<!--899A5A3243D047E2A9781EC6EDDC881F--><ETGO_SF_ENTITY>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <ETGO_SF_ENTITY_ID><![CDATA[899A5A3243D047E2A9781EC6EDDC881F]]></ETGO_SF_ENTITY_ID>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <AD_CLIENT_ID><![CDATA[0]]></AD_CLIENT_ID>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <AD_ORG_ID><![CDATA[0]]></AD_ORG_ID>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <ISACTIVE><![CDATA[Y]]></ISACTIVE>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <NAME><![CDATA[attributeValue]]></NAME>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <ETGO_SF_SPEC_ID><![CDATA[7677D76F6B464195B91F708C9A3F5053]]></ETGO_SF_SPEC_ID>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <AD_TAB_ID><![CDATA[E7DDC2CB9CDA477E837FF8C3E79DC165]]></AD_TAB_ID>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <AD_MODULE_ID><![CDATA[94E1B433CF55451EABB764750AC5902A]]></AD_MODULE_ID>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <ISINCLUDED><![CDATA[Y]]></ISINCLUDED>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <ISGET><![CDATA[N]]></ISGET>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <ISGETBYID><![CDATA[N]]></ISGETBYID>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <ISPOST><![CDATA[Y]]></ISPOST>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <ISPUT><![CDATA[Y]]></ISPUT>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
+<!--899A5A3243D047E2A9781EC6EDDC881F-->  <SEQNO><![CDATA[260]]></SEQNO>
+<!--899A5A3243D047E2A9781EC6EDDC881F--></ETGO_SF_ENTITY>
+
 <!--90061631F83047B7B90503D1028E68DF--><ETGO_SF_ENTITY>
 <!--90061631F83047B7B90503D1028E68DF-->  <ETGO_SF_ENTITY_ID><![CDATA[90061631F83047B7B90503D1028E68DF]]></ETGO_SF_ENTITY_ID>
 <!--90061631F83047B7B90503D1028E68DF-->  <AD_CLIENT_ID><![CDATA[0]]></AD_CLIENT_ID>
@@ -3437,10 +3478,10 @@
 <!--942D7D935E554356BDE3DF4094B426F8-->  <ISINCLUDED><![CDATA[N]]></ISINCLUDED>
 <!--942D7D935E554356BDE3DF4094B426F8-->  <ISGET><![CDATA[Y]]></ISGET>
 <!--942D7D935E554356BDE3DF4094B426F8-->  <ISGETBYID><![CDATA[Y]]></ISGETBYID>
-<!--942D7D935E554356BDE3DF4094B426F8-->  <ISPOST><![CDATA[Y]]></ISPOST>
-<!--942D7D935E554356BDE3DF4094B426F8-->  <ISPUT><![CDATA[Y]]></ISPUT>
-<!--942D7D935E554356BDE3DF4094B426F8-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
-<!--942D7D935E554356BDE3DF4094B426F8-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
+<!--942D7D935E554356BDE3DF4094B426F8-->  <ISPOST><![CDATA[N]]></ISPOST>
+<!--942D7D935E554356BDE3DF4094B426F8-->  <ISPUT><![CDATA[N]]></ISPUT>
+<!--942D7D935E554356BDE3DF4094B426F8-->  <ISPATCH><![CDATA[N]]></ISPATCH>
+<!--942D7D935E554356BDE3DF4094B426F8-->  <ISDELETE><![CDATA[N]]></ISDELETE>
 <!--942D7D935E554356BDE3DF4094B426F8-->  <SEQNO><![CDATA[20]]></SEQNO>
 <!--942D7D935E554356BDE3DF4094B426F8--></ETGO_SF_ENTITY>
 
@@ -3515,10 +3556,10 @@
 <!--96CFF0B7112346BB83C9FA9A5CB6E33B-->  <ISINCLUDED><![CDATA[Y]]></ISINCLUDED>
 <!--96CFF0B7112346BB83C9FA9A5CB6E33B-->  <ISGET><![CDATA[Y]]></ISGET>
 <!--96CFF0B7112346BB83C9FA9A5CB6E33B-->  <ISGETBYID><![CDATA[Y]]></ISGETBYID>
-<!--96CFF0B7112346BB83C9FA9A5CB6E33B-->  <ISPOST><![CDATA[Y]]></ISPOST>
+<!--96CFF0B7112346BB83C9FA9A5CB6E33B-->  <ISPOST><![CDATA[N]]></ISPOST>
 <!--96CFF0B7112346BB83C9FA9A5CB6E33B-->  <ISPUT><![CDATA[Y]]></ISPUT>
 <!--96CFF0B7112346BB83C9FA9A5CB6E33B-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
-<!--96CFF0B7112346BB83C9FA9A5CB6E33B-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
+<!--96CFF0B7112346BB83C9FA9A5CB6E33B-->  <ISDELETE><![CDATA[N]]></ISDELETE>
 <!--96CFF0B7112346BB83C9FA9A5CB6E33B-->  <SEQNO><![CDATA[60]]></SEQNO>
 <!--96CFF0B7112346BB83C9FA9A5CB6E33B--></ETGO_SF_ENTITY>
 
@@ -3635,6 +3676,25 @@
 <!--9F0695C62A6B42848E8D64C89625CBC3-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
 <!--9F0695C62A6B42848E8D64C89625CBC3-->  <SEQNO><![CDATA[20]]></SEQNO>
 <!--9F0695C62A6B42848E8D64C89625CBC3--></ETGO_SF_ENTITY>
+
+<!--9FC917EDF8B4480D8B650746A3BBD3F9--><ETGO_SF_ENTITY>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <ETGO_SF_ENTITY_ID><![CDATA[9FC917EDF8B4480D8B650746A3BBD3F9]]></ETGO_SF_ENTITY_ID>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <AD_CLIENT_ID><![CDATA[0]]></AD_CLIENT_ID>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <AD_ORG_ID><![CDATA[0]]></AD_ORG_ID>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <ISACTIVE><![CDATA[Y]]></ISACTIVE>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <NAME><![CDATA[attributeDefinition]]></NAME>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <ETGO_SF_SPEC_ID><![CDATA[7677D76F6B464195B91F708C9A3F5053]]></ETGO_SF_SPEC_ID>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <AD_TAB_ID><![CDATA[6693B6AB127F4DACB79701C93C4E427C]]></AD_TAB_ID>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <AD_MODULE_ID><![CDATA[94E1B433CF55451EABB764750AC5902A]]></AD_MODULE_ID>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <ISINCLUDED><![CDATA[Y]]></ISINCLUDED>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <ISGET><![CDATA[Y]]></ISGET>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <ISGETBYID><![CDATA[Y]]></ISGETBYID>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <ISPOST><![CDATA[Y]]></ISPOST>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <ISPUT><![CDATA[Y]]></ISPUT>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9-->  <SEQNO><![CDATA[10]]></SEQNO>
+<!--9FC917EDF8B4480D8B650746A3BBD3F9--></ETGO_SF_ENTITY>
 
 <!--A02FFB160A5844E3A04ADB47AF34FBA7--><ETGO_SF_ENTITY>
 <!--A02FFB160A5844E3A04ADB47AF34FBA7-->  <ETGO_SF_ENTITY_ID><![CDATA[A02FFB160A5844E3A04ADB47AF34FBA7]]></ETGO_SF_ENTITY_ID>
@@ -4080,7 +4140,6 @@
 <!--B69B82EB82234B68B69D7E7D43630FCD-->  <ISPUT><![CDATA[N]]></ISPUT>
 <!--B69B82EB82234B68B69D7E7D43630FCD-->  <ISPATCH><![CDATA[N]]></ISPATCH>
 <!--B69B82EB82234B68B69D7E7D43630FCD-->  <ISDELETE><![CDATA[N]]></ISDELETE>
-<!--B69B82EB82234B68B69D7E7D43630FCD-->  <JAVA_QUALIFIER><![CDATA[agingPayableReportHandler]]></JAVA_QUALIFIER>
 <!--B69B82EB82234B68B69D7E7D43630FCD-->  <SEQNO><![CDATA[10]]></SEQNO>
 <!--B69B82EB82234B68B69D7E7D43630FCD--></ETGO_SF_ENTITY>
 
@@ -4186,8 +4245,8 @@ Bank statements: create, preview or import them with the `bank-statements` spec 
 
 Manual movements of the account (a deposit or a withdrawal booked against a G/L item, what the Movements tab records): use this entity's actions — `etendo_action {spec:"financial-account", entity:"account", id:<this financial account id>, action:"createMovement"|"updateMovement"|"processMovement"|"reactivateMovement"|"deleteMovement"}`, with `listMovements` and `movementGlItems` to read; the catalogue is `etendo_schema({spec:"financial-account", entity:"account", view:"actions"})`. A movement is not a bank-statement line: a statement line is what the bank reports, waiting to be matched in a reconciliation. Transfers between two of the company's accounts: `transferFunds` (id = the source account; `transferDestinations` lists the destinations and today's rate between currencies). A transfer is dated today and cannot be deleted; undo it with a transfer back.
 
-Bank connection (PSD2): to import a connected account's new bank movements use `syncBank` (id = the financial account); only one synchronization of an account runs at a time, so when it answers `IN_PROGRESS` or times out, poll `bankSyncStatus` until `inProgress` is false instead of calling `syncBank` again. To stop an account's bank synchronization use `disconnectBank` (id = the financial account): it normally keeps the account's link and history so it can be reconnected from the Etendo UI, but a bank connection shared by several accounts is unlinked instead — read the returned `reconnectable` flag. A connected account refuses manual bank statements (409) until it is disconnected. `deleteBankConnection` PERMANENTLY deletes the connection at the bank aggregator and cannot be undone (reconnecting may import already reconciled movements again as duplicates): ask the user first and call it only after they explicitly confirm. Connecting a bank or reconnecting an account is done from the Etendo UI, because it needs the account holder to authenticate at the bank (SCA).]]></AGENT_PROMPT>
-<!--BE3EAEED69644E56B0ECDCFE4A7E9BC1-->  <MCP_CONFIG><![CDATA[{"actions":{"hidden":["aPRMImportBankFile","aPRMMatchTransactions","aPRMMatchTransactionsForce","aPRMReconcile","aprmAddMultiplePayments","pSD2GetBankstatement","pSD2GetConsent","psd2ReconnectFa","psd2GetConnections","psd2RefreshConnections"],"reason":"The financial account window offers none of its Core buttons: statements are created and imported with the bank-statements spec, reconciled with the bank-reconciliation spec, manual movements and transfers are recorded with this entity's own actions (createMovement, transferFunds and the rest, see etendo_schema view:'actions'); the bank connection is disconnected with disconnectBank (reversible) or deleteBankConnection (permanent, ask the user first); new bank movements are imported with syncBank instead of pSD2GetBankstatement (one synchronization per account at a time, followed with bankSyncStatus); PSD2 consent, connection and reconnection need a person to authorize at the bank (SCA)","redirect":{"aprmFundsTrans":"transferFunds"},"redirectReason":"the Classic Funds Transfer button is not the Etendo transfer flow"}}]]></MCP_CONFIG>
+Bank connection (PSD2): to import a connected account's new bank movements use `syncBank` (id = the financial account); only one synchronization of an account runs at a time, so when it answers `IN_PROGRESS` or times out, poll `bankSyncStatus` until `inProgress` is false instead of calling `syncBank` again. To stop an account's bank synchronization use `disconnectBank` (id = the financial account): it normally keeps the account's link and history so it can be reconnected from the Etendo UI, but a bank connection shared by several accounts is unlinked instead — read the returned `reconnectable` flag. A connected account refuses manual bank statements (409) until it is disconnected. `deleteBankConnection` PERMANENTLY deletes the connection at the bank aggregator and cannot be undone (reconnecting may import already reconciled movements again as duplicates): ask the user first and call it only after they explicitly confirm. Connecting a bank or reconnecting an account is done from the Etendo UI, because it needs the account holder to authenticate at the bank (SCA). To tell a user how to connect, reconnect or sync an account, or why a bank payment cannot be made by an agent, call `bankConnectionGuide` (id = the financial account) first and relay its message and nextStep; do not invent steps, and read the docs tool topic "bank connection" for the detailed ones.]]></AGENT_PROMPT>
+<!--BE3EAEED69644E56B0ECDCFE4A7E9BC1-->  <MCP_CONFIG><![CDATA[{"actions":{"hidden":["aPRMImportBankFile","aPRMMatchTransactions","aPRMMatchTransactionsForce","aPRMReconcile","aprmAddMultiplePayments","pSD2GetBankstatement","pSD2GetConsent","psd2ReconnectFa","psd2GetConnections","psd2RefreshConnections"],"reason":"The financial account window offers none of its Core buttons: statements are created and imported with the bank-statements spec, reconciled with the bank-reconciliation spec, manual movements and transfers are recorded with this entity's own actions (createMovement, transferFunds and the rest, see etendo_schema view:'actions'); the bank connection is disconnected with disconnectBank (reversible) or deleteBankConnection (permanent, ask the user first); new bank movements are imported with syncBank instead of pSD2GetBankstatement (one synchronization per account at a time, followed with bankSyncStatus); PSD2 consent, connection and reconnection need a person to authorize at the bank (SCA): call bankConnectionGuide on the account to tell the user how to connect or reconnect it","redirect":{"aprmFundsTrans":"transferFunds"},"redirectReason":"the Classic Funds Transfer button is not the Etendo transfer flow"}}]]></MCP_CONFIG>
 <!--BE3EAEED69644E56B0ECDCFE4A7E9BC1--></ETGO_SF_ENTITY>
 
 <!--BE79CE1718074339AE35BE6DDD829308--><ETGO_SF_ENTITY>
@@ -4225,7 +4284,6 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--BE9B1D0B1492472989E127757A10A60D-->  <ISPUT><![CDATA[Y]]></ISPUT>
 <!--BE9B1D0B1492472989E127757A10A60D-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--BE9B1D0B1492472989E127757A10A60D-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
-<!--BE9B1D0B1492472989E127757A10A60D-->  <JAVA_QUALIFIER><![CDATA[productCostingHandler]]></JAVA_QUALIFIER>
 <!--BE9B1D0B1492472989E127757A10A60D-->  <SEQNO><![CDATA[70]]></SEQNO>
 <!--BE9B1D0B1492472989E127757A10A60D--></ETGO_SF_ENTITY>
 
@@ -4324,7 +4382,7 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--C3D93405F61E4A5586E57E36C1F1C76B-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--C3D93405F61E4A5586E57E36C1F1C76B-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
 <!--C3D93405F61E4A5586E57E36C1F1C76B-->  <SEQNO><![CDATA[50]]></SEQNO>
-<!--C3D93405F61E4A5586E57E36C1F1C76B-->  <AGENT_PROMPT><![CDATA[Tax lines of the purchase invoice. Rows with recalculate=true are derived from the invoice lines: they cannot be changed or deleted, change the invoice lines instead. Create a row only for a manual import tax (an import with DUA, invoice type aeatsiiClaveTipoFc F5 or LC): send parentId (the invoice), tax (prefer an import tax), taxableAmount and taxAmount; recalculate is not settable, every created row is manual. When the invoice has aeatsiiMultiDua=true and type F5 or LC, every row must carry aeatsiiDua and aeatsiiFechaDua (yyyy-MM-dd); with a single DUA put them on the invoice header instead. Rows can only be written while the invoice is a draft not sent to SII. When etendo_action(spec:'purchase-invoice', entity:'header', id:'<invoiceId>', action:'siiDeferredVat') answers deferredVat=true, add for each import tax a compensatory row: the matching '=0%' import tax, taxableAmount = minus that tax's taxable amount, taxAmount 0 (with Multiple DUA one per tax and DUA, carrying that DUA and its date). When imports with DUA are not enabled for the account, tax-line writes and siiDeferredVat answer 403 feature_disabled.]]></AGENT_PROMPT>
+<!--C3D93405F61E4A5586E57E36C1F1C76B-->  <AGENT_PROMPT><![CDATA[Tax lines of the purchase invoice. Rows with recalculate=true are derived from the invoice lines: they cannot be changed or deleted, change the invoice lines instead. Create a row only for a manual import tax of an import with DUA: save the header with etgoImportDua=true first (or with type aeatsiiClaveTipoFc F5 or LC); creating or updating a row on any other invoice is refused with 422 validation_error, deleting one is allowed. Send parentId (the invoice), tax (required, never defaulted: a create without it, or an update that clears it, is refused with the import taxes on offer under options; it must be an import tax, 'import' in its name, any other tax is refused; etendo_selectors for this entity's tax lists only these) and taxableAmount; taxAmount may be omitted: it is always computed as taxableAmount x the tax rate (whatever you send, on create and on update, reported under adjustedFields when it differs), except on a compensatory '=0%' row, where you must send it and it is kept as sent; recalculate is not settable, every created row is manual. When the invoice has aeatsiiMultiDua=true and is an import (etgoImportDua=true or type aeatsiiClaveTipoFc F5 or LC) of an organization that files SII for it (see the header agentPrompt), every row must carry aeatsiiDua and aeatsiiFechaDua (yyyy-MM-dd), otherwise they are optional; with a single DUA put them on the invoice header instead. Rows can only be written while the invoice is a draft not sent to SII, or a draft sent to SII that was reactivated with aeatsiiErrorRegistral=true (a registral-error correction, resent as a modification of the same F5). When etendo_action(spec:'purchase-invoice', entity:'header', id:'<invoiceId>', action:'siiDeferredVat') answers deferredVat=true, add for each import tax a compensatory row: the matching '=0%' import tax, taxableAmount = minus that tax's taxable amount and taxAmount = minus that tax's tax amount, so the import VAT nets to zero and is not owed to the supplier (with Multiple DUA one per tax and DUA, carrying that DUA and its date). When imports with DUA are not enabled for the account, tax-line writes and siiDeferredVat answer 403 feature_disabled.]]></AGENT_PROMPT>
 <!--C3D93405F61E4A5586E57E36C1F1C76B--></ETGO_SF_ENTITY>
 
 <!--C439DB1E3B314678A363E9118CAF00D9--><ETGO_SF_ENTITY>
@@ -4363,7 +4421,6 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--C4AE262E225D42649E4BD5E60A4BD303-->  <ISPUT><![CDATA[Y]]></ISPUT>
 <!--C4AE262E225D42649E4BD5E60A4BD303-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--C4AE262E225D42649E4BD5E60A4BD303-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
-<!--C4AE262E225D42649E4BD5E60A4BD303-->  <JAVA_QUALIFIER><![CDATA[contactHandler]]></JAVA_QUALIFIER>
 <!--C4AE262E225D42649E4BD5E60A4BD303-->  <SEQNO><![CDATA[140]]></SEQNO>
 <!--C4AE262E225D42649E4BD5E60A4BD303--></ETGO_SF_ENTITY>
 
@@ -4421,9 +4478,8 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--C5BDD6D41A824D1084B413900DF8919B-->  <ISPUT><![CDATA[Y]]></ISPUT>
 <!--C5BDD6D41A824D1084B413900DF8919B-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--C5BDD6D41A824D1084B413900DF8919B-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
-<!--C5BDD6D41A824D1084B413900DF8919B-->  <JAVA_QUALIFIER><![CDATA[chart-of-accounts]]></JAVA_QUALIFIER>
 <!--C5BDD6D41A824D1084B413900DF8919B-->  <SEQNO><![CDATA[20]]></SEQNO>
-<!--C5BDD6D41A824D1084B413900DF8919B-->  <AGENT_PROMPT><![CDATA[The client's chart of accounts. List and read it without parentId: the client has one chart, as in the app. To create an account pass parentId = the accountingElement every listed account carries (not the row's parentId, which is its place in the tree). A new account is a subaccount: send searchKey = 8 digits starting with the 4-digit code of the account it goes under (43000099 goes under 4300; the app's New subaccount does the same, there is no parent field), name and accountType; it is created active. An account with postings or combinations cannot be deleted: set active to false instead.]]></AGENT_PROMPT>
+<!--C5BDD6D41A824D1084B413900DF8919B-->  <AGENT_PROMPT><![CDATA[The client's chart of accounts. List and read it without parentId: the client has one chart, as in the app. The list holds the posting accounts (summaryLevel false), as the app shows them; filter summaryLevel true to list the headings. To create an account pass parentId = the accountingElement every listed account carries (not the row's parentId, which is its place in the tree). A new account is a subaccount: send searchKey = 8 digits starting with the 4-digit code of the account it goes under (43000099 goes under 4300; the app's New subaccount does the same, there is no parent field), name and accountType; it is created active. An account with postings or combinations cannot be deleted: set active to false instead.]]></AGENT_PROMPT>
 <!--C5BDD6D41A824D1084B413900DF8919B-->  <MCP_CONFIG><![CDATA[{"parent":{"optionalFor":["list","get"],"reason":"accountingElement is the client's chart of accounts, a per-client singleton that no spec publishes: every account and the accounts of the only chart are the same set, and the app reads them without naming it."}}]]></MCP_CONFIG>
 <!--C5BDD6D41A824D1084B413900DF8919B--></ETGO_SF_ENTITY>
 
@@ -4480,9 +4536,9 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--C844133DB7C84AB69CC319889733C3DD-->  <ISPOST><![CDATA[Y]]></ISPOST>
 <!--C844133DB7C84AB69CC319889733C3DD-->  <ISPUT><![CDATA[Y]]></ISPUT>
 <!--C844133DB7C84AB69CC319889733C3DD-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
-<!--C844133DB7C84AB69CC319889733C3DD-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
-<!--C844133DB7C84AB69CC319889733C3DD-->  <JAVA_QUALIFIER><![CDATA[generalLedgerConfigurationHandler]]></JAVA_QUALIFIER>
+<!--C844133DB7C84AB69CC319889733C3DD-->  <ISDELETE><![CDATA[N]]></ISDELETE>
 <!--C844133DB7C84AB69CC319889733C3DD-->  <SEQNO><![CDATA[10]]></SEQNO>
+<!--C844133DB7C84AB69CC319889733C3DD-->  <MCP_CONFIG><![CDATA[{"verbs":{"create":false,"reason":"The ledger is created by the initial setup; the app saves the configuration as one aggregate","instead":"etendo_update on General, Cuentas generales or Valores por defecto"}}]]></MCP_CONFIG>
 <!--C844133DB7C84AB69CC319889733C3DD--></ETGO_SF_ENTITY>
 
 <!--C885C1CD602842CBA0CE88C927EA1C2B--><ETGO_SF_ENTITY>
@@ -4750,7 +4806,6 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--D296D32F64F5455A97AA06219FEAB895-->  <ISPUT><![CDATA[N]]></ISPUT>
 <!--D296D32F64F5455A97AA06219FEAB895-->  <ISPATCH><![CDATA[N]]></ISPATCH>
 <!--D296D32F64F5455A97AA06219FEAB895-->  <ISDELETE><![CDATA[N]]></ISDELETE>
-<!--D296D32F64F5455A97AA06219FEAB895-->  <JAVA_QUALIFIER><![CDATA[inventoryStockReportHandler]]></JAVA_QUALIFIER>
 <!--D296D32F64F5455A97AA06219FEAB895-->  <SEQNO><![CDATA[10]]></SEQNO>
 <!--D296D32F64F5455A97AA06219FEAB895--></ETGO_SF_ENTITY>
 
@@ -5310,7 +5365,6 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <ISPUT><![CDATA[Y]]></ISPUT>
 <!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
-<!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <JAVA_QUALIFIER><![CDATA[year-close]]></JAVA_QUALIFIER>
 <!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <SEQNO><![CDATA[20]]></SEQNO>
 <!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <AGENT_PROMPT><![CDATA[To know whether a date falls in an open period, do not walk the calendar: call etendo_list on spec 'open-close-period-control', entity 'periodControl', with filters {startingDate:{lte:<date>}, endingDate:{gte:<date>}}; its status says whether the period is open (O). The fiscal-year start (a January-December, April-March, July-June or October-September year) cannot be changed through this API, and creating or deleting years does not change it: tell the user the account owner chooses it in the app, in Primeros pasos > 'Revisar calendario contable' > Modificar, only while no period has been opened and nothing has been posted; a later year takes its start when its periods are created in the Calendario window (Crear períodos).]]></AGENT_PROMPT>
 <!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <MCP_CONFIG><![CDATA[{"parent":{"allParents":true,"reason":"Agents list the fiscal years to check a date or a year-close, and the calendar entity is excluded, so there is no parent id to pass; allParents keeps them to years of fiscal calendars."}}]]></MCP_CONFIG>
@@ -5527,7 +5581,7 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--F1775FF66155444992AC0B1E38CFA3BB-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--F1775FF66155444992AC0B1E38CFA3BB-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
 <!--F1775FF66155444992AC0B1E38CFA3BB-->  <SEQNO><![CDATA[10]]></SEQNO>
-<!--F1775FF66155444992AC0B1E38CFA3BB-->  <MCP_CONFIG><![CDATA[{"actions":{"hidden":["RM_Pickfromreceipt","Cancelandreplace","Confirmcancelandreplace","Create_POLines"],"redirect":{"RM_ReceiveMaterials":"createGoodsReceipt","RM_CreateInvoice":"createPurchaseInvoice"},"reasons":{"RM_ReceiveMaterials":"Classic button with no process connected for the agent; createGoodsReceipt creates a draft goods receipt from this order","RM_CreateInvoice":"Classic button, undocumented for the agent; createPurchaseInvoice creates a completed purchase invoice from this order","RM_Pickfromreceipt":"The classic Pick from Receipt button opens a pick-and-edit window that has no process an agent can run, and it has no MCP equivalent: receive goods with createGoodsReceipt, or invoice a receipt with createPurchaseInvoice on the goods receipt","Cancelandreplace":"Cancel and Replace is a classic multi-step flow that creates a replacement order and reverses the documents of the original; it has no MCP equivalent. To change a completed order, reactivate it (documentAction RE, only while it has no linked documents), edit it and complete it again","Confirmcancelandreplace":"Confirm Cancel and Replace is the second step of the classic Cancel and Replace flow, which has no MCP equivalent; to change a completed order, reactivate it (documentAction RE, only while it has no linked documents), edit it and complete it again","Create_POLines":"Create Lines From is a classic pick-and-edit button with no Etendo GO screen equivalent, so it is not run through MCP; add the lines directly with etendo_create on the lines entity"},"redirectReason":"Classic purchase-order buttons are not the supported agent path","reason":"Classic purchase-order buttons are not the supported agent path; use createGoodsReceipt / createPurchaseInvoice","valuesByStatus":{"documentAction":{"property":"documentStatus","values":{"DR":["CO"],"IP":["CO"],"CO":["RE"],"VO":[],"CL":[]}}}},"defaults":{"context":["businessPartner"],"reason":"Payment terms, payment method and price list come from the business partner."},"pdf":{"source":"rendered","print":{"document":"purchase-order"},"reason":"the purchase-order printable (DOCUMENT_TEMPLATE) is rendered by the server too, after a Complete and on request, so the MCP can return and email it (ETP-6013)"}}]]></MCP_CONFIG>
+<!--F1775FF66155444992AC0B1E38CFA3BB-->  <MCP_CONFIG><![CDATA[{"actions":{"hidden":["RM_Pickfromreceipt","Cancelandreplace","Confirmcancelandreplace","Create_POLines","EM_Psd2_Generate_Bank_Payment"],"redirect":{"RM_ReceiveMaterials":"createGoodsReceipt","RM_CreateInvoice":"createPurchaseInvoice"},"reasons":{"EM_Psd2_Generate_Bank_Payment":"Bank-initiated (PIS) payments need a person to authorize them at the bank (SCA), so they are excluded from MCP","RM_ReceiveMaterials":"Classic button with no process connected for the agent; createGoodsReceipt creates a draft goods receipt from this order","RM_CreateInvoice":"Classic returns button (Create Invoice) that the Classic purchase order does not display; createPurchaseInvoice creates a completed purchase invoice from this order, and a return to vendor is invoiced with createReturnInvoice on return-to-vendor-shipment","RM_Pickfromreceipt":"The classic Pick from Receipt button opens a pick-and-edit window that has no process an agent can run, and it has no MCP equivalent: receive goods with createGoodsReceipt, or invoice a receipt with createPurchaseInvoice on the goods receipt","Cancelandreplace":"Cancel and Replace is a classic multi-step flow that creates a replacement order and reverses the documents of the original; it has no MCP equivalent. To change a completed order, reactivate it (documentAction RE, only while it has no linked documents), edit it and complete it again","Confirmcancelandreplace":"Confirm Cancel and Replace is the second step of the classic Cancel and Replace flow, which has no MCP equivalent; to change a completed order, reactivate it (documentAction RE, only while it has no linked documents), edit it and complete it again","Create_POLines":"Create Lines From is a classic pick-and-edit button with no Etendo GO screen equivalent, so it is not run through MCP; add the lines directly with etendo_create on the lines entity"},"redirectReason":"Classic purchase-order buttons are not the supported agent path","reason":"Classic purchase-order buttons are not the supported agent path; use createGoodsReceipt / createPurchaseInvoice","valuesByStatus":{"documentAction":{"property":"documentStatus","values":{"DR":["CO"],"IP":["CO"],"CO":["RE"],"VO":[],"CL":[]}}}},"defaults":{"context":["businessPartner"],"reason":"Payment terms, payment method and price list come from the business partner."},"pdf":{"source":"rendered","print":{"document":"purchase-order"},"reason":"the purchase-order printable (DOCUMENT_TEMPLATE) is rendered by the server too, after a Complete and on request, so the MCP can return and email it (ETP-6013)"}}]]></MCP_CONFIG>
 <!--F1775FF66155444992AC0B1E38CFA3BB--></ETGO_SF_ENTITY>
 
 <!--F25F57EA043045CD8E34377220D5BF36--><ETGO_SF_ENTITY>
@@ -5724,7 +5778,7 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--F904BC5EBBCA4C55BE9F62871E2AD171-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--F904BC5EBBCA4C55BE9F62871E2AD171-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
 <!--F904BC5EBBCA4C55BE9F62871E2AD171-->  <SEQNO><![CDATA[90]]></SEQNO>
-<!--F904BC5EBBCA4C55BE9F62871E2AD171-->  <MCP_CONFIG><![CDATA[{"verbs":{"create":false,"update":false,"delete":false,"reason":"Reconciliations are created and undone by the reconciliation flow, never by hand","instead":"etendo_action(spec:'bank-reconciliation', entity:'bank-reconciliation', id:'<financialAccountId>', action:<one of etendo_schema(spec:'bank-reconciliation', view:'actions')>)"}}]]></MCP_CONFIG>
+<!--F904BC5EBBCA4C55BE9F62871E2AD171-->  <MCP_CONFIG><![CDATA[{"actions":{"hidden":["aPRMProcessReconciliation"],"reason":"Process Reconciliation is the Classic reconciliation button, which the Classic tab does not display; reconciling through it would skip the bank-reconciliation flow. Reconcile with the bank-reconciliation spec: etendo_action(spec:'bank-reconciliation', entity:'bank-reconciliation', id:'<financialAccountId>', action:<one of etendo_schema(spec:'bank-reconciliation', view:'actions')>)"},"verbs":{"create":false,"update":false,"delete":false,"reason":"Reconciliations are created and undone by the reconciliation flow, never by hand","instead":"etendo_action(spec:'bank-reconciliation', entity:'bank-reconciliation', id:'<financialAccountId>', action:<one of etendo_schema(spec:'bank-reconciliation', view:'actions')>)"}}]]></MCP_CONFIG>
 <!--F904BC5EBBCA4C55BE9F62871E2AD171--></ETGO_SF_ENTITY>
 
 <!--FC1B38FFA12545A0B10D3485276F9F9F--><ETGO_SF_ENTITY>

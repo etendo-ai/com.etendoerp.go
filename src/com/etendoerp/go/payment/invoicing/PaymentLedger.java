@@ -49,10 +49,11 @@ import com.etendoerp.go.payment.invoicing.PaymentLedgerStore.PaymentRow;
  * and adds nothing.
  *
  * <p><b>The fiscal data</b> (name, tax id, address) are a snapshot, one per payment, so a renewal
- * carries the data of its own date. They are what the buyer typed at the Stripe checkout
- * ({@link FiscalSnapshot}), so a first payment has them even though it is often recorded before
- * the environment exists. They are refreshed every time the ERP
- * reads the payment, until the ERP reports its invoice number: from then on the snapshot is the one
+ * carries the data of its own date. When Stripe Tax computed the invoice they are what the
+ * buyer typed at the Stripe checkout ({@link FiscalSnapshot}), so a first payment has them even
+ * though it is often recorded before the environment exists; otherwise they are the tenant's
+ * company, empty until the environment exists. They are refreshed every time the ERP reads the
+ * payment, until the ERP reports its invoice number: from then on the snapshot is the one
  * that invoice was issued with and never changes. Whether an invoice may go without them (a
  * simplified invoice) is the ERP's decision; the API only says what there is.
  */
@@ -338,7 +339,7 @@ public class PaymentLedger {
 
   /**
    * The fiscal snapshot of a payment: what the buyer typed at the checkout, or the tenant's
-   * company for a payment whose checkout told nothing. See {@link FiscalSnapshot}.
+   * company for a payment without Stripe Tax. See {@link FiscalSnapshot}.
    */
   private JSONObject snapshot(Connection c, String environment, JSONObject checkout)
       throws SQLException, JSONException {

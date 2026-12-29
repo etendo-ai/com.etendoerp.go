@@ -9,6 +9,10 @@
         <default/>
         <onCreateDefault/>
       </column>
+      <column name="EM_ETGO_OCRMEMORY" primaryKey="false" required="false" type="VARCHAR" size="4000" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
       <foreign-key foreignTable="C_INVOICELINE" name="EM_ETGO_INVLINE_SOURCE_FK">
         <reference local="EM_ETGO_SOURCE_INVOICELINE_ID" foreign="C_INVOICELINE_ID"/>
       </foreign-key>

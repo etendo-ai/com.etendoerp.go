@@ -25,10 +25,10 @@ import static org.junit.Assert.fail;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.startsWith;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -45,13 +45,19 @@ import java.util.List;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
 import org.junit.Test;
 import org.mockito.MockedStatic;
+import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.dal.service.OBCriteria;
-import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.ui.Tab;
 
@@ -67,12 +73,6 @@ import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
  * @covers com.etendoerp.go.schemaforge.BatchService
  */
 public class BatchServiceTest {
-
-  @Test
-  public void forBatchOnlyCreatesInstance() {
-    BatchService service = BatchService.forBatchOnly();
-    assertNotNull(service);
-  }
 
   @Test
   public void executeBatchNullOperationsReturnsFailure() throws Exception {
@@ -473,6 +473,50 @@ public class BatchServiceTest {
     }
   }
 
+  /**
+   * An operation refused by a pre-hook (403 access_denied, e.g. the custom fields admin gate) rolls
+   * the earlier operations back, points failedAt at it and keeps the hook's code and messageKeys.
+   */
+  @Test
+  public void aPreHookRefusalRollsBackTheEarlierOperationsAndKeepsTheRefusal() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    List<NeoContext> seen = new ArrayList<>();
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+         MockedStatic<NeoServletSupport> support = mockStatic(NeoServletSupport.class);
+         MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
+         MockedStatic<NeoAccountingAccessPolicy> acct =
+             mockStatic(NeoAccountingAccessPolicy.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubWritableEntity(obDal, support, access, acct);
+      support.when(() -> NeoServletSupport.handleWithHooks(any(), any(NeoContext.class), any(),
+          any())).thenAnswer(invocation -> {
+            seen.add(invocation.getArgument(1));
+            if (seen.size() == 3) {
+              return NeoErrorResponses.toResponse(403, "access_denied", "Admins only",
+                  List.of("ETGO_CustomFieldsAdminOnly"));
+            }
+            JSONObject row = new JSONObject().put("id", "rec-" + seen.size());
+            return new NeoResponse(201, new JSONObject().put("response",
+                new JSONObject().put("data", new JSONArray().put(row))));
+          });
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(productOps(3));
+
+      assertFalse(result.getBoolean("committed"));
+      assertTrue(result.getBoolean("atomic"));
+      assertEquals(0, result.getJSONArray("persisted").length());
+      assertEquals(2, result.getJSONObject("failedAt").getInt("index"));
+      assertEquals("op2", result.getJSONObject("failedAt").getString("id"));
+      JSONObject error = result.getJSONObject("error");
+      assertEquals(403, error.getInt("status"));
+      JSONObject hookError = error.getJSONObject("detail").getJSONObject("error");
+      assertEquals("access_denied", hookError.getString("code"));
+      assertEquals("ETGO_CustomFieldsAdminOnly", hookError.getJSONArray("messageKeys").getString(0));
+      verify(obDal).rollbackAndClose();
+      verify(obDal, never()).commitAndClose();
+    }
+  }
+
   /** An exception out of the pipeline is classified, the session rolled back, the claim released. */
   @Test
   public void executeInCallerTransactionClassifiesAnExceptionAndReleasesTheClaim()
@@ -520,6 +564,142 @@ public class BatchServiceTest {
     }
   }
 
+  // ---- slow-batch breakdown line --------------------------------------------------------------
+
+  /** Runs {@code body} while collecting the WARN lines {@link BatchService} logs. */
+  private static List<String> captureBatchWarnings(ThrowingRunnable body) throws Exception {
+    List<String> warnings = new ArrayList<>();
+    Logger batchLogger = (Logger) LogManager.getLogger(BatchService.class);
+    AbstractAppender capture = new AbstractAppender("capture-batch-slow", null, null, true,
+        Property.EMPTY_ARRAY) {
+      @Override
+      public void append(LogEvent event) {
+        if (event.getLevel() == Level.WARN) {
+          warnings.add(event.getMessage().getFormattedMessage());
+        }
+      }
+    };
+    capture.start();
+    batchLogger.addAppender(capture);
+    try {
+      body.run();
+    } finally {
+      batchLogger.removeAppender(capture);
+      capture.stop();
+    }
+    return warnings;
+  }
+
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
+  private static List<String> slowBatchLines(List<String> warnings) {
+    List<String> slow = new ArrayList<>();
+    for (String line : warnings) {
+      if (line.startsWith("[BATCH] slow batch")) {
+        slow.add(line);
+      }
+    }
+    return slow;
+  }
+
+  @Test
+  public void executeBatchLogsOneSlowBatchBreakdownAboveTheThreshold() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    List<NeoContext> seen = new ArrayList<>();
+    List<String> warnings;
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+         MockedStatic<NeoServletSupport> support = mockStatic(NeoServletSupport.class);
+         MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
+         MockedStatic<NeoAccountingAccessPolicy> acct =
+             mockStatic(NeoAccountingAccessPolicy.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubWritableEntity(obDal, support, access, acct);
+      answerCreated(support, seen);
+      BatchService service = BatchService.forBatchOnly();
+      service.setSlowBatchThresholdMillis(0);
+
+      warnings = captureBatchWarnings(() -> {
+        JSONObject result = service.executeBatch(productOps(2), op -> {
+          if (op.index() == 1) {
+            try {
+              Thread.sleep(250); // outlasts a cold first op (class loading, JIT)
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          }
+          return null;
+        });
+        assertTrue(result.getBoolean("committed"));
+      });
+    }
+
+    List<String> slow = slowBatchLines(warnings);
+    assertEquals(1, slow.size());
+    String line = slow.get(0);
+    assertTrue(line, line.contains("committed=true"));
+    assertTrue(line, line.contains("2 of 2 op(s)"));
+    assertTrue(line, line.contains("preprocess"));
+    assertTrue(line, line.contains("write"));
+    assertTrue(line, line.contains("commit"));
+    assertTrue(line, line.contains("slowest op index 1 spec=" + SCOPE_SPEC + " entity=product"));
+    assertFalse(line, line.contains("op0"));
+    assertFalse(line, line.contains("op1"));
+    assertFalse(line, line.contains("rec-"));
+    assertFalse(line, line.contains("P0"));
+  }
+
+  @Test
+  public void executeBatchLogsNoSlowBatchLineUnderTheThreshold() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    List<String> warnings;
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+         MockedStatic<NeoServletSupport> support = mockStatic(NeoServletSupport.class);
+         MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
+         MockedStatic<NeoAccountingAccessPolicy> acct =
+             mockStatic(NeoAccountingAccessPolicy.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubWritableEntity(obDal, support, access, acct);
+      answerCreated(support, new ArrayList<>());
+      BatchService service = BatchService.forBatchOnly();
+      service.setSlowBatchThresholdMillis(60_000L);
+
+      warnings = captureBatchWarnings(
+          () -> assertTrue(service.executeBatch(productOps(2), null).getBoolean("committed")));
+    }
+
+    assertEquals(0, slowBatchLines(warnings).size());
+  }
+
+  @Test
+  public void executeBatchLogsTheSlowBatchLineWhenAnOperationFails() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    List<String> warnings;
+    JSONObject[] failure = new JSONObject[1];
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+         MockedStatic<NeoServletSupport> support = mockStatic(NeoServletSupport.class);
+         MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
+         MockedStatic<NeoAccountingAccessPolicy> acct =
+             mockStatic(NeoAccountingAccessPolicy.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubWritableEntity(obDal, support, access, acct);
+      answerCreated(support, new ArrayList<>());
+      BatchService service = BatchService.forBatchOnly();
+      service.setSlowBatchThresholdMillis(-1);
+
+      warnings = captureBatchWarnings(() -> failure[0] = service.executeBatch(productOps(2),
+          op -> op.index() == 1
+              ? new JSONObject().put("committed", false).put("failedAt", 1) : null));
+    }
+
+    assertFalse(failure[0].getBoolean("committed"));
+    List<String> slow = slowBatchLines(warnings);
+    assertEquals(1, slow.size());
+    assertTrue(slow.get(0), slow.get(0).contains("committed=false"));
+    assertFalse(slow.get(0), slow.get(0).contains("op1"));
+  }
+
   /** A failure inside the loop still closes the scope: the next request starts clean. */
   @Test
   public void executeBatchClosesTheScopeWhenAnOperationThrows() throws Exception {
@@ -553,6 +733,103 @@ public class BatchServiceTest {
         assertEquals("commit blew up", expected.getMessage());
       }
 
+      assertNull(NeoBatchScope.current());
+    }
+  }
+
+  /**
+   * ETP-6540: inside an async job a row that committed hands its carriable memo answers to the next
+   * rows, and commits with {@code commitAndStart} so its session stays open for the next row. This
+   * guards that {@code markCommitted()} exists in executeBatch at all; that it runs only after the
+   * commit is guarded by {@link #aRowWhoseCommitFailsLeavesNothingInTheJob}.
+   */
+  @Test
+  public void aCommittedRowLeavesItsMemoAnswersInTheJobAndKeepsItsSession() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    SessionHandler handler = mock(SessionHandler.class);
+    doAnswer(invocation -> NeoBatchScope.memoize("ns|key|1", () -> "answer")).when(handler)
+        .commitAndStart();
+    NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<SessionHandler> handlers = mockStatic(SessionHandler.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      handlers.when(SessionHandler::getInstance).thenReturn(handler);
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(new JSONArray(), null, true);
+
+      assertTrue(result.getBoolean("committed"));
+      // The answer was learned while committing, i.e. before markCommitted: it is carried only
+      // because the row is marked committed once the commit returned.
+      assertEquals("answer", job.memoAnswers().get("ns|key|1"));
+      verify(handler).commitAndStart();
+      verify(obDal, never()).commitAndClose();
+      verify(obDal, never()).rollbackAndClose();
+    } finally {
+      NeoBatchScope.closeJob(job);
+    }
+  }
+
+  /**
+   * ETP-6540: the commit gate. {@code markCommitted()} must run only after the commit returned, so
+   * a row whose commit throws hands nothing on, even what it memoized; and since
+   * {@code commitAndStart} leaves the session open on failure, the row rolls it back.
+   */
+  @Test
+  public void aRowWhoseCommitFailsLeavesNothingInTheJob() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    SessionHandler handler = mock(SessionHandler.class);
+    doAnswer(invocation -> {
+      NeoBatchScope.memoize("ns|key|1", () -> "answer");
+      throw new IllegalStateException("commit failed");
+    }).when(handler).commitAndStart();
+    NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<SessionHandler> handlers = mockStatic(SessionHandler.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      handlers.when(SessionHandler::getInstance).thenReturn(handler);
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(new JSONArray(), null, true);
+
+      assertFalse(result.getBoolean("committed"));
+      assertTrue(job.memoAnswers().isEmpty());
+      verify(obDal).rollbackAndClose();
+    } finally {
+      NeoBatchScope.closeJob(job);
+    }
+  }
+
+  /** ETP-6540: a row refused and rolled back hands nothing on, even what it had memoized. */
+  @Test
+  public void aRolledBackRowLeavesNothingInTheJob() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    doAnswer(invocation -> NeoBatchScope.memoize("ns|key|1", () -> "answer")).when(obDal)
+        .rollbackAndClose();
+    NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      JSONArray ops = new JSONArray().put(new JSONObject().put("id", "op1"));
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(ops, null, true);
+
+      assertFalse(result.getBoolean("committed"));
+      assertTrue(job.memoAnswers().isEmpty());
+    } finally {
+      NeoBatchScope.closeJob(job);
+    }
+  }
+
+  /** ETP-6540: outside a job the batch commits and closes its session as before, carrying nothing. */
+  @Test
+  public void aCommittedRowOutsideAJobCommitsAndClosesAndCarriesNothing() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(new JSONArray(), null, true);
+
+      assertTrue(result.getBoolean("committed"));
+      verify(obDal).commitAndClose();
+      assertNull(NeoBatchScope.currentJob());
       assertNull(NeoBatchScope.current());
     }
   }
@@ -827,6 +1104,8 @@ public class BatchServiceTest {
 
     try (MockedStatic<NeoRequestBodyParser> bodies = mockStatic(NeoRequestBodyParser.class);
          MockedStatic<OBDal> dal = mockStatic(OBDal.class)) {
+      bodies.when(() -> NeoRequestBodyParser.sendInvalidBody(any(), any(), any()))
+          .thenCallRealMethod();
       for (String body : (Iterable<String>) BoundedJsonParserTest.stackBreakingBodies()
           .filter(b -> b.length() < 100)::iterator) {
         HttpServletResponse response = mock(HttpServletResponse.class);

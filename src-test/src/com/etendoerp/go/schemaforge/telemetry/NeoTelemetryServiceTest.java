@@ -24,6 +24,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -79,6 +82,47 @@ class NeoTelemetryServiceTest {
       assertTrue(lines.stream().anyMatch(l -> l.contains("etendo_list") && !l.contains("clientId=")),
           "an event without a tenant keeps the old line: " + lines);
     }
+  }
+
+  /** ETP-6230: an event detected after the fact is dated at the moment it describes. */
+  @Test
+  void emitWithAnExplicitInstantDatesTheEventThere() {
+    RecordingSink sink = new RecordingSink();
+    Instant now = Instant.parse("2026-12-21T12:00:00Z");
+    NeoTelemetryService service = new NeoTelemetryService(sink, System::nanoTime,
+        Clock.fixed(now, ZoneOffset.UTC));
+    Instant at = Instant.parse("2026-12-20T08:30:00Z");
+
+    service.emit(NeoTelemetryEvents.BACKEND_FIRST_DOCUMENT_PROCESSED,
+        mapOf("source", "spa", "documentAt", at.toString()), "CLIENT-1", at);
+
+    assertEquals(at, sink.last().getTimestamp());
+    assertEquals("CLIENT-1", sink.last().getClientId());
+  }
+
+  @Test
+  void emitWithANullInstantFallsBackToTheClock() {
+    RecordingSink sink = new RecordingSink();
+    Instant now = Instant.parse("2026-12-21T12:00:00Z");
+    NeoTelemetryService service = new NeoTelemetryService(sink, System::nanoTime,
+        Clock.fixed(now, ZoneOffset.UTC));
+
+    service.emit(NeoTelemetryEvents.BACKEND_FIRST_DOCUMENT_PROCESSED, mapOf("source", "spa"),
+        "CLIENT-1", null);
+
+    assertEquals(now, sink.last().getTimestamp());
+  }
+
+  @Test
+  void documentAtPassesTheAllowlist() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    service.emit(NeoTelemetryEvents.BACKEND_FIRST_DOCUMENT_PROCESSED,
+        mapOf("documentAt", "2026-12-20T08:30:00Z", "randomKey", "x"));
+
+    assertEquals("2026-12-20T08:30:00Z", sink.last().getProperties().get("documentAt"));
+    assertFalse(sink.last().getProperties().containsKey("randomKey"));
   }
 
   @Test
@@ -262,6 +306,52 @@ class NeoTelemetryServiceTest {
   }
 
   /**
+   * ETP-6359: the four AI facts of a bounce-pair decision pass the allowlist. The three booleans
+   * only as real booleans, the probability as a 0-100 percentage; anything else is dropped
+   * silently, which is why the keys are pinned here.
+   */
+  @Test
+  void emitKeepsTheBounceAiFactsWithTheirTypesAndBounds() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    service.emit(NeoTelemetryEvents.BACKEND_BANK_BOUNCE_PAIR_DECIDED, mapOf(
+        "decision", "discarded", "ai_assessed", true, "ai_probability", 87,
+        "ai_recommended", true, "ai_recommendation_accepted", false));
+    Map<String, Object> kept = sink.last().getProperties();
+    assertEquals(5, kept.size(), kept.toString());
+    assertEquals(Boolean.TRUE, kept.get("ai_assessed"));
+    assertEquals(87, kept.get("ai_probability"));
+    assertEquals(Boolean.TRUE, kept.get("ai_recommended"));
+    assertEquals(Boolean.FALSE, kept.get("ai_recommendation_accepted"));
+
+    for (int edge : new int[] { 0, 100 }) {
+      service.emit(NeoTelemetryEvents.BACKEND_BANK_BOUNCE_PAIR_DECIDED,
+          mapOf("ai_probability", edge));
+      assertEquals(edge, sink.last().getProperties().get("ai_probability"));
+    }
+    for (int outside : new int[] { 101, -1, Integer.MAX_VALUE }) {
+      service.emit(NeoTelemetryEvents.BACKEND_BANK_BOUNCE_PAIR_DECIDED,
+          mapOf("decision", "discarded", "ai_probability", outside));
+      assertFalse(sink.last().getProperties().containsKey("ai_probability"),
+          "ai_probability=" + outside);
+      assertEquals("discarded", sink.last().getProperties().get("decision"));
+    }
+  }
+
+  /** ETP-6359: a mistyped AI boolean is dropped, not coerced. */
+  @Test
+  void emitDropsNonBooleanBounceAiFlags() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    service.emit(NeoTelemetryEvents.BACKEND_BANK_BOUNCE_PAIR_DECIDED, mapOf(
+        "ai_assessed", "true", "ai_recommended", 1, "ai_recommendation_accepted", "Y"));
+
+    assertTrue(sink.last().getProperties().isEmpty(), sink.last().getProperties().toString());
+  }
+
+  /**
    * ETP-6247: backend_remittance_file_generated keeps its properties with their types: role_groups
    * a sorted, deduplicated list of known groups, direction AR or AP, invoice_count a bounded
    * number, is_regeneration a real boolean.
@@ -304,6 +394,21 @@ class NeoTelemetryServiceTest {
   }
 
   @Test
+  void theRemittanceSchemeKeepsOnlyCoreB2bOrSct() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    for (Object scheme : new Object[] { "CORE", "B2B", "SCT" }) {
+      service.emit(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED, mapOf("scheme", scheme));
+      assertEquals(scheme, sink.last().getProperties().get("scheme"));
+    }
+    for (Object scheme : new Object[] { "core", "ES12 3456", "x", 1 }) {
+      service.emit(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED, mapOf("scheme", scheme));
+      assertFalse(sink.last().getProperties().containsKey("scheme"), "must drop " + scheme);
+    }
+  }
+
+  @Test
   void theRemittanceDirectionCountAndRegenerationFlagRejectAnythingElse() {
     RecordingSink sink = new RecordingSink();
     NeoTelemetryService service = service(sink, 0L);
@@ -329,6 +434,67 @@ class NeoTelemetryServiceTest {
     service.emit(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED,
         mapOf("is_regeneration", "true"));
     assertFalse(sink.last().getProperties().containsKey("is_regeneration"));
+  }
+
+  /**
+   * ETP-6365 Currency Conversion KPI: {@code currency} keeps only an ISO-shaped code (the join key
+   * of its two events), never free text; {@code invoice_type} and {@code currency_origin} keep
+   * only a word of their vocabulary. {@code direction} is guarded above, through the same rule.
+   */
+  @Test
+  void theCurrencyConversionKeysKeepOnlyAnIsoCodeAndTheirVocabulary() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    service.emit(NeoTelemetryEvents.BACKEND_FOREIGN_CURRENCY_INVOICE_COMPLETED, mapOf(
+        "currency", "CHF", "invoice_type", "purchase", "currency_origin", "manual"));
+    Map<String, Object> kept = sink.last().getProperties();
+    assertEquals("CHF", kept.get("currency"));
+    assertEquals("purchase", kept.get("invoice_type"));
+    assertEquals("manual", kept.get("currency_origin"));
+
+    Object[][] dropped = {
+        { "currency", "chf" }, { "currency", "CHFX" }, { "currency", "Swiss franc" },
+        { "currency", 756 }, { "invoice_type", "Sales" }, { "invoice_type", "credit" },
+        { "currency_origin", "AUTO" }, { "currency_origin", "downloaded" },
+    };
+    for (Object[] c : dropped) {
+      service.emit(NeoTelemetryEvents.BACKEND_FOREIGN_CURRENCY_INVOICE_COMPLETED,
+          mapOf(c[0], c[1]));
+      assertFalse(sink.last().getProperties().containsKey((String) c[0]),
+          "must drop " + c[0] + "=" + c[1]);
+    }
+  }
+
+  /**
+   * ETP-6209 portal session KPIs: the session pseudonym passes as a string, in_universe and
+   * is_origin_doc must be real booleans, and the other keys keep only a value of their vocabulary.
+   */
+  @Test
+  void thePortalSessionKeysKeepOnlyBooleansAndTheirVocabulary() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    service.emit(NeoTelemetryEvents.BACKEND_PORTAL_SESSION_ENGAGED, mapOf(
+        "portal_session", "pseudonym.sig", "in_universe", true, "is_origin_doc", false,
+        "interaction", "related_document", "first_interaction", "quotation_decision",
+        "rule", "v1", "purpose", "download", "reference", "startFree", "location", "mobile"));
+    assertEquals(9, sink.last().getProperties().size(), sink.last().getProperties().toString());
+
+    // Columns: key, a value outside its type or vocabulary.
+    Object[][] dropped = {
+        { "in_universe", "true" }, { "is_origin_doc", 1 },
+        { "interaction", "list_open" }, { "first_interaction", "Home_Document" },
+        { "rule", "v2" }, { "purpose", "print" }, { "reference", "https://etendo.ai" },
+        { "location", "footer" }, { "interaction", true },
+    };
+    for (Object[] c : dropped) {
+      service.emit(NeoTelemetryEvents.BACKEND_PORTAL_SESSION_ENGAGED,
+          mapOf(c[0], c[1], "portal_session", "pseudonym.sig"));
+      assertFalse(sink.last().getProperties().containsKey(c[0]), "must drop " + c[0] + "=" + c[1]);
+      // A sentinel key no row of the table tests: the rest of the event survives.
+      assertEquals("pseudonym.sig", sink.last().getProperties().get("portal_session"));
+    }
   }
 
   /** The contact flags must be real booleans and the contact age a whole number within bounds. */
@@ -417,6 +583,43 @@ class NeoTelemetryServiceTest {
   }
 
   @Test
+  void emitKeepsTheProcessingTimesOfTheInboxConfirmedEventWithinTheirBounds() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    service.emit(NeoTelemetryEvents.BACKEND_INVOICE_INBOX_DOCUMENT_CONFIRMED,
+        mapOf("account_id", "CLIENT-1", "adjusted", false, "extraction_seconds", 12.3,
+            "review_seconds", 30.1, "processing_seconds", 42.4));
+
+    assertEquals(mapOf("account_id", "CLIENT-1", "adjusted", false, "extraction_seconds", 12.3,
+        "review_seconds", 30.1, "processing_seconds", 42.4), sink.last().getProperties());
+
+    service.emit(NeoTelemetryEvents.BACKEND_INVOICE_INBOX_DOCUMENT_CONFIRMED,
+        mapOf("extraction_seconds", 0, "review_seconds", 86400, "processing_seconds", 86400.0));
+    assertEquals(0, sink.last().getProperties().get("extraction_seconds"));
+    assertEquals(86400, sink.last().getProperties().get("review_seconds"));
+    assertEquals(86400.0, sink.last().getProperties().get("processing_seconds"));
+  }
+
+  @Test
+  void emitDropsAProcessingTimeOutOfBoundsOrNotANumber() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    for (String key : new String[] { "extraction_seconds", "review_seconds", "processing_seconds" }) {
+      for (Object invalid : new Object[] { -0.1, -1, 86400.1, 90000, Double.NaN,
+          Double.POSITIVE_INFINITY, "12.3", true }) {
+        service.emit(NeoTelemetryEvents.BACKEND_INVOICE_INBOX_DOCUMENT_CONFIRMED,
+            mapOf(key, invalid, "adjusted", true));
+
+        assertFalse(sink.last().getProperties().containsKey(key), key + " must drop " + invalid);
+        assertEquals(true, sink.last().getProperties().get("adjusted"),
+            "the rest of the event survives");
+      }
+    }
+  }
+
+  @Test
   void emitDropsANonBooleanAdjustedFlag() {
     RecordingSink sink = new RecordingSink();
     NeoTelemetryService service = service(sink, 0L);
@@ -447,6 +650,8 @@ class NeoTelemetryServiceTest {
     assertEquals("success", emitted.get("status"));
     assertEquals(125L, emitted.get("durationMs"));
     assertEquals(201, emitted.get("httpStatus"));
+    // ETP-6557: the write channel of the thread; an unmarked single write is REST.
+    assertEquals("rest", emitted.get("channel"));
     assertFalse(emitted.containsKey("recordId"));
   }
 

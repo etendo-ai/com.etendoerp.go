@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import java.util.Collection;
+import java.util.List;
 
 /**
  * Persistence of asynchronous batch jobs (ETP-5677). An interface so the job service is testable
@@ -155,9 +156,10 @@ interface BatchJobStore {
    * the database clock, so nodes with skewed clocks agree) to {@code INTERRUPTED}.
    *
    * @param staleSeconds how long a job may go without a heartbeat
-   * @return how many jobs were interrupted
+   * @return the jobs that were interrupted, as they are after the move (ETP-6557: each one is a
+   *         finished job whose usage event the caller records)
    */
-  int sweepStale(int staleSeconds);
+  List<JobRecord> sweepStale(int staleSeconds);
 
   /**
    * Deletes the finished jobs that are older than the retention.

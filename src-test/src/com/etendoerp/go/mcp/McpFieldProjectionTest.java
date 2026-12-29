@@ -343,4 +343,71 @@ class McpFieldProjectionTest {
       assertEquals(expectedUnknown, names, scenario);
     }
   }
+
+  /** ETP-6105: NEO reads carry the creation date as {@code created}; fields takes both names. */
+  @Nested
+  @DisplayName("creationDate alias (ETP-6105)")
+  class CreationDateAlias {
+
+    private static final String DATE = "2026-10-05T14:23:00";
+
+    private static JSONObject rows(JSONObject row) throws JSONException {
+      return new JSONObject().put("response",
+          new JSONObject().put("data", new JSONArray().put(row)));
+    }
+
+    private static JSONObject project(JSONObject root, String... requested) throws JSONException {
+      McpFieldProjection.apply(root, req(requested));
+      return root.getJSONObject("response").getJSONArray("data").getJSONObject(0);
+    }
+
+    private static JSONObject createdRow() throws JSONException {
+      return new JSONObject().put("id", "1").put("created", DATE);
+    }
+
+    @Test
+    @DisplayName("creationDate is returned under the requested name and not reported unknown")
+    void requestedNameIsReturned() throws JSONException {
+      JSONObject root = rows(createdRow());
+
+      JSONObject row = project(root, "creationDate");
+      McpFieldProjection.reportUnknownFields(root, req("creationDate"),
+          Optional.of(req("id", "created")));
+
+      assertEquals(DATE, row.getString("creationDate"));
+      assertFalse(row.has("created"));
+      assertFalse(root.getJSONObject("response").has(McpFieldProjection.KEY_UNKNOWN_FIELDS));
+    }
+
+    @Test
+    @DisplayName("both names return both; created alone is unchanged")
+    void bothAndCreatedAlone() throws JSONException {
+      JSONObject both = project(rows(createdRow()), "creationDate", "created");
+      assertEquals(DATE, both.getString("creationDate"));
+      assertEquals(DATE, both.getString("created"));
+
+      JSONObject alone = project(rows(createdRow()), "created");
+      assertEquals(DATE, alone.getString("created"));
+      assertFalse(alone.has("creationDate"));
+    }
+
+    @Test
+    @DisplayName("a row with its own creationDate keeps its value")
+    void ownValueWins() throws JSONException {
+      JSONObject row = project(rows(createdRow().put("creationDate", "own")), "creationDate");
+
+      assertEquals("own", row.getString("creationDate"));
+    }
+
+    @Test
+    @DisplayName("without an emittable created, creationDate is still unknown")
+    void stillUnknownWithoutCreated() throws JSONException {
+      JSONObject root = rows(new JSONObject().put("id", "1"));
+
+      McpFieldProjection.reportUnknownFields(root, req("creationDate"), Optional.of(req("id")));
+
+      assertEquals("creationDate", root.getJSONObject("response")
+          .getJSONArray(McpFieldProjection.KEY_UNKNOWN_FIELDS).getString(0));
+    }
+  }
 }

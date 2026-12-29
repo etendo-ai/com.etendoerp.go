@@ -164,9 +164,11 @@ final class ConversionRateRules {
   }
 
   /**
-   * The start an overlapping create should be later than: the start of the pair's open range
-   * (a new range must start at least one minute after it, which closes it), or, with no open
-   * range, the latest end among the ranges that reach {@code from}.
+   * The earliest start an overlapping create could take instead: one minute after the start of the
+   * pair's open range (a new range must start at least one minute after it, which closes it), or,
+   * with no open range, the first minute after the latest end among the ranges that reach
+   * {@code from}. Minute precision, as every start the window takes (QA pass 3: the suggestion
+   * used to be the bound itself, which is refused again).
    *
    * @param ranges every range of the pair
    * @param from   the refused start
@@ -176,14 +178,25 @@ final class ConversionRateRules {
     LocalDateTime latestEnd = null;
     for (Range range : ranges) {
       if (range.isOpen()) {
-        return range.validFrom();
+        return firstWholeMinuteFrom(range.validFrom().plusMinutes(1));
       }
       if (!range.validTo().isBefore(from)
           && (latestEnd == null || range.validTo().isAfter(latestEnd))) {
         latestEnd = range.validTo();
       }
     }
-    return latestEnd;
+    return latestEnd == null ? null : firstMinuteAfter(latestEnd);
+  }
+
+  /** The first whole minute strictly later than {@code instant}. */
+  private static LocalDateTime firstMinuteAfter(LocalDateTime instant) {
+    return instant.truncatedTo(ChronoUnit.MINUTES).plusMinutes(1);
+  }
+
+  /** {@code instant} when it is a whole minute, else the next whole minute. */
+  private static LocalDateTime firstWholeMinuteFrom(LocalDateTime instant) {
+    LocalDateTime minute = instant.truncatedTo(ChronoUnit.MINUTES);
+    return minute.equals(instant) ? minute : minute.plusMinutes(1);
   }
 
   /** Whether {@code range} shares at least one instant with {@code [from, to]}, both inclusive. */

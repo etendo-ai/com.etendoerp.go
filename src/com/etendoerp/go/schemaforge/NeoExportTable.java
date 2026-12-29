@@ -1,5 +1,6 @@
 package com.etendoerp.go.schemaforge;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -7,6 +8,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -46,6 +48,15 @@ final class NeoExportTable {
   private static final String PARAM_COLUMNS = "columns";
   private static final String PARAM_VALUE_MAPS = "valueMaps";
   private static final String TYPE_DATE = "date";
+  /**
+   * Numeric column types (ETP-6719): written as a plain dot-decimal number with no exponent, which
+   * each writer then shows in its own way (the CSV in the request locale's decimal, the xlsx as a
+   * number cell). Matches what the frontend sends in {@code columns=key:Label:type}.
+   */
+  private static final Set<String> NUMERIC_TYPES = Set.of("amount", "decimal", "price", "quantity");
+  /** A plain number: optional minus, digits, optional dot decimals. Nothing else is ever unneutralized. */
+  private static final Pattern PLAIN_NUMBER =
+      Pattern.compile("-?\\d+(\\.\\d+)?");
   private static final String FIELD_ID = "id";
   /** Column key of the contact phone (ETP-6225). */
   private static final String PHONE_COLUMN_KEY = "etgoPhone";
@@ -119,6 +130,17 @@ final class NeoExportTable {
    */
   boolean isPhoneColumn(int index) {
     return index >= 0 && index < columns.size() && PHONE_COLUMN_KEY.equals(columns.get(index).key);
+  }
+
+  /**
+   * Whether the column at {@code index} has a numeric type and {@code value} is a plain
+   * dot-decimal number (ETP-6719). The type comes from the client's query string, so the value
+   * check is what makes skipping the CSV formula neutralization safe: a text cell typed as
+   * {@code amount} still gets it.
+   */
+  boolean isNumberCell(int index, String value) {
+    return index >= 0 && index < columns.size() && NUMERIC_TYPES.contains(columns.get(index).type)
+        && value != null && PLAIN_NUMBER.matcher(value).matches();
   }
 
   /**
@@ -196,7 +218,22 @@ final class NeoExportTable {
     if (TYPE_DATE.equals(type)) {
       return formatDateDayMonthYear(str);
     }
+    if (NUMERIC_TYPES.contains(type)) {
+      return plainNumber(str);
+    }
     return str;
+  }
+
+  /**
+   * A number as plain dot-decimal text: {@code 1.0E7} becomes {@code 10000000}, {@code 12.50} stays
+   * {@code 12.50}. A value that is not a number is returned unchanged.
+   */
+  private static String plainNumber(String str) {
+    try {
+      return new BigDecimal(str.trim()).toPlainString();
+    } catch (NumberFormatException e) {
+      return str;
+    }
   }
 
   /**

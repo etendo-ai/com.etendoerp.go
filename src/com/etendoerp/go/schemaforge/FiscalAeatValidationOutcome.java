@@ -88,14 +88,43 @@ final class FiscalAeatValidationOutcome {
    */
   static final String UNCODED = "UNCODED";
   /**
-   * The code of a RAW AEAT entry ({@code "<code> - <text>"}): up to four capital letters followed
-   * by two to seven digits, then the spaced hyphen — {@code 35068}, {@code 7113}, {@code E00},
-   * {@code A001}, {@code AV001}, {@code PAR016}, {@code E010124}, {@code E0100803}. The shape is
+   * AEAT code of the validator's "could not build an answer" error
+   * ({@link #isAeatServiceFailure}).
+   */
+  static final String SERVICE_FAILURE_CODE = "EV0";
+  /**
+   * The texts that tell an EV0 is the AEAT validator failing INTERNALLY, not a verdict about the
+   * file. Each names a cause on the AEAT side:
+   * <ul>
+   *   <li>{@code no existe información del modelo} — the model/exercise is not loaded yet;</li>
+   *   <li>{@code impresión OSGI} — the validator's printing (answer-building) component failed;</li>
+   *   <li>{@code jdbc/...}, {@code conexión ... no disponible}, {@code servicio no disponible},
+   *       any {@code no disponible} — one of its own resources (its database) is down;</li>
+   *   <li>{@code error al generar el PDF} — it could not build the answer PDF;</li>
+   *   <li>{@code error interno} — an internal error.</li>
+   * </ul>
+   * Tolerant of case and of the accent, plain or mis-decoded ({@code información} /
+   * {@code informacion} / {@code informaciÃ³n}: {@code \S{0,2}} stands for the accented
+   * letter). The two answers seen live (ETP-5716 QA, prewww2) carry several markers at once.
+   */
+  private static final List<Pattern> SERVICE_FAILURE_TEXT = List.of(
+      Pattern.compile("no\\s+existe\\s+informaci\\S{0,2}n\\s+del\\s+modelo",
+          Pattern.CASE_INSENSITIVE),
+      Pattern.compile("impresi\\S{0,2}n\\s+osgi", Pattern.CASE_INSENSITIVE),
+      Pattern.compile("jdbc/", Pattern.CASE_INSENSITIVE),
+      Pattern.compile("\\bno\\s+disponible", Pattern.CASE_INSENSITIVE),
+      Pattern.compile("error\\s+al\\s+generar\\s+el\\s+pdf", Pattern.CASE_INSENSITIVE),
+      Pattern.compile("error\\s+interno", Pattern.CASE_INSENSITIVE));
+  /**
+   * The code of a RAW AEAT entry ({@code "<code> - <text>"}): two to seven digits, or one to four
+   * capital letters followed by one to seven digits, then the spaced hyphen — {@code 35068},
+   * {@code 7113}, {@code EV0}, {@code E00}, {@code A001}, {@code AV001}, {@code PAR016},
+   * {@code E010124}, {@code E0100803}. The shape is
    * deliberately too narrow for an identity number (a CIF is a letter and 8 characters, a DNI 8
    * digits and a letter, a NIE ends in a letter) or a word ("Garcia-Lopez"): anything else is
    * logged as {@link #UNCODED}.
    */
-  private static final Pattern LOGGABLE_CODE = Pattern.compile("^([A-Z]{0,4}\\d{2,7})\\s+-\\s");
+  private static final Pattern LOGGABLE_CODE = Pattern.compile("^([A-Z]{1,4}\\d{1,7}|\\d{2,7})\\s+-\\s");
 
   private final String model;
   private final Path path;
@@ -118,16 +147,18 @@ final class FiscalAeatValidationOutcome {
 
   /**
    * The outcome of an attempt the AEAT answered: accepted, rejected with its errors, or
-   * {@link Outcome#NOT_VALIDATED} when the answer is neither (not accepted and no error).
+   * {@link Outcome#NOT_VALIDATED} when the answer is neither (not accepted and no error, or only
+   * the validator's own service failure, {@link #isAeatServiceFailure}). A not-validated
+   * answer keeps its raw errors for the attempt log's codes, but stores no incident.
    */
   static FiscalAeatValidationOutcome answered(String model, Path path,
       AEAT303SubmissionResult result) {
     Outcome outcome;
     if (result.isSuccessful()) {
       outcome = Outcome.ACCEPTED;
-    } else if (result.getErrors().isEmpty()) {
-      // Neither accepted nor a single error: not a verdict (e.g. an empty envelope). Never read
-      // as a rejection.
+    } else if (result.getErrors().isEmpty() || isAeatServiceFailure(result.getErrors())) {
+      // Neither accepted nor a verdict about the file: an empty envelope, or the validator
+      // failing on its side (model not loaded, its own resources down). Never a rejection.
       outcome = Outcome.NOT_VALIDATED;
     } else {
       outcome = Outcome.REJECTED;
@@ -149,7 +180,48 @@ final class FiscalAeatValidationOutcome {
         List.of(), null);
   }
 
-  private static boolean hasIoCause(Throwable failure) {
+  /**
+   * True when the AEAT answer is the AEAT service failing on its side rather than judging the
+   * file. Seen from the validator (ServValiDos), and applied to the real filing service
+   * (PresBasicaDos) too ({@code FiscalAeatSubmissionSupport.isFilingServiceFailure}): it has not loaded the model/exercise yet ({@code "EV0 - Error al obtener la
+   * respuesta de la impresión OSGI.Mensaje del error: Error al cargar el modelo: No existe
+   * información del modelo: 390, 2026..."}), or one of its own resources is down ({@code "EV0 -
+   * ... Conexión a jdbc/Conexion_Oracle no disponible.Error al generar el PDF"}). Such an answer
+   * says nothing about the file, so it means "not validated" (like a validator that did not
+   * answer), never a rejection: no AEAT incident is stored and the attempt is logged
+   * {@code not_validated}.
+   *
+   * <p>The rule, and why it is not a single-string match: EVERY error must be code
+   * {@link #SERVICE_FAILURE_CODE} (EV0, the validator's "could not build an answer") AND carry at
+   * least one AEAT-side failure marker ({@link #SERVICE_FAILURE_TEXT}). The code alone is not
+   * enough — an EV0 that names no service failure stays a rejection — and a marker under any
+   * other code (a field/format error such as {@code PAR016}, {@code E0100803}) stays a
+   * rejection; so does a service failure next to any genuine error.
+   */
+  static boolean isAeatServiceFailure(List<String> errors) {
+    if (errors == null || errors.isEmpty()) {
+      return false;
+    }
+    for (String raw : errors) {
+      String[] parsed = FiscalDeclCrudHandler.splitAeatError(StringUtils.trimToEmpty(raw));
+      if (!SERVICE_FAILURE_CODE.equalsIgnoreCase(StringUtils.trimToEmpty(parsed[0]))
+          || !hasServiceFailureMarker(StringUtils.defaultString(parsed[1]))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean hasServiceFailureMarker(String text) {
+    for (Pattern marker : SERVICE_FAILURE_TEXT) {
+      if (marker.matcher(text).find()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static boolean hasIoCause(Throwable failure) {
     Set<Throwable> seen = new LinkedHashSet<>();
     for (Throwable t = failure; t != null && seen.add(t); t = t.getCause()) {
       if (t instanceof IOException) {

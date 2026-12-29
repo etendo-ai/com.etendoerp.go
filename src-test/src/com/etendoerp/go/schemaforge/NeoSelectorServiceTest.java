@@ -24,21 +24,34 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalMatchers.aryEq;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Method;
+import java.sql.Array;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 
+import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -50,6 +63,7 @@ import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.datamodel.Column;
 import org.openbravo.model.ad.datamodel.Table;
+import org.openbravo.model.ad.domain.Reference;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.ad.ui.Window;
 
@@ -63,6 +77,10 @@ import com.etendoerp.go.supportaccess.SupportUserExclusion;
 
 /**
  * Unit tests for {@link NeoSelectorService} utility methods.
+ *
+ * @covers com.etendoerp.go.schemaforge.NeoSelectorService
+ * @covers com.etendoerp.go.schemaforge.SystemCategoryIds
+ * @covers com.etendoerp.go.schemaforge.selector.policy.ProductSystemCategorySelectorPolicy
  */
 class NeoSelectorServiceTest {
 
@@ -741,5 +759,94 @@ class NeoSelectorServiceTest {
   void offersValue_malformedIdIsNotOffered() {
     assertEquals(java.util.Optional.of(Boolean.FALSE),
         NeoSelectorService.offersValue(null, mock(Column.class), "field", "x' OR '1'='1", Map.of()));
+  }
+
+  @Test
+  void offersValueFiltersProductsUsingTheRequestConnection() throws Exception {
+    String clientId = "current-client";
+    String systemCategoryId = "system-category";
+    String hiddenProductId = "internal-product";
+    String visibleProductId = "regular-product";
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn(clientId);
+    OBContext obContext = mock(OBContext.class);
+    when(obContext.getCurrentClient()).thenReturn(client);
+    Column column = mockColumn("M_Product_ID");
+    Reference reference = mock(Reference.class);
+    when(reference.getId()).thenReturn(NeoSelectorService.REF_TABLEDIR);
+    when(column.getReference()).thenReturn(reference);
+    Entity productEntity = mock(Entity.class);
+    when(productEntity.getName()).thenReturn("Product");
+    ModelProvider model = mock(ModelProvider.class);
+    when(model.getEntityByTableName("M_Product")).thenReturn(productEntity);
+
+    OBDal dal = mock(OBDal.class);
+    Connection connection = mock(Connection.class);
+    when(dal.getConnection(false)).thenReturn(connection);
+    Savepoint categorySavepoint = mock(Savepoint.class);
+    Savepoint productSavepoint = mock(Savepoint.class);
+    when(connection.setSavepoint())
+        .thenReturn(categorySavepoint, productSavepoint, categorySavepoint, productSavepoint);
+    PreparedStatement categoryLookup = mock(PreparedStatement.class);
+    PreparedStatement productLookup = mock(PreparedStatement.class);
+    when(connection.prepareStatement(contains("ad_client_id = ? AND em_etgo_issystemcategory = 'Y'")))
+        .thenReturn(categoryLookup);
+    when(connection.prepareStatement(contains(
+        "m_product_id = ANY(?) AND m_product_category_id = ANY(?)")))
+        .thenReturn(productLookup);
+    when(categoryLookup.executeQuery()).thenAnswer(call -> singleIdRow(systemCategoryId));
+    ResultSet hiddenProductRow = singleIdRow(hiddenProductId);
+    ResultSet noHiddenProducts = mock(ResultSet.class);
+    when(productLookup.executeQuery()).thenReturn(hiddenProductRow, noHiddenProducts);
+
+    Array hiddenProductIds = mock(Array.class);
+    Array visibleProductIds = mock(Array.class);
+    Array systemCategoryIds = mock(Array.class);
+    when(connection.createArrayOf(eq("varchar"), aryEq(new Object[] {hiddenProductId})))
+        .thenReturn(hiddenProductIds);
+    when(connection.createArrayOf(eq("varchar"), aryEq(new Object[] {visibleProductId})))
+        .thenReturn(visibleProductIds);
+    when(connection.createArrayOf(eq("varchar"), aryEq(new Object[] {systemCategoryId})))
+        .thenReturn(systemCategoryIds);
+
+    JSONObject internalResult = productSelectorBody(hiddenProductId);
+    JSONObject regularResult = productSelectorBody(visibleProductId);
+    try (MockedStatic<OBContext> contextStatic = mockStatic(OBContext.class);
+        MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class);
+        MockedStatic<ModelProvider> modelStatic = mockStatic(ModelProvider.class);
+        MockedStatic<SelectorQueryExecutor> executor = mockStatic(SelectorQueryExecutor.class)) {
+      contextStatic.when(OBContext::getOBContext).thenReturn(obContext);
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
+      modelStatic.when(ModelProvider::getInstance).thenReturn(model);
+      executor.when(() -> SelectorQueryExecutor.execute(any(), any(), anyInt(), anyInt(), any(),
+          any(), any())).thenReturn(NeoResponse.ok(internalResult), NeoResponse.ok(regularResult));
+
+      assertEquals(Optional.of(false),
+          NeoSelectorService.offersValue(null, column, "product", hiddenProductId, Map.of()));
+      assertEquals(Optional.of(true),
+          NeoSelectorService.offersValue(null, column, "product", visibleProductId, Map.of()));
+      assertEquals(0, internalResult.getInt("totalCount"));
+      assertEquals(1, regularResult.getInt("totalCount"));
+      verify(categoryLookup, times(2)).setString(1, clientId);
+      verify(productLookup).setArray(1, hiddenProductIds);
+      verify(productLookup).setArray(1, visibleProductIds);
+      verify(productLookup, times(2)).setArray(2, systemCategoryIds);
+      verify(connection, times(2)).releaseSavepoint(categorySavepoint);
+      verify(connection, times(2)).releaseSavepoint(productSavepoint);
+      verify(dal, times(4)).getConnection(false);
+      dalStatic.verify(OBDal::getReadOnlyInstance, never());
+    }
+  }
+
+  private static ResultSet singleIdRow(String id) throws SQLException {
+    ResultSet rows = mock(ResultSet.class);
+    when(rows.next()).thenReturn(true, false);
+    when(rows.getString(1)).thenReturn(id);
+    return rows;
+  }
+
+  private static JSONObject productSelectorBody(String id) throws Exception {
+    return new JSONObject().put("items", new JSONArray().put(new JSONObject().put("id", id)))
+        .put("totalCount", 1);
   }
 }

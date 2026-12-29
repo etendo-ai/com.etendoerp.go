@@ -33,6 +33,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 
+import com.etendoerp.go.schemaforge.JdbcSavepoints;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.SystemCategoryIds;
 import com.etendoerp.go.schemaforge.selector.meta.SelectorMeta;
@@ -139,6 +140,8 @@ public final class ProductSystemCategorySelectorPolicy implements SelectorEnrich
    * Of {@code productIds}, which ones belong to one of {@code hiddenCategoryIds}. Plain SQL for
    * the same reason {@link SystemCategoryIds} uses it: {@code EM_Etgo_IsSystemCategory} is not
    * mapped as an entity property this code can depend on.
+   *
+   * <p>Runs on the request's DAL connection and can recover from SQL errors at the savepoint.
    */
   private static Set<String> resolveHiddenProductIds(List<String> productIds,
       Set<String> hiddenCategoryIds) {
@@ -146,18 +149,21 @@ public final class ProductSystemCategorySelectorPolicy implements SelectorEnrich
     String sql = "SELECT m_product_id FROM m_product "
         + "WHERE m_product_id = ANY(?) AND m_product_category_id = ANY(?)";
     try {
-      Connection conn = OBDal.getReadOnlyInstance().getConnection();
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setArray(1, conn.createArrayOf("varchar", productIds.toArray()));
-        ps.setArray(2, conn.createArrayOf("varchar", hiddenCategoryIds.toArray()));
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            hidden.add(rs.getString(1));
+      Connection conn = OBDal.getInstance().getConnection(false);
+      JdbcSavepoints.run(conn, () -> {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+          ps.setArray(1, conn.createArrayOf("varchar", productIds.toArray()));
+          ps.setArray(2, conn.createArrayOf("varchar", hiddenCategoryIds.toArray()));
+          try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+              hidden.add(rs.getString(1));
+            }
           }
         }
-      }
+      });
     } catch (Exception e) {
       log.warn("Could not resolve hidden products among selector results: {}", e.getMessage());
+      hidden.clear();
     }
     return hidden;
   }

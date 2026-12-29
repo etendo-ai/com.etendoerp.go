@@ -32,6 +32,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.BufferedReader;
@@ -100,8 +101,9 @@ public class SupportSessionEndpointsTest {
 
   private final GoSessionService goSessionService = mock(GoSessionService.class);
   private final EtendoGoSsoProviderRegistry ssoRegistry = mock(EtendoGoSsoProviderRegistry.class);
+  private final TransactionalAuthEmailSender emailSender = mock(TransactionalAuthEmailSender.class);
   private final EtendoGoJwtServlet servlet = new EtendoGoJwtServlet(
-      mock(TransactionalAuthEmailSender.class), ssoRegistry, goSessionService);
+      emailSender, ssoRegistry, goSessionService);
   private final SupportAccessService supportAccessService = mock(SupportAccessService.class);
   private final SupportHandoffService supportHandoffService = mock(SupportHandoffService.class);
 
@@ -507,6 +509,8 @@ public class SupportSessionEndpointsTest {
 
   @Test
   public void nobodyRegistersTheSupportEmail() throws Exception {
+    // ETP-6782: the support address is answered like any other (202 check_email), so registering
+    // it does not tell it apart; but no account is created, no session opens and nothing is mailed.
     CapturedResponse resp = new CapturedResponse();
     try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
         MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
@@ -517,9 +521,10 @@ public class SupportSessionEndpointsTest {
       dal.verify(() -> EtendoGoJwtDalHelper.createAccount(any(), any(), any(), any()), never());
     }
 
-    assertEquals(400, resp.status);
-    assertEquals("EMAIL_ALREADY_REGISTERED",
-        new JSONObject(resp.body.toString()).getJSONObject(ERROR).getString(CODE));
+    assertEquals(202, resp.status);
+    assertEquals("check_email", new JSONObject(resp.body.toString()).getString("status"));
+    verify(goSessionService, never()).create(anyString(), anyString(), any(), any());
+    verifyNoInteractions(emailSender);
   }
 
   @Test

@@ -31,8 +31,8 @@ import static org.mockito.Mockito.when;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.Test;
 import org.mockito.MockedConstruction;
@@ -41,14 +41,12 @@ import org.mockito.Mockito;
 import org.openbravo.base.secureApp.VariablesSecureApp;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.security.OrganizationStructureProvider;
-import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.ad_actionButton.CreateRegFactAcct;
 import org.openbravo.erpCommon.ad_actionButton.DropRegFactAcct;
 import org.openbravo.erpCommon.utility.OBError;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.financialmgmt.calendar.Calendar;
-import org.openbravo.model.financialmgmt.calendar.Period;
 import org.openbravo.model.financialmgmt.calendar.Year;
 import org.openbravo.service.db.DalConnectionProvider;
 
@@ -63,6 +61,8 @@ import org.openbravo.service.db.DalConnectionProvider;
  * logic that creates real Fact_Acct/accounting entries, and this module has no established
  * safe-rollback convention for that (see Task 7's finding — the one existing {@code OBBaseTest}
  * in this module needs a manual {@code rollbackAndClose()} and is {@code @Ignore}d for flakiness).
+ *
+ * @covers com.etendoerp.go.schemaforge.YearCloseHandler
  */
 public class YearCloseHandlerTest {
 
@@ -82,137 +82,221 @@ public class YearCloseHandlerTest {
         .recordId(null).requestBody(body).build();
   }
 
-  private Period periodWithStatus(String openClose) {
-    Period period = mock(Period.class);
-    when(period.getOpenClose()).thenReturn(openClose);
-    return period;
+  /** Handler whose DB-touching steps are replaced by recorders; Classic's result is canned. */
+  private static class RecordingHandler extends YearCloseHandler {
+    final List<String> calls = new java.util.ArrayList<>();
+    Map<String, String> snapshot = new java.util.LinkedHashMap<>();
+    OBError createResult;
+    Exception createThrows;
+    OBError dropResult;
+    boolean revertSucceeds = true;
+    Map<String, String> restored;
+    Exception closePeriodsThrows;
+
+    RecordingHandler() {
+      snapshot.put("pc1", "O");
+      snapshot.put("pc2", "N");
+    }
+
+    @Override
+    Map<String, String> closableControls(Year year) {
+      calls.add("snapshot");
+      return snapshot;
+    }
+
+    @Override
+    void closeOpenPeriods(Year year, Map<String, String> snapshot) {
+      calls.add("closePeriods");
+      if (closePeriodsThrows != null) {
+        throw new IllegalStateException(closePeriodsThrows.getMessage());
+      }
+    }
+
+    @Override
+    void rollback() {
+      calls.add("rollback");
+    }
+
+    @Override
+    OBError invokeCreateRegFactAcct(Year year) throws Exception {
+      calls.add("classicClose");
+      if (createThrows != null) {
+        throw createThrows;
+      }
+      return createResult;
+    }
+
+    @Override
+    OBError invokeDropRegFactAcct(Year year) {
+      calls.add("classicUndo");
+      return dropResult;
+    }
+
+    @Override
+    boolean restoreControls(Year year, Map<String, String> snapshot) {
+      calls.add("restore");
+      restored = snapshot;
+      return revertSucceeds;
+    }
+
+    @Override
+    void normalizePeriodControls(Year year) {
+      calls.add("normalize");
+    }
   }
 
-  @Test
-  public void rejectsCloseYearWhenAPeriodIsStillOpen() throws Exception {
-    YearCloseHandler handler = new YearCloseHandler();
+  private static OBError obError(String type, String message) {
+    OBError e = new OBError();
+    e.setType(type);
+    e.setMessage(message);
+    return e;
+  }
+
+  private NeoResponse run(YearCloseHandler handler, String action) {
     try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
          MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
       ctxMock.when(OBContext::setAdminMode).thenAnswer(i -> null);
       ctxMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
-
       OBDal dal = mock(OBDal.class);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
-
-      Year year = mock(Year.class);
-      when(dal.get(eq(Year.class), anyString())).thenReturn(year);
-
-      OBCriteria<Period> criteria = mock(OBCriteria.class);
-      when(dal.createCriteria(Period.class)).thenReturn(criteria);
-      when(criteria.add(any())).thenReturn(criteria);
-      List<Period> periods = Arrays.asList(periodWithStatus("O"), periodWithStatus("C"));
-      when(criteria.list()).thenReturn(periods);
-
-      NeoResponse r = handler.handle(buildContext(YearCloseHandler.ACTION_CLOSE_YEAR));
-
-      assertEquals(409, r.getHttpStatus());
-      assertTrue(r.getBody().getJSONObject("error").getString("message").toLowerCase()
-          .contains("period"));
+      when(dal.get(eq(Year.class), anyString())).thenReturn(mock(Year.class));
+      return handler.handle(buildContext(action));
     }
   }
 
   @Test
-  public void rejectsCloseYearWhenYearHasNoPeriods() throws Exception {
-    YearCloseHandler handler = new YearCloseHandler();
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
-      ctxMock.when(OBContext::setAdminMode).thenAnswer(i -> null);
-      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
+  public void closeYearClosesOpenPeriodsBeforeClassicRuns() throws Exception {
+    RecordingHandler handler = new RecordingHandler();
+    handler.createResult = obError("Success", "Success");
 
-      OBDal dal = mock(OBDal.class);
-      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_CLOSE_YEAR);
 
-      Year year = mock(Year.class);
-      when(dal.get(eq(Year.class), anyString())).thenReturn(year);
-
-      OBCriteria<Period> criteria = mock(OBCriteria.class);
-      when(dal.createCriteria(Period.class)).thenReturn(criteria);
-      when(criteria.add(any())).thenReturn(criteria);
-      when(criteria.list()).thenReturn(Collections.emptyList());
-
-      NeoResponse r = handler.handle(buildContext(YearCloseHandler.ACTION_CLOSE_YEAR));
-
-      assertEquals(409, r.getHttpStatus());
-    }
+    assertEquals(200, r.getHttpStatus());
+    assertEquals(Arrays.asList("snapshot", "closePeriods", "classicClose"), handler.calls);
   }
 
   @Test
-  public void closesYearWhenAllPeriodsAreClosedOrPermanentlyClosed() throws Exception {
-    OBError successResult = new OBError();
-    successResult.setType("Success");
-    successResult.setMessage("Success");
+  public void closeYearIsNotRefusedWhenPeriodsAreOpen() throws Exception {
+    // Regression: the old guard read C_Period.OpenClose (a next-action flag) and returned 409.
+    RecordingHandler handler = new RecordingHandler();
+    handler.createResult = obError("Success", "Success");
 
+    assertEquals(200, run(handler, YearCloseHandler.ACTION_CLOSE_YEAR).getHttpStatus());
+  }
+
+  @Test
+  public void classicErrorReopensExactlyTheSnapshotAndReturnsClassicMessage() throws Exception {
+    RecordingHandler handler = new RecordingHandler();
+    handler.createResult = obError("Error", "next period missing");
+
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_CLOSE_YEAR);
+
+    assertEquals(400, r.getHttpStatus());
+    assertEquals("next period missing", r.getBody().getJSONObject("error").getString("message"));
+    assertEquals("O", handler.restored.get("pc1"));
+    assertEquals("N", handler.restored.get("pc2"));
+    assertEquals(2, handler.restored.size());
+  }
+
+  @Test
+  public void classicExceptionReopensTheSnapshot() throws Exception {
+    RecordingHandler handler = new RecordingHandler();
+    handler.createThrows = new IllegalStateException("boom");
+
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_CLOSE_YEAR);
+
+    assertEquals(500, r.getHttpStatus());
+    assertEquals("N", handler.restored.get("pc2"));
+  }
+
+  @Test
+  public void failedRevertIsReportedInTheError() throws Exception {
+    RecordingHandler handler = new RecordingHandler();
+    handler.createResult = obError("Error", "not balanced");
+    handler.revertSucceeds = false;
+
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_CLOSE_YEAR);
+
+    String message = r.getBody().getJSONObject("error").getString("message");
+    assertTrue(message, message.startsWith("not balanced"));
+    assertTrue(message, message.contains("some periods stayed closed"));
+  }
+
+  @Test
+  public void failureWhileClosingPeriodsRollsBackAndNeverRunsClassic() throws Exception {
+    RecordingHandler handler = new RecordingHandler();
+    handler.closePeriodsThrows = new IllegalStateException("process failed");
+
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_CLOSE_YEAR);
+
+    assertEquals(500, r.getHttpStatus());
+    String message = r.getBody().getJSONObject("error").getString("message");
+    assertTrue(message, !message.contains("stayed closed"));
+    assertEquals(Arrays.asList("snapshot", "closePeriods", "rollback"), handler.calls);
+  }
+
+  @Test
+  public void restoreControlsPutsEachStatusBackWithItsOwnOpenClose() {
+    List<String> committed = new java.util.ArrayList<>();
     YearCloseHandler handler = new YearCloseHandler() {
       @Override
-      OBError invokeCreateRegFactAcct(Year year) {
-        return successResult;
+      void normalizePeriodControls(Year year) {
+        committed.add("normalize");
+      }
+
+      @Override
+      void commit() {
+        committed.add("commit");
       }
     };
+    Map<String, String> snapshot = new java.util.LinkedHashMap<>();
+    snapshot.put("pc1", "O");
+    snapshot.put("pc2", "N");
+    snapshot.put("pc3", "O");
 
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
-      ctxMock.when(OBContext::setAdminMode).thenAnswer(i -> null);
-      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
-
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
       OBDal dal = mock(OBDal.class);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      org.hibernate.Session session = mock(org.hibernate.Session.class);
+      when(dal.getSession()).thenReturn(session);
+      org.hibernate.query.Query query = mock(org.hibernate.query.Query.class);
+      when(session.createQuery(anyString())).thenReturn(query);
+      when(query.setParameter(anyString(), any())).thenReturn(query);
+      when(query.setParameterList(anyString(), any(java.util.Collection.class))).thenReturn(query);
 
-      Year year = mock(Year.class);
-      when(dal.get(eq(Year.class), anyString())).thenReturn(year);
+      assertTrue(handler.restoreControls(mock(Year.class), snapshot));
 
-      OBCriteria<Period> criteria = mock(OBCriteria.class);
-      when(dal.createCriteria(Period.class)).thenReturn(criteria);
-      when(criteria.add(any())).thenReturn(criteria);
-      List<Period> periods = Arrays.asList(periodWithStatus("C"), periodWithStatus("P"));
-      when(criteria.list()).thenReturn(periods);
-
-      NeoResponse r = handler.handle(buildContext(YearCloseHandler.ACTION_CLOSE_YEAR));
-
-      assertEquals(200, r.getHttpStatus());
-      assertEquals("success", r.getBody().getString("status"));
+      Mockito.verify(query).setParameter("status", "O");
+      Mockito.verify(query).setParameter("status", "N");
+      Mockito.verify(query).setParameter("openClose", "C");
+      Mockito.verify(query).setParameter("openClose", "O");
+      Mockito.verify(query).setParameterList("ids", Arrays.asList("pc1", "pc3"));
+      Mockito.verify(query).setParameterList("ids", Arrays.asList("pc2"));
+      assertEquals(Arrays.asList("normalize", "commit"), committed);
     }
+  }
+
+  @Test
+  public void undoCloseYearHasNoPeriodGuardAndResyncsOpenClose() throws Exception {
+    RecordingHandler handler = new RecordingHandler();
+    handler.dropResult = obError("Success", "Success");
+
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_UNDO_CLOSE_YEAR);
+
+    assertEquals(200, r.getHttpStatus());
+    assertEquals(Arrays.asList("classicUndo", "normalize"), handler.calls);
   }
 
   @Test
   public void undoCloseYearTranslatesErrorResultTo400() throws Exception {
-    OBError errorResult = new OBError();
-    errorResult.setType("Error");
-    errorResult.setMessage("boom");
+    RecordingHandler handler = new RecordingHandler();
+    handler.dropResult = obError("Error", "boom");
 
-    YearCloseHandler handler = new YearCloseHandler() {
-      @Override
-      OBError invokeDropRegFactAcct(Year year) {
-        return errorResult;
-      }
-    };
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_UNDO_CLOSE_YEAR);
 
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
-      ctxMock.when(OBContext::setAdminMode).thenAnswer(i -> null);
-      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
-
-      OBDal dal = mock(OBDal.class);
-      obDalMock.when(OBDal::getInstance).thenReturn(dal);
-
-      Year year = mock(Year.class);
-      when(dal.get(eq(Year.class), anyString())).thenReturn(year);
-
-      OBCriteria<Period> criteria = mock(OBCriteria.class);
-      when(dal.createCriteria(Period.class)).thenReturn(criteria);
-      when(criteria.add(any())).thenReturn(criteria);
-      List<Period> periods = Collections.singletonList(periodWithStatus("P"));
-      when(criteria.list()).thenReturn(periods);
-
-      NeoResponse r = handler.handle(buildContext(YearCloseHandler.ACTION_UNDO_CLOSE_YEAR));
-
-      assertEquals(400, r.getHttpStatus());
-      assertEquals("boom", r.getBody().getJSONObject("error").getString("message"));
-    }
+    assertEquals(400, r.getHttpStatus());
+    assertEquals("boom", r.getBody().getJSONObject("error").getString("message"));
+    assertEquals(Arrays.asList("classicUndo"), handler.calls);
   }
 
   @Test
@@ -279,6 +363,119 @@ public class YearCloseHandlerTest {
     assertNull(r);
   }
 
+  /** Handler whose duplicate-year HQL is replaced by a canned answer; records its arguments. */
+  private static class DuplicateStubHandler extends YearCloseHandler {
+    final boolean duplicate;
+    final List<String[]> checks = new java.util.ArrayList<>();
+
+    DuplicateStubHandler(boolean duplicate) {
+      this.duplicate = duplicate;
+    }
+
+    @Override
+    boolean existsDuplicateYear(String calendarId, String fiscalYear, String excludeYearId) {
+      checks.add(new String[] { calendarId, fiscalYear, excludeYearId });
+      return duplicate;
+    }
+  }
+
+  private static void withOrgCalendar(java.util.function.Consumer<MockedStatic<OBContext>> body) {
+    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class)) {
+      OBContext obContext = mock(OBContext.class);
+      Organization organization = mock(Organization.class);
+      Calendar calendar = mock(Calendar.class);
+      ctxMock.when(OBContext::getOBContext).thenReturn(obContext);
+      when(obContext.getCurrentOrganization()).thenReturn(organization);
+      when(organization.getCalendar()).thenReturn(calendar);
+      when(calendar.getId()).thenReturn("organization-calendar-id");
+      body.accept(ctxMock);
+    }
+  }
+
+  private NeoContext buildFiscalCalendarUpdate(org.codehaus.jettison.json.JSONObject body) {
+    return NeoContext.builder()
+        .specName("fiscal-calendar").entityName("year")
+        .httpMethod("PATCH").endpointType(NeoEndpointType.CRUD)
+        .recordId(YEAR_ID).requestBody(body).build();
+  }
+
+  @Test
+  public void fiscalCalendarCreateWithDuplicateYearReturnsKeyed409() throws Exception {
+    org.codehaus.jettison.json.JSONObject body = new org.codehaus.jettison.json.JSONObject()
+        .put("fiscalYear", "2026");
+    DuplicateStubHandler handler = new DuplicateStubHandler(true);
+    NeoResponse[] out = new NeoResponse[1];
+
+    withOrgCalendar(c -> out[0] = handler.handle(buildFiscalCalendarCreate(body)));
+
+    assertEquals(409, out[0].getHttpStatus());
+    org.codehaus.jettison.json.JSONObject error = out[0].getBody().getJSONObject("error");
+    assertEquals(409, error.getInt("status"));
+    assertEquals("duplicate_key", error.getString("code"));
+    assertEquals("Fiscal year 2026 already exists.", error.getString("message"));
+    assertEquals("ETGO_FiscalYearDuplicate", error.getJSONArray("messageKeys").getString(0));
+    assertEquals("2026", error.getJSONObject("messageParams").getString("fiscalYear"));
+    assertTrue(error.getString("hint").length() > 0);
+    assertEquals(1, handler.checks.size());
+    assertEquals(Arrays.asList("organization-calendar-id", "2026", null),
+        Arrays.asList(handler.checks.get(0)));
+    assertTrue("a rejected create must not inject the calendar", !body.has("calendar"));
+  }
+
+  @Test
+  public void fiscalCalendarCreateTrimsFiscalYearForTheCheckAndTheBody() throws Exception {
+    org.codehaus.jettison.json.JSONObject body = new org.codehaus.jettison.json.JSONObject()
+        .put("fiscalYear", " 2026 ");
+    DuplicateStubHandler handler = new DuplicateStubHandler(false);
+    NeoResponse[] out = new NeoResponse[1];
+
+    withOrgCalendar(c -> out[0] = handler.handle(buildFiscalCalendarCreate(body)));
+
+    assertNull(out[0]);
+    assertEquals("2026", handler.checks.get(0)[1]);
+    assertEquals("2026", body.getString("fiscalYear"));
+    assertEquals("organization-calendar-id", body.getString("calendar"));
+  }
+
+  @Test
+  public void fiscalCalendarUpdateWithDuplicateYearReturnsKeyed409() throws Exception {
+    org.codehaus.jettison.json.JSONObject body = new org.codehaus.jettison.json.JSONObject()
+        .put("fiscalYear", "2027");
+    DuplicateStubHandler handler = new DuplicateStubHandler(true);
+
+    NeoResponse response = handler.handle(buildFiscalCalendarUpdate(body));
+
+    assertEquals(409, response.getHttpStatus());
+    org.codehaus.jettison.json.JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals("duplicate_key", error.getString("code"));
+    assertEquals("2027", error.getJSONObject("messageParams").getString("fiscalYear"));
+    assertEquals(Arrays.asList(null, "2027", YEAR_ID), Arrays.asList(handler.checks.get(0)));
+  }
+
+  @Test
+  public void fiscalCalendarUpdateWithoutDuplicateTrimsFiscalYearAndFallsThrough()
+      throws Exception {
+    org.codehaus.jettison.json.JSONObject body = new org.codehaus.jettison.json.JSONObject()
+        .put("fiscalYear", " 2027 ");
+    DuplicateStubHandler handler = new DuplicateStubHandler(false);
+
+    assertNull(handler.handle(buildFiscalCalendarUpdate(body)));
+
+    assertEquals("2027", body.getString("fiscalYear"));
+    assertEquals(Arrays.asList(null, "2027", YEAR_ID), Arrays.asList(handler.checks.get(0)));
+  }
+
+  @Test
+  public void fiscalCalendarUpdateWithoutFiscalYearNeverChecksForDuplicates() throws Exception {
+    DuplicateStubHandler handler = new DuplicateStubHandler(true);
+
+    NeoResponse response = handler.handle(buildFiscalCalendarUpdate(
+        new org.codehaus.jettison.json.JSONObject().put("description", "renamed")));
+
+    assertNull(response);
+    assertTrue(handler.checks.isEmpty());
+  }
+
   @Test
   public void fiscalCalendarCreateInjectsCurrentOrganizationCalendarAtLowerYearBoundary()
       throws Exception {
@@ -294,7 +491,7 @@ public class YearCloseHandlerTest {
       when(organization.getCalendar()).thenReturn(calendar);
       when(calendar.getId()).thenReturn("organization-calendar-id");
 
-      NeoResponse response = new YearCloseHandler().handle(buildFiscalCalendarCreate(body));
+      NeoResponse response = new DuplicateStubHandler(false).handle(buildFiscalCalendarCreate(body));
 
       assertNull(response);
       assertEquals("organization-calendar-id", body.getString("calendar"));
@@ -316,7 +513,7 @@ public class YearCloseHandlerTest {
       when(organization.getCalendar()).thenReturn(calendar);
       when(calendar.getId()).thenReturn("organization-calendar-id");
 
-      NeoResponse response = new YearCloseHandler().handle(buildFiscalCalendarCreate(body));
+      NeoResponse response = new DuplicateStubHandler(false).handle(buildFiscalCalendarCreate(body));
 
       assertNull(response);
       assertEquals("organization-calendar-id", body.getString("calendar"));
@@ -405,7 +602,7 @@ public class YearCloseHandlerTest {
       when(organization.getId()).thenReturn("child-org-with-no-direct-calendar");
       when(organization.getCalendar()).thenReturn(null);
 
-      NeoResponse response = new YearCloseHandler().handle(buildFiscalCalendarCreate(body));
+      NeoResponse response = new DuplicateStubHandler(false).handle(buildFiscalCalendarCreate(body));
 
       assertNull(response);
       assertEquals("ancestor-calendar-id", body.getString("calendar"));
@@ -488,7 +685,7 @@ public class YearCloseHandlerTest {
         .requestBody(new org.codehaus.jettison.json.JSONObject().put("fiscalYear", "2027"))
         .build();
 
-    assertNull(new YearCloseHandler().handle(context));
+    assertNull(new DuplicateStubHandler(false).handle(context));
   }
 
   @Test

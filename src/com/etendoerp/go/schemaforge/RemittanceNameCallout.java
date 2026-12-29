@@ -38,6 +38,14 @@ final class RemittanceNameCallout {
 
   private static final Logger log = LogManager.getLogger(RemittanceNameCallout.class);
 
+  /**
+   * ETP-6516 — the companion key the suggested name travels under, in the defaults and in the
+   * callout answer: {@code name$_placeholder}. The SPA shows it as the grey placeholder of the
+   * empty name field and never saves it (the same rule as {@code $_identifier}).
+   */
+  static final String NAME_PLACEHOLDER_KEY =
+      RemittanceHeaderHandler.FIELD_NAME + "$_placeholder";
+
   private RemittanceNameCallout() {
   }
 
@@ -64,9 +72,9 @@ final class RemittanceNameCallout {
   }
 
   /**
-   * The answer to an interactive callout: the name suggestion when {@code dueDate} or
-   * {@code remittanceType} changed on a new remittance whose name is blank or still a suggestion;
-   * the empty answer otherwise. Total: any failure answers empty.
+   * The answer to an interactive callout: when {@code dueDate} or {@code remittanceType} changed on
+   * a new remittance, the name suggestion as {@code updates.name$_placeholder} (a placeholder, never
+   * the value of the name); the empty answer otherwise. Total: any failure answers empty.
    *
    * @param handler the remittance header customization (its seams)
    * @return the callout answer
@@ -78,11 +86,13 @@ final class RemittanceNameCallout {
       if (name == null) {
         return emptyCalloutResult();
       }
+      // ETP-6516: the name is only SUGGESTED. The suggestion goes under the companion key, never
+      // as the value of `name`, so the field the user sees stays empty (grey placeholder) and a
+      // typed name can never be overwritten.
       JSONObject update = new JSONObject();
       update.put("value", name);
-      update.put("suggested", true);
       JSONObject response = emptyCalloutResult().getBody();
-      response.getJSONObject("updates").put(RemittanceHeaderHandler.FIELD_NAME, update);
+      response.getJSONObject("updates").put(NAME_PLACEHOLDER_KEY, update);
       return NeoResponse.ok(response);
     } catch (Exception e) {
       log.debug("remittance callout: no name suggested: {}", e.getMessage());
@@ -91,9 +101,9 @@ final class RemittanceNameCallout {
   }
 
   /**
-   * The name to suggest for a callout {@code request}, or {@code null} when none applies: another
-   * field changed, an existing remittance, a name the user typed, no due date, or the suggestion
-   * the form already holds.
+   * The name to suggest for a callout {@code request} (a change of the due date, the type or the
+   * account), or {@code null} when none applies: another field changed, an existing remittance, or
+   * no due date.
    */
   private static String suggestedName(RemittanceHeaderHandler handler, JSONObject request) {
     String field = request.optString("field", "");
@@ -101,7 +111,11 @@ final class RemittanceNameCallout {
         RemittanceHeaderHandler.FIELD_DUE_DATE, RemittanceHeaderHandler.COLUMN_DUE_DATE);
     boolean typeChanged = RemittanceHeaderSelectors.matches(field,
         RemittanceHeaderHandler.FIELD_TYPE, RemittanceHeaderHandler.COLUMN_TYPE_FOR_CALLOUT);
-    if (!dueDateChanged && !typeChanged) {
+    // ETP-6516: an account change clears the type (the user chooses it), so the placeholder is
+    // generic again until a type is chosen, whatever type the stale form state still holds.
+    boolean accountChanged = RemittanceHeaderSelectors.matches(field,
+        RemittanceHeaderHandler.FIELD_ACCOUNT, RemittanceHeaderHandler.COLUMN_ACCOUNT);
+    if (!dueDateChanged && !typeChanged && !accountChanged) {
       return null;
     }
     JSONObject form = request.optJSONObject("formState");
@@ -111,27 +125,35 @@ final class RemittanceNameCallout {
     if (StringUtils.isNotBlank(RemittanceHeaderHandler.idOf(form.opt("id")))) {
       return null; // an existing remittance keeps its name
     }
-    String currentName = stringOf(form.opt(RemittanceHeaderHandler.FIELD_NAME));
-    if (StringUtils.isNotBlank(currentName)
-        && !RemittanceNameSuggestion.isSuggestion(currentName)) {
-      return null; // a name the user typed
-    }
+    // A name the user typed is not a reason to skip: the answer never touches the name value,
+    // only its placeholder, which stays correct if the user clears the field again.
     Object value = request.opt("value");
     LocalDate dueDate = RemittanceNameSuggestion.parseDay(
         stringOf(dueDateChanged ? value : form.opt(RemittanceHeaderHandler.FIELD_DUE_DATE)));
     if (dueDate == null) {
       return null;
     }
-    String typeId = RemittanceHeaderHandler.idOf(
+    String typeId = accountChanged ? null : RemittanceHeaderHandler.idOf(
         typeChanged ? value : form.opt(RemittanceHeaderHandler.FIELD_TYPE));
-    String name;
     OBContext.setAdminMode(true);
     try {
-      name = suggestion(handler, dueDate, typeId);
+      return suggestion(handler, dueDate, typeId);
     } finally {
       OBContext.restorePreviousMode();
     }
-    return name.equals(StringUtils.trimToEmpty(currentName)) ? null : name;
+  }
+
+  /**
+   * ETP-6516 — the suggestion a NEW remittance's defaults carry as the placeholder of the name:
+   * its expected date and no type yet (the type is not prefilled), so the generic wording.
+   *
+   * @param handler the remittance header customization (its seams)
+   * @param dueDate the defaults' expected date, raw as the defaults carry it; may be {@code null}
+   * @return the suggestion, or {@code null} when the defaults carry no usable date
+   */
+  static String placeholderForDefaults(RemittanceHeaderHandler handler, String dueDate) {
+    LocalDate day = RemittanceNameSuggestion.parseDay(dueDate);
+    return day == null ? null : suggestion(handler, day, null);
   }
 
   private static String suggestion(RemittanceHeaderHandler handler, LocalDate dueDate,

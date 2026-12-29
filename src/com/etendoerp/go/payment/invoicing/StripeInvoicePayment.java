@@ -45,7 +45,8 @@ import com.etendoerp.go.payment.SubscriptionLifecycleApplier;
  * breaks it down with the reason Stripe applied (a reverse charge, a sale it does not tax).
  *
  * <p>{@link #billingDetails()} is what the buyer typed at the checkout (name, tax id, address):
- * what Stripe computed the tax from, and the party of the invoice.
+ * what Stripe computed the tax from, and the party of the invoice. An invoice without Stripe Tax
+ * has none: its checkout asked for no address or tax id, so all Stripe knows is a cardholder.
  *
  * <p>Reads both the current and the older Stripe API shapes: the subscription and the price moved
  * under {@code parent} and {@code pricing}, {@code tax} became {@code total_taxes} and
@@ -112,7 +113,8 @@ public final class StripeInvoicePayment {
     this.taxBase = major(invoice, "total_excluding_tax", exponent);
     this.taxAmount = StripeInvoiceTaxes.taxOf(invoice, exponent);
     this.taxes = StripeInvoiceTaxes.taxesOf(invoice, exponent);
-    this.billingDetails = StripeInvoiceTaxes.billingDetailsOf(invoice);
+    this.billingDetails = StripeInvoiceTaxes.isAutomaticTax(invoice)
+        ? StripeInvoiceTaxes.billingDetailsOf(invoice) : null;
     this.totalAmount = major(invoice, "total", exponent);
     JSONObject transitions = invoice.optJSONObject("status_transitions");
     this.paidAt = firstNonNull(epochSeconds(transitions, "paid_at"),
@@ -339,7 +341,10 @@ public final class StripeInvoicePayment {
     return taxes;
   }
 
-  /** @return what the buyer typed at the checkout, as stored in {@code BILLING_DETAILS} */
+  /**
+   * @return what the buyer typed at the checkout, as stored in {@code BILLING_DETAILS}; null when
+   *     Stripe Tax did not compute the invoice, whose checkout asked for no fiscal data
+   */
   public JSONObject billingDetails() {
     return billingDetails;
   }

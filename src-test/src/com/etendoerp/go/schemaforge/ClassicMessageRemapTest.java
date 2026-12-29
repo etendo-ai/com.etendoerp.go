@@ -52,6 +52,8 @@ import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.erpCommon.utility.OBError;
+import org.openbravo.model.ad.ui.Process;
 
 import com.etendoerp.go.usage.IsolatedDalRead;
 
@@ -63,6 +65,8 @@ import com.etendoerp.go.usage.IsolatedDalRead;
  * with a mocked Hibernate session (one load, the 30 s backoff, an aborted transaction).
  *
  * @covers com.etendoerp.go.schemaforge.ClassicMessageRemap
+ * @covers com.etendoerp.go.schemaforge.RemapPunctuation
+ * @covers com.etendoerp.go.schemaforge.NeoProcessService
  */
 public class ClassicMessageRemapTest {
 
@@ -90,16 +94,16 @@ public class ClassicMessageRemapTest {
       + "contra el esquema XSD\" dentro del grupo \"Validación\" en la configuración de este "
       + "Modelo para evitar esta validación y forzar la generación del fichero.";
   private static final String CERT_GO_ES = "No se ha encontrado ningún certificado válido. Sube "
-      + "el certificado de la organización en la sección Certificado digital de Configuración "
-      + "fiscal.";
+      + "el certificado de la organización en la sección Certificado digital de Impuestos "
+      + "→ Configuración Fiscal.";
   private static final String CONFIG_ES = "No existe configuración de TBAI alcanzable. Revise la "
       + "ventana de configuración.";
   private static final String CONFIG_GO_ES = "No hay ninguna configuración de TicketBAI activa "
-      + "para esta organización. Revísala en Configuración fiscal (pestaña TicketBAI).";
+      + "para esta organización. Revísala en Impuestos → Configuración Fiscal (pestaña TicketBAI).";
   /** The SII literal sentence: needs no AD_MESSAGE row, so it works without the database. */
   private static final String SII_TYPE_CLASSIC = "La factura debe contener información en el campo "
       + "Clave tipo factura.";
-  private static final String NIF_GO_ES = "El contacto no está marcado como Factura Simplificada, así que su NIF/CIF es obligatorio. Complétalo en Contactos.";
+  private static final String NIF_GO_ES = "El contacto no está marcado como Factura Simplificada, así que su NIF es obligatorio. Complétalo en Contactos.";
 
   @Before
   public void setUp() {
@@ -140,7 +144,8 @@ public class ClassicMessageRemapTest {
     ClassicMessageRemap.apply(response, "en_US");
 
     assertEquals("Process execution failed: No valid certificate was found. Upload the "
-        + "organization certificate in the Digital certificate section of Fiscal configuration.",
+        + "organization certificate in the Digital certificate section of Taxes → Fiscal "
+        + "Configuration.",
         response.getBody().getJSONObject("error").getString("message"));
   }
 
@@ -202,7 +207,7 @@ public class ClassicMessageRemapTest {
   @Test
   public void aRemappedTextIsTrimmed() {
     assertEquals("No hay ninguna configuración de TicketBAI activa para esta organización. "
-        + "Revísala en Configuración fiscal (pestaña TicketBAI).",
+        + "Revísala en Impuestos → Configuración Fiscal (pestaña TicketBAI).",
         ClassicMessageRemap.remapText(" @TBAI_ConfigNotFound@ ", "es_ES"));
     assertEquals("  Una nota cualquiera de la factura  ",
         ClassicMessageRemap.remapText("  Una nota cualquiera de la factura  ", "es_ES"));
@@ -230,7 +235,8 @@ public class ClassicMessageRemapTest {
     JSONObject content = new JSONObject(
         body.getJSONArray("content").getJSONObject(0).getString("text"));
     assertEquals("El certificado no es válido. Vuelve a subirlo en la sección Certificado digital "
-        + "de Configuración fiscal. Detalle: el fichero .p12 caducó", content.getString("message"));
+        + "de Impuestos → Configuración Fiscal. Detalle: el fichero .p12 caducó",
+        content.getString("message"));
     assertEquals("error", content.getString("status"));
     assertEquals("Error: ", content.getString("title"));
     assertEquals("validation_error", content.getString("error"));
@@ -240,7 +246,7 @@ public class ClassicMessageRemapTest {
   @Test
   public void aReplacementAddsNoSpaceAroundIt() {
     assertEquals("Error (No hay ninguna configuración de TicketBAI activa para esta organización. "
-        + "Revísala en Configuración fiscal (pestaña TicketBAI).)",
+        + "Revísala en Impuestos → Configuración Fiscal (pestaña TicketBAI).)",
         ClassicMessageRemap.remapText("Error (No existe configuración de TBAI alcanzable. Revise "
             + "la ventana de configuración.)", "es_ES"));
   }
@@ -264,10 +270,12 @@ public class ClassicMessageRemapTest {
     com.fasterxml.jackson.databind.JsonNode strict =
         new com.fasterxml.jackson.databind.ObjectMapper().readTree(out);
     assertEquals("No hay ninguna configuración de TicketBAI activa para esta organización. "
-        + "Revísala en Configuración fiscal (pestaña TicketBAI). Detalle: línea 1\\nlínea 2",
+        + "Revísala en Impuestos → Configuración Fiscal (pestaña TicketBAI). "
+        + "Detalle: línea 1\\nlínea 2",
         strict.get("message").asText());
     assertEquals("No hay ninguna configuración de TicketBAI activa para esta organización. "
-        + "Revísala en Configuración fiscal (pestaña TicketBAI). Detalle: línea 1\\nlínea 2",
+        + "Revísala en Impuestos → Configuración Fiscal (pestaña TicketBAI). "
+        + "Detalle: línea 1\\nlínea 2",
         ClassicMessageRemap.remapText(classic + "  Detalle: línea 1\\nlínea 2", "es_ES"));
   }
 
@@ -393,7 +401,7 @@ public class ClassicMessageRemapTest {
   @Test
   public void theRawTokenIsReplaced() {
     assertEquals("Error: No hay ninguna configuración de TicketBAI activa para esta organización. "
-        + "Revísala en Configuración fiscal (pestaña TicketBAI).",
+        + "Revísala en Impuestos → Configuración Fiscal (pestaña TicketBAI).",
         ClassicMessageRemap.remapText("Error: @TBAI_ConfigNotFound@", "es_ES"));
   }
 
@@ -448,6 +456,118 @@ public class ClassicMessageRemapTest {
     assertEquals("The contact is not marked as Simplified Invoice, so the invoice Partner Address "
         + "must have its First line (the street) filled in. Complete it in Contacts, Location tab.",
         ClassicMessageRemap.remapText(classic, "en_US"));
+  }
+
+  /**
+   * ETP-6759: the TicketBAI exemption-cause check names the tax; the name survives the remap, in
+   * both languages, also when the send wraps the message in the sync error sentence.
+   */
+  @Test
+  public void theTicketBaiExemptionCauseCheckKeepsTheTaxName() {
+    String classic = "El impuesto exento %s no tiene causa de exención de TicketBAI. Indique la "
+        + "causa de exención en el impuesto o en su configuración SIF de la organización.";
+    ClassicMessageRemap.setTextsForTest(Map.of("TBAI_EmptyExemptionCause", List.of(classic)));
+    // As ticketbai raises it: TBAI_syncError drops its closing period after a closed sentence.
+    String raised = "Se ha producido un error durante la sincronización Gipuzkoa: "
+        + String.format(classic, "Exento 0% (E1)");
+
+    String en = ClassicMessageRemap.remapText(raised, "en_US");
+    String es = ClassicMessageRemap.remapText(raised, "es_ES");
+
+    assertEquals("Se ha producido un error durante la sincronización Gipuzkoa: The exempt tax "
+        + "Exento 0% (E1) has no TicketBAI exemption cause. Set it in the SIF data of the tax (in "
+        + "Taxes or from the invoice line) and try again.", en);
+    assertTrue(es, es.endsWith("El impuesto exento Exento 0% (E1) no tiene causa de exención de "
+        + "TicketBAI. Indícala en los datos SIF del impuesto (en Impuestos o desde la línea de la "
+        + "factura) y vuelve a intentarlo."));
+  }
+
+  /** ETP-6759: the check of a line with only a withholding also keeps the tax name. */
+  @Test
+  public void theTicketBaiWithholdingWithoutBaseCheckKeepsTheTaxName() {
+    String classic = "El impuesto %s solo tiene la retención y ningún impuesto que"
+        + " declare la base de la línea, por lo que TicketBAI rechazaría la factura. Use en"
+        + " la línea un impuesto que incluya el IVA, aunque sea exento, además de la retención.";
+    ClassicMessageRemap.setTextsForTest(Map.of("TBAI_WithholdingWithoutBase", List.of(classic)));
+    String raised = String.format(classic, "Arrendamientos 0% -20%R (cobros)");
+
+    assertEquals("The tax Arrendamientos 0% -20%R (cobros) only includes the withholding and has no "
+        + "VAT to declare the base, so TicketBAI would reject the invoice. Choose a tax for the "
+        + "line that includes both the VAT (even if exempt) and the withholding.",
+        ClassicMessageRemap.remapText(raised, "en_US"));
+    assertEquals("El impuesto Arrendamientos 0% -20%R (cobros) solo incluye la retención y le falta "
+        + "el IVA que declara la base, así que TicketBAI rechazaría la factura. Elige en la línea "
+        + "un impuesto que incluya el IVA (aunque sea exento) y la retención.",
+        ClassicMessageRemap.remapText(raised, "es_ES"));
+  }
+
+  /** ETP-6759: the check of incompatible IVA regime keys keeps the keys, commas included. */
+  @Test
+  public void theTicketBaiRegimeKeysCheckKeepsTheKeys() {
+    String classic = "Los impuestos de la factura usan las claves de régimen de IVA %s, que TicketBAI"
+        + " no admite juntas en una misma factura. Facture por separado las operaciones de cada"
+        + " régimen.";
+    ClassicMessageRemap.setTextsForTest(Map.of("TBAI_IncompatibleRegimeKeys", List.of(classic)));
+    String raised = String.format(classic, "11, 01");
+
+    assertEquals("The taxes of the invoice use the VAT regime keys 11, 01, which TicketBAI does not "
+        + "accept together. Issue a separate invoice for the operations of each regime, or check "
+        + "the key in the SIF data of each tax.", ClassicMessageRemap.remapText(raised, "en_US"));
+    assertEquals("Los impuestos de la factura usan las claves de régimen de IVA 11, 01, que "
+        + "TicketBAI no admite juntas. Haz una factura por separado para las operaciones de cada "
+        + "régimen, o revisa la clave en los datos SIF de cada impuesto.",
+        ClassicMessageRemap.remapText(raised, "es_ES"));
+  }
+
+  /**
+   * ETP-6284 (QA CP-21b): the SII completion check of a purchase invoice
+   * ({@code AEATSII_NULL_FIELD_PUR}, raised by {@code AEATSII_C_INVOICE_POST_EP}) names no field
+   * in Classic; GO answers its own text, from {@code neo_hints_es} and {@code neo_hints_en}, naming
+   * the SIF tab fields to fill.
+   */
+  @Test
+  public void theSiiPurchaseCompletionCheckIsAnsweredWithTheGoTextInBothLanguages() {
+    String classic = "SII fields needed if accounting registry date is after in SII system date.";
+    ClassicMessageRemap.setTextsForTest(Map.of("AEATSII_NULL_FIELD_PUR", List.of(classic)));
+
+    assertEquals("Faltan datos del SII para confirmar la factura: revisa en la pestaña SIF Tipo "
+        + "factura, Descripción SII, Fecha registro contable y Fecha operación. Son obligatorios "
+        + "cuando la Fecha registro contable (o, si está vacía, la fecha de la factura) es igual o "
+        + "posterior a la Fecha incorporación al SII.",
+        ClassicMessageRemap.remapText(classic, "es_ES"));
+    assertEquals("SII data is missing to complete the invoice: check Invoice type, SII "
+        + "description, Accounting register date and Operation date in the SIF tab. They are "
+        + "required when the Accounting register date (or, if empty, the invoice date) is on or "
+        + "after the SII enrollment date.", ClassicMessageRemap.remapText(classic, "en_US"));
+  }
+
+  /**
+   * VERI*FACTU country vs. Residence Country Tax ID Key check: the GO text names the dropdown
+   * labels the user sees («Pasaporte» / «No Censado»), never the raw codes 07 / 03, in both
+   * languages.
+   */
+  @Test
+  public void theVerifactuTaxIdKeyCheckNamesTheDropdownLabelsNotTheCodes() {
+    String classic = "El valor del Código País sólo puede ser ES cuando el \"Código NIF País "
+        + "Residencia\" del tercero es 07 or 03. Si el valor de este campo es 07 el Código País "
+        + "tiene que ser ES.";
+    ClassicMessageRemap.setTextsForTest(Map.of("ETVFAC_error_code_idtype", List.of(classic)));
+
+    String es = ClassicMessageRemap.remapText(classic, "es_ES");
+    String en = ClassicMessageRemap.remapText(classic, "en_US");
+
+    assertEquals("El país de la dirección de facturación solo puede ser España cuando la Clave "
+        + "NIF País Residencia del contacto es «Pasaporte» o «No Censado», y con «No Censado» el "
+        + "país debe ser España. Revisa el país de la dirección y la Clave NIF País Residencia del "
+        + "contacto en Contactos.", es);
+    assertEquals("The country of the billing address can only be Spain when the contact Residence "
+        + "Country Tax ID Key is \"Pasaporte\" or \"No Censado\", and with \"No Censado\" the "
+        + "country must be Spain. Check the address country and the contact Residence Country Tax "
+        + "ID Key in Contacts.", en);
+    for (String go : List.of(es, en)) {
+      assertFalse(go, go.contains("07"));
+      assertFalse(go, go.contains("03"));
+    }
   }
 
   /** Messages a GO user cannot trigger are not catalogued. */
@@ -842,5 +962,341 @@ public class ClassicMessageRemapTest {
       // A literal entry has no AD_MESSAGE identity, so nothing is published in messageKeys.
       assertFalse(key, error.has("messageKeys"));
     }
+  }
+
+  // ── group D: the PSD2 bank sync lines (refresh-first sync) ─────────────────────────────────────
+
+  /** The AD_MESSAGE texts of com.etendoerp.psd2.bank.integration, as the module ships them. */
+  private static Map<String, List<String>> psd2Texts() {
+    return Map.of(
+        "PSD2_ConnectionWentInactive", List.of("The connection for account %0 was found inactive "
+            + "during synchronization. Please reconnect the account."),
+        "PSD2_ConnectionStaleReconnect", List.of("The connection for account %0 has not refreshed "
+            + "successfully since it last failed: %1. Please reconnect the account."),
+        "PSD2_ImportDateBeyondMaxInterval", List.of("The requested start date exceeds the maximum "
+            + "fetch interval of %0 days supported by this provider. Only transactions within the "
+            + "last %0 days may be available."),
+        "PSD2_ErrorRetrievingRransactionsForTheAccount", List.of("Transactions for %0 could not be "
+            + "obtained through connection %1. Error: %2."),
+        "PSD2_NoActiveConnectionForAccount", List.of("No active bank connection found for "
+            + "financial account %s. Connect the account first."));
+  }
+
+  /** Classic sentence, request language, expected GO text: one row per group D message. */
+  private static String[][] groupDSamples() {
+    return new String[][] {
+        {"The connection for account Main was found inactive during synchronization. Please "
+            + "reconnect the account.", "es_ES",
+            "La conexión de la cuenta Main se ha encontrado inactiva durante la sincronización. "
+                + "Vuelve a conectar la cuenta."},
+        {"The connection for account Main was found inactive during synchronization. Please "
+            + "reconnect the account.", "en_US",
+            "The connection for account Main was found inactive during synchronization. "
+                + "Reconnect the account."},
+        {"The connection for account Main has not refreshed successfully since it last failed: "
+            + "Bank unreachable. Please reconnect the account.", "es_ES",
+            "La conexión de la cuenta Main no se ha actualizado correctamente desde su último "
+                + "fallo: Bank unreachable. Vuelve a conectar la cuenta."},
+        {"The connection for account Main has not refreshed successfully since it last failed: "
+            + "Bank unreachable. Please reconnect the account.", "en_US",
+            "The connection for account Main has not refreshed successfully since it last "
+                + "failed: Bank unreachable. Reconnect the account."},
+        {"The requested start date exceeds the maximum fetch interval of 90 days supported by "
+            + "this provider. Only transactions within the last 90 days may be available.", "es_ES",
+            "La fecha de inicio solicitada supera el intervalo máximo de 90 días que admite este "
+                + "banco. Solo pueden estar disponibles los movimientos de los últimos 90 días."},
+        {"The requested start date exceeds the maximum fetch interval of 90 days supported by "
+            + "this provider. Only transactions within the last 90 days may be available.", "en_US",
+            "The requested start date exceeds the maximum fetch interval of 90 days supported by "
+                + "this bank. Only movements from the last 90 days may be available."},
+        {"Transactions for Main could not be obtained through connection c-1. Error: boom.",
+            "es_ES", "No se han podido obtener los movimientos de Main a través de la conexión "
+            + "c-1. Error: boom."},
+        {"Transactions for Main could not be obtained through connection c-1. Error: boom.",
+            "en_US", "The movements of Main could not be obtained through connection c-1. "
+            + "Error: boom."},
+        {"No active bank connection found for financial account Main. Connect the account first.",
+            "es_ES", "No hay ninguna conexión bancaria activa para la cuenta financiera Main. "
+            + "Conecta primero la cuenta."},
+        {"No active bank connection found for financial account Main. Connect the account first.",
+            "en_US", "There is no active bank connection for financial account Main. Connect the "
+            + "account first."}};
+  }
+
+  /** Each of the five PSD2 sync messages is reworded in Spanish and in English. */
+  @Test
+  public void thePsd2SyncMessagesAreRewordedInSpanishAndEnglish() {
+    ClassicMessageRemap.setTextsForTest(psd2Texts());
+
+    for (String[] sample : groupDSamples()) {
+      assertEquals(sample[1] + " " + sample[0], sample[2],
+          ClassicMessageRemap.remapText(sample[0], sample[1]));
+    }
+  }
+
+  /**
+   * The module's message can carry its argument as {@code %0}: the account name is captured and
+   * kept in both languages, whichever placeholder style the catalog text uses.
+   */
+  @Test
+  public void theNoActiveConnectionMessageWithAZeroPlaceholderCapturesTheAccountName() {
+    ClassicMessageRemap.setTextsForTest(Map.of("PSD2_NoActiveConnectionForAccount", List.of(
+        "No active bank connection found for financial account %0. Connect the account first.")));
+    String classic =
+        "No active bank connection found for financial account Cuenta Principal. Connect the "
+            + "account first.";
+
+    assertEquals("No hay ninguna conexión bancaria activa para la cuenta financiera Cuenta "
+        + "Principal. Conecta primero la cuenta.", ClassicMessageRemap.remapText(classic, "es_ES"));
+    assertEquals("There is no active bank connection for financial account Cuenta Principal. "
+        + "Connect the account first.", ClassicMessageRemap.remapText(classic, "en_US"));
+  }
+
+  /**
+   * The refresh-first sync prefixes the module's line with a GO sentence on the same line: the
+   * prefix stays, the module's sentence is reworded.
+   */
+  @Test
+  public void aPsd2LineAfterAGoSentenceIsStillRemapped() {
+    ClassicMessageRemap.setTextsForTest(psd2Texts());
+    String prefix = "The bank has not reported new movements yet.";
+
+    for (String[] sample : groupDSamples()) {
+      assertEquals(sample[1] + " " + sample[0], prefix + " " + sample[2],
+          ClassicMessageRemap.remapText(prefix + " " + sample[0], sample[1]));
+    }
+  }
+
+  /** A PSD2 line inside a REST error body is reworded and keeps its message key. */
+  @Test
+  public void aPsd2LineInAnErrorBodyIsRemappedAndKeepsItsKey() throws Exception {
+    ClassicMessageRemap.setTextsForTest(psd2Texts());
+    NeoResponse response = NeoResponse.ensureTopLevelMessage(NeoResponse.error(400,
+        "No active bank connection found for financial account Main. Connect the account first."));
+
+    ClassicMessageRemap.apply(response, "es_ES");
+
+    JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals("No hay ninguna conexión bancaria activa para la cuenta financiera Main. "
+        + "Conecta primero la cuenta.", error.getString("message"));
+    assertEquals("PSD2_NoActiveConnectionForAccount",
+        error.getJSONArray("messageKeys").getString(0));
+  }
+
+  /**
+   * A provider text that already ends in a period ({@code Please try again later.}) followed by the
+   * period of the GO sentence reads "later..": the result has one period, in both languages.
+   */
+  @Test
+  public void aProviderTextEndingInAPeriodDoesNotDoubleIt() {
+    ClassicMessageRemap.setTextsForTest(psd2Texts());
+    String stale = "The connection for account Main has not refreshed successfully since it last "
+        + "failed: Please try again later.. Please reconnect the account.";
+
+    assertEquals("The connection for account Main has not refreshed successfully since it last "
+        + "failed: Please try again later. Reconnect the account.",
+        ClassicMessageRemap.remapText(stale, "en_US"));
+    assertEquals("La conexión de la cuenta Main no se ha actualizado correctamente desde su "
+        + "último fallo: Please try again later. Vuelve a conectar la cuenta.",
+        ClassicMessageRemap.remapText(stale, "es_ES"));
+  }
+
+  /**
+   * The same doubled period when the provider text is the LAST argument, followed only by the
+   * template's closing period ({@code Error: %2.}): Classic produces "Error: Timeout..", the
+   * remap must answer one period. Today the closing fragment matches the first period, so the
+   * argument is "Timeout" and the second period is left over.
+   */
+  @Test
+  public void aTrailingProviderTextEndingInAPeriodDoesNotDoubleIt() {
+    ClassicMessageRemap.setTextsForTest(psd2Texts());
+    String fetch = "Transactions for Main could not be obtained through connection c-1. "
+        + "Error: Timeout..";
+
+    assertEquals("The movements of Main could not be obtained through connection c-1. "
+        + "Error: Timeout.", ClassicMessageRemap.remapText(fetch, "en_US"));
+  }
+
+  /** collapseDoubledPeriod: only right after an argument that ends in exactly one period. */
+  @Test
+  public void collapseDoubledPeriodActsOnlyRightAfterAnArgumentEndingInAPeriod() {
+    assertEquals("failed: later.", RemapPunctuation.collapseDoubledPeriod("failed: later..",
+        new Object[] {"later."}));
+    // only the occurrence that follows the argument; other doubled periods are not touched
+    assertEquals("a later. and other..", RemapPunctuation.collapseDoubledPeriod(
+        "a later.. and other..", new Object[] {"later."}));
+    // an argument that ends in an ellipsis keeps it
+    assertEquals("wait...", RemapPunctuation.collapseDoubledPeriod("wait...",
+        new Object[] {"wait.."}));
+    // an argument without a final period, or a lone period, changes nothing
+    assertEquals("failed: later..", RemapPunctuation.collapseDoubledPeriod("failed: later..",
+        new Object[] {"later"}));
+    assertEquals("a..", RemapPunctuation.collapseDoubledPeriod("a..", new Object[] {"."}));
+    assertEquals("one. Two.", RemapPunctuation.collapseDoubledPeriod("one. Two.",
+        new Object[] {"one."}));
+    assertEquals("x", RemapPunctuation.collapseDoubledPeriod("x", new Object[0]));
+  }
+
+  // ── ETP-6876: DifferentDocumentNo and the root-level refusal ───────────────────────────────
+
+  private static final String DUPLICATE_NO_CLASSIC = "Two invoices cannot have the same document "
+      + "number in the same organization tree within the same fiscal year.";
+  private static final String DUPLICATE_NO_GO_ES = "Ya existe otra factura con este número en el "
+      + "mismo ejercicio fiscal. Revisa el próximo número en Secuencias de documentos y vuelve a "
+      + "crear esta factura.";
+  private static final String DUPLICATE_NO_GO_EN = "Another invoice already has this number in "
+      + "the same fiscal year. Check the next number in Document Sequence and create this invoice "
+      + "again.";
+
+  private static void injectDuplicateNumberText() {
+    ClassicMessageRemap.setTextsForTest(Map.of("DifferentDocumentNo",
+        List.of(DUPLICATE_NO_CLASSIC)));
+  }
+
+  /** The root-level body of NeoProcessService#translateClassicResult for a failed process. */
+  private static JSONObject rootRefusal(String message) throws Exception {
+    return new JSONObject().put("status", "error").put("title", "Error").put("message", message);
+  }
+
+  /** A root-level 400 (no error object) gets the GO text in the request language and the key. */
+  @Test
+  public void aRootLevelRefusalGetsTheGoTextAndARootMessageKey() throws Exception {
+    injectDuplicateNumberText();
+    String[][] cases = {{"es_ES", DUPLICATE_NO_GO_ES}, {"en_US", DUPLICATE_NO_GO_EN}};
+    for (String[] c : cases) {
+      NeoResponse response = new NeoResponse(400, rootRefusal(DUPLICATE_NO_CLASSIC));
+
+      assertSame(response, ClassicMessageRemap.apply(response, c[0]));
+
+      JSONObject body = response.getBody();
+      assertEquals(c[0], c[1], body.getString("message"));
+      assertEquals(c[0], 1, body.getJSONArray("messageKeys").length());
+      assertEquals(c[0], "DifferentDocumentNo", body.getJSONArray("messageKeys").getString(0));
+      assertEquals("error", body.getString("status"));
+      assertEquals("Error", body.getString("title"));
+      assertFalse(body.has("error"));
+    }
+  }
+
+  /** A refusal that already has an error object keeps the key inside it (existing behavior). */
+  @Test
+  public void aRefusalWithAnErrorObjectKeepsTheKeyInsideIt() throws Exception {
+    injectDuplicateNumberText();
+    NeoResponse response = NeoResponse.ensureTopLevelMessage(
+        NeoResponse.error(400, DUPLICATE_NO_CLASSIC));
+
+    ClassicMessageRemap.apply(response, "es_ES");
+
+    JSONObject body = response.getBody();
+    JSONObject error = body.getJSONObject("error");
+    assertEquals(DUPLICATE_NO_GO_ES, error.getString("message"));
+    assertEquals("DifferentDocumentNo", error.getJSONArray("messageKeys").getString(0));
+    assertEquals(DUPLICATE_NO_GO_ES, body.getString("message"));
+    assertFalse("the key is not duplicated at the root", body.has("messageKeys"));
+  }
+
+  /** Below 400 a root body is not a refusal: the text is reworded, no root key is added. */
+  @Test
+  public void aSuccessBodyWithTheSameTextGetsNoRootMessageKeys() throws Exception {
+    injectDuplicateNumberText();
+    NeoResponse response = new NeoResponse(200, rootRefusal(DUPLICATE_NO_CLASSIC));
+
+    ClassicMessageRemap.apply(response, "en_US");
+
+    assertFalse(response.getBody().has("messageKeys"));
+    assertEquals(DUPLICATE_NO_GO_EN, response.getBody().getString("message"));
+  }
+
+  /** A root-level 400 whose text is not catalogued is left exactly as it was. */
+  @Test
+  public void anUncataloguedRootLevelRefusalIsUntouched() throws Exception {
+    injectDuplicateNumberText();
+    JSONObject original = rootRefusal("The document could not be completed for another reason.");
+    NeoResponse response = new NeoResponse(400, new JSONObject(original.toString()));
+
+    ClassicMessageRemap.apply(response, "es_ES");
+
+    assertEquals(original.toString(), response.getBody().toString());
+  }
+
+  /** An existing root messageKeys is extended once; a second pass changes nothing. */
+  @Test
+  public void aRootKeyIsAppendedOnceAndApplyingTwiceChangesNothing() throws Exception {
+    injectDuplicateNumberText();
+    JSONObject body = rootRefusal(DUPLICATE_NO_CLASSIC)
+        .put("messageKeys", new JSONArray().put("Other"));
+    NeoResponse response = new NeoResponse(400, body);
+
+    ClassicMessageRemap.apply(response, "es_ES");
+    String once = response.getBody().toString();
+    ClassicMessageRemap.apply(response, "es_ES");
+
+    assertEquals(once, response.getBody().toString());
+    JSONArray keys = response.getBody().getJSONArray("messageKeys");
+    assertEquals(2, keys.length());
+    assertEquals("Other", keys.getString(0));
+    assertEquals("DifferentDocumentNo", keys.getString(1));
+    assertEquals(DUPLICATE_NO_GO_ES, response.getBody().getString("message"));
+  }
+
+  /** The key already at the root is not repeated. */
+  @Test
+  public void aRootKeyAlreadyPresentIsNotRepeated() throws Exception {
+    injectDuplicateNumberText();
+    NeoResponse response = new NeoResponse(400, rootRefusal(DUPLICATE_NO_CLASSIC)
+        .put("messageKeys", new JSONArray().put("DifferentDocumentNo")));
+
+    ClassicMessageRemap.apply(response, "en_US");
+
+    assertEquals(1, response.getBody().getJSONArray("messageKeys").length());
+  }
+
+  /** An {@code error} that is a string is not an error object: the root is the refusal. */
+  @Test
+  public void aStringErrorIsTreatedAsARootLevelRefusal() throws Exception {
+    injectDuplicateNumberText();
+    NeoResponse response = new NeoResponse(400,
+        rootRefusal(DUPLICATE_NO_CLASSIC).put("error", "process failed"));
+
+    ClassicMessageRemap.apply(response, "en_US");
+
+    JSONObject body = response.getBody();
+    assertEquals(DUPLICATE_NO_GO_EN, body.getString("message"));
+    assertEquals("DifferentDocumentNo", body.getJSONArray("messageKeys").getString(0));
+    assertEquals("process failed", body.getString("error"));
+  }
+
+  /** A null response, and a response without a body, are returned as they came. */
+  @Test
+  public void aNullResponseOrBodyIsReturnedUnchanged() {
+    injectDuplicateNumberText();
+    assertNull(ClassicMessageRemap.apply(null, "es_ES"));
+    NeoResponse noBody = new NeoResponse(400, null);
+
+    assertSame(noBody, ClassicMessageRemap.apply(noBody, "es_ES"));
+    assertNull(noBody.getBody());
+  }
+
+  /**
+   * The invoice completion path: what translateClassicResult answers for a failed completion
+   * (a 400 with the Classic text at the root, no error object) leaves the choke point with the
+   * GO text and the key the SPA keys its "go to Document Sequence" button on.
+   */
+  @Test
+  public void aFailedCompletionAnsweredByTranslateClassicResultEndsWithTheKey() throws Exception {
+    injectDuplicateNumberText();
+    OBError error = new OBError();
+    error.setType("Error");
+    error.setTitle("Error");
+    error.setMessage(DUPLICATE_NO_CLASSIC);
+
+    NeoResponse response = NeoProcessService.translateClassicResult(error, mock(Process.class));
+    ClassicMessageRemap.apply(response, "es_ES");
+
+    assertEquals(400, response.getHttpStatus());
+    JSONObject body = response.getBody();
+    assertEquals(DUPLICATE_NO_GO_ES, body.getString("message"));
+    JSONArray keys = body.getJSONArray("messageKeys");
+    assertEquals("DifferentDocumentNo", keys.getString(keys.length() - 1));
   }
 }

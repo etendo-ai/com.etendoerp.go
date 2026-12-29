@@ -755,6 +755,12 @@ public class OnboardingAccountingWiringService extends OnboardingContextSupport 
    * uniformly Memo-type by design, and that pattern alone is accepted as sufficient without a
    * dedicated live {@code DocMatchInv} posting test for {@code 99904000} itself. No further
    * live-posting verification requested before wiring this account.
+   *
+   * <p><b>Superseded for the type (ETP-6722):</b> {@code 99904000} and {@code 99900000} (the COGS default) are now
+   * Expense ({@code 'E'}) under {@code P.G.4 Aprovisionamientos} in the GOClient chart. Memo postings fall outside both
+   * report trees and outside the year-close balance check ({@code CreateRegFactAcct.balanceAmount} sums only
+   * E/R/A/L/O), so the Balance Sheet never balanced, the P&L had no cost of sales and closing the year failed. The
+   * rest of the {@code 999*} branch stays Memo. Existing tenants: data-fix {@code R62}.
    */
   private static final String INVOICE_PRICE_VARIANCE_ACCT_VALUE = "99904000";
 

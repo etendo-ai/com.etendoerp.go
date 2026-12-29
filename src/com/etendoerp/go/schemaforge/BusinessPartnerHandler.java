@@ -122,6 +122,17 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  * checks the field name and falls through ({@code null}) for every other selector field this
  * entity exposes, so no other column or window is affected.
  *
+ * <p>On CALLOUT ({@code afterHandle()}, ETP-5673): drops {@code ismulticurrencyenabled} from the
+ * callout response through {@link ContactsCalloutSupport#stripNonColumnCalloutKeys}. Core's Payment
+ * Method callout ({@code SE_PaymentMethod_FinAccount}, on {@code paymentMethod} and
+ * {@code pOPaymentMethod}) always returns that key, which is not a column of {@code C_BPartner};
+ * applied to the form it never matches the saved record, so the form stayed dirty forever. A
+ * callout is a POST, so this branch also returns before the write-path post-processing (post-create
+ * searchKey sync, VIES toast), which never applied to a callout. {@code handle()} needs no branch:
+ * the callout hook context carries no request body, so it already falls through. The
+ * {@code customer} and {@code vendorCreditor} entities get the same strip from
+ * {@code ContactCustomerTabHandler} and {@code ContactVendorTabHandler}.
+ *
  * <p>On POST/PATCH/PUT, {@code handle()} also applies the customer's SEPA mandate rules (ETP-6148,
  * see {@link ContactSepaMandateDefaults}): behind the {@code sepa-remittances} flag, a customer
  * created with a blank mandate stores its tax ID as identifier and today as signature date, and
@@ -141,9 +152,6 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
   private static final Logger log = LogManager.getLogger(BusinessPartnerHandler.class);
   private static final String RESPONSE_KEY = "response";
 
-  private static final Set<String> PRECREATE_BILLING_FIELDS = Set.of("priceList", "paymentMethod", "paymentTerms",
-      "account", "customerBlocking", "purchasePricelist", "pOPaymentMethod", "pOPaymentTerms", "pOFinancialAccount",
-      "vendorBlocking");
   private static final String FIELD_FIRSTNAME = "etgoFirstname";
   private static final String FIELD_LASTNAME = "etgoLastname";
   private static final String FIELD_EMAIL = "etgoEmail";
@@ -205,7 +213,7 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
   // incoming value identical to what is already persisted is never re-validated either — so a
   // dirty legacy value does not block unrelated edits to the same record.
   private static final String FIELD_WEB = "etgoWeb";
-  private static final String FIELD_PHONE = "etgoPhone";
+  private static final String FIELD_PHONE = ContactPhoneText.FIELD_PHONE;
   private static final Pattern EMAIL_PATTERN =
       Pattern.compile("^[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}$", Pattern.CASE_INSENSITIVE);
   private static final Pattern DOMAIN_LABEL_PATTERN =
@@ -298,11 +306,11 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
 
   /**
    * ETP-5852 (M-106): the billing preferences a new contact is saved without (see
-   * {@link #stripPreCreateBillingDefaults}), so the MCP does not call them server-defaulted.
+   * {@link ContactCreateBillingDefaults#strip}), so the MCP does not call them server-defaulted.
    */
   @Override
   public Set<String> createUnsetFields() {
-    return PRECREATE_BILLING_FIELDS;
+    return ContactCreateBillingDefaults.BILLING_FIELDS;
   }
 
   /**
@@ -416,7 +424,10 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
       if (taxIdError != null) {
         return taxIdError;
       }
-      NeoResponse formatError = validateContactFormats(ctx, body, method);
+      // The contact format and type rules read the persisted columns, so they see the inner
+      // section of a {"data": {...}} envelope, not the envelope itself.
+      JSONObject section = ContactIdentityRules.persistedSection(body);
+      NeoResponse formatError = validateContactFormats(ctx, section, method);
       if (formatError != null) {
         return formatError;
       }
@@ -427,7 +438,7 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
       if (identityError != null) {
         return identityError;
       }
-      NeoResponse contactTypeError = applyContactTypeRules(ctx, body, method);
+      NeoResponse contactTypeError = applyContactTypeRules(ctx, section, method);
       if (contactTypeError != null) {
         return contactTypeError;
       }
@@ -436,7 +447,7 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
       ContactSepaMandateDefaults.apply(ctx, body);
 
       if ("POST".equals(method)) {
-        stripPreCreateBillingDefaults(ctx, body);
+        ContactCreateBillingDefaults.strip(ctx, body);
         ContactSearchKey.putPlaceholder(body);
         injectOrgCurrency(ctx, body);
       }
@@ -564,9 +575,8 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
    */
   private static String[] queryPersistedTaxIdParts(String recordId) throws Exception {
     Connection conn = OBDal.getInstance().getConnection();
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT taxid, em_obtik_tax_id_key FROM c_bpartner WHERE c_bpartner_id = ?")) {
-      ps.setString(1, recordId);
+    try (PreparedStatement ps = TenantOwnership.prepareByIdForReadableClients(conn,
+        "SELECT taxid, em_obtik_tax_id_key FROM c_bpartner WHERE c_bpartner_id = ?", recordId)) {
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
           return new String[]{ rs.getString(1), rs.getString(2) };
@@ -589,6 +599,7 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
     if (!touchesAny) {
       return null;
     }
+    ContactPhoneText.stripWhitespace(body);
     String[] persisted = null;
     if (!"POST".equals(method)) {
       String recordId = ctx.getRecordId();
@@ -606,8 +617,11 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
     if (webError != null) {
       return webError;
     }
-    return validateFormatField(body, FIELD_PHONE, persisted != null ? persisted[2] : null,
-        BusinessPartnerHandler::isPlausiblePhone, ERR_PHONE_FORMAT);
+    // The persisted phone is compared without whitespace too, so a legacy "+34 910 565 400"
+    // re-sent unchanged by an edit form still counts as unchanged once the incoming copy is stripped.
+    String persistedPhone = persisted != null ? ContactPhoneText.withoutWhitespace(persisted[2]) : null;
+    return validateFormatField(body, FIELD_PHONE, persistedPhone, BusinessPartnerHandler::isPlausiblePhone,
+        ERR_PHONE_FORMAT);
   }
 
   /**
@@ -690,9 +704,9 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
    */
   private static String[] queryPersistedContactFormatParts(String recordId) throws Exception {
     Connection conn = OBDal.getInstance().getConnection();
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT em_etgo_email, em_etgo_web, em_etgo_phone FROM c_bpartner WHERE c_bpartner_id = ?")) {
-      ps.setString(1, recordId);
+    try (PreparedStatement ps = TenantOwnership.prepareByIdForReadableClients(conn,
+        "SELECT em_etgo_email, em_etgo_web, em_etgo_phone FROM c_bpartner WHERE c_bpartner_id = ?",
+        recordId)) {
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
           return new String[]{ rs.getString(1), rs.getString(2), rs.getString(3) };
@@ -740,27 +754,21 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
   }
 
   /**
-   * Clears the billing preferences from a create body: the app fills them in after the contact
-   * exists, and its form clears the prefilled ones before saving. ETP-5852 (M-106): over MCP, a
-   * value the agent itself sent ({@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS}) is kept — it was
-   * dropped without a word — while a value the defaults pass put in is still cleared, as in the
-   * app.
+   * ETP-6822: second half of the contact's pre-create billing strip on the REST create path (single
+   * and batch), see {@link ContactCreateBillingDefaults#clearDefaulted}. An update is never touched.
    */
-  private static void stripPreCreateBillingDefaults(NeoContext ctx, JSONObject body) {
-    Object provided = ctx.isMcpOrigin()
-        ? ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS) : null;
-    for (String key : PRECREATE_BILLING_FIELDS) {
-      if (provided instanceof java.util.Collection
-          && ((java.util.Collection<?>) provided).contains(key)) {
-        continue;
-      }
-      body.remove(key);
-      body.remove(key + "$_identifier");
-    }
+  @Override
+  public void completeFilteredWrite(NeoContext context, JSONObject body) {
+    ContactCreateBillingDefaults.clearDefaulted(context, body);
   }
 
   @Override
   public NeoResponse afterHandle(NeoContext ctx) {
+    if (ctx.getEndpointType() == NeoEndpointType.CALLOUT) {
+      // A callout is a POST but never a save: the write-path post-processing below must not run on
+      // it. The only callout post-processing is the non-column key strip (ETP-5673).
+      return ContactsCalloutSupport.stripNonColumnCalloutKeys(ctx);
+    }
     if (ctx.getEndpointType() == NeoEndpointType.DEFAULTS) {
       return prefillSepaMandateDefaults(ctx);
     }

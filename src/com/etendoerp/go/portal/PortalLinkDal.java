@@ -34,6 +34,8 @@ import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.enterprise.Organization;
 
+import com.etendoerp.go.schemaforge.email.BusinessPartnerContactEmails;
+
 /**
  * DAO boundary for {@code etgo_portal_link} (ETP-6209).
  *
@@ -71,6 +73,8 @@ final class PortalLinkDal {
   /** The alias and condition start of every link query. */
   private static final String AS_L_WHERE = "as l where l.";
   private static final String PARAM_ORIGIN = "origin";
+  private static final String PARAM_CLIENT_ID = "clientId";
+  private static final String PARAM_BPARTNER_ID = "bpartnerId";
   static final String PROP_TABLE = "table";
   static final String PROP_RECORD = "record";
   static final String PROP_DOCUMENT_KIND = "documentKind";
@@ -259,8 +263,8 @@ final class PortalLinkDal {
             + " and l." + PROP_BPARTNER + ".id = :bpartnerId"
             + " and l." + PROP_LINK_ORIGIN + " = :origin"
             + " and l." + PROP_CREATION_DATE + " >= :since");
-    query.setNamedParameter("clientId", clientId);
-    query.setNamedParameter("bpartnerId", bpartnerId);
+    query.setNamedParameter(PARAM_CLIENT_ID, clientId);
+    query.setNamedParameter(PARAM_BPARTNER_ID, bpartnerId);
     query.setNamedParameter(PARAM_ORIGIN, PortalLink.ORIGIN_RENEWAL);
     query.setNamedParameter("since", since);
     disableTenantFilters(query);
@@ -287,6 +291,23 @@ final class PortalLinkDal {
       OBDal.getInstance().save(row);
     }
     OBDal.getInstance().flush();
+  }
+
+  /**
+   * The customer's own addresses, as they are now: the Business Partner's email
+   * ({@code C_BPartner.EM_ETGO_EMAIL}, the one the Contacts form edits) and the email of each of
+   * its active contact persons ({@code AD_User}), all of the given tenant. The addresses a renewal
+   * may go to ({@link PortalRenewalRecipients}).
+   *
+   * <p>Plain Hibernate queries with the tenant stated explicitly, like every query here: a portal
+   * request has no session whose client DAL could filter by.
+   *
+   * @param clientId the link's tenant
+   * @param bpartnerId the link's Business Partner
+   * @return the addresses as stored, blanks left out; empty when there are none
+   */
+  static List<String> findCustomerEmails(String clientId, String bpartnerId) {
+    return BusinessPartnerContactEmails.find(clientId, bpartnerId);
   }
 
   /**

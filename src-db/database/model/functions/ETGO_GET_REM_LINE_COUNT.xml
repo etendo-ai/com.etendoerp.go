@@ -1,0 +1,40 @@
+<?xml version="1.0"?>
+  <database name="FUNCTION ETGO_GET_REM_LINE_COUNT">
+    <function name="ETGO_GET_REM_LINE_COUNT" type="NUMERIC" volatility="STABLE">
+      <parameter name="p_rem_remittance_id" type="VARCHAR" mode="in">
+        <default/>
+      </parameter>
+      <body><![CDATA[v_count NUMBER;
+BEGIN
+  -- ETP-6148 (CP-8). NUMBER of documents of a remittance for its list: the active
+  -- lines (REM_REMITTANCELINE) of the remittance, the same lines readiness and the
+  -- SEPA file read. Stored computed column REM_REMITTANCE.EM_ETGO_LINE_COUNT.
+  --
+  -- TOTAL FUNCTION. Refresh_Mode = 'S' runs this inside the business transaction,
+  -- so ANY exception raised here rolls back the save that changed a remittance line.
+  -- Every edge case below resolves to a value.
+
+  -- Edge case 1 - null target id: no lines.
+  IF p_rem_remittance_id IS NULL THEN
+    RETURN 0;
+  END IF;
+
+  -- Edge case 2 - no lines, or the remittance was deleted between enqueue and
+  -- recompute: COUNT over zero rows is 0. Plain SELECT INTO (never INTO STRICT).
+  SELECT COUNT(*)
+    INTO v_count
+    FROM rem_remittanceline rl
+   WHERE rl.rem_remittance_id = p_rem_remittance_id
+     AND rl.isactive = 'Y';
+
+  RETURN COALESCE(v_count, 0);
+
+-- Belt and braces: nothing above should raise, but an unforeseen runtime error
+-- must not block the line save that enqueued this remittance.
+EXCEPTION
+  WHEN OTHERS THEN
+    RETURN 0;
+END ETGO_GET_REM_LINE_COUNT
+]]></body>
+    </function>
+  </database>

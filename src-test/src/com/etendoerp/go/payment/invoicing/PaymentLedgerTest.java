@@ -104,6 +104,7 @@ class PaymentLedgerTest {
   /** A taxed first payment of a business that typed its data at the checkout. */
   private static JSONObject checkoutPaidEvent() throws Exception {
     JSONObject invoice = StripeInvoicePaymentTest.currentInvoice("subscription_create", 3_025)
+        .put("automatic_tax", new JSONObject().put("enabled", true))
         .put("customer_name", "Fiscal Uno SL")
         .put("customer_tax_ids", new JSONArray("[{\"type\":\"es_cif\","
             + "\"value\":\"B81639718\"}]"))
@@ -156,6 +157,28 @@ class PaymentLedgerTest {
     assertEquals("B81639718", fiscal.getValue().getString("taxId"));
     assertEquals("Calle Mayor 1", fiscal.getValue().getString("address1"));
     assertEquals("Spain", fiscal.getValue().getString("country"));
+  }
+
+  /**
+   * A payment without Stripe Tax: Stripe only knows the cardholder, who must not hide the
+   * tenant's company and its tax id from the invoice.
+   */
+  @Test
+  void aPaymentWithoutStripeTaxHasTheTenantsCompanyNotTheCardholder() throws Exception {
+    Connection c = database.connection;
+    JSONObject company = new JSONObject().put("legalName", "Fiscal Uno SL")
+        .put("taxId", "B81639718");
+    when(store.environmentClientFor(c, "sub_1", "req-1")).thenReturn(ENVIRONMENT);
+    when(store.fiscalData(c, ENVIRONMENT)).thenReturn(company);
+    JSONObject invoice = StripeInvoicePaymentTest.currentInvoice("subscription_cycle", 2_500)
+        .put("automatic_tax", new JSONObject().put("enabled", false))
+        .put("customer_name", "Card Holder")
+        .put("customer_address", new JSONObject().put("country", "ES"));
+
+    ledger.recordPayment("invoice.paid",
+        StripeInvoicePaymentTest.event("invoice.paid", invoice));
+
+    verify(store).insert(eq(c), any(), any(), any(), eq(ENVIRONMENT), eq(company), any());
   }
 
   @Test

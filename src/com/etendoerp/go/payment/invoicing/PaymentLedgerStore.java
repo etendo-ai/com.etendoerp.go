@@ -202,7 +202,7 @@ class PaymentLedgerStore {
       return fiscalData;
     }
 
-    /** What the buyer typed at the checkout, as text; null for a payment recorded before. */
+    /** What the buyer typed at the checkout, as text; null for a payment without Stripe Tax. */
     String billingDetails() {
       return billingDetails;
     }
@@ -247,7 +247,8 @@ class PaymentLedgerStore {
       statement.setString(i++, paymentMethod == null ? null : paymentMethod.toString());
       statement.setBigDecimal(i++, payment.taxBase());
       statement.setString(i++, payment.taxes().toString());
-      statement.setString(i, payment.billingDetails().toString());
+      statement.setString(i, payment.billingDetails() == null ? null
+          : payment.billingDetails().toString());
       try (ResultSet result = statement.executeQuery()) {
         return result.next() ? result.getString(1) : null;
       }

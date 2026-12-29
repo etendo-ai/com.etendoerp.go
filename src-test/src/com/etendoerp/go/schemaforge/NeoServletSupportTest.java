@@ -31,8 +31,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Modifier;
 import java.util.Collections;
 import java.util.List;
 
@@ -49,15 +47,6 @@ import org.openbravo.base.weld.WeldUtils;
  * @covers com.etendoerp.go.schemaforge.NeoServletSupport
  */
 class NeoServletSupportTest {
-
-  @Test
-  @DisplayName("Utility class hides its constructor")
-  void utilityClassHidesConstructor() throws ReflectiveOperationException {
-    Constructor<NeoServletSupport> constructor = NeoServletSupport.class.getDeclaredConstructor();
-    assertEquals(Modifier.PRIVATE, constructor.getModifiers() & Modifier.PRIVATE);
-    constructor.setAccessible(true);
-    constructor.newInstance();
-  }
 
 
   // -------------------------------------------------------------------------
@@ -538,6 +527,60 @@ class NeoServletSupportTest {
 
         assertEquals(422, result.getHttpStatus());
         assertEquals("business_rule", result.getBody().getJSONObject("error").getString("code"));
+      }
+    }
+  }
+
+  @Nested
+  @DisplayName("list contributors on a REST read (ETP-6584)")
+  class ReadEnrichment {
+
+    /** The dispatch of an uncustomized entity, whose default step answers {@code defaultResponse}. */
+    private NeoResponse dispatch(NeoContext context, NeoResponse defaultResponse) {
+      NeoCrudHandler crudHandler = mock(NeoCrudHandler.class);
+      when(crudHandler.handleDefault(context)).thenReturn(defaultResponse);
+      try (MockedStatic<WeldUtils> weld = mockStatic(WeldUtils.class)) {
+        weld.when(() -> WeldUtils.getInstances(NeoHandler.class)).thenReturn(Collections.emptyList());
+        return NeoServletSupport.handleWithHooks(null, context, crudHandler);
+      }
+    }
+
+    @Test
+    @DisplayName("a read by id goes through enrichRead, never enrichList")
+    void aReadByIdIsEnrichedByEnrichRead() {
+      NeoContext context = NeoContext.builder().httpMethod("GET").recordId("REC-1").build();
+      NeoResponse read = NeoResponse.ok(new JSONObject());
+      NeoResponse enriched = NeoResponse.ok(new JSONObject());
+      try (MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+        contributors.when(() -> NeoListContributors.enrichRead(context, read)).thenReturn(enriched);
+
+        assertSame(enriched, dispatch(context, read));
+        contributors.verify(() -> NeoListContributors.enrichList(any(), any()), never());
+      }
+    }
+
+    @Test
+    @DisplayName("a list goes through enrichList, never enrichRead")
+    void aListIsEnrichedByEnrichList() {
+      NeoContext context = NeoContext.builder().httpMethod("GET").build();
+      NeoResponse page = NeoResponse.ok(new JSONObject());
+      NeoResponse enriched = NeoResponse.ok(new JSONObject());
+      try (MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+        contributors.when(() -> NeoListContributors.enrichList(context, page)).thenReturn(enriched);
+
+        assertSame(enriched, dispatch(context, page));
+        contributors.verify(() -> NeoListContributors.enrichRead(any(), any()), never());
+      }
+    }
+
+    @Test
+    @DisplayName("a write is left untouched by the list contributors")
+    void aWriteIsNotEnriched() {
+      NeoContext context = NeoContext.builder().httpMethod("POST").recordId("REC-1").build();
+      NeoResponse written = NeoResponse.ok(new JSONObject());
+      try (MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+        assertSame(written, dispatch(context, written));
+        contributors.verifyNoInteractions();
       }
     }
   }

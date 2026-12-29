@@ -215,14 +215,13 @@ public class BatchService {
    * argument), default {@code false}. {@code true} lets a create-cascade callout be skipped once an
    * earlier operation of the same batch, on the same tab, field and trigger value, proved that
    * every value it writes is discarded by the caller's own fields (see
-   * {@link NeoCalloutDiscardMemory}). Without it every batch runs every callout. The server-side
-   * kill switch {@code batch-callout-skip-disabled} overrides it.
+   * {@link NeoCalloutDiscardMemory}). Without it every batch runs every callout.
    */
   public static final String PARAM_SKIP_REDUNDANT_CALLOUTS = "_skipRedundantCallouts";
   private static final String FIELD_PARENT_ID = "parentId";
   private static final String FIELD_ID = "id";
-  private static final String FIELD_ENTITY = "entity";
-  private static final String FIELD_SPEC = "spec";
+  static final String FIELD_ENTITY = "entity";
+  static final String FIELD_SPEC = "spec";
   private static final String FIELD_BODY = "body";
   private static final String FIELD_PARENT_REF = "parentRef";
   /** Operation method: absent or {@code POST} creates, {@value #METHOD_DELETE} removes (ETP-6143). */
@@ -233,7 +232,19 @@ public class BatchService {
   private static final String KEY_OPERATIONS = "operations";
   private static final String MSG_BATCH_FAILED = "Batch failed: ";
   private static final String OPS_PREFIX = "operations[";
-  private static final String OPERATION_PREFIX = "Operation '";
+  static final String OPERATION_PREFIX = "Operation '";
+  /** Ends the generic message of a refused operation; InvoiceInboxConfirmWork matches on it. */
+  static final String REJECTED_SUFFIX = "' rejected by server";
+
+  /** A batch slower than this logs one timing breakdown (ETP-6698); same as the request filter. */
+  static final long SLOW_BATCH_THRESHOLD_MILLIS = 10_000L;
+
+  private long slowBatchThresholdMillis = SLOW_BATCH_THRESHOLD_MILLIS;
+
+  /** Test hook: the duration above which a batch logs its timing breakdown. */
+  void setSlowBatchThresholdMillis(long millis) {
+    this.slowBatchThresholdMillis = millis;
+  }
 
   private final NeoServlet servlet;
   private final NeoCrudHandler crudHandler;
@@ -283,8 +294,8 @@ public class BatchService {
       }
       body = BoundedJsonParser.parseObject(raw);
     } catch (JSONException e) {
-      servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
-          "Invalid JSON body: " + e.getMessage());
+      // ETP-4558: an oversized body answers the stable REQUEST_TOO_LARGE.
+      NeoRequestBodyParser.sendInvalidBody(servlet, response, e);
       return;
     }
 
@@ -476,6 +487,8 @@ public class BatchService {
     }
     log.info("[BATCH] received {} operation(s)", operations.length());
 
+    long startNanos = System.nanoTime();
+    boolean committed = false;
     Map<String, String> resolvedIds = new HashMap<>();
     JSONArray opResults = new JSONArray();
     boolean commitAttempted = false;
@@ -497,18 +510,29 @@ public class BatchService {
           // ETP-5782: a refusal classified mid-batch could not be translated on the batch's
           // aborted session; now that it is rolled back, AD message keys resolve.
           NeoErrorResponses.retranslateBatchFailure(failure);
+          // ETP-6557: the rolled-back operations wrote nothing; the refused one is the error.
+          BatchWriteUsage.recordBatchWrites(operations, opResults, failure);
           return failure;
         }
       }
-      // Mark before the call: commitAndClose closes the session even on failure,
-      // so a subsequent rollbackQuietly would log a misleading "no session" error.
-      commitAttempted = true;
-      OBDal.getInstance().commitAndClose();
+      // commitAndClose closes the session even on failure, so a subsequent rollbackQuietly would
+      // log a misleading "no session" error: mark it before the call. ETP-6540: a row of an async
+      // job commits with commitAndStart instead. That keeps the session, and the entities it
+      // loaded, for the next row of the job, the way a synchronous batch keeps one session for all
+      // its rows. On failure that session is still open, so it is rolled back below.
+      boolean keepSession = NeoBatchScope.inJob();
+      commitAttempted = !keepSession;
+      tracker.timing.commit(keepSession);
+      committed = true;
+      // ETP-6540: durable; inside an async job this row may now hand what it learned to the next ones.
+      NeoBatchScope.markCommitted();
       log.info("[BATCH] committed {} operation(s)", opResults.length());
       // ETP-5791: side effects deferred until the batch is durable (see
       // NeoBatchScope#runAfterCommit). A rollback above returns before this line, and the scope
       // closed in the finally drops whatever was queued.
-      NeoBatchScope.runAfterCommitActions();
+      tracker.timing.runAfterCommitActions();
+      // ETP-6557: one business write event per operation, now that they are durable.
+      BatchWriteUsage.recordBatchWrites(operations, opResults, null);
       JSONObject ok = new JSONObject();
       ok.put(FIELD_COMMITTED, true);
       ok.put(KEY_OPERATIONS, opResults);
@@ -524,9 +548,15 @@ public class BatchService {
       // forward e.getMessage() verbatim.
       NeoResponse classified = NeoErrorResponses.fromException(e, "POST", "[BATCH] batch",
           MSG_BATCH_FAILED);
-      return failureBody(-1, null, classified.getHttpStatus(), BatchRefusals.messageOf(classified),
-          BatchRefusals.detailOf(classified), tracker.durable());
+      JSONObject failed = failureBody(-1, null, classified.getHttpStatus(),
+          BatchRefusals.messageOf(classified), BatchRefusals.detailOf(classified),
+          tracker.durable());
+      BatchWriteUsage.recordBatchWrites(operations, opResults, failed);
+      return failed;
     } finally {
+      // Observability only and never throws; runs before the scope closes, once per call.
+      tracker.timing.logIfSlow(operations.length(), committed, startNanos,
+          slowBatchThresholdMillis);
       // Nested so the transaction claim is released whatever closing the scope does: a claim left
       // on the pooled thread would stop the next, unrelated request from ever committing.
       try {
@@ -549,6 +579,9 @@ public class BatchService {
    * with half a unit. The claim of the transaction is always released, whatever happens: the
    * request thread is pooled. The batch scope (memo, after-commit actions) belongs to the caller,
    * who opens it before and closes it after the commit.</p>
+   *
+   * <p>No slow-batch timing line is logged here: the commit belongs to the caller.
+   * follow-up: Slow-batch timing for caller-owned transaction units</p>
    *
    * @param operations the ordered list of operation objects (must be non-null)
    * @return the success or failure envelope
@@ -637,13 +670,18 @@ public class BatchService {
     // See executeBatch(JSONArray, OperationPreprocessor).
     OperationContext opContext = new OperationContext(i, opId, specName, entityName, opBody,
         parentId);
+    long preStart = System.nanoTime();
     JSONObject preprocessFailure = runPreprocessor(preprocessor, opContext, tracker);
+    long preNanos = System.nanoTime() - preStart;
     if (preprocessFailure != null) {
+      tracker.timing.noteOp(i, specName, entityName, preNanos, 0);
       return preprocessFailure;
     }
 
+    long writeStart = System.nanoTime();
     NeoResponse rowResp = createRecord(spec, entityName, opBody, parentId,
         opContext.hookAttributes());
+    tracker.timing.noteOp(i, specName, entityName, preNanos, System.nanoTime() - writeStart);
     String recordId = isSuccess(rowResp) ? extractRecordId(rowResp.getBody()) : null;
     if (StringUtils.isNotBlank(recordId)) {
       resolvedIds.put(opId, recordId);
@@ -661,7 +699,7 @@ public class BatchService {
     if (!isSuccess(rowResp)) {
       log.warn("[BATCH] op '{}' (index {}) failed with status {}", opId, i, rowResp.getHttpStatus());
       return failureBody(i, opId, rowResp.getHttpStatus(),
-          OPERATION_PREFIX + opId + "' rejected by server", rowResp.getBody(), tracker.durable());
+          OPERATION_PREFIX + opId + REJECTED_SUFFIX, rowResp.getBody(), tracker.durable());
     }
     if (StringUtils.isBlank(recordId)) {
       return failureBody(i, opId, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
@@ -786,6 +824,9 @@ public class BatchService {
   private static final class TransactionTracker {
     private Session session = OBDal.getInstance().getSession();
     private JSONArray durable = new JSONArray();
+
+    // ETP-6698: timing of the batch; counters and cleaned names only.
+    private final BatchTiming timing = new BatchTiming();
 
     /**
      * Compares the current session against the last one seen and, if it changed, promotes every
@@ -974,7 +1015,10 @@ public class BatchService {
           OPS_PREFIX + i + "] DELETE takes no 'body' or 'parentRef'", null, tracker.durable());
     }
 
+    long writeStart = System.nanoTime();
     NeoResponse rowResp = deleteRecord(spec, entityName, recordId);
+    tracker.timing.noteOp(i, op.optString(FIELD_SPEC, null), entityName, 0,
+        System.nanoTime() - writeStart);
     tracker.noteOpFinished(opResults);
     if (!isSuccess(rowResp)) {
       log.warn("[BATCH] delete op '{}' (index {}) failed with status {}", opId, i,
@@ -999,7 +1043,7 @@ public class BatchService {
   private static String deleteRefusalMessage(String opId, NeoResponse rowResp) {
     String reason = BatchRefusals.messageOf(rowResp);
     return StringUtils.isNotBlank(reason) ? reason
-        : OPERATION_PREFIX + opId + "' rejected by server";
+        : OPERATION_PREFIX + opId + REJECTED_SUFFIX;
   }
 
   /**
@@ -1156,12 +1200,16 @@ public class BatchService {
     // customization, and returning to handleDefault here would have made the annotation work on
     // every path except batch. handleWithHooks falls back to handleDefault itself when nothing
     // resolves, so the generic behaviour for a genuinely uncustomised entity is unchanged.
-    // ETP-5785: same pre-dispatch check as a single REST write, before the customization runs.
-    NeoResponse refusal = NeoWritePreflight.refusalFor(ctx);
-    if (refusal != null) {
-      return refusal;
-    }
-    return dispatchWithHooks(sfEntity, ctx);
+    // ETP-6584: the same write contributors as a single REST write (custom field values in the
+    // body), inside the batch's transaction: a refusal fails this operation and the whole batch.
+    return NeoWriteContributors.run(ctx, () -> {
+      // ETP-5785: same pre-dispatch check as a single REST write, before the customization runs.
+      NeoResponse refusal = NeoWritePreflight.refusalFor(ctx);
+      if (refusal != null) {
+        return refusal;
+      }
+      return dispatchWithHooks(sfEntity, ctx);
+    });
   }
 
   /**
@@ -1205,7 +1253,7 @@ public class BatchService {
     return status >= 200 && status < 300;
   }
 
-  private static String extractRecordId(JSONObject responseBody) {
+  static String extractRecordId(JSONObject responseBody) {
     if (responseBody == null) {
       return null;
     }

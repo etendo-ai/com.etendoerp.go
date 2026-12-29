@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Set;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -584,5 +585,21 @@ class AccountReportTreeTest {
     assertEquals(List.of("X", "Y"), out.stream().map(r -> r.nodeId).toList());
     assertTrue(out.stream().noneMatch(r -> r.isGroupStart),
         "one root means one group, so no row is flagged isGroupStart");
+  }
+
+  @Test
+  @DisplayName("keptNodeIds keeps a zero row only under showOnlyWithValue, never past accountLevel")
+  void keptNodeIdsOnlyRescueZeroRowsWithinTheCutoff() {
+    List<AccountReportTree.NodeRow> nodes = List.of(
+        node("R", null, "000001", "G", "R", "Root", "E", false, "D", "0", "0"),
+        node("Z", "R", "000001.000001", "G", "100", "Zero", "S", false, "D", "0", "0"));
+
+    assertTrue(has(AccountReportTree.build(nodes, List.of(), "S", true, Set.of("Z")), "Z"));
+    assertFalse(has(AccountReportTree.build(nodes, List.of(), "S", true, Set.of()), "Z"));
+    assertFalse(has(AccountReportTree.build(nodes, List.of(), "S", true), "Z"),
+        "the 4-argument build keeps nothing extra");
+    assertTrue(has(AccountReportTree.build(nodes, List.of(), "S", false, Set.of()), "Z"));
+    assertFalse(has(AccountReportTree.build(nodes, List.of(), "E", true, Set.of("Z")), "Z"),
+        "a kept id below the accountLevel cutoff stays hidden");
   }
 }

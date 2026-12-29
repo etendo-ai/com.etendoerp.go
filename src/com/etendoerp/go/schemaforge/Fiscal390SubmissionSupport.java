@@ -34,6 +34,7 @@ import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionRequestBuilder;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionResult;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionService;
+import org.openbravo.module.taxreportlauncher.Exception.OBTL_Exception;
 
 import com.etendoerp.go.schemaforge.data.FiscalDecl;
 import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
@@ -54,7 +55,8 @@ import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
  *   <li>guards: declaration exists, belongs to the session org, is a 390 of that year; not
  *       already submitted ({@code ALREADY_SUBMITTED}); no blocking rule incident, evaluated
  *       fresh from the stored inputs ({@code BLOCKING_INCIDENTS},
- *       {@link Fiscal390IncidentsSupport}); presenter NIF/name present ({@code MISSING_PRESENTER});
+ *       {@link Fiscal390IncidentsSupport}); presenter NIF/name present ({@code MISSING_PRESENTER},
+ *       also in test mode);
  *       the organization has a certificate ({@code NO_CERTIFICATE});</li>
  *   <li>the file is regenerated server-side from the declaration's STORED inputs
  *       ({@code manualData.aeatInputs}) — never from the request, so the file Hacienda receives
@@ -123,7 +125,7 @@ class Fiscal390SubmissionSupport {
     String presenterNif = StringUtils.trimToEmpty(body.optString("presenterNif", ""));
     String presenterName = StringUtils.trimToEmpty(body.optString("presenterName", ""));
 
-    if (rejectProductionPreconditions(orgId, year, decl, testMode, presenterNif, presenterName,
+    if (rejectPreconditions(orgId, year, decl, testMode, presenterNif, presenterName,
         response)) {
       return;
     }
@@ -174,9 +176,12 @@ class Fiscal390SubmissionSupport {
     FiscalAeatValidationOutcome.Path path = FiscalAeatValidationOutcome.Path.ofSubmission(testMode);
     // A real presentation is validated first, with the very file it is about to send: the
     // validator's errors stop it (nothing presented, the declaration stays a draft).
-    if (!testMode && stoppedByValidation(service, attempted, new FiscalAeatSubmissionSupport
-        .FileToPresent(AEAT303SubmissionRequestBuilder.MODELO_390, fileContent, fiscalYear,
-            period, idi), decl, response)) {
+    // Null in test mode; it tells the presentation's answer whether the file went unvalidated.
+    FiscalAeatSubmissionSupport.PreSubmissionValidation validation = testMode ? null
+        : validateOrAnswer(service, attempted, new FiscalAeatSubmissionSupport.FileToPresent(
+            AEAT303SubmissionRequestBuilder.MODELO_390, fileContent, fiscalYear, period, idi),
+            decl, response);
+    if (FiscalAeatSubmissionSupport.stopsPresentation(validation)) {
       return;
     }
     String endpoint = FiscalAeatAttemptLog.endpointOf(service, testMode);
@@ -203,12 +208,24 @@ class Fiscal390SubmissionSupport {
           path, testMode, endpoint, call);
     } catch (OBException e) {
       AbstractFiscalHandler.log.error("AEAT 390 submission failed (decl=" + declId + ")", e);
-      FiscalAeatSubmissionSupport.writeJson(response, HttpServletResponse.SC_BAD_GATEWAY,
+      // No answer from the filing service: never sent → "AEAT unavailable, retry"; sent but
+      // unanswered → "not confirmed, check the Sede". Draft, no incident (nothing was judged).
+      JSONObject failure = FiscalAeatSubmissionSupport.failedCallJson(testMode, e,
           FiscalAeatSubmissionSupport.failureJson(testMode, ERR_SUBMISSION_FAILED,
               translatedMessage(e)));
+      FiscalAeatSubmissionSupport.writeJson(response, HttpServletResponse.SC_BAD_GATEWAY,
+          FiscalAeatSubmissionSupport.withPreValidation(failure, validation));
       return;
     }
 
+    // The AEAT failed on its side (validator in test mode, filing service in a real filing): no
+    // verdict, so no AEAT incident and the declaration stays a draft.
+    JSONObject noVerdict =
+        FiscalAeatSubmissionSupport.noVerdictJson(testMode, result, validation);
+    if (noVerdict != null) {
+      FiscalAeatSubmissionSupport.writeJson(response, HttpServletResponse.SC_OK, noVerdict);
+      return;
+    }
     persistAeatIncidentsBestEffort(decl, result);
     if (result.isSuccessful()) {
       recordAcceptedSubmission(decl, org, year, period, result, snapshot, testMode);
@@ -216,27 +233,28 @@ class Fiscal390SubmissionSupport {
     commitBestEffort(declId);
 
     FiscalAeatSubmissionSupport.writeJson(response, HttpServletResponse.SC_OK,
-        FiscalAeatSubmissionSupport.resultJson(result,
-            declarationDataJson(decl, year, period, snapshot)));
+        FiscalAeatSubmissionSupport.withPreValidation(FiscalAeatSubmissionSupport.resultJson(
+            result, declarationDataJson(decl, year, period, snapshot)), validation));
   }
 
   /**
    * Runs the validation that precedes a real presentation and, when it stops the presentation,
-   * answers the request ({@link #answerStoppedByValidation}). Returns {@code true} when the
-   * presentation must not go ahead.
+   * answers the request ({@link #answerStoppedByValidation}). Returns the validation: the
+   * presentation goes ahead only when it {@code proceed()}s, and its answer reports a validation
+   * with no verdict ({@link FiscalAeatSubmissionSupport#withPreValidation}).
    */
-  private boolean stoppedByValidation(AEAT303SubmissionService service,
+  private FiscalAeatSubmissionSupport.PreSubmissionValidation validateOrAnswer(AEAT303SubmissionService service,
       FiscalAeatAttemptLog.Declaration attempted, FiscalAeatSubmissionSupport.FileToPresent file,
       FiscalDecl decl, HttpServletResponse response) throws Exception {
     FiscalAeatSubmissionSupport.PreSubmissionValidation validation =
         FiscalAeatSubmissionSupport.validateBeforeSubmission(service, owner.attemptLog, attempted,
             file);
     if (validation.proceed()) {
-      return false;
+      return validation;
     }
     answerStoppedByValidation(validation, decl, attempted.declId(), attempted.year(),
         attempted.period(), response);
-    return true;
+    return validation;
   }
 
   /**
@@ -277,8 +295,18 @@ class Fiscal390SubmissionSupport {
           failure);
       return;
     }
+    OBTL_Exception validation = FiscalDispatchErrors.findValidation(e);
+    if (validation != null) {
+      AbstractFiscalHandler.log.warn("390 submission (decl=" + declId + ") rejected: "
+          + FiscalDispatchErrors.describe(validation), e);
+      FiscalAeatSubmissionSupport.writeJson(response, FiscalDispatchErrors.SC_VALIDATION,
+          FiscalAeatSubmissionSupport.failureJson(testMode, ERR_SUBMISSION_FAILED,
+              translatedMessage(validation)));
+      return;
+    }
     AbstractFiscalHandler.log.error(
-        "Could not generate the 390 electronic file for submission (decl=" + declId + ")", e);
+        "Could not generate the 390 electronic file for submission (decl=" + declId + "): "
+            + FiscalDispatchErrors.describe(e), e);
     FiscalAeatSubmissionSupport.writeJson(response,
         HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
         FiscalAeatSubmissionSupport.failureJson(testMode, ERR_SUBMISSION_FAILED,
@@ -320,16 +348,30 @@ class Fiscal390SubmissionSupport {
   }
 
   /**
-   * The production-only guards that need no organization or AEAT service: already submitted,
-   * blocking incidents, presenter identification. Writes the error and returns {@code true} when
-   * the request was rejected. Test mode never changes the declaration, so it trips none.
+   * The guards that need no organization or AEAT service: the production-only ones (already
+   * submitted, blocking incidents — test mode never changes the declaration), then presenter
+   * identification, required in every mode: a validation run with a blank presenter was answered
+   * 200 while the SPA asks for both fields (DIR-04, ETP-5716). Writes the error and returns
+   * {@code true} when the request was rejected.
    */
-  private boolean rejectProductionPreconditions(String orgId, int year, FiscalDecl decl,
+  private boolean rejectPreconditions(String orgId, int year, FiscalDecl decl,
       boolean testMode, String presenterNif, String presenterName, HttpServletResponse response)
       throws Exception {
-    if (testMode) {
-      return false;
+    if (!testMode && rejectAlreadySubmittedOrBlocked(orgId, year, decl, response)) {
+      return true;
     }
+    if (StringUtils.isBlank(presenterNif) || StringUtils.isBlank(presenterName)) {
+      FiscalAeatSubmissionSupport.writeJson(response, HttpServletResponse.SC_BAD_REQUEST,
+          FiscalAeatSubmissionSupport.failureJson(false, ERR_MISSING_PRESENTER,
+              "presenterNif and presenterName are required"));
+      return true;
+    }
+    return false;
+  }
+
+  /** Production only: already submitted, or a blocking rule incident holds. */
+  private boolean rejectAlreadySubmittedOrBlocked(String orgId, int year, FiscalDecl decl,
+      HttpServletResponse response) throws Exception {
     String status = decl.getDeclarationStatus();
     if (status != null && FiscalDeclCrudHandler.SUBMITTED_STATUSES.contains(status)) {
       FiscalAeatSubmissionSupport.writeJson(response, HttpServletResponse.SC_CONFLICT,
@@ -344,12 +386,6 @@ class Fiscal390SubmissionSupport {
           "The declaration has blocking incidents: resolve them before submitting.");
       failure.put("incidents", Fiscal390IncidentsSupport.toJson(blocking));
       FiscalAeatSubmissionSupport.writeJson(response, HttpServletResponse.SC_CONFLICT, failure);
-      return true;
-    }
-    if (StringUtils.isBlank(presenterNif) || StringUtils.isBlank(presenterName)) {
-      FiscalAeatSubmissionSupport.writeJson(response, HttpServletResponse.SC_BAD_REQUEST,
-          FiscalAeatSubmissionSupport.failureJson(false, ERR_MISSING_PRESENTER,
-              "presenterNif and presenterName are required for a production submission"));
       return true;
     }
     return false;

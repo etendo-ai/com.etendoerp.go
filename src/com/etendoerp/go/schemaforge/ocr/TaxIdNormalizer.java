@@ -53,6 +53,19 @@ public final class TaxIdNormalizer {
   }
 
   /**
+   * The HQL/SQL expression that cleans a stored tax id the way {@link #clean} does for the characters
+   * a stored id usually carries ({@code - . / } and spaces, then upper case), to compare it with
+   * {@link #variants} in a query.
+   *
+   * @param expression the property or column holding the stored id, e.g. {@code bp.taxID}
+   * @return the cleaning expression
+   */
+  public static String cleanedExpression(String expression) {
+    return "upper(replace(replace(replace(replace(" + expression
+        + ", '-', ''), ' ', ''), '.', ''), '/', ''))";
+  }
+
+  /**
    * The id without a known VAT country prefix, only when something remains after it.
    *
    * @param clean an id already cleaned

@@ -20,16 +20,19 @@ package com.etendoerp.go.schemaforge;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.fail;
 import static org.junit.Assert.assertTrue;
 
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.commons.lang3.StringUtils;
 import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.criterion.Restrictions;
+import org.hibernate.FlushMode;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -87,7 +90,13 @@ import org.openbravo.module.remittance.utility.RemittanceStatusUtil;
  *
  * @covers com.etendoerp.go.schemaforge.FinancialAccountRemittanceSupport
  * @covers com.etendoerp.go.schemaforge.FinancialAccountHandler
+ * <p>ETP-6634: reactivating a remittance-method link on a Cash account is refused by
+ * {@link RemittanceMethodLinkObserver} during an UPDATE flush; the observer fires once, the
+ * session's flush mode is untouched and the connection still answers after {@code rollbackAndClose}.
+ *
  * @covers com.etendoerp.go.schemaforge.RemittanceSepaProvisioning
+ * @covers com.etendoerp.go.schemaforge.RemittanceMethodLinkObserver
+ * @covers com.etendoerp.go.schemaforge.MessageKeyedException
  */
 public class FinancialAccountRemittanceProvisioningIntegrationTest extends WeldBaseTest {
 
@@ -268,7 +277,56 @@ public class FinancialAccountRemittanceProvisioningIntegrationTest extends WeldB
     assertTrue("the other payment method stays active", Boolean.TRUE.equals(other.isActive()));
   }
 
+  @Test
+  public void reactivatingARemittanceLinkOnACashAccountIsRefusedOnceAndTheConnectionSurvives()
+      throws Exception {
+    FIN_FinancialAccount bank = createAccount("B", VALID_ES_IBAN);
+    FIN_FinancialAccount cash = createAccount("C", null);
+    RemittanceType type = RemittanceSepaProvisioning.findType(bank.getClient(),
+        RemittanceSepaProvisioning.SCHEME_CORE);
+    FinAccPaymentMethod link = linkOf(bank, type);
+    link.setActive(false);
+    link.setAccount(cash);
+    OBDal.getInstance().flush(); // an inactive link is never checked
+    link.setActive(true);
+    AtomicInteger asked = new AtomicInteger();
+    FlushMode before = OBDal.getInstance().getSession().getHibernateFlushMode();
+
+    try (MockedStatic<RemittanceSepaProvisioning> ignored =
+        Mockito.mockStatic(RemittanceSepaProvisioning.class, invocation -> {
+          if ("isRemittanceMethod".equals(invocation.getMethod().getName())) {
+            asked.incrementAndGet();
+          }
+          return invocation.callRealMethod();
+        })) {
+      assertEquals(RemittanceMethodLinkObserver.MSG_NOT_ALLOWED, refusalKeyOfFlush());
+      assertEquals("the observer fired once", 1, asked.get());
+      assertEquals(before, OBDal.getInstance().getSession().getHibernateFlushMode());
+    }
+
+    OBDal.getInstance().rollbackAndClose();
+    Object one = OBDal.getInstance().getSession().createNativeQuery("select 1").uniqueResult();
+    assertEquals(1, ((Number) one).intValue());
+    assertNotNull(OBDal.getInstance().get(Client.class, bank.getClient().getId()));
+  }
+
   // ---------------------------------------------------------------- helpers
+
+  /** Flushes and returns the key of the {@link MessageKeyedException} in the failure's cause chain. */
+  private static String refusalKeyOfFlush() {
+    try {
+      OBDal.getInstance().flush();
+    } catch (RuntimeException e) {
+      for (Throwable t = e; t != null; t = t.getCause()) {
+        if (t instanceof MessageKeyedException) {
+          return ((MessageKeyedException) t).getMessageKey();
+        }
+      }
+      throw e;
+    }
+    fail("expected a refusal on the flush");
+    return null;
+  }
 
   /**
    * Classic's {@code REMRemittanceProcess#getErrorResult} for one direction: the link must allow

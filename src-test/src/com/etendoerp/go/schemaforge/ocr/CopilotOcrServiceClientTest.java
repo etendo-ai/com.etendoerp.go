@@ -173,6 +173,7 @@ class CopilotOcrServiceClientTest {
     long elapsedMillis = (System.nanoTime() - started) / 1_000_000;
     assertTrue(elapsedMillis < 2500, "gave up after " + elapsedMillis + " ms");
     assertEquals("The extraction service did not answer.", e.getMessage());
+    assertTrue(e instanceof OcrTimeoutException, "a hang is told apart from an error (ETP-6615)");
   }
 
   @Test

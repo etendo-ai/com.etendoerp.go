@@ -19,7 +19,7 @@ CI also runs Sonar analysis and XML validation on pull requests.
 ## Coding Style & Naming Conventions
 Follow the existing Java style: 2-space indentation, same-line braces, descriptive `camelCase` methods and fields, and `UpperCamelCase` class names such as `NeoDefaultsService`. Keep packages under `com.etendoerp.go.*`. New Java files should preserve the license header pattern already used in `src` and `src-test`. No formatter config is committed here, so match surrounding code.
 
-For XML sourcedata, keep records sorted by ascending UUID. The workflow in `.github/workflows/xml-order-check.yml` fails PRs when ordering or referential integrity is broken.
+For XML sourcedata, keep records sorted by ascending UUID. The XML jobs of `.github/workflows/pr-guards.yml` fail PRs when ordering or referential integrity is broken.
 
 ## Testing Guidelines
 Tests are standard `*Test.java` classes, usually colocated by package path with the code they verify. The current suite uses JUnit 4-style assertions and `@Test`, with JUnit 5 runtime support and Mockito for isolated logic tests. Add or update tests for every behavior change; Sonar runs on PRs, so avoid leaving new branches untested.

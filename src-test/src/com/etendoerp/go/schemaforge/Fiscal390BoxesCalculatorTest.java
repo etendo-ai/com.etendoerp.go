@@ -58,6 +58,8 @@ public class Fiscal390BoxesCalculatorTest {
     final TaxReportParameter parameter = mock(TaxReportParameter.class);
     final List<TaxRate> taxes = new ArrayList<>();
     final Map<TaxRate, BigDecimal[]> amounts = new HashMap<>();
+    /** No tax has amounts when asked one by one, only all of them together. */
+    boolean onlyTogether;
   }
 
   private static final class FakeEngine implements Fiscal390BoxesCalculator.Engine {
@@ -110,6 +112,12 @@ public class Fiscal390BoxesCalculatorTest {
         cuota = cuota.add(a[1]);
       }
       return new BigDecimal[] { base, cuota };
+    }
+
+    @Override
+    public boolean hasAmounts(TaxReportParameter parameter, TaxRate tax) {
+      BigDecimal[] own = amounts(parameter, List.of(tax));
+      return !find(parameter).onlyTogether && (own[0].signum() != 0 || own[1].signum() != 0);
     }
   }
 
@@ -279,6 +287,72 @@ public class Fiscal390BoxesCalculatorTest {
     assertBox(r, 49, "1");
   }
 
+  /** The taxes without box of a computation, read from the warnings as the payload carries them. */
+  private static java.util.Set<String> withoutBox(FakeEngine e) {
+    org.codehaus.jettison.json.JSONArray warnings = new org.codehaus.jettison.json.JSONArray();
+    for (Map<String, String> w : Fiscal390BoxesCalculator.compute(e, inputs()).warnings) {
+      warnings.put(new org.codehaus.jettison.json.JSONObject(w));
+    }
+    return Fiscal390BoxesCalculator.taxesWithoutBox(warnings);
+  }
+
+  /**
+   * ETP-6933: only a tax with amounts at a rate without box stops the file. A zero amount, the
+   * rates with a box and a base-only element without box (classic still writes that file) do not.
+   */
+  @Test
+  public void testTaxesWithoutBoxAreOnlyTheOnesClassicAbortsOn() {
+    FakeEngine allowed = new FakeEngine();
+    Param p = allowed.add(Fiscal390BoxesCalculator.VAT_PURCHASE, "VAT_PURCHASE_NORMAL",
+        "OpInterioresBienesServiciosCorrientes", true, true);
+    tax(p, "0", "0", "0");
+    tax(p, "21", "100", "21");
+    Param baseOnly = allowed.add(Fiscal390BoxesCalculator.VOLUME_OPERATIONS, "V",
+        "OpRegEspBienesUsados", false, false);
+    tax(baseOnly, "21", "50", "0");
+    assertEquals(Collections.emptySet(), withoutBox(allowed));
+
+    FakeEngine refused = new FakeEngine();
+    p = refused.add(Fiscal390BoxesCalculator.VAT_PURCHASE, "VAT_PURCHASE_NORMAL",
+        "OpInterioresBienesServiciosCorrientes", true, true);
+    tax(p, "0", "100", "0");
+    when(p.taxes.get(0).getName()).thenReturn("Tax at 0%");
+    tax(p, "21", "100", "21");
+    assertEquals(Collections.singleton("Tax at 0%"), withoutBox(refused));
+  }
+
+  /** The {@code taxes} of the only warning of a year with three taxes at 0 %, which has no box. */
+  private static String namesOfSharedRateWithoutBox(boolean onlyTogether) {
+    FakeEngine e = new FakeEngine();
+    Param p = e.add(Fiscal390BoxesCalculator.VAT_PURCHASE, "VAT_PURCHASE_NORMAL",
+        "OpInterioresBienesServiciosCorrientes", true, true);
+    p.onlyTogether = onlyTogether;
+    tax(p, "0", "100", "0");
+    tax(p, "0", "0", "0");
+    tax(p, "0", "50", "0");
+    when(p.taxes.get(0).getName()).thenReturn("Exempt A");
+    when(p.taxes.get(1).getName()).thenReturn("Unused");
+    when(p.taxes.get(2).getName()).thenReturn("Exempt B");
+
+    List<Map<String, String>> warnings = Fiscal390BoxesCalculator.compute(e, inputs()).warnings;
+
+    assertEquals(1, warnings.size());
+    assertEquals("NO_BOX", warnings.get(0).get("code"));
+    return warnings.get(0).get("taxes");
+  }
+
+  /** Of several taxes sharing a rate without box, only those with their own amounts are named. */
+  @Test
+  public void testNoBoxNamesOnlyTheTaxesWithAmountsOfTheirOwn() {
+    assertEquals("Exempt A, Exempt B", namesOfSharedRateWithoutBox(false));
+  }
+
+  /** When none has amounts on its own, the warning names them all instead of none. */
+  @Test
+  public void testNoBoxNamesAllTheTaxesWhenTheyOnlyAddUpTogether() {
+    assertEquals("Exempt A, Unused, Exempt B", namesOfSharedRateWithoutBox(true));
+  }
+
   /** Zero-amount rates and parameters with no taxes produce no box. */
   @Test
   public void testZeroAmountsAndEmptyParametersAreSkipped() {
@@ -353,6 +427,29 @@ public class Fiscal390BoxesCalculatorTest {
     assertNull(r.boxes.get(92));
   }
 
+  /**
+   * [63] is a deduction on classic's bean (SumDeducciones / ResRegGeneral), so it reaches [64],
+   * [65] and [84]/[86] in liquidation mode, and the territory [84] too — unlike [661].
+   */
+  @Test
+  public void testInvestmentRegularizationIsADeduction() {
+    Fiscal390BoxesCalculator.Result liq = Fiscal390BoxesCalculator.compute(typicalYear(),
+        inputs("390INVESTMENT_REGULARIZATION", "-10.32", "LIQANUAL_VAT_LAW_REGULARIZATION", "10"));
+
+    assertBox(liq, 63, "-10.32");
+    assertBox(liq, 64, "73.18");  // 83.50 - 10.32
+    assertBox(liq, 65, "266.50"); // 339.68 - 73.18
+    assertBox(liq, 84, "276.50"); // 266.50 + 10
+    assertBox(liq, 86, "276.50");
+
+    Fiscal390BoxesCalculator.Result terr = Fiscal390BoxesCalculator.compute(typicalYear(),
+        inputs("COMMON_TERRITORY", "100", "390INVESTMENT_REGULARIZATION", "6.18"));
+
+    assertBox(terr, 64, "89.68");  // 83.50 + 6.18
+    assertBox(terr, 84, "250");    // 339.68 - 89.68: [63] is taken off, as on the bean
+    assertBox(terr, 92, "250");
+  }
+
   /** [85] is only printed from 0.01 up, as classic's generateLiqAnual. */
   @Test
   public void testCompensationBelowOneCentIsNotPrinted() {
@@ -386,6 +483,115 @@ public class Fiscal390BoxesCalculatorTest {
     assertBox(r, 94, "194.71");  // 159.71 + 40 - 5
     assertNull(r.boxes.get(85));
     assertNull(r.boxes.get(86));
+  }
+
+  /**
+   * [112] (2026+) is echoed and taken off the result of the active block only, as classic
+   * AEAT390Report2026 page 6: [86] = 84+659-85-112 in liquidation, [94] = 92+659-93-112 in
+   * territory mode. [84] and [92] are not touched.
+   */
+  @Test
+  public void testFuelAdvancePaymentIsTakenOffTheActiveResult() {
+    Fiscal390BoxesCalculator.Result liq = Fiscal390BoxesCalculator.compute(typicalYear(),
+        inputs("LIQANUAL_VAT_IMPORT", "40", "LIQANUAL_COMPENSATION", "100",
+            "390FUEL_ADVANCE_PAYMENT", "123.45"));
+
+    assertBox(liq, 112, "123.45");
+    assertBox(liq, 84, "256.18");  // 339.68 - 83.50
+    assertBox(liq, 86, "72.73");   // 256.18 + 40 - 100 - 123.45
+    assertNull(liq.boxes.get(94));
+
+    Fiscal390BoxesCalculator.Result terr = Fiscal390BoxesCalculator.compute(typicalYear(),
+        inputs("COMMON_TERRITORY", "100", "LIQANUAL_VAT_IMPORT", "40",
+            "COMMON_TERRITORY_COMPENSATION", "5", "390FUEL_ADVANCE_PAYMENT", "123.45"));
+
+    assertBox(terr, 112, "123.45");
+    assertBox(terr, 92, "256.18");
+    assertBox(terr, 94, "167.73"); // 256.18 + 40 - 5 - 123.45
+    assertNull(terr.boxes.get(86));
+  }
+
+  /** [112] cannot be negative (classic rejects it while writing the file). */
+  @Test
+  public void testParseInputsRejectsNegativeFuelAdvancePayment() {
+    try {
+      Fiscal390DerivedBoxes.parseInputs(Collections.singletonMap("390FUEL_ADVANCE_PAYMENT", "-1"));
+      fail("Expected IllegalArgumentException");
+    } catch (IllegalArgumentException e) {
+      assertTrue(e.getMessage().contains("390FUEL_ADVANCE_PAYMENT"));
+    }
+  }
+
+  /**
+   * A [112] larger than the active result is not clamped: [86] (liquidation) and [94]
+   * (territory) go negative, as classic AEAT390Report2026 computes them.
+   */
+  @Test
+  public void testFuelAdvancePaymentLargerThanTheResultGivesANegativeResult() {
+    Fiscal390BoxesCalculator.Result liq = Fiscal390BoxesCalculator.compute(typicalYear(),
+        inputs("LIQANUAL_VAT_IMPORT", "40", "LIQANUAL_COMPENSATION", "100",
+            "390FUEL_ADVANCE_PAYMENT", "1000"));
+
+    assertBox(liq, 112, "1000");
+    assertBox(liq, 84, "256.18");
+    assertBox(liq, 86, "-803.82");  // 256.18 + 40 - 100 - 1000
+
+    Fiscal390BoxesCalculator.Result terr = Fiscal390BoxesCalculator.compute(typicalYear(),
+        inputs("COMMON_TERRITORY", "100", "LIQANUAL_VAT_IMPORT", "40",
+            "COMMON_TERRITORY_COMPENSATION", "5", "390FUEL_ADVANCE_PAYMENT", "1000"));
+
+    assertBox(terr, 112, "1000");
+    assertBox(terr, 92, "256.18");
+    assertBox(terr, 94, "-708.82"); // 256.18 + 40 - 5 - 1000
+  }
+
+  /**
+   * A [112] of "0", "" or whitespace is accepted (not rejected) and leaves [86]/[94] as without
+   * it: "0" parses to zero and is not echoed, blank is treated as absent.
+   */
+  @Test
+  public void testZeroOrBlankFuelAdvancePaymentLeavesTheResultUnchanged() {
+    for (String raw : new String[] { "0", "", "   " }) {
+      Map<String, String> liqRaw = new LinkedHashMap<>();
+      liqRaw.put("LIQANUAL_VAT_IMPORT", "40");
+      liqRaw.put("LIQANUAL_COMPENSATION", "100");
+      liqRaw.put("390FUEL_ADVANCE_PAYMENT", raw);
+      Fiscal390BoxesCalculator.Result liq = Fiscal390BoxesCalculator.compute(typicalYear(),
+          Fiscal390DerivedBoxes.parseInputs(liqRaw));
+
+      assertBox(liq, 86, "196.18");  // 256.18 + 40 - 100
+      assertNull("[112] '" + raw + "' is not echoed", liq.boxes.get(112));
+
+      Map<String, String> terrRaw = new LinkedHashMap<>();
+      terrRaw.put("COMMON_TERRITORY", "100");
+      terrRaw.put("LIQANUAL_VAT_IMPORT", "40");
+      terrRaw.put("COMMON_TERRITORY_COMPENSATION", "5");
+      terrRaw.put("390FUEL_ADVANCE_PAYMENT", raw);
+      Fiscal390BoxesCalculator.Result terr = Fiscal390BoxesCalculator.compute(typicalYear(),
+          Fiscal390DerivedBoxes.parseInputs(terrRaw));
+
+      assertBox(terr, 94, "291.18"); // 256.18 + 40 - 5
+      assertNull("[112] '" + raw + "' is not echoed", terr.boxes.get(112));
+    }
+    assertEquals(0, Fiscal390DerivedBoxes.parseInputs(
+        Collections.singletonMap("390FUEL_ADVANCE_PAYMENT", "0"))
+        .get("390FUEL_ADVANCE_PAYMENT").signum());
+    assertFalse(Fiscal390DerivedBoxes.parseInputs(
+        Collections.singletonMap("390FUEL_ADVANCE_PAYMENT", " "))
+        .containsKey("390FUEL_ADVANCE_PAYMENT"));
+  }
+
+  /** Before the 2026 layout the model has no [112] and classic ignores it: the input is dropped. */
+  @Test
+  public void testFuelAdvancePaymentOnlyFromThe2026Layout() {
+    Map<String, BigDecimal> before = Fiscal390DerivedBoxes.dropInputsNotInExercise(
+        new HashMap<>(inputs("390FUEL_ADVANCE_PAYMENT", "10", "LIQANUAL_VAT_IMPORT", "1")), 2025);
+    assertNull(before.get("390FUEL_ADVANCE_PAYMENT"));
+    assertEquals(bd("1"), before.get("LIQANUAL_VAT_IMPORT"));
+
+    Map<String, BigDecimal> from = Fiscal390DerivedBoxes.dropInputsNotInExercise(
+        new HashMap<>(inputs("390FUEL_ADVANCE_PAYMENT", "10")), 2026);
+    assertEquals(bd("10"), from.get("390FUEL_ADVANCE_PAYMENT"));
   }
 
   /** Any positive territory percentage switches the mode; zeros do not. */

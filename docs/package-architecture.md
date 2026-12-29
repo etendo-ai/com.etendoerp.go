@@ -8,6 +8,7 @@ This document records the package boundaries introduced during the `feature/ETP-
 
 | Package | Responsibility | Change guidance |
 |---|---|---|
+| `com.etendoerp.go.attributes` | Custom fields (configurable attributes): value and definition rules, DAL event observers, the tenant write guard, the window allowlist and the list filter/sort/grid. | Feature logic stays here; shared NEO code only reaches it through generic hooks: an entity's `NeoHandler#listPage`, the CDI-discovered `NeoListContributor` (list page, `_distinct` narrowing + list-response enrichment) implemented by `CustomFieldsListContributor`, and the CDI-discovered `NeoRecordProcessGuard` (checks before a record is processed, ETP-6693) implemented by `CustomFieldsCompletionGuard`. The one direct call left in shared code is the `CustomFieldsFlag` toggle point. See `product-attributes.md`. |
 | `com.etendoerp.go.common` | Cross-surface servlet helpers such as CORS, JWT extraction, response writing, and protocol error adapters. | Keep generic HTTP/auth helpers here only when they are reusable across OAuth2, MCP, and NEO surfaces. |
 | `com.etendoerp.go.featureflags` | Backend feature-flag evaluation: the OpenFeature entry point, the provider backing it, and the vendor-neutral targeting context. | Application code must depend only on `GoFeatureFlags` and `FeatureFlagContext`; no OpenFeature type may leak outside this package. The provider is chosen in exactly one method (`GoFeatureFlags.createProvider()`) — keep provider-specific config, scheduling and failure handling inside the provider so a control-plane change stays a one-method swap. See `feature-flags-and-tenant-upgrade.md`. |
 | `com.etendoerp.go.llm` | Server-side calls to the LLM gateway (`llm.etendo.software`, LiteLLM). Today: `LlmDecider`, the Decisions API client (typed predicate/choice/score questions answered with probabilities). | Configuration and key resolution stay in `LlmConfig` (Copilot credentials, no settings of its own); callers never read the key or build HTTP requests themselves. No window-specific questions here — callers build `DecisionInput`/`DecisionQuestion`. See `llm-decisions.md`. |
@@ -72,7 +73,8 @@ The current execution classes remain in `com.etendoerp.go.schemaforge` to avoid 
 | `OAuth2ClientPolicy` | Client policy validation that does not require servlet state, including redirect URI safety/registration and scope validation. |
 | `OAuth2Utils` | Token, secret, and hashing helpers. |
 | `PublicApiKeyStore` | Persistence and role checks of the self-service API key lifecycle: the key through DAL, its tokens through SQL. |
-| `OAuth2Filter` | Servlet filter integration for OAuth2-protected requests. |
+| `OAuth2ActiveIdentity` | The one definition of an active identity for every OAuth2 token (public API keys and MCP): user, role, the user's assignment to the role, organization and tenant. Shared by the token lookup and the `client_credentials` and `refresh_token` grants; see [`public-api-key-provisioning.md`](public-api-key-provisioning.md#active-identity). |
+| `OAuth2Filter` | Servlet filter integration for OAuth2-protected requests. Logs/answers as token validation only its own token-lookup failures; a downstream client abort is DEBUG, other downstream failures are logged as such. |
 
 New OAuth2 validation rules should prefer `OAuth2ClientPolicy` when they are pure policy decisions. Endpoint parsing/rendering should prefer a support class instead of increasing `OAuth2Servlet` method count or cognitive complexity.
 
@@ -111,8 +113,8 @@ Opaque `client_credentials` tokens are accepted by NeoServlet through the existi
 end-to-end consumption check.
 
 Security edge cases covered by the contract include cross-user or cross-tenant IDs behaving as
-not-found, unknown/wildcard capabilities being rejected, and inactive/revoked credentials being
-unable to issue new tokens.
+not-found, unknown/wildcard capabilities being rejected, and inactive/revoked credentials, or
+credentials whose identity is not active, being unable to issue new tokens.
 
 ### Authorize-grant token validity policy
 
@@ -141,7 +143,7 @@ The Authorization Code + PKCE flow (the grant used by the `/authorize` consent s
 - The chosen validity is persisted on the token row (`VALIDITY_SECONDS`) so it can be reused later.
 - The token response omits `expires_in` entirely when the token never expires; otherwise `expires_in` equals the granted validity in seconds.
 
-**Refresh reuse.** A `refresh_token` grant does **not** reset the lifetime to the default: it reads the originally granted `VALIDITY_SECONDS` off the stored token and recomputes `EXPIRES_AT` from it (a `NULL`/unset stored value falls back to `DEFAULT_AUTHORIZE_VALIDITY_SECONDS`). A never-expiring token therefore stays never-expiring across refreshes, and `expires_in` is likewise omitted from the refresh response.
+**Refresh reuse.** A `refresh_token` grant does **not** reset the lifetime to the default: it reads the originally granted `VALIDITY_SECONDS` off the stored token and recomputes `EXPIRES_AT` from it (a `NULL`/unset stored value falls back to `DEFAULT_AUTHORIZE_VALIDITY_SECONDS`). A never-expiring token therefore stays never-expiring across refreshes, and `expires_in` is likewise omitted from the refresh response. The grant requires an active identity: otherwise it answers `401 invalid_grant` and writes nothing, so the stored token pair is not rotated.
 
 **Scope.** This policy applies only to the `authorization_code` (and its `refresh_token`) grant. The `client_credentials` (M2M) grant is out of scope and keeps its fixed `TOKEN_EXPIRY_SECONDS` (3600s) TTL.
 
@@ -163,7 +165,7 @@ New validity-related policy belongs with these constants and `normalizeValidityS
 - `--all-issues` produces full-project reports;
 - `--allow-dirty` is an explicit exploratory escape hatch, not the canonical path;
 - PR-only reports combine `git diff "$BASE_REF"...HEAD` with Sonar `inNewCodePeriod=true` so local reports match the Cloud PR view more closely.
-- with `--base-ref origin/<name>`, `scripts/sonar-base-branch.sh` first makes the local `<name>` match `origin/<name>`, because Sonar gets the base as a bare name and reads the local branch before origin's (ETP-6067): it fast-forwards a branch that is only behind, and stops the run on one that is checked out or has commits of its own.
+- with `--base-ref origin/<name>`, the PR-mode scan runs with `CIRCLECI=true` and without `CI`, so the scanner reads `origin/<name>` before the local `<name>` (ETP-6608; without it a stale local develop counted code already merged as new, ETP-6067). `scripts/sonar-base-branch.sh` fast-forwards a local branch that is only behind and leaves one that is checked out or has commits of its own as it is, with a note; after the scan, `--verify` fails the run when the `Merge base sha1:` the scanner logged is not `git merge-base HEAD origin/<name>`.
 
 Generated reports include both full-project and PR/new-code views:
 

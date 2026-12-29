@@ -772,6 +772,24 @@ public class NeoProcessServiceTest {
   }
 
   @Test
+  public void translateClassicResultTranslatesTheTitleToo() throws Exception {
+    OBError error = new OBError();
+    error.setType("Success");
+    error.setTitle("@Success@");
+    error.setMessage("Done");
+
+    try (MockedStatic<com.etendoerp.go.schemaforge.util.NeoMessageTranslator> tr =
+        mockStatic(com.etendoerp.go.schemaforge.util.NeoMessageTranslator.class)) {
+      tr.when(() -> com.etendoerp.go.schemaforge.util.NeoMessageTranslator
+          .safeParseTranslation(anyString())).thenAnswer(i -> "T:" + i.getArgument(0));
+
+      NeoResponse resp = NeoProcessService.translateClassicResult(error, mock(Process.class));
+
+      assertEquals("T:@Success@", resp.getBody().getString("title"));
+    }
+  }
+
+  @Test
   public void translateClassicResultWithOBErrorReturns400() throws Exception {
     OBError error = new OBError();
     error.setType("Error");

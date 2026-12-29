@@ -27,7 +27,7 @@ import com.etendoerp.go.oauth2.OAuth2Utils;
 
 /**
  * Lifecycle of the backend-managed opaque session (ETP-4575): create, resolve, rotate, refresh
- * (with replay detection) and revoke.
+ * (with replay detection) and revoke, one session or every session of an account.
  *
  * <p>Only credential <b>hashes</b> are persisted; the plaintext session/refresh tokens are returned
  * once via {@link IssuedGoSession} for the cookie and never stored. Expiry is enforced on both an
@@ -289,6 +289,43 @@ public class GoSessionService {
     }
     sessionRecord.setRevoked(true);
     store.update(sessionRecord);
+  }
+
+  /**
+   * Revoke every active session of an account, so a session opened before the change that triggered
+   * it cannot outlive it: the first proof of the account's address (ETP-6778) or a password reset
+   * (ETP-6789).
+   *
+   * <p>It runs in the caller's transaction and does not commit: the caller commits it together
+   * with that change. Once revoked, {@link #resolve} treats the session as absent and
+   * {@link #refresh} answers null and revokes the rotation family.
+   *
+   * @param accountId the {@code ETGO_ACCOUNT} id; blank revokes nothing
+   * @return how many sessions were revoked
+   */
+  public int revokeAllForAccount(String accountId) {
+    if (StringUtils.isBlank(accountId)) {
+      return 0;
+    }
+    return store.revokeAllActiveForAccount(accountId);
+  }
+
+  /**
+   * Like {@link #revokeAllForAccount} but leaves one session active (the caller's, on a password
+   * change). A blank {@code keepSessionId} revokes every session.
+   *
+   * @param accountId the {@code ETGO_ACCOUNT} id; blank revokes nothing
+   * @param keepSessionId the session id to keep
+   * @return how many sessions were revoked
+   */
+  public int revokeAllForAccountExcept(String accountId, String keepSessionId) {
+    if (StringUtils.isBlank(accountId)) {
+      return 0;
+    }
+    if (StringUtils.isBlank(keepSessionId)) {
+      return store.revokeAllActiveForAccount(accountId);
+    }
+    return store.revokeAllActiveForAccountExcept(accountId, keepSessionId);
   }
 
   private void revokeFamily(GoSessionRecord sessionRecord) {

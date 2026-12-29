@@ -31,7 +31,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.ResourceBundle;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -87,15 +89,19 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
  * @covers com.etendoerp.go.mcp.McpFieldsSection
  * @covers com.etendoerp.go.mcp.McpFieldView
  * @covers com.etendoerp.go.mcp.McpDefaultsSection
+ * @covers com.etendoerp.go.mcp.McpWindowSection
  */
 @DisplayName("MCP_CONFIG sourcedata")
 class McpConfigSourcedataTest {
 
   private static final String SOURCEDATA = "modules/com.etendoerp.go/src-db/database/sourcedata";
 
-  /** {@code <!--id-->  <MCP_CONFIG><![CDATA[ … ]]></MCP_CONFIG>}, one row at a time. */
+  /**
+   * {@code <!--id-->  <MCP_CONFIG><![CDATA[ … ]]></MCP_CONFIG>}, one row at a time. Ids are
+   * alphanumeric, not just hex: the {@code dashboard} spec row is {@code DA5HB0ARD…}.
+   */
   private static final Pattern ROW = Pattern.compile(
-      "<!--([0-9A-Fa-f]{32})-->\\s*<MCP_CONFIG><!\\[CDATA\\[(.*?)]]></MCP_CONFIG>", Pattern.DOTALL);
+      "<!--([0-9A-Za-z]{32})-->\\s*<MCP_CONFIG><!\\[CDATA\\[(.*?)]]></MCP_CONFIG>", Pattern.DOTALL);
 
   /**
    * Walk up from the working directory until the sourcedata folder appears, so the test runs the
@@ -440,6 +446,9 @@ class McpConfigSourcedataTest {
   private static final List<String> INVOICE_PAYMENT_CHILDREN = List.of(
       "0D5FAC6A352140EABD483FF77539FAEA", "1F7ACD054BF14A148B7A11CD32A8704D",
       "28A6378134714F1E8D3C0869C1C77438", "1343B4002EE14A9896594655770261ED");
+  /** sales-invoice and purchase-invoice paymentPlan (a subset of the list above). */
+  private static final Set<String> PAYMENT_PLANS = Set.of("28A6378134714F1E8D3C0869C1C77438",
+      "1343B4002EE14A9896594655770261ED");
   private static final String FA_TRANSACTION = "AF50E181A0094E439C7B46B25A9E38FC";
   private static final String FA_RECONCILIATIONS = "F904BC5EBBCA4C55BE9F62871E2AD171";
   private static final String FA_ACCOUNT = "BE3EAEED69644E56B0ECDCFE4A7E9BC1";
@@ -522,7 +531,14 @@ class McpConfigSourcedataTest {
       JSONObject verbs = payload.getJSONObject(McpVerbsSection.NAME);
       assertEveryWriteHidden(verbs, id);
       assertTrue(verbs.getString(McpVerbsSection.KEY_INSTEAD).contains("registerPayment"), id);
-      assertFalse(payload.has(McpActionsSection.NAME), id);
+      if (PAYMENT_PLANS.contains(id)) {
+        // ETP-5812: the Classic UpdatePaymentPlan process, which Classic does not display either.
+        JSONObject actions = payload.getJSONObject(McpActionsSection.NAME);
+        assertEquals(Set.of("updatePaymentPlan"),
+            setOf(actions.getJSONArray(McpActionsSection.KEY_HIDDEN)), id);
+      } else {
+        assertFalse(payload.has(McpActionsSection.NAME), id);
+      }
       assertResolvesCleanly(id);
     }
   }
@@ -564,6 +580,67 @@ class McpConfigSourcedataTest {
     assertResolvesCleanly(FA_RECONCILIATIONS);
   }
 
+  /** ETGO_SF_ENTITY of financial-account/importedBankStatements. */
+  private static final String FA_IMPORTED_BANK_STATEMENTS = "495659D935FB48EAA6E796F9ED42CAE7";
+
+  /** The actions section exactly as the MCP resolves it for the entity's row. */
+  private static McpActionsSection.View actionsViewOf(String entityId)
+      throws IOException, JSONException {
+    McpConfigSections.resetForTests();
+    McpConfigCache.invalidateAll();
+    try {
+      SFSpec spec = mock(SFSpec.class);
+      when(spec.getId()).thenReturn("spec-of-" + entityId);
+      SFEntity entity = mock(SFEntity.class);
+      when(entity.getId()).thenReturn(entityId);
+      when(entity.getETGOSFSpec()).thenReturn(spec);
+      when(entity.get(McpEntityConfig.PROPERTY_MCP_CONFIG))
+          .thenReturn(payloadOf(entityId).toString());
+      return McpActionsSection.forEntity(entity);
+    } finally {
+      McpConfigCache.invalidateAll();
+    }
+  }
+
+  /**
+   * ETP-5812: the Classic process buttons that the scheduling bundle made runnable but that have an
+   * agent route of their own are refused, each with a reason naming that route, and listed as
+   * withheld so the agent learns why.
+   */
+  @Test
+  @DisplayName("the Classic process buttons with an agent route are refused with a reason naming"
+      + " that route")
+  void classicProcessButtonsWithAnAgentRouteAreRefused() throws IOException, JSONException {
+    Map<String, String> buttonByEntity = new TreeMap<>(Map.of(
+        FA_RECONCILIATIONS, "aPRMProcessReconciliation",
+        FA_IMPORTED_BANK_STATEMENTS, "aPRMProcessBankStatement"));
+    for (String id : PAYMENT_PLANS) {
+      buttonByEntity.put(id, "updatePaymentPlan");
+    }
+    for (Map.Entry<String, String> entry : buttonByEntity.entrySet()) {
+      String id = entry.getKey();
+      String button = entry.getValue();
+      McpActionsSection.View view = actionsViewOf(id);
+      assertFalse(view.isUnusable(), id);
+      assertTrue(view.isHidden(button), id + " must refuse " + button);
+      assertEquals(Set.of(button), view.withheldActions().keySet(), id);
+      assertFalse(view.reasonOf(button).isBlank(), id + " needs a reason");
+      assertResolvesCleanly(id);
+    }
+    String reconciliation = actionsViewOf(FA_RECONCILIATIONS).reasonOf("aPRMProcessReconciliation");
+    assertTrue(reconciliation.contains("etendo_action(spec:'bank-reconciliation'"), reconciliation);
+    String statement = actionsViewOf(FA_IMPORTED_BANK_STATEMENTS)
+        .reasonOf("aPRMProcessBankStatement");
+    assertTrue(statement.contains("etendo_action(spec:'bank-statements'")
+        && statement.contains("'processStatement'")
+        && statement.contains("'reactivateStatement'"), statement);
+    for (String id : PAYMENT_PLANS) {
+      String plan = actionsViewOf(id).reasonOf("updatePaymentPlan");
+      assertTrue(plan.contains("due date") && plan.contains("payments"), plan);
+      assertFalse(plan.contains("flag"), "it is a Classic process, not a flag: " + plan);
+    }
+  }
+
   @Test
   @DisplayName("financial-account account hides every Core button and keeps its writes")
   void financialAccountHidesCoreButtonsOnly() throws IOException, JSONException {
@@ -602,6 +679,41 @@ class McpConfigSourcedataTest {
     assertResolvesCleanly(PERIOD_DOCUMENTS);
   }
 
+  private static final String GL_CONFIG_GENERAL = "C844133DB7C84AB69CC319889733C3DD";
+  private static final String GL_CONFIG_DEFAULTS = "96CFF0B7112346BB83C9FA9A5CB6E33B";
+  private static final String GL_CONFIG_DIMENSIONS = "76050C1AF3374963A36F0CDE8D3BB085";
+
+  /** The Y/N value of a verb column ({@code ISPOST}, {@code ISDELETE}…) on an ETGO_SF_ENTITY row. */
+  private static String entityFlag(String entityId, String column) throws IOException {
+    String xml = new String(Files.readAllBytes(sourcedataDir().resolve("ETGO_SF_ENTITY.xml")),
+        StandardCharsets.UTF_8);
+    Matcher matcher = Pattern.compile("<!--" + entityId + "-->\\s*<" + column
+        + "><!\\[CDATA\\[(.*?)]]></" + column + ">").matcher(xml);
+    assertTrue(matcher.find(), column + " not authored for ETGO_SF_ENTITY " + entityId);
+    return matcher.group(1);
+  }
+
+  /**
+   * ETP-6561: the General Ledger configuration is created by the initial setup and saved by the app
+   * as one aggregate (POST), so an agent cannot create it and nobody can delete a part of it. The
+   * agent's way in is etendo_update on the flat records the generic read returns.
+   */
+  @Test
+  @DisplayName("General ledger configuration: MCP create is refused pointing at etendo_update, and"
+      + " no part of it can be deleted")
+  void generalLedgerConfigurationHasNoMcpCreateAndNoDelete() throws IOException, JSONException {
+    JSONObject verbs = payloadOf(GL_CONFIG_GENERAL).getJSONObject("verbs");
+    assertFalse(verbs.getBoolean("create"));
+    assertFalse(verbs.getString("reason").isBlank(), verbs.toString());
+    assertTrue(verbs.getString("instead").contains("etendo_update"), verbs.toString());
+
+    assertEquals("N", entityFlag(GL_CONFIG_GENERAL, "ISDELETE"));
+    // The app's aggregate save is a POST: switching it off would break the UI's save.
+    assertEquals("Y", entityFlag(GL_CONFIG_GENERAL, "ISPOST"));
+    assertEquals("N", entityFlag(GL_CONFIG_DEFAULTS, "ISDELETE"));
+    assertEquals("N", entityFlag(GL_CONFIG_DIMENSIONS, "ISDELETE"));
+  }
+
   private static final String GOODS_RECEIPT_HEADER = "6102D47FD12A4162858D948885F80544";
   private static final String PURCHASE_ORDER_HEADER = "F1775FF66155444992AC0B1E38CFA3BB";
 
@@ -628,8 +740,10 @@ class McpConfigSourcedataTest {
 
     // ETP-5714 follow-up: no Etendo GO screen renders Create Lines From (Create_POLines) or Pick
     // from Receipt, so no order or quotation tab leaves them invokable
+    // ETP-6583: the purchase order also hides its PIS button, as the purchase invoice does
     assertEquals(Set.of("RM_Pickfromreceipt", "Cancelandreplace", "Confirmcancelandreplace",
-        "Create_POLines"), setOf(purchase.getJSONArray(McpActionsSection.KEY_HIDDEN)));
+        "Create_POLines", "EM_Psd2_Generate_Bank_Payment"),
+        setOf(purchase.getJSONArray(McpActionsSection.KEY_HIDDEN)));
     assertEquals(Set.of("Cancelandreplace", "Confirmcancelandreplace", "Create_POLines",
         "RM_Pickfromreceipt"), setOf(sales.getJSONArray(McpActionsSection.KEY_HIDDEN)));
     // ETP-6026: the quotation window offers no orphan-line or payment button either, so the four
@@ -742,6 +856,17 @@ class McpConfigSourcedataTest {
     }
   }
 
+  /** ETP-6398: no agent prompt says a window's preview stores nothing: the server renders it. */
+  @Test
+  @DisplayName("no agent prompt says a preview stores nothing or sends the user to the preview")
+  void promptsDoNotSendTheUserToThePreview() throws IOException {
+    String xml = new String(Files.readAllBytes(sourcedataDir().resolve("ETGO_SF_SPEC.xml")),
+        StandardCharsets.UTF_8);
+    assertFalse(xml.contains("preview stores nothing"));
+    assertFalse(xml.contains("only a send from the application"));
+    assertFalse(xml.contains("preview in the application"));
+  }
+
   /**
    * ETP-6108: the app offers no Close on an order and the pre-hook refuses it, so no order agent
    * prompt may recommend {@code documentAction CL} — the lines entities used to say "close the
@@ -780,7 +905,7 @@ class McpConfigSourcedataTest {
       assertTrue(prompt.contains("availableNow") && prompt.contains("unavailableReason"), specId);
       assertTrue(prompt.contains("costNotCalculated") && prompt.contains("retryAfterSeconds"),
           specId);
-      assertTrue(prompt.contains("costCalculationStalled") && prompt.contains("do not retry"),
+      assertTrue(prompt.contains("stalled:true") && prompt.contains("do not retry automatically"),
           specId);
     }
   }
@@ -797,7 +922,8 @@ class McpConfigSourcedataTest {
     Matcher m = Pattern.compile("<!--([0-9A-F]{32})-->\\s*<VALUE><!\\[CDATA\\[ETGO_CostCalculationStalled]]>"
         + "</VALUE>\\s*<!--\\1-->\\s*<MSGTEXT><!\\[CDATA\\[(.*?)]]>", Pattern.DOTALL).matcher(xml);
     assertTrue(m.find(), "ETGO_CostCalculationStalled");
-    assertTrue(m.group(2).contains("stalled") && m.group(2).contains("administrator"), m.group(2));
+    assertTrue(m.group(2).contains("more than 10 minutes") && m.group(2).contains("missing costs")
+        && !m.group(2).contains("will not help"), m.group(2));
   }
 
   /** The four goods-document headers: receipt, shipment, return to vendor, customer return. */
@@ -848,6 +974,35 @@ class McpConfigSourcedataTest {
       assertTrue(reason.contains("post action") && reason.contains("unpost action"), reason);
       assertTrue(setOf(actions.getJSONArray(McpActionsSection.KEY_HIDDEN)).contains("posted"),
           id + ": the posted toggle stays hidden");
+      assertResolvesCleanly(id);
+    }
+  }
+
+  /** Internal Consumption, Physical Inventory and Goods Movement headers (ETP-6406). */
+  private static final List<String> INVENTORY_HEADERS = List.of(
+      "18FDC6F8F6B04F7EA22758965290D51E", "1211A620DEB64FCEBCDB32FDE7E956CB",
+      "59B96B75153149EF993CD7FD3CE9439F");
+
+  /**
+   * ETP-6406: the inventory documents had no {@code MCP_CONFIG}, so an agent posting an Internal
+   * Consumption used the AD {@code Posted} toggle, which skips the cost pre-check and logs core's
+   * cost error ("the product product") as two ERRORs. Like the goods headers, the three hide it
+   * and the Bulk Posting button with reasons that point at {@code post} / {@code unpost}.
+   */
+  @Test
+  @DisplayName("the inventory headers hide the posted and Bulk Posting toggles")
+  void inventoryHeadersHideThePostingToggles() throws IOException, JSONException {
+    for (String id : INVENTORY_HEADERS) {
+      JSONObject actions = payloadOf(id).getJSONObject(McpActionsSection.NAME);
+      Set<String> hidden = setOf(actions.getJSONArray(McpActionsSection.KEY_HIDDEN));
+      assertTrue(hidden.contains("posted"), id + " must hide the posted button");
+      assertTrue(hidden.contains("etblkpBulkposting"), id + " must hide the Bulk Posting button");
+      JSONObject reasons = actions.getJSONObject(McpActionsSection.KEY_REASONS);
+      for (String button : List.of("posted", "etblkpBulkposting")) {
+        String reason = reasons.getString(button);
+        assertTrue(reason.contains("post action") && reason.contains("unpost action"),
+            id + ": " + button + "'s reason must name post and unpost: " + reason);
+      }
       assertResolvesCleanly(id);
     }
   }
@@ -953,6 +1108,10 @@ class McpConfigSourcedataTest {
     for (String key : List.of("RM_ReceiveMaterials", "RM_CreateInvoice")) {
       assertFalse(reasons.optString(key, "").isBlank(), "a reason for " + key);
     }
+    // ETP-5812: the button is the Classic returns invoice; a return to vendor has its own route.
+    String createInvoice = actionsViewOf(PURCHASE_ORDER_HEADER).redirectReasonOf("RM_CreateInvoice");
+    assertTrue(createInvoice.contains("createReturnInvoice")
+        && createInvoice.contains("return-to-vendor-shipment"), createInvoice);
     assertFalse(actions.optString(McpActionsSection.KEY_REDIRECT_REASON, "").isBlank());
     Set<String> declared = new PurchaseOrderHeaderHandler().actionContracts().keySet();
     assertTrue(declared.containsAll(Set.of("createGoodsReceipt", "createPurchaseInvoice")), declared
@@ -1015,7 +1174,7 @@ class McpConfigSourcedataTest {
     reasoned.addAll(hidden);
     assertEquals(reasoned, keysOf(actions.getJSONObject(McpActionsSection.KEY_REASONS)));
     assertEquals(Set.of("RM_Pickfromreceipt", "Cancelandreplace", "Confirmcancelandreplace",
-        "Create_POLines"), hidden);
+        "Create_POLines", "EM_Psd2_Generate_Bank_Payment"), hidden);
   }
 
   @Test
@@ -1349,5 +1508,73 @@ class McpConfigSourcedataTest {
     assertTrue(defaults.getJSONArray(McpDefaultsSection.KEY_CONTEXT).toString()
         .contains("\"productType\""), "product must declare productType as defaults context");
     assertTrue(McpDefaultsSection.validate(defaults).isEmpty());
+  }
+
+  private static final String SII_MONITOR_SPEC = "07F1C3678BE346C2B1FEFD0C8EDFBC52";
+  private static final String SII_CONFIG_SPEC = "848892BCB26B4B468F056B0C63D8ECF0";
+
+  /**
+   * ETP-6609: {@code etendo_discover} linked {@code sii-config} and {@code sii-monitor} to
+   * {@code /sii-config} and {@code /sii-monitor}, which the app does not serve; the app shows them
+   * in its Fiscal Configuration and Fiscal Monitor pages, which open no record by id. Each spec
+   * declares its page in a {@code window} section, whose name key must exist in both catalogs: an
+   * unresolved key is dropped at runtime, so a typo would silently bring back the AD window name.
+   */
+  @Test
+  @DisplayName("every authored window section validates and names a catalog key in en and es; "
+      + "sii-config and sii-monitor point at the fiscal pages and link no record")
+  void windowSectionsValidateAndFiscalSpecsPointAtTheirPages() throws IOException, JSONException {
+    McpConfigSections.resetForTests();
+    List<String> failures = new ArrayList<>();
+    Map<String, JSONObject> sections = new TreeMap<>();
+    for (String[] row : authoredPayloads()) {
+      JSONObject body = new JSONObject(row[1]);
+      if (!body.has(McpWindowSection.NAME)) {
+        continue;
+      }
+      JSONObject section = body.getJSONObject(McpWindowSection.NAME);
+      sections.put(row[0], section);
+      if (!row[0].startsWith("ETGO_SF_SPEC.xml#")) {
+        failures.add(row[0] + ": window is read at spec level only");
+      }
+      McpWindowSection.validate(section).forEach(p -> failures.add(row[0] + ": window: " + p));
+      String key = section.optString(McpWindowSection.KEY_NAME, null);
+      for (String language : new String[] { "en", "es" }) {
+        if (key != null && !hintsCatalog(language).containsKey(key)) {
+          failures.add(row[0] + ": window.name " + key + " missing from neo_hints_" + language);
+        }
+      }
+    }
+    assertTrue(failures.isEmpty(), "authored window sections are invalid:\n  "
+        + String.join("\n  ", failures));
+
+    for (String[] page : new String[][] { { SII_CONFIG_SPEC, "fiscal-config" },
+        { SII_MONITOR_SPEC, "fiscal-monitor" } }) {
+      JSONObject section = sections.get("ETGO_SF_SPEC.xml#" + page[0]);
+      assertEquals(page[1], section.getString(McpWindowSection.KEY_PATH));
+      assertFalse(section.getBoolean(McpWindowSection.KEY_RECORDS), page[1]);
+    }
+  }
+
+  private static ResourceBundle hintsCatalog(String language) {
+    return ResourceBundle.getBundle("com.etendoerp.go.schemaforge.messages.neo_hints",
+        new Locale(language),
+        ResourceBundle.Control.getNoFallbackControl(ResourceBundle.Control.FORMAT_PROPERTIES));
+  }
+
+  /**
+   * ETP-6110: the manual journal description has an AD default that resolves to nothing over the
+   * API, so the config states that the caller must send it.
+   */
+  @Test
+  @DisplayName("gLJournal.description is declared caller-required, with a reason")
+  void manualJournalDescriptionIsCallerRequired() throws IOException, JSONException {
+    JSONObject fields = fieldPayloadOf("9B483F7AC81A4D01938E06C19ED7DA3D")
+        .getJSONObject(McpFieldsSection.NAME);
+
+    assertTrue(fields.getBoolean("userRequired"));
+    assertFalse(fields.getString("reason").isBlank());
+    assertTrue(McpFieldsSection.validate(fields).isEmpty(),
+        String.valueOf(McpFieldsSection.validate(fields)));
   }
 }

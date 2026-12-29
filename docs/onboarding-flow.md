@@ -40,6 +40,11 @@ address field in the Company step regardless of the flag's real value. The front
 `capabilities` object from both register (password + SSO) and login (password + SSO) responses into
 `setCapabilities`, matching what session-restore already did.
 
+**ETP-6782:** registering opens no session, so a new sign-up's first session is the one the mailed
+login link opens, and `POST /sws/go/session/link` carries `capabilities` too (the register answer no
+longer does). `LoginLinkStep` forwards it to `setCapabilities`, so the flag still reaches the Company
+step of a brand-new account.
+
 Client resolution never uses the company name (ETP-5548). The classic path
 creates the client under a **provisioning name** (`ProvisioningClientName`,
 `PEND-<32 hex>`: the checkout `requestId` without hyphens for a paid attempt,
@@ -509,8 +514,6 @@ names that the import step processes. Key entries and their rationale:
 
 | Table | Reason |
 |-------|--------|
-| `C_BP_TAXCATEGORY` | Referenced by `C_TAX`; must be imported before tax records |
-| `C_TAX` / `C_TAXCATEGORY` | VAT rates required for invoicing |
 | `C_DOCTYPE` | Document types (invoice, order, etc.) — base names are always **English** |
 | `C_DOCTYPE_TRL` | Document-type translations. Added in ETP-5079: without it a tenant got 49 doc types and **zero** translations, so every document type rendered with its English base name whatever the user's language |
 | `C_PAYMENTTERM` | Payment terms required for invoicing |
@@ -521,6 +524,19 @@ A table that is NOT on this list never reaches a tenant, however much its XML
 file contains — `C_BPARTNER`, for instance, is absent, so onboarding creates no
 sample business partners at all. Editing an XML for a non-listed table changes
 nothing for a new tenant.
+
+**Tax tables are System data, not tenant data.** `C_TAX`, `C_TAXCATEGORY` and
+`C_BP_TAXCATEGORY` (the supplier/customer tax categories that select the
+withholding variants) are NOT on the list: they ship at `ad_client_id = '0'` in
+the `Spanish_Fiscal_Taxes_Go` dataset of `com.etendoerp.go.localization.es.data`
+and every tenant shares them. `C_BP_TAXCATEGORY` was imported per client until
+ETP-4177 moved the taxes to System; a System tax cannot reference a per-client
+category, so the link was lost and `C_GETTAX` proposed a `-24%R` withholding
+variant to every vendor without a category. ETP-6428 moved the 23 categories to
+System (which needs `C_BP_TaxCategory` at access level System/Client, set by the
+`com.etendoerp.go.template` config script), stopped the per-client import, and
+ships the corrective twin `R59-bp-taxcategory-*` in `etendo_schema_forge` for
+tenants created before it.
 
 **Dataset content corrected by ETP-5079.** The bundled data now ships: price
 lists named "Tarifa de venta/compra principal", both shipping `ISDEFAULT='Y'`
@@ -621,6 +637,34 @@ References from sample rows to base rows carry GOClient ids and resolve through 
 | Organization | 4 partners, 3 products, the warehouse and its locator at org `0` | Every row at the tenant's business org. A partner at `0` fails the import: `EM_Etgo_Identifier` is generated from a transactional sequence onboarding only creates for the business org |
 | Per-entity posting accounts | GOClient's `*_ACCT` rows | Provisioned by `OnboardingAccountingWiringService#provisionSampleDataPostingAccounts` from the tenant's defaults (`A_ASSET_ACCT` is imported: the wiring has no asset statement) |
 | Document sequences | Still at 1000000 / 10000000 despite documents up to 1000010 | Moved past the highest imported number, so the first real document never repeats a sample number |
+| Dates (ETP-6495) | Fixed, up to `DATE_ANCHOR` (2026-04-16) | Every date moved by the same number of days so `DATE_ANCHOR` lands on the import date; spacing and time of day are kept, `9999-*` sentinels are not moved. The dashboard widgets measure windows ending now, so fixed dates would leave them empty once they age out |
+| Calendar (ETP-6495) | Has the years its documents fall in | Before the import, `OnboardingPeriodControlService#openPeriodsCovering` ensures every year from `EARLIEST_DATE` (shifted) to the import date and opens its never-opened periods. Needed because the demo trial window runs before the sample-data import and only ensures the trial's years |
+
+**What the dashboard shows (ETP-6495).** The sample data is built so a new demo opens on a green
+dashboard in every range of the period selector (month, 30 / 90 days, year, 12 months): positive
+net result, revenue above the previous period, positive "Caja" balance and more pending collections
+than payments. Its pieces: a large collected sale on the anchor day (it covers the 207 k€ purchase
+of the same day, which a "this month" window opened on the 1st sees alone), small collected sales
+at anchor − 28/30/31/120/365/370 days so every comparison window has a smaller previous period,
+and one draft of each document (sales/purchase order, sales/purchase invoice, goods
+shipment/receipt). `OnboardingSampleDataDefinitionTest#testTheShiftedSampleDataKeepsTheDashboardGreenOnEverySignupDay`
+replays the widget windows over five years of signup days and fails if a dataset change turns any
+of them red.
+
+**Changing the sample data.** Author the documents in GOClient on a throwaway local environment
+(through the NEO API, with explicit dates no later than `DATE_ANCHOR`; the price lists start on
+2026-01-01, so an earlier sale needs explicit line prices), then `./gradlew export.sample.data
+-Dclient=GOClient -Dmodule=com.etendoerp.go`. **Never commit that export as is**: it serializes the
+whole environment, so it also carries drift unrelated to the change (extension columns of other
+modules, role access rows, scheduler state, rows the environment lacks shown as deletions). Keep
+`HEAD` and add only the new rows (minus columns the file does not have) plus the derived totals the
+new documents move (`FIN_FINANCIAL_ACCOUNT.CURRENTBALANCE`, `M_STORAGE_DETAIL.QTYONHAND` /
+`PREQTYONHAND`, `C_BPARTNER.SO_CREDITUSED`). Never take `AD_SEQUENCE.CURRENTNEXT`: sequences must
+ship unused (`OnboardingDatasetCorrectionsSampleDataTest`); the sample-data service moves them past
+the imported numbers after the import. Leave `FACT_ACCT` out and
+the new documents `POSTED='N'`, and move load-day technical dates (`CREATED`, `UPDATED`, SII /
+TicketBAI registration) to the anchor day so the shift never puts them after the import date.
+Update `DATE_ANCHOR` / `EARLIEST_DATE` if the new documents fall outside them (a test enforces it).
 
 **Idempotent.** A tenant whose `AD_REF_DATA_LOADED` already maps any GOClient business partner is
 left untouched (`Outcome.ALREADY_PRESENT`).
@@ -635,20 +679,20 @@ XML files are re-read on every provisioning.
 
 Near-instant onboarding: a background process keeps a small pool of tenants already built by the
 full chain above, and `POST /sws/go/onboarding` hands one of them to the signup instead of building
-one. **Off by default** — with flag `onboarding-tenant-pool` off (see
-`feature-flags-and-tenant-upgrade.md`) onboarding is exactly the classic path.
+one. **Always on** since ETP-6731 retired the `onboarding-tenant-pool` flag. A signup the pool
+cannot serve (a currency, country or language other than EUR / ES / es_ES, a placeholder name, or
+an empty pool) takes the classic path; a pool size of 0 keeps the pool empty.
 
 ### Configuration
 
 | Setting | Property / env | Default |
 |---|---|---|
-| switch | flag `onboarding-tenant-pool` (`etendo.go.flags.onboarding-tenant-pool` / `ETGO_FLAG_ONBOARDING_TENANT_POOL`, or the hosted control plane — Datadog / ConfigCat) | off |
 | pool size (READY tenants kept) | `etendo.go.onboarding.pool.size` / `ETGO_ONBOARDING_POOL_SIZE` | 3 (clamped 0–20) |
 | max age of a READY tenant | `etendo.go.onboarding.pool.maxAgeHours` / `ETGO_ONBOARDING_POOL_MAX_AGE_HOURS` | 168 |
 | provisioning lease | `etendo.go.onboarding.pool.leaseMinutes` / `ETGO_ONBOARDING_POOL_LEASE_MINUTES` | 60 |
 
-The switch reuses the module's OpenFeature flag stack (booleans only); the numbers are plain
-`GoRuntimeProperties`, like every other numeric runtime knob. All in `TenantPoolConfig`.
+The settings are plain `GoRuntimeProperties`, like every other numeric runtime knob. All in
+`TenantPoolConfig`.
 
 ### One chain, two callers
 
@@ -703,7 +747,7 @@ it up, running `CostingBackground` for an empty tenant.
 ### The claim
 
 `PooledTenantClaimService.claim`, first thing in `executeOnboardingProvisioning`. It answers
-`null` — classic path, transparently — when the flag is off, the request is not EUR/ES/es_ES, the
+`null` — classic path, transparently — when the request is not EUR/ES/es_ES, the
 name starts with `POOL-`, the pool is empty, or taking/personalizing the tenant fails. The servlet
 does not attempt a claim when the attempt left a half-built classic client to resume (found by its
 provisioning name, see Overview). The company name plays no part: it may match another client.
@@ -752,6 +796,18 @@ timings for the row claim, tenant personalization, and the complete claim. The s
 tenant selection and residual onboarding time through commit. These entries make pool and classic
 runs directly comparable without changing the NDJSON response or the provisioning transaction.
 
+Since ETP-6482 the post-commit steps are timed as well, each in a `finally` so a failing
+best-effort step still shows its time: `phase=initial_period_state`, `default_contact_category`,
+`complete_committed`, `subscription_period` (paid purchases only), `sample_data`,
+`remittance_setup` and `costing_schedule`, plus `phase=onboarding_total` on a successful run. They
+use the same fields as the entries above (`mode`, `correlationId`, `clientId`, `elapsedMs`) and run
+on every path that calls `runOnboarding` (HTTP, paid purchase, signup API).
+
+`POST /sws/go/onboarding` is a long-running streamed request (14-30 s is normal in production), so
+`RequestTimingFilter` compares it against its own 120 s slow-request threshold instead of the
+global 10 s one. A run beyond 120 s still logs `Slow Etendo GO request` at ERROR. See
+`docs/backend-observability.md` → *Slow request log*.
+
 ### Where `POOL-…` stays visible after a claim
 
 Until ETP-5548 the claim renamed only the client, organization and admin user, so a claimed tenant
@@ -775,8 +831,13 @@ tenant.
 The onboarding flow participates in the local-account transactional auth email
 model:
 
-- `/sws/go/register` sends `new-account` after the account commit; since ETP-6081 it carries
-  the one-time login link (see *Sign-up without a password* below).
+- `/sws/go/register` and `/sws/go/session/register` answer `202 check_email` for every
+  well-formed request and mail the case to the address's owner (ETP-6782): a new address gets
+  `new-account` after the account commit, which since ETP-6081 carries the one-time login link
+  (see *Sign-up without a password* below); an address that still owes its confirmation gets a
+  fresh `verify-email` link (at most once per 15 minutes for an anonymous caller); a confirmed
+  account gets `account-exists`, with no token; the support address gets nothing. Every send is
+  best-effort and never changes the answer.
 - `/sws/go/onboarding` sends `environment-ready` only after onboarding commits.
 - Both emails use server-generated links based on `etendo.go.app.baseUrl` or
   `ETGO_APP_BASE_URL`.
@@ -838,10 +899,26 @@ verification fields or login gates are added.
 The register form asks for name, email and, optionally, a phone. No password.
 
 - **The account.** `POST /sws/go/session/register` (and legacy `/register`) treats `password` as
-  optional. Without one the account is created with no local password, like a signup API account;
-  a password that is sent is still checked against the policy and stored, so a client that asks
-  for one keeps working. The session opened by the register call carries the onboarding on in that
-  browser (`AUTH_METHOD = 'link'` for a passwordless account).
+  optional and **never stored** (ETP-6782): every account registered here has no local password,
+  like a signup API account. A password that is sent is still checked against the policy, so the
+  `400` answers are unchanged, and it is then discarded. A stored one would let a sign-in right
+  after registering tell a new address from a taken one; both now answer `401`. Registering opens
+  no session: every well-formed request answers `202 {"status":"check_email"}`, and the mailed link
+  opens the session (`AUTH_METHOD = 'link'`). The password is created later with "Forgot
+  password?". The register screen shows "Check your inbox". The company invitation
+  (`/company-invitations/register-and-accept`) is a different endpoint and still stores one.
+- **Rate limits (ETP-6780, pentest PR291026.1 M2).** `SignupRateLimits`, in memory per node and
+  keyed on `getRemoteAddr` (the real client IP behind Tomcat's `RemoteIpValve`), is charged before
+  any lookup or mail, on both `/session/register` and legacy `/register`: **5 per 15 min per IP**
+  and **3 per hour per mailbox**, where the mailbox is the lower-cased address with the `+tag` of
+  its local part dropped (`victim+1@x` and `victim+2@x` share one budget). A call refused by its IP
+  does not spend the mailbox budget, so a blocked IP cannot keep someone else from signing up. Over
+  budget the answer
+  is `429` `{"error":{"code":"RATE_LIMITED",…}}` with `Retry-After`, identical whether or not the
+  address exists. Aliases can still each become an account: follow-up: Decide trial eligibility for
+  plus-alias email addresses. No CAPTCHA yet: follow-up: Add a CAPTCHA to the register form after a
+  threshold. The SPA shows its generic error for the 429: follow-up: Translate the RATE_LIMITED
+  error on the register and verify-email screens.
 - **The welcome mail.** `new-account` carries the **one-time login link**
   (`/onboarding?loginToken=`), valid 7 days, instead of the confirmation-only link.
   `AccountRegistrationService.issueEmailVerification` stores one token as both the confirmation
@@ -850,17 +927,125 @@ The register form asks for name, email and, optionally, a phone. No password.
     (`isEmailVerificationPending`, ETP-4798);
   - following the link (`POST /sws/go/session/link`) spends it, confirms the address and opens a
     session in any browser;
-  - an old `?verifyToken=` link keeps working, because the confirmation columns are unchanged.
+  - an old confirmation-only `?verifyToken=` link (from before ETP-6081) keeps working: its hash
+    differs from the login link, so spending the link leaves it alone.
+  - the token is single-use for **both** purposes (ETP-6791): whichever of `/session/link` and
+    `/verify-email` takes it first clears the login link and the confirmation token together, so
+    the other one then answers `LOGIN_LINK_INVALID` / `EMAIL_VERIFY_INVALID`. Only an old
+    confirmation-only `?verifyToken=` link (a token that is not also a login link) can still be
+    re-clicked and answer 200.
 - **Resend.** "Send the link again" (`/verify-email/resend`) mails a fresh login link in the
   `verify-email` message; a send that fails puts back the previous token and link, so the one
-  already in the inbox keeps working.
+  already in the inbox keeps working. Limited to **3 per 15 min per account** and **10 per 15 min
+  per IP**: beyond that, `429 RATE_LIMITED` with `Retry-After` and no new token (ETP-6780).
+- **Confirming ends the sign-up sessions (ETP-6778).** The session `register` opens carries no
+  proof of who typed the address, so the first confirmation ends it, along with everything else
+  issued before the proof. Whoever registered somebody else's address therefore does not keep
+  access when the owner confirms. Confirming revokes **every cookie session** of the account
+  (`GoSessionService.revokeAllForAccount`) and clears the **legacy token**, any **password** set
+  before the confirmation (at register, or enrolled from the sign-up session) and any pending
+  **reset token** (`EmailVerificationDalHelper.dropUnprovenCredentials`). It happens on the three
+  paths that set `EMAIL_VERIFIED`, only after the link token or the provider assertion has been
+  validated, so a wrong token signs nobody out, and in one transaction with the confirmation:
+  - `POST /session/link` (the welcome mail's button) and an SSO sign-in on a pending address open
+    their own session *after* the revocation, so the browser that confirmed stays signed in and
+    every other one is signed out;
+  - `POST /verify-email` (the older link) opens no session, so it signs out **every** browser,
+    including the one that clicked, which signs in again from the login screen;
+  - following the link again, or a login link of an account already confirmed, revokes nothing.
+
+  A browser left waiting on another device (registered on a desktop, confirmed on a phone) lands on
+  the login screen, from where "Forgot password?" is the way back. follow-up: Tell the waiting
+  browser the address was confirmed elsewhere. A password reset ends the
+  account's sessions the same way (`revokeAllForAccount`, ETP-6789).
+- **No tenant before the address is proven (ETP-6778).** Environments are matched to an account by
+  email only, and an `AD_User` can exist before its person registers (an employee a company admin
+  invited). Without a gate, a pending sign-up session could enter that tenant and mint credentials
+  that outlive any session revocation: a raw Etendo JWT (`GET /login`), OAuth2 tokens, API-key
+  clients and the MCP access they give. So while the address is pending, `GET /environments`
+  returns an empty list and `POST /session/environment` and `GET /login` answer 403
+  `EMAIL_NOT_VERIFIED`. An account that is not pending (confirmed, created by
+  `register-and-accept`, or older than ETP-4798) is unaffected. A pending account that accepts a
+  company invitation must confirm its address first; follow-up: Treat accepting a company
+  invitation as proof of the address. Credentials a pending account minted before this change
+  shipped are not revoked retroactively; ops can review the OAuth2 tokens and clients of accounts
+  still pending at deploy time.
 - **Coming back later.** The link works once. Afterwards the account signs in through "Forgot
   password?", which for an account with no password mails `set-password` and lets it create one.
+  A password set before confirming is dropped at confirmation (above), so this is also the way
+  back for an account that registered with one.
   The login screen says so under that action ("Created your account without a password?"). A
   password sign-in of a passwordless account still answers `INVALID_CREDENTIALS`, the same as a
   wrong password, so the screen does not reveal which addresses have an account.
+- **Registering does not reveal which addresses have an account (ETP-6782).** Pentest PR291026.1
+  M4: registering an address that had an account answered `400 EMAIL_ALREADY_REGISTERED` while a
+  new one answered `201` with a session, so anyone could check whether a person or company uses
+  Etendo. Now `/session/register` and the legacy `/register` give the same answer in every case:
+  - **Response.** `202 {"status":"check_email"}`, no session, no cookie, no `account` in the body.
+    A session cannot be part of the answer, because only a new address could be given one. The
+    answers that never depended on the address are unchanged (`400` for a malformed request or a
+    weak password, `429` from the rate limit, `500 REGISTER_SERVER_ERROR` when a new account
+    cannot be stored).
+  - **A new address.** The account is created and `new-account` is mailed with the login link.
+  - **An address that owes its confirmation.** `verify-email` with a fresh link, but only when the
+    link already mailed is at least 15 minutes old or expired
+    (`AccountRegistrationService.ANONYMOUS_REISSUE_COOLDOWN_SECONDS`). A new link replaces the
+    old one, so without that wait an anonymous caller could keep re-posting the address and cycle
+    the owner's link. A send that is refused or fails puts the earlier link back
+    (`issueEmailVerification`). The authenticated "send the link again" has no such wait.
+  - **A confirmed account** (or one that predates ETP-4798). `account-exists`: its button goes to
+    the sign-in screen, it names "Forgot password?" as the way in and it carries **no token**,
+    because an anonymous request must never make the server mint a credential. The greeting uses
+    the account's stored name and its language, never what the request sent. Contract throttle:
+    2 per recipient per 15 minutes, and at most one per account per 15-minute window.
+  - **The support address.** Nothing is sent and no lookup is done.
+  - **Best-effort.** A throttled, misconfigured or failing send changes nothing in the answer. A
+    welcome mail that is lost is logged at ERROR (`the new account ... has no session and no
+    mailed link`): registering opens no session any more, so that mail is the only way in, and a
+    missing `etendo.go.app.baseUrl` blocks every new sign-up.
+  - **The signup API keeps its `409`.** `/sws/go/signup/v1` sits behind an API key and keeps
+    telling `EMAIL_ALREADY_REGISTERED` by decision (see [signup-api.md](signup-api.md)).
+  - follow-up: Equalize the register response time for new and existing addresses. A new address
+    writes an account and a taken one only sends a mail, so the response time may still differ.
 - **Company invitations are unchanged.** The invitation's register screen still asks for a password
   (`RegisterStep askPassword`), because `register-and-accept` requires one.
+
+## Sign-in throttling (ETP-6781)
+
+`POST /sws/go/session` and the legacy `POST /sws/go/login` share one limiter
+(`LoginAttemptLimiter`, called from `handleCredentialLogin`) against online password guessing and
+credential stuffing (pentest PR291026.1, M3).
+
+- **Per account** (the email, trimmed and lower-cased as the account lookup does): the first 4 wrong
+  passwords answer the usual `401 INVALID_CREDENTIALS`; the 5th also starts a lock of 30 s. Each
+  failure after a lock has expired doubles it (30 s, 1 min, 2 min ... capped at 15 min). An account
+  with no failure for 1 h is forgotten; a correct password outside a lock resets the counter.
+- **Per client IP** (`getRemoteAddr()`): 20 failed or refused attempts across any accounts within
+  15 min block that IP for the rest of the window. A successful sign-in gives its slot back, so many
+  users signing in correctly behind one NAT are never blocked.
+- **Answer while locked or blocked:** `429` with code `LOGIN_RATE_LIMITED` and a `Retry-After`
+  header (seconds). The check runs before the account lookup and the password check, so the correct
+  password is refused too and no session is created. The lock ends by itself; no admin action.
+  Completing a password reset also clears the account lock (not the per-IP block).
+- **Parallel requests:** each attempt is reserved atomically before the password is checked, and
+  attempts still being verified count. A burst gets at most 5 password checks per account per lock
+  cycle and at most 20 per IP. A request refused during a lock never extends it.
+- **No account enumeration:** unknown emails and accounts without a password are counted and locked
+  exactly like real ones, so the `401`/`429` sequence does not reveal which addresses exist.
+- **Memory:** accounts are tracked under a fixed-size digest of the email, and expired entries are
+  purged during sign-ins, at most once per minute.
+- **Single node:** counters live in the JVM (same basis as the portal limiter): production runs one
+  `etendo-core` task, a restart clears them, and scaling out would make each task count on its own.
+- **Trusted proxies:** the IP limit relies on production's Tomcat `RemoteIpValve` trusting **only**
+  the known proxy addresses (CloudFront/ALB). A valve that trusted any proxy would let an attacker
+  send a new `X-Forwarded-For` on each request and dodge the IP limit; without the valve every client
+  shares the proxy address.
+- **Log:** one `WARN` line `Login throttled: scope=<account|ip> ...` each time a lock or block
+  starts (see [backend-observability.md](backend-observability.md)). Refused requests inside a lock
+  do not log.
+- **Not covered:** the sign-in screen has no message for `LOGIN_RATE_LIMITED` yet and shows its
+  generic connection error (it must ship with this change's deploy); no multi-factor authentication
+  is offered. follow-up: Offer multi-factor authentication for GO accounts
 
 ## Onboarding Draft (resume support)
 
@@ -939,7 +1124,9 @@ act on held it at 5/7 permanently.
 **Where the plan comes from.** No endpoint answers "what plan is the environment I am inside
 on". `GET /sws/go/onboarding/first-steps` and `/sws/go/me` are account-scoped and do not know
 which client the shell opened; `POST /sws/go/login` returns only a JWT and the role list. So the
-browser derives it: `GET /sws/go/environments` reports `plan` per environment (ETP-4686) and the
+browser derives it: `GET /sws/go/environments` reports `plan` per environment (ETP-4686) (and `logoUrl`, ETP-6610: a
+relative same-origin path to the company logo, JSON `null` when there is no servable logo or no
+secret, and never failing the list) and the
 session's client id is in `localStorage.sf_auth_client_id` — `useTenantPlan` matches the two. It
 uses the same predicate as the company switcher's Demo/Productivo badge, so the badge and the
 checklist length cannot disagree.

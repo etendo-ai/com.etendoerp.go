@@ -66,6 +66,8 @@ class InvoiceInboxLiveChecksTest {
   private MockedStatic<OBCurrencyUtils> currencyUtils;
   private MockedStatic<DocumentCurrencyRate> rates;
   private MockedStatic<InvoiceInboxReview> review;
+  private MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts;
+  private MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags;
   private OcrLookups lookups;
   private IncomingDocument row;
   private NativeQuery<?> countriesQuery;
@@ -73,6 +75,13 @@ class InvoiceInboxLiveChecksTest {
   @BeforeEach
   @SuppressWarnings({ "unchecked", "rawtypes" })
   void setUp() {
+    // The structured-address flag is pinned off: the real one is read from the local environment's
+    // properties (true on a dev machine), and this class asserts the legacy single-address rule.
+    accounts = mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+    accounts.when(com.etendoerp.go.common.GoAccountResolver::currentAccountEmail).thenReturn(null);
+    flags = mockStatic(com.etendoerp.go.featureflags.GoFeatureFlags.class);
+    flags.when(() -> com.etendoerp.go.featureflags.GoFeatureFlags.isEnabled(anyString(), any()))
+        .thenReturn(false);
     OBDal dal = mock(OBDal.class);
     Session session = mock(Session.class);
     countriesQuery = mock(NativeQuery.class);
@@ -80,6 +89,8 @@ class InvoiceInboxLiveChecksTest {
     when(session.createNativeQuery(anyString())).thenReturn((NativeQuery) countriesQuery);
     when(((NativeQuery) countriesQuery).list()).thenReturn(List.<Object[]>of(
         new Object[] { "C_ES", "ES", "Spain" }, new Object[] { "C_FR", "FR", "France" }));
+    com.etendoerp.go.schemaforge.ocr.PaymentMethodPoolFake.onSession(session)
+        .method("M1", "Efectivo").method("M2", "Tarjeta");
     dalStatic = mockStatic(OBDal.class);
     dalStatic.when(OBDal::getInstance).thenReturn(dal);
     currencyUtils = mockStatic(OBCurrencyUtils.class);
@@ -99,15 +110,20 @@ class InvoiceInboxLiveChecksTest {
 
   @AfterEach
   void tearDown() {
+    flags.close();
+    accounts.close();
     review.close();
     rates.close();
     currencyUtils.close();
     dalStatic.close();
   }
 
+  private static final String PAYMENT_CHOICE = ",paymentTerms:{id:'PT1',name:'Net 1',days:1},"
+      + "dueDate:'2026-11-03',paymentMethod:{id:'M1',name:'Efectivo'}";
+
   private static JSONObject document(String vendorJson, String headerExtra) throws Exception {
     return new JSONObject("{header:{vendor:" + vendorJson + ",invoiceDate:'2026-11-02'"
-        + headerExtra + "},lines:[]}");
+        + PAYMENT_CHOICE + headerExtra + "},lines:[]}");
   }
 
   private static final String LINKED_OK = "{state:'linked',id:'V1',addressState:'PRESENT'}";
@@ -153,6 +169,140 @@ class InvoiceInboxLiveChecksTest {
         new JSONObject("{state:'new',extracted:{city:'Madrid',country:'es'}}")));
     assertFalse(InvoiceInboxLiveChecks.vendorAddressUsable(
         new JSONObject("{state:'new',extracted:{city:'Oslo',country:'Norway'}}")));
+  }
+
+  @Test
+  @DisplayName("ETP-6361: the typed countryName (what the SPA patches) is the one checked, not the read country")
+  void aNewVendorsTypedCountryName() throws Exception {
+    assertTrue(InvoiceInboxLiveChecks.vendorAddressUsable(new JSONObject(
+        "{state:'new',extracted:{city:'Paris',country:'Norway',countryName:'France'}}")));
+    assertFalse(InvoiceInboxLiveChecks.vendorAddressUsable(new JSONObject(
+        "{state:'new',extracted:{city:'Paris',country:'France',countryName:'Norway'}}")));
+  }
+
+  // ------------------------------------------------------------------ ETP-6361: structured address
+
+  private static InvoiceInboxValidator.Result verdictWithFlag(boolean flag, String vendor,
+      IncomingDocument row) throws Exception {
+    try (MockedStatic<InvoiceInboxApplyVendorAddress> address =
+        mockStatic(InvoiceInboxApplyVendorAddress.class)) {
+      address.when(InvoiceInboxApplyVendorAddress::structuredEnabled).thenReturn(flag);
+      return InvoiceInboxLiveChecks.verdict(document(vendor, ""), row);
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag ON, a street, city and country are required together, and the verdict names the missing ones")
+  void structuredFlagRequiresStreetCityCountry() throws Exception {
+    InvoiceInboxValidator.Result noStreet = verdictWithFlag(true,
+        "{state:'new',extracted:{city:'Madrid',postalCode:'28001',buildingNumber:'4'}}", row);
+    assertTrue(noStreet.getMissing().contains("vendorAddress"));
+    JSONObject detail = noStreet.toJson().getJSONObject("missingDetail")
+        .getJSONObject("vendorAddress");
+    assertEquals(true, detail.getBoolean("structured"));
+    assertEquals("all", detail.getString("require"));
+    assertEquals("[\"address\"]", detail.getJSONArray("fields").toString());
+
+    InvoiceInboxValidator.Result noCity = verdictWithFlag(true,
+        "{state:'new',extracted:{address:'Calle Mayor 4'}}", row);
+    assertEquals("[\"city\"]", noCity.toJson().getJSONObject("missingDetail")
+        .getJSONObject("vendorAddress").getJSONArray("fields").toString());
+
+    InvoiceInboxValidator.Result onlyBuilding = verdictWithFlag(true,
+        "{state:'new',extracted:{buildingNumber:'4',buildingName:'Torre'}}", row);
+    assertEquals("[\"address\",\"city\"]", onlyBuilding.toJson().getJSONObject("missingDetail")
+        .getJSONObject("vendorAddress").getJSONArray("fields").toString());
+
+    InvoiceInboxValidator.Result badCountry = verdictWithFlag(true,
+        "{state:'new',extracted:{address:'Calle 1',city:'Oslo',countryName:'Norway'}}", row);
+    assertEquals("[\"countryName\"]", badCountry.toJson().getJSONObject("missingDetail")
+        .getJSONObject("vendorAddress").getJSONArray("fields").toString());
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag ON, street + city with no country prints Spain: nothing is missing and no detail is added")
+  void structuredFlagCompleteAddress() throws Exception {
+    InvoiceInboxValidator.Result verdict = verdictWithFlag(true,
+        "{state:'new',extracted:{address:'Calle Mayor 4',city:'Madrid'}}", row);
+
+    assertFalse(verdict.getMissing().contains("vendorAddress"), verdict.getMissing().toString());
+    assertFalse(verdict.toJson().has("missingDetail"));
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag OFF is unchanged at API level: postal + city is enough, a gap is the bare code with no missingDetail")
+  void flagOffKeepsTheFlatRule() throws Exception {
+    InvoiceInboxValidator.Result postalAndCity = verdictWithFlag(false,
+        "{state:'new',extracted:{postalCode:'28001',city:'Madrid'}}", row);
+    assertFalse(postalAndCity.getMissing().contains("vendorAddress"));
+
+    InvoiceInboxValidator.Result nothing = verdictWithFlag(false,
+        "{state:'new',extracted:{name:'Acme'}}", row);
+    assertTrue(nothing.getMissing().contains("vendorAddress"));
+    assertFalse(nothing.toJson().has("missingDetail"), nothing.toJson().toString());
+
+    InvoiceInboxValidator.Result badCountry = verdictWithFlag(false,
+        "{state:'new',extracted:{city:'Oslo',country:'Norway'}}", row);
+    assertTrue(badCountry.getMissing().contains("vendorAddress"));
+    assertFalse(badCountry.toJson().has("missingDetail"));
+  }
+
+  @Test
+  @DisplayName("ETP-6361: a linked vendor with a missing address keeps the code and carries no detail")
+  void linkedVendorHasNoDetail() throws Exception {
+    InvoiceInboxValidator.Result verdict = verdictWithFlag(true,
+        "{state:'linked',id:'V1',addressState:'MISSING'}", row);
+
+    assertTrue(verdict.getMissing().contains("vendorAddress"));
+    assertFalse(verdict.toJson().has("missingDetail"));
+  }
+
+  private static final String LOCATIONLESS_WITH_DRAFT = "{state:'linked',id:'V1',addressState:'MISSING',"
+      + "addressDraft:{address:'Calle 1',postalCode:'28001',city:'Madrid'}}";
+
+  private void vendorHasNoLocation(boolean organizationWritable) {
+    when(lookups.vendorAddress("V1")).thenReturn(
+        new OcrLookups.Address(OcrLookups.AddressState.MISSING, null));
+    when(lookups.vendorHasActiveLocation("V1")).thenReturn(false);
+    when(lookups.vendorOrganizationWritable("V1")).thenReturn(organizationWritable);
+  }
+
+  @Test
+  @DisplayName("ETP-6843: a locationless vendor with a complete draft lacks nothing while its organization can be written")
+  void aCompleteDraftOfAWritableOrganizationIsEnough() throws Exception {
+    vendorHasNoLocation(true);
+
+    try (MockedStatic<org.openbravo.dal.core.OBContext> context =
+        mockStatic(org.openbravo.dal.core.OBContext.class)) {
+      InvoiceInboxValidator.Result verdict = verdictWithFlag(false, LOCATIONLESS_WITH_DRAFT, row);
+
+      assertFalse(verdict.getMissing().contains("vendorAddress"), verdict.getMissing().toString());
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6843: the same vendor of an organization the user cannot write is the bare vendorAddress blocker, draft or not")
+  void aStaleDraftOfAnUnwritableOrganizationIsTheBareBlocker() throws Exception {
+    vendorHasNoLocation(false);
+
+    try (MockedStatic<org.openbravo.dal.core.OBContext> context =
+        mockStatic(org.openbravo.dal.core.OBContext.class)) {
+      InvoiceInboxValidator.Result verdict = verdictWithFlag(true, LOCATIONLESS_WITH_DRAFT, row);
+
+      assertTrue(verdict.getMissing().contains("vendorAddress"), verdict.getMissing().toString());
+      assertFalse(verdict.toJson().has("missingDetail"), verdict.toJson().toString());
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: a country stored as id:<c_country_id> is usable; an unknown marker or a bare id is not")
+  void aNewVendorsCountryAsIdMarker() throws Exception {
+    assertTrue(InvoiceInboxLiveChecks.vendorAddressUsable(new JSONObject(
+        "{state:'new',extracted:{city:'Paris',countryName:'id:C_FR'}}")));
+    assertFalse(InvoiceInboxLiveChecks.vendorAddressUsable(new JSONObject(
+        "{state:'new',extracted:{city:'Paris',countryName:'id:C_XX'}}")));
+    assertFalse(InvoiceInboxLiveChecks.vendorAddressUsable(new JSONObject(
+        "{state:'new',extracted:{city:'Paris',countryName:'C_FR'}}")));
   }
 
   @Test
@@ -216,9 +366,9 @@ class InvoiceInboxLiveChecksTest {
     rateIs(null);
 
     assertTrue(InvoiceInboxLiveChecks.extraMissing(new JSONObject(
-        "{header:{vendor:" + LINKED_OK + ",invoiceDate:null},lines:[]}"), row).isEmpty());
+        "{header:{vendor:" + LINKED_OK + ",invoiceDate:null" + PAYMENT_CHOICE + "},lines:[]}"), row).isEmpty());
     assertTrue(InvoiceInboxLiveChecks.extraMissing(new JSONObject(
-        "{header:{vendor:" + LINKED_OK + ",invoiceDate:'not a date'},lines:[]}"), row).isEmpty());
+        "{header:{vendor:" + LINKED_OK + ",invoiceDate:'not a date'" + PAYMENT_CHOICE + "},lines:[]}"), row).isEmpty());
   }
 
   @Test
@@ -268,7 +418,7 @@ class InvoiceInboxLiveChecksTest {
   }
 
   @Test
-  @DisplayName("without a stored currency it is derived with the LINKED vendor only, and the row's organization")
+  @DisplayName("without a stored currency the default is asked with the LINKED vendor only (it infers nothing), and the row's organization")
   void theDerivedCurrency() throws Exception {
     when(lookups.documentCurrency("V1", "ORG-1")).thenReturn(
         Optional.of(new DocCurrency("USD", "USD", "$", 2)));
@@ -291,5 +441,73 @@ class InvoiceInboxLiveChecksTest {
 
     review.when(() -> InvoiceInboxReview.lookupsFor(any())).thenReturn(Optional.empty());
     assertNull(InvoiceInboxLiveChecks.documentCurrencyId(new JSONObject("{}"), row, "ORG-1"));
+  }
+
+  @Test
+  @DisplayName("a printed currency the tenant does not have adds exchangeRate on its own, with no rate lookup")
+  void anUnavailablePrintedCurrencyAddsTheExchangeRateGap() throws Exception {
+    currencies("EUR", "EUR");
+    rateIs(new BigDecimal("1.08"));
+
+    assertEquals(List.of("exchangeRate"), InvoiceInboxLiveChecks.extraMissing(
+        document(LINKED_OK, ",currencyUnavailable:'CHF'"), row));
+    assertTrue(InvoiceInboxLiveChecks.extraMissing(
+        document(LINKED_OK, ",currencyUnavailable:'  '"), row).isEmpty(), "blank is not a flag");
+    assertTrue(InvoiceInboxLiveChecks.extraMissing(
+        document(LINKED_OK, ",currencyUnavailable:''"), row).isEmpty());
+  }
+
+  @Test
+  @DisplayName("a currency chosen by hand, foreign and with no rate on the date, still adds exchangeRate")
+  void aManualForeignCurrencyWithoutARateAddsTheGap() throws Exception {
+    currencies("EUR", null);
+    rateIs(null);
+
+    assertEquals(List.of("exchangeRate"), InvoiceInboxLiveChecks.extraMissing(
+        document(LINKED_OK, ",currencyId:'USD',currencySource:'manual'"), row));
+
+    rateIs(new BigDecimal("1.08"));
+    assertTrue(InvoiceInboxLiveChecks.extraMissing(
+        document(LINKED_OK, ",currencyId:'USD',currencySource:'manual'"), row).isEmpty());
+  }
+
+  // ------------------------------------------------------------------ the payment method
+
+  private static final String NO_METHOD =
+      "{header:{vendor:{state:'linked',id:'V1',addressState:'PRESENT'},invoiceDate:'2026-11-02',"
+          + "paymentTerms:{id:'PT1',name:'Net 1',days:1},dueDate:'2026-11-03',%s},lines:[]}";
+
+  @Test
+  @DisplayName("a usable method adds nothing; an empty one adds paymentMethod")
+  void anEmptyPaymentMethodAddsTheCode() throws Exception {
+    currencies("EUR", "EUR");
+
+    assertTrue(InvoiceInboxLiveChecks.extraMissing(
+        document(LINKED_OK, ""), row).isEmpty());
+    assertEquals(List.of("paymentMethod"), InvoiceInboxLiveChecks.extraMissing(
+        new JSONObject(String.format(NO_METHOD, "paymentMethod:null")), row));
+    assertEquals(List.of("paymentMethod"), InvoiceInboxLiveChecks.extraMissing(
+        new JSONObject(String.format(NO_METHOD, "x:1")), row));
+  }
+
+  @Test
+  @DisplayName("a stored method that is no longer selectable (inactive, payout N, other client) is missing")
+  void anUnusableStoredMethodAddsTheCode() throws Exception {
+    currencies("EUR", "EUR");
+
+    assertEquals(List.of("paymentMethod"), InvoiceInboxLiveChecks.extraMissing(
+        new JSONObject(String.format(NO_METHOD,
+            "paymentMethod:{id:'GONE',name:'Deactivated'},paymentMethodSource:'printed'")), row));
+  }
+
+  @Test
+  @DisplayName("the method code comes after the term and before the address and the rate")
+  void thePaymentMethodCodeComesBeforeTheAddressAndRate() throws Exception {
+    currencies("EUR", "USD");
+    rateIs(null);
+
+    assertEquals(List.of("paymentMethod", "vendorAddress", "exchangeRate"),
+        InvoiceInboxLiveChecks.extraMissing(new JSONObject(String.format(NO_METHOD,
+            "paymentMethod:null").replace("addressState:'PRESENT'", "addressState:'MISSING'")), row));
   }
 }

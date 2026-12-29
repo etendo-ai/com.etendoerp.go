@@ -17,8 +17,12 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertSame;
+
+import java.util.Map;
 
 import javax.inject.Named;
 
@@ -76,5 +80,24 @@ class NeoPrintableReadsTest {
     assertEquals(1, NeoPrintableReads.unwrapAll(new JSONObject()
         .put("response", new JSONObject().put("data", new JSONArray().put(row)))).length());
     assertEquals(0, NeoPrintableReads.unwrapAll(new JSONObject()).length());
+  }
+
+  @Test
+  void membershipIsAConstrainedListReadAndRequiresTheExactRow() throws Exception {
+    Map<String, String> query = NeoPrintableReads.membershipQuery("ORDER1");
+    assertEquals("0", query.get("_startRow"));
+    assertEquals("1", query.get("_endRow"));
+    assertFalse(query.containsKey("id"));
+    JSONArray criteria = new JSONArray(query.get("criteria"));
+    assertEquals(1, criteria.length());
+    JSONObject criterion = criteria.getJSONObject(0);
+    assertEquals("id", criterion.getString("fieldName"));
+    assertEquals("equals", criterion.getString("operator"));
+    assertEquals("ORDER1", criterion.getString("value"));
+    JSONObject row = new JSONObject().put("id", "ORDER1");
+    assertFalse(NeoPrintableReads.containsOnlyRecord(new JSONArray(), "ORDER1"));
+    assertFalse(NeoPrintableReads.containsOnlyRecord(new JSONArray().put(row), "OTHER"));
+    assertFalse(NeoPrintableReads.containsOnlyRecord(new JSONArray().put(row).put(row), "ORDER1"));
+    assertTrue(NeoPrintableReads.containsOnlyRecord(new JSONArray().put(row), "ORDER1"));
   }
 }

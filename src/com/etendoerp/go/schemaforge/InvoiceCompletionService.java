@@ -20,12 +20,14 @@ package com.etendoerp.go.schemaforge;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.List;
 
 import javax.servlet.http.HttpServletResponse;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.advpaymentmngt.ProcessInvoiceUtil;
 import org.openbravo.base.exception.OBException;
@@ -36,7 +38,6 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.database.ConnectionProvider;
 import org.openbravo.erpCommon.utility.OBError;
 import org.openbravo.model.ad.ui.Process;
-import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.service.db.DalConnectionProvider;
 
 /**
@@ -86,11 +87,16 @@ import org.openbravo.service.db.DalConnectionProvider;
  *
  * <p>Two consequences callers MUST respect:
  * <ul>
- *   <li>Any {@code Invoice} reference held across the call is <b>detached</b> afterwards. Capture
- *       the id before completing and re-read the entity from the reopened session.</li>
+ *   <li>Every entity a caller holds across the call is <b>detached</b> afterwards, on every
+ *       outcome, success or failure: the session is cleared before the process runs (ETP-6414)
+ *       and closed by it on most outcomes. Capture the ids before completing and re-read the
+ *       entities by id.</li>
  *   <li>The rollback on failure is what makes create-and-confirm all-or-nothing: creation handlers
  *       only {@code flush()}, never commit, so a failed completion reverts the header, its lines,
- *       the discount line, the line links and the document-number sequence advance together.</li>
+ *       the discount line, the line links and the document-number sequence advance together.
+ *       Since ETP-6520 that rollback is made here, explicitly, on EVERY non-success answer
+ *       (unless a batch owns the transaction): the process does not roll back by itself when a
+ *       hook refuses, and the purchase auto-matching hook has already written by then.</li>
  * </ul>
  */
 final class InvoiceCompletionService {
@@ -125,6 +131,26 @@ final class InvoiceCompletionService {
    * (ETP-6060) instead of answering it, for the creation handlers that map it themselves.
    */
   private static NeoResponse completeOrRefuse(String invoiceId, OBContext obContext) {
+    return discardUnlessCompleted(completeUnguarded(invoiceId, obContext));
+  }
+
+  /**
+   * ETP-6520: on any answer that is not a success, discards what this transaction wrote (unless a
+   * batch owns it, which rolls back the whole set itself). The completion process closes the
+   * session by itself on most failures, but NOT when a {@code ProcessInvoiceHook.preProcess}
+   * refuses, nor on the business-partner currency check that follows the hooks: there it returns
+   * without a rollback, so whatever an earlier hook wrote (the purchase auto-matching links and
+   * split lines) would otherwise stay in a transaction the REST / MCP caller never rolls back.
+   * Harmless where the process already rolled back: a rollback on a closed session is a no-op.
+   */
+  private static NeoResponse discardUnlessCompleted(NeoResponse response) {
+    if (response.getHttpStatus() != HttpServletResponse.SC_OK) {
+      NeoErrorResponses.rollbackUnlessBatchOwned();
+    }
+    return response;
+  }
+
+  private static NeoResponse completeUnguarded(String invoiceId, OBContext obContext) {
     if (StringUtils.isBlank(invoiceId)) {
       return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST,
           "Missing invoice record id for completion");
@@ -136,6 +162,10 @@ final class InvoiceCompletionService {
       // neither the Verifactu nor the TBAI ProcessInvoiceHook reads RequestContext today, so this
       // is a non-issue in practice. Revisit if a future hook needs request-scoped context.
       ConnectionProvider conn = new DalConnectionProvider(false);
+      // ETP-6414: no InvoiceTax made stale by the caller's last flush may reach the process.
+      releaseStaleSessionState();
+      // ETP-6365 KPI: the status before, read after the flush so a just-created invoice is seen.
+      String statusBefore = CurrencyConversionKpiTelemetry.statusBeforeCompletion(invoiceId);
       // ETP-4783: In Go, the Classic ETVFAC_C_INVOICE_SET_VERIFACTU callout is never triggered.
       // Copy DocType Verifactu fields to the invoice before completing so GenerateRFAfterProcessingHook
       // finds em_etvfac_inv_type / em_etvfac_verifac_desc populated (only for AR invoices; AP skipped
@@ -164,7 +194,11 @@ final class InvoiceCompletionService {
         return NeoResponse.error(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
             "Completion process configuration missing");
       }
-      return NeoProcessService.translateClassicResult(result, process);
+      NeoResponse translated = NeoProcessService.translateClassicResult(result, process);
+      // ETP-6365 KPI: the single emission point of backend_foreign_currency_invoice_completed —
+      // every NEO completion (header documentAction and create-and-complete flows) runs here once.
+      CurrencyConversionKpiTelemetry.invoiceCompleted(invoiceId, statusBefore, translated);
+      return translated;
     } catch (NeoQuotaCreateCheck.Refused refused) {
       throw refused;
     } catch (Exception e) {
@@ -199,9 +233,77 @@ final class InvoiceCompletionService {
     }
     String message = extractMessage(response);
     if (status == HttpServletResponse.SC_BAD_REQUEST) {
-      throw new OBException(message);
+      throw new CompletionRefusal(message, extractMessageKeys(response));
     }
     throw new IllegalStateException(message);
+  }
+
+  /**
+   * A business rejection of the completion: an {@link OBException} (so every existing caller keeps
+   * mapping it to a 400) that also carries the AD message keys the refusal named, e.g. {@code
+   * PeriodNotAvailable} for a document dated in a period that is not open. A caller that records the
+   * reason (the invoice inbox) stores the keys next to the translated text, so the client can
+   * translate by identity instead of by prose.
+   */
+  public static final class CompletionRefusal extends OBException {
+    private static final long serialVersionUID = 1L;
+    private final transient List<String> messageKeys;
+
+    CompletionRefusal(String message, List<String> messageKeys) {
+      super(message);
+      this.messageKeys = messageKeys;
+    }
+
+    /** The AD message keys of the refusal, in order; empty when it named none. */
+    public List<String> messageKeys() {
+      return messageKeys;
+    }
+  }
+
+  /**
+   * The AD message keys a completion response names: top level {@code messageKeys} (the shape of
+   * {@code NeoProcessService.translateClassicResult}) or the nested {@code error.messageKeys}.
+   */
+  private static List<String> extractMessageKeys(NeoResponse response) {
+    JSONObject body = response.getBody();
+    if (body == null) {
+      return List.of();
+    }
+    JSONArray keys = body.optJSONArray("messageKeys");
+    JSONObject error = body.optJSONObject("error");
+    if (keys == null && error != null) {
+      keys = error.optJSONArray("messageKeys");
+    }
+    return InvoiceInboxFailureDetail.messageKeysOf(keys);
+  }
+
+  /**
+   * ETP-6414: flushes every pending write and then empties the Hibernate first-level cache, so
+   * {@link ProcessInvoiceUtil#process} starts from what the database really holds.
+   *
+   * <p>The creation flows refresh the invoice, touch its lines and flush again before completing
+   * (the shipment flow fixes gross amounts and list prices; the return flow fixes gross amounts and
+   * links the rectified invoices). That last flush fires {@code C_INVOICELINE_TRG2} /
+   * {@code C_INVOICELINETAX_TRG}, which rewrite {@code C_InvoiceTax} under Hibernate, so the
+   * session can still hold an {@code InvoiceTax} whose row no longer exists. The process reuses
+   * that session and reloads/refreshes the invoice (its cascade {@code refresh(invoice)} after
+   * {@code C_Invoice_Post}), reaches the stale tax and fails with "No row with the given identifier
+   * exists: [InvoiceTax#...]", and the whole creation is rolled back.
+   * Same hazard, same remedy as {@code InvoiceFromOrderSupport#applyOrderDiscountToInvoice}
+   * (ETP-4015): evicting single entities is not enough, because the invoice's collections still
+   * reference them.
+   *
+   * <p>Runs BEFORE {@link #populateVerifactuFieldsFromDocType}: the flush makes the caller's writes
+   * visible to its native {@code UPDATE}, and no dirty copy of the invoice is left in the session
+   * to overwrite that update on the process's own flush. Entities a caller holds are detached after
+   * this call on every outcome, success or failure: re-read them by id. That includes the failures
+   * where the process returns without closing the session (a {@code ProcessInvoiceHook} refusal,
+   * a business partner without currency). {@code OBContext} keeps its own initialized entities.
+   */
+  private static void releaseStaleSessionState() {
+    OBDal dal = OBDal.getInstance();
+    dal.flush();
+    dal.getSession().clear();
   }
 
   /**
@@ -241,8 +343,10 @@ final class InvoiceCompletionService {
    *
    * <p>Only touches AR sales invoices where {@code em_etvfac_inv_type} is currently null.
    * Uses native SQL so the Go module compiles even when the Verifactu module is absent.
-   * After the UPDATE the invoice is evicted from the Hibernate first-level cache so that
-   * {@link ProcessInvoiceUtil} (called immediately after) reads the fresh DB values.
+   * It runs right after {@link #releaseStaleSessionState} has cleared the session, so no cached
+   * copy of the invoice exists and {@link ProcessInvoiceUtil} (called immediately after) loads the
+   * updated row from the database; the per-entity evict this method used to do is no longer
+   * needed (ETP-6414). Do not call it with a session that may hold the invoice.
    *
    * <p>Fields populated (strictly from DocType — no fallback derivation):
    * <ul>
@@ -305,11 +409,6 @@ final class InvoiceCompletionService {
         ps.setString(1, invoiceId);
         int rows = ps.executeUpdate();
         if (rows > 0) {
-          // Evict from Hibernate first-level cache so ProcessInvoiceUtil sees the updated values
-          Invoice inv = OBDal.getInstance().getSession().get(Invoice.class, invoiceId);
-          if (inv != null) {
-            OBDal.getInstance().getSession().evict(inv);
-          }
           log.debug("[INVOICE-COMPLETE] Populated Verifactu DocType fields for invoice {}", invoiceId);
         }
       }

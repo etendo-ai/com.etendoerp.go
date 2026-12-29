@@ -65,10 +65,13 @@ final class OcrVendorReview {
     }
   }
 
+  private static final String EXACT = "exact";
+
   private final OcrLookups lookups;
   private final List<JSONObject> decisions = new ArrayList<>();
   private final List<JSONObject> notices = new ArrayList<>();
   private Party effective;
+  private Party exactSuggested;
   private Address address = new Address(AddressState.UNKNOWN, null);
 
   OcrVendorReview(OcrLookups lookups) {
@@ -88,6 +91,16 @@ final class OcrVendorReview {
   /** The vendor the rest of the review is computed for: the user's, else the suggestion, else null. */
   Party effectiveVendor() {
     return effective;
+  }
+
+  /**
+   * ETP-6364: the vendor whose product memory may be applied PROVISIONALLY while no vendor was chosen:
+   * the suggestion only when it is a single vendor whose normalized name equals the printed one
+   * ({@code matchedBy: exact}). A {@code contains} suggestion, several candidates, or none give
+   * {@code null}. Also {@code null} when the user already chose a vendor.
+   */
+  Party exactSuggestedVendor() {
+    return exactSuggested;
   }
 
   /** The address of the effective vendor. */
@@ -110,6 +123,7 @@ final class OcrVendorReview {
     effective = chosen;
     if (effective == null && suggestion != null) {
       effective = suggestion.party;
+      exactSuggested = EXACT.equals(suggestion.matchedBy) ? suggestion.party : null;
     }
     decisions.add(vendorDecision(extraction, chosen, suggestion, rows));
     if (effective == null) {
@@ -126,7 +140,7 @@ final class OcrVendorReview {
         .filter(row -> OcrProductMatch.normalize(row.name()).equals(wanted))
         .collect(Collectors.toList());
     if (exact.size() == 1) {
-      return new Suggestion(exact.get(0), "exact");
+      return new Suggestion(exact.get(0), EXACT);
     }
     List<Party> few = OcrJson.filled(name) ? lookups.searchVendors(name, CONTAINS_LIMIT) : List.of();
     return few.size() == 1 ? new Suggestion(few.get(0), "contains") : null;
@@ -154,8 +168,8 @@ final class OcrVendorReview {
         : options("use_suggestion", "choose_other", "create_new"));
     decision.put("createPrefill", createPrefill(extraction));
     decision.put("afterChoosing", "Once the user has chosen or created the vendor, call this tool "
-        + "again with vendor_id: the address, duplicates and taxes are recomputed for that vendor "
-        + "without reading the document again.");
+        + "again with vendor_id: the address, duplicates, taxes and products are recomputed for that "
+        + "vendor without reading the document again.");
     return decision;
   }
 

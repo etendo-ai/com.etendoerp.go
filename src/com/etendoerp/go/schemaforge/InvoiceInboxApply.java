@@ -45,6 +45,7 @@ import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_STATE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TAX;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TAX_LABEL;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TAX_RATE;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_MANUAL;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_UNIT_PRICE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_UOM_ID;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_VALIDATION;
@@ -73,6 +74,7 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.schemaforge.data.IncomingDocument;
+import com.etendoerp.go.schemaforge.ocr.InboxTaxIdKey;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups;
 import com.etendoerp.go.schemaforge.ocr.OcrSanitizer;
 
@@ -116,6 +118,9 @@ final class InvoiceInboxApply {
   static final String CODE_REQUEST_TOO_LARGE = "request_too_large";
   static final String CODE_DOCUMENT_TOO_LARGE = "document_too_large";
   static final String CODE_INVALID_VALUE = "invalid_value";
+  static final String CODE_DUE_DATE_UNREACHABLE = "due_date_unreachable";
+  static final String CODE_PAYMENT_TERM_INSTALLMENTS = "payment_term_installments";
+  static final String CODE_PAYMENT_TERM_OUT_OF_ORG = "payment_term_out_of_org";
   static final String CODE_LINE_NOT_FOUND = "line_not_found";
   static final String CODE_TOO_MANY_LINES = "too_many_lines";
   static final String CODE_UNKNOWN_VENDOR = "unknown_vendor";
@@ -123,6 +128,14 @@ final class InvoiceInboxApply {
   static final String CODE_UNKNOWN_CATEGORY = "unknown_category";
   static final String CODE_UNKNOWN_UOM = "unknown_uom";
   static final String CODE_UNKNOWN_TAX = "unknown_tax";
+  /** The vendor's region does not exist, is inactive or cannot be read (ETP-6361). */
+  static final String CODE_UNKNOWN_REGION = "unknown_region";
+  /** The vendor's region belongs to another country than the vendor's (ETP-6361). */
+  static final String CODE_REGION_COUNTRY_MISMATCH = "region_country_mismatch";
+  /** {@code linkedVendorAddress} on a vendor that has no address to complete (ETP-6843 CP-01). */
+  static final String CODE_ADDRESS_NOT_EDITABLE = "address_not_editable";
+  static final String CODE_INVALID_CURRENCY = "invalid_currency";
+  static final String CODE_INVALID_DISCOUNT = "invalid_discount";
 
   static final String OP_SET_HEADER = "setHeader";
   static final String OP_SET_LINE = "setLine";
@@ -130,8 +143,12 @@ final class InvoiceInboxApply {
   static final String OP_REMOVE_LINE = "removeLine";
   static final String OP_SELECT_VENDOR = "selectVendor";
   static final String OP_NEW_VENDOR = "newVendor";
+  /** Edits the address a linked vendor without any location is created with (ETP-6843 CP-01). */
+  static final String OP_LINKED_VENDOR_ADDRESS = "linkedVendorAddress";
   static final String OP_SELECT_PRODUCT = "selectProduct";
   static final String OP_NEW_PRODUCT = "newProduct";
+  static final String OP_SET_CURRENCY = "setCurrency";
+  private static final String KEY_CURRENCY_ID = "currencyId";
 
   private static final String KEY_UPDATED = "updated";
   private static final String KEY_OPERATIONS = "operations";
@@ -161,18 +178,27 @@ final class InvoiceInboxApply {
 
   /** The keys the {@code newVendor.fields} patch accepts: the extracted vendor data. */
   private static final Set<String> VENDOR_FIELDS = Set.of(K_NAME, KEY_TAX_ID, "address",
-      "postalCode", "city", "countryName", "email", "phone");
+      "address2", "postalCode", "city", "countryName", "email", "phone", "buildingNumber",
+      "buildingName", "region", InboxTaxIdKey.KEY);
+
+  /** The keys the {@code linkedVendorAddress.fields} patch accepts: the address of the vendor draft. */
+  private static final Set<String> ADDRESS_FIELDS = Set.of("address", "address2", "postalCode",
+      "city", "countryName", "buildingNumber", "buildingName", "region");
 
   private static final Map<String, Set<String>> OP_KEYS = Map.of(
-      OP_SET_HEADER, Set.of(KEY_OP, K_DOCUMENT_NO, K_INVOICE_DATE),
+      OP_SET_HEADER, Set.of(KEY_OP, K_DOCUMENT_NO, K_INVOICE_DATE, K_DISCOUNT,
+          InvoiceInboxPaymentTerms.TERM_ID, InvoiceInboxPaymentTerms.DUE, InvoiceInboxPaymentTerms.NEW_DAYS,
+          InvoiceInboxPaymentMethods.METHOD_ID),
       OP_SET_LINE, Set.of(KEY_OP, K_INDEX, K_DESCRIPTION, K_QUANTITY, K_UNIT_PRICE, K_TAX_RATE,
           K_DISCOUNT, KEY_TAX_ID),
       OP_ADD_LINE, Set.of(KEY_OP),
       OP_REMOVE_LINE, Set.of(KEY_OP, K_INDEX),
       OP_SELECT_VENDOR, Set.of(KEY_OP, KEY_ID),
       OP_NEW_VENDOR, Set.of(KEY_OP, KEY_FIELDS),
+      OP_LINKED_VENDOR_ADDRESS, Set.of(KEY_OP, KEY_FIELDS),
       OP_SELECT_PRODUCT, Set.of(KEY_OP, K_INDEX, KEY_ID),
-      OP_NEW_PRODUCT, Set.of(KEY_OP, K_INDEX, K_NAME, K_CATEGORY_ID, K_UOM_ID));
+      OP_NEW_PRODUCT, Set.of(KEY_OP, K_INDEX, K_NAME, K_CATEGORY_ID, K_UOM_ID),
+      OP_SET_CURRENCY, Set.of(KEY_OP, KEY_CURRENCY_ID));
 
   private InvoiceInboxApply() {
   }
@@ -185,6 +211,11 @@ final class InvoiceInboxApply {
     Refusal(NeoResponse response) {
       super(null, null, false, false);
       this.response = response;
+    }
+
+    /** The answer this refusal stands for. */
+    NeoResponse response() {
+      return response;
     }
   }
 
@@ -320,15 +351,32 @@ final class InvoiceInboxApply {
     if (allowed.contains(KEY_ID) && !isId(op.opt(KEY_ID))) {
       throw invalidRequest();
     }
+    if (allowed.contains(KEY_CURRENCY_ID) && !isId(op.opt(KEY_CURRENCY_ID))) {
+      throw invalidRequest();
+    }
     validateOptionalIds(op);
-    if (OP_NEW_VENDOR.equals(op.optString(KEY_OP)) && op.has(KEY_FIELDS)) {
-      validateVendorFields(op.opt(KEY_FIELDS));
+    if (OP_SET_HEADER.equals(op.optString(KEY_OP))) {
+      InvoiceInboxPaymentTerms.validateShape(op);
+    }
+    validateVendorFieldsOf(op);
+  }
+
+  /** The {@code fields} of {@code newVendor} (optional) and {@code linkedVendorAddress} (required). */
+  private static void validateVendorFieldsOf(JSONObject op) {
+    String name = op.optString(KEY_OP);
+    if (OP_NEW_VENDOR.equals(name) && op.has(KEY_FIELDS)) {
+      validateVendorFields(op.opt(KEY_FIELDS), VENDOR_FIELDS);
+    }
+    if (OP_LINKED_VENDOR_ADDRESS.equals(name)) {
+      // the fields are the whole point of this operation: required, unlike newVendor's
+      validateVendorFields(op.opt(KEY_FIELDS), ADDRESS_FIELDS);
     }
   }
 
   /** The ids an operation may carry as {@code null} or as a well-formed id: tax, category, unit. */
   private static void validateOptionalIds(JSONObject op) {
-    for (String key : new String[] { KEY_TAX_ID, K_CATEGORY_ID, K_UOM_ID }) {
+    for (String key : new String[] { KEY_TAX_ID, K_CATEGORY_ID, K_UOM_ID,
+        InvoiceInboxPaymentMethods.METHOD_ID }) {
       Object value = op.opt(key);
       if (value != null && !JSONObject.NULL.equals(value) && !isId(value)) {
         throw invalidRequest();
@@ -336,13 +384,13 @@ final class InvoiceInboxApply {
     }
   }
 
-  private static void validateVendorFields(Object fields) {
+  private static void validateVendorFields(Object fields, Set<String> allowed) {
     if (!(fields instanceof JSONObject)) {
       throw invalidRequest();
     }
     Iterator<?> keys = ((JSONObject) fields).keys();
     while (keys.hasNext()) {
-      if (!VENDOR_FIELDS.contains(keys.next())) {
+      if (!allowed.contains(keys.next())) {
         throw invalidRequest();
       }
     }
@@ -352,6 +400,62 @@ final class InvoiceInboxApply {
 
   private static NeoResponse edit(IncomingDocument row, List<JSONObject> operations)
       throws JSONException {
+    Edit edit = runEdit(row, working -> {
+      for (JSONObject op : operations) {
+        run(working, op);
+      }
+    });
+    if (!edit.dirty) {
+      return InvoiceInboxReview.respond(row);
+    }
+    NeoResponse refusal = persist(edit, row, false);
+    return refusal != null ? refusal : InvoiceInboxReview.respond(row);
+  }
+
+  /** What a correction does to the working copy of a document: the body of an edit. */
+  @FunctionalInterface
+  interface Correction {
+    /**
+     * Applies the correction to the working copy.
+     *
+     * @param edit the working copy of the document
+     * @throws JSONException when the document cannot be rewritten
+     */
+    void apply(Edit edit) throws JSONException;
+  }
+
+  /** The outcome of {@link #applyCorrection}: the refusal that stopped it, and whether anything was stored. */
+  record Corrected(NeoResponse refusal, boolean changed) {
+  }
+
+  /**
+   * Applies a correction the SERVER makes (ETP-6843: the vendor or a product turned out to exist
+   * already) the way the review panel's own edits are applied: same working copy, same recompute
+   * (taxes, supplier products, duplicates, total), same verdict, status and summary columns, in the
+   * caller's transaction and on a row the caller already holds locked. Unlike a person's edit it
+   * never marks the document {@code ADJUSTED}: the person adjusted nothing. A document marked
+   * {@code READY} stays {@code READY} (and reviewed) while the corrected document still validates;
+   * it goes back to {@code PENDING_REVIEW} (or {@code ERROR}) only when the correction makes it not
+   * valid. Nothing is committed here.
+   *
+   * @param row        the locked inbox row
+   * @param correction what to do to the working copy
+   * @return the refusal when the corrected document cannot be stored, and whether anything was
+   *         stored ({@code false} when the correction changed nothing)
+   * @throws JSONException when the document cannot be rebuilt
+   */
+  static Corrected applyCorrection(IncomingDocument row, Correction correction)
+      throws JSONException {
+    Edit edit = runEdit(row, correction);
+    if (!edit.dirty) {
+      return new Corrected(null, false);
+    }
+    NeoResponse refusal = persist(edit, row, true);
+    return new Corrected(refusal, refusal == null);
+  }
+
+  /** Runs a body on the working copy in admin mode, then the recompute when it changed something. */
+  private static Edit runEdit(IncomingDocument row, Correction body) throws JSONException {
     JSONObject document = workingCopy(row);
     Optional<OcrLookups> lookups = InvoiceInboxReview.lookupsFor(row.getTargetType());
     Edit edit = new Edit(document, lookups.orElse(null), row);
@@ -360,18 +464,30 @@ final class InvoiceInboxApply {
     // filters every query by the role's readable clients and organizations.
     OBContext.setAdminMode(true);
     try {
-      for (JSONObject op : operations) {
-        run(edit, op);
-      }
+      InvoiceInboxPaymentTerms.initialize(document, row);
+      body.apply(edit);
+      // ETP-6843: the stored address of the linked vendor follows what the vendor has now
+      InvoiceInboxVendorAddressRefresh.refresh(edit);
       if (edit.dirty) {
         InvoiceInboxApplyRecompute.recompute(edit);
       }
     } finally {
       OBContext.restorePreviousMode();
     }
-    if (!edit.dirty) {
-      return InvoiceInboxReview.respond(row);
-    }
+    return edit;
+  }
+
+  /**
+   * Stores the edited document: verdict, status, {@code ADJUSTED} (only when the edit is a person's
+   * and marks), the document and the summary columns. A person's edit sends a {@code READY} document
+   * back to {@code PENDING_REVIEW}; a server correction ({@code keepReady}) does so only when the
+   * recomputed verdict is not valid.
+   *
+   * @return the refusal when the document would be too large, {@code null} once stored
+   */
+  private static NeoResponse persist(Edit edit, IncomingDocument row, boolean keepReady)
+      throws JSONException {
+    JSONObject document = edit.document;
     InvoiceInboxValidator.Result verdict = InvoiceInboxLiveChecks.verdict(document, row);
     document.put(K_VALIDATION, verdict.toJson());
     String stored = document.toString();
@@ -379,13 +495,13 @@ final class InvoiceInboxApply {
       return InvoiceInboxEditGate.refuse(413, CODE_DOCUMENT_TOO_LARGE,
           InvoiceInboxMessages.DOCUMENT_TOO_LARGE, null);
     }
-    if (STATUS_READY.equals(row.getStatus())) {
+    if (STATUS_READY.equals(row.getStatus()) && !(keepReady && verdict.isValid())) {
       // Editing a document that was marked as reviewed sends it back to the user.
       row.setStatus(PENDING_REVIEW);
       row.setReviewed(false);
     }
     InvoiceInboxStatusPolicy.applyAfterEdit(row, verdict);
-    if (edit.marked) {
+    if (!keepReady && edit.marked) {
       row.setAdjusted(true);
     }
     row.setCurrentData(stored);
@@ -393,7 +509,7 @@ final class InvoiceInboxApply {
     OBDal.getInstance().save(row);
     OBDal.getInstance().flush();
     OBDal.getInstance().refresh(row);
-    return InvoiceInboxReview.respond(row);
+    return null;
   }
 
   /**
@@ -471,7 +587,11 @@ final class InvoiceInboxApply {
   private static void run(Edit edit, JSONObject op) throws JSONException {
     switch (op.optString(KEY_OP)) {
       case OP_SET_HEADER:
+        String previousDate = text(edit.header(), K_INVOICE_DATE);
         setHeader(edit, op);
+        InvoiceInboxPaymentTerms.edit(edit, op,
+            !previousDate.equals(text(edit.header(), K_INVOICE_DATE)), false);
+        InvoiceInboxPaymentMethods.edit(edit, op);
         break;
       case OP_SET_LINE:
         setLine(edit, op);
@@ -483,18 +603,36 @@ final class InvoiceInboxApply {
         removeLine(edit, op);
         break;
       case OP_SELECT_VENDOR:
-        InvoiceInboxApplyResolution.selectVendor(edit, op);
-        break;
       case OP_NEW_VENDOR:
-        InvoiceInboxApplyResolution.newVendor(edit, op);
+        editVendor(edit, op);
+        break;
+      case OP_LINKED_VENDOR_ADDRESS:
+        InvoiceInboxApplyResolution.linkedVendorAddress(edit, op);
         break;
       case OP_SELECT_PRODUCT:
         InvoiceInboxApplyResolution.selectProduct(edit, op);
+        break;
+      case OP_SET_CURRENCY:
+        InvoiceInboxApplyResolution.setCurrency(edit, op);
         break;
       default:
         InvoiceInboxApplyResolution.newProduct(edit, op);
         break;
     }
+  }
+
+  static void editVendor(Edit edit, JSONObject op) throws JSONException {
+    JSONObject before = edit.vendor();
+    String previous = before.optString(K_STATE) + ":" + before.optString(K_ID, "");
+    if (OP_SELECT_VENDOR.equals(op.optString(KEY_OP))) {
+      InvoiceInboxApplyResolution.selectVendor(edit, op);
+    } else {
+      InvoiceInboxApplyResolution.newVendor(edit, op);
+    }
+    JSONObject after = edit.vendor();
+    String current = after.optString(K_STATE) + ":" + after.optString(K_ID, "");
+    InvoiceInboxPaymentTerms.edit(edit, op, false, !previous.equals(current));
+    InvoiceInboxPaymentMethods.onVendorChange(edit, !previous.equals(current));
   }
 
   // ── Header and lines ─────────────────────────────────────────────────────────────────────────
@@ -517,6 +655,49 @@ final class InvoiceInboxApply {
         edit.changed(InvoiceInboxAdjustedPolicy.valueEdit(true));
       }
     }
+    if (op.has(K_DISCOUNT)) {
+      setGlobalDiscount(edit, header, op.get(K_DISCOUNT));
+    }
+  }
+
+  /**
+   * The document-level discount (ETP-6361): a number from 0 to 100 inclusive, the range of the total
+   * discount of the invoice and order windows; {@code null} or zero removes it, absent equals zero.
+   * Anything else is a 422 {@value #CODE_INVALID_DISCOUNT} and nothing is stored.
+   */
+  private static void setGlobalDiscount(Edit edit, JSONObject header, Object value)
+      throws JSONException {
+    BigDecimal parsed;
+    if (JSONObject.NULL.equals(value)) {
+      parsed = BigDecimal.ZERO;
+    } else {
+      try {
+        parsed = parseNumber(value, K_DISCOUNT, null, BigDecimal.ZERO, HUNDRED, DISCOUNT_SCALE);
+      } catch (Refusal invalid) {
+        throw invalidDiscount();
+      }
+    }
+    BigDecimal stored = storedNumber(header, K_DISCOUNT, DISCOUNT_SCALE);
+    if (parsed.compareTo(stored == null ? BigDecimal.ZERO : stored) == 0) {
+      return;
+    }
+    if (parsed.signum() == 0) {
+      header.remove(K_DISCOUNT);
+    } else {
+      header.put(K_DISCOUNT, parsed.doubleValue());
+    }
+    edit.changed(InvoiceInboxAdjustedPolicy.valueEdit(true));
+  }
+
+  private static Refusal invalidDiscount() {
+    JSONObject details = InvoiceInboxEditGate.details("field", K_DISCOUNT);
+    try {
+      details.put("min", 0).put("max", 100);
+    } catch (JSONException e) {
+      throw new IllegalStateException("Could not build the error details", e);
+    }
+    return new Refusal(InvoiceInboxEditGate.refuse(422, CODE_INVALID_DISCOUNT,
+        InvoiceInboxMessages.INVALID_DISCOUNT, details));
   }
 
   private static void setLine(Edit edit, JSONObject op) throws JSONException {
@@ -684,8 +865,8 @@ final class InvoiceInboxApply {
     int index = nextIndex(lines);
     JSONObject previous = lines.length() == 0 ? null : lines.optJSONObject(lines.length() - 1);
     BigDecimal rate = previous == null ? null : storedNumber(previous, K_TAX_RATE, RATE_SCALE);
-    JSONObject line = new JSONObject().put(K_INDEX, index).put(K_DESCRIPTION, "")
-        .put(K_QUANTITY, 1).put(K_UNIT_PRICE, 0)
+    JSONObject line = new JSONObject().put(K_INDEX, index).put(K_MANUAL, true)
+        .put(K_DESCRIPTION, "").put(K_QUANTITY, 1).put(K_UNIT_PRICE, 0)
         .put(K_TAX_RATE, rate == null ? JSONObject.NULL : (Object) rate.doubleValue())
         .put(K_TAX_LABEL, "")
         .put(K_PRODUCT, new JSONObject().put(K_STATE, S_NONE).put(K_CANDIDATES, new JSONArray()))

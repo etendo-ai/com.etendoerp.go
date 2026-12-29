@@ -62,6 +62,9 @@ import com.etendoerp.go.schemaforge.util.NeoLanguage;
  * so a selector call needs no reference date. Scope: the {@code organization} the request carries
  * when the role can read it, else the session organization; the session client and System.
  * Search ({@code q}) matches the ISO code or the name (request language), case-insensitive.
+ *
+ * <p>The financial account serves its currency through the same method (ETP-6665), so it offers
+ * the same list as the document headers.
  */
 final class HeaderCurrencySelector {
 

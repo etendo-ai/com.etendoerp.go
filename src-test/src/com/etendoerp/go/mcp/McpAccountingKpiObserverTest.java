@@ -77,9 +77,8 @@ public class McpAccountingKpiObserverTest {
     return ok(text).put("isError", true);
   }
 
-  private void verifyProbe(String source, String spec, String entity, String operation) {
-    kpi.verify(() -> AccountingKpiTelemetry.enqueueFirstDocumentProbe(CLIENT, source, spec, entity,
-        operation));
+  private void verifyProbe(String source) {
+    kpi.verify(() -> AccountingKpiTelemetry.enqueueFirstDocumentProbe(CLIENT, source));
   }
 
   private void verifyNoRefusal() {
@@ -88,8 +87,7 @@ public class McpAccountingKpiObserverTest {
   }
 
   private void verifyNoProbe() {
-    kpi.verify(() -> AccountingKpiTelemetry.enqueueFirstDocumentProbe(any(), any(), any(), any(),
-        any()), never());
+    kpi.verify(() -> AccountingKpiTelemetry.enqueueFirstDocumentProbe(any(), any()), never());
   }
 
   @Test
@@ -110,32 +108,25 @@ public class McpAccountingKpiObserverTest {
   }
 
   @Test
-  public void aSuccessfulCreateQueuesTheProbeWithSourceMcpAndNoActionHint() throws Exception {
+  public void aSuccessfulCreateQueuesTheProbeWithSourceMcp() throws Exception {
     McpAccountingKpiObserver.observe(CLIENT, "etendo_create", params(null), ok("{\"id\":\"1\"}"));
 
-    verifyProbe("mcp", "sales-invoice", "header", null);
+    verifyProbe("mcp");
     verifyNoRefusal();
   }
 
   @Test
-  public void anActionArgumentBecomesTheOperation() throws Exception {
+  public void anActionToolQueuesTheProbeWithSourceMcpWhateverTheAction() throws Exception {
     McpAccountingKpiObserver.observe(CLIENT, "etendo_action", params("post"), ok("{}"));
 
-    verifyProbe("mcp", "sales-invoice", "header", "post");
+    verifyProbe("mcp");
   }
 
   @Test
-  public void anActionToolWithoutAnActionArgumentSendsNoHint() throws Exception {
-    McpAccountingKpiObserver.observe(CLIENT, "etendo_action", params(null), ok("{}"));
-
-    verifyProbe("mcp", "sales-invoice", "header", null);
-  }
-
-  @Test
-  public void anActionBatchSendsItsActionAsTheHint() throws Exception {
+  public void anActionBatchQueuesTheProbeWithSourceBatch() throws Exception {
     McpAccountingKpiObserver.observe(CLIENT, "etendo_action_batch", params("post"), ok("{}"));
 
-    verifyProbe("batch", "sales-invoice", "header", "post");
+    verifyProbe("batch");
   }
 
   @Test
@@ -173,7 +164,7 @@ public class McpAccountingKpiObserverTest {
     kpi.verify(() -> AccountingKpiTelemetry.observeRefusal(eq(CLIENT), eq("batch"),
         eq("sales-invoice"), eq("header"), eq("batch"), body.capture(), isNull()));
     assertNotNull(body.getValue());
-    verifyProbe("batch", "sales-invoice", "header", null);
+    verifyProbe("batch");
   }
 
   @Test
@@ -181,17 +172,17 @@ public class McpAccountingKpiObserverTest {
     McpAccountingKpiObserver.observe(CLIENT, "etendo_batch", params(null), ok("done"));
 
     verifyNoRefusal();
-    verifyProbe("batch", "sales-invoice", "header", null);
+    verifyProbe("batch");
   }
 
   @Test
   public void aFailureInsideTheTelemetryNeverReachesTheToolCall() throws Exception {
-    kpi.when(() -> AccountingKpiTelemetry.enqueueFirstDocumentProbe(any(), any(), any(), any(),
-        any())).thenThrow(new IllegalStateException("boom"));
+    kpi.when(() -> AccountingKpiTelemetry.enqueueFirstDocumentProbe(any(), any()))
+        .thenThrow(new IllegalStateException("boom"));
 
     McpAccountingKpiObserver.observe(CLIENT, "etendo_create", params(null), ok("{}"));
 
     // reaching this line is the contract: the exception was swallowed after the probe was attempted
-    verifyProbe("mcp", "sales-invoice", "header", null);
+    verifyProbe("mcp");
   }
 }

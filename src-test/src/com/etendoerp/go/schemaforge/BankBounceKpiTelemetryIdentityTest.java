@@ -16,6 +16,7 @@
  */
 package com.etendoerp.go.schemaforge;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.ArgumentMatchers.anyMap;
@@ -32,6 +33,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import com.etendoerp.go.schemaforge.telemetry.NeoInternalTenant;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryEvents;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryIdentity;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
@@ -49,6 +51,13 @@ class BankBounceKpiTelemetryIdentityTest {
   @AfterEach
   void tearDown() {
     BankBounceKpiTelemetry.setTelemetryService(null);
+    try {
+      java.lang.reflect.Method reset = NeoInternalTenant.class.getDeclaredMethod("resetForTests");
+      reset.setAccessible(true);
+      reset.invoke(null);
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException(e);
+    }
   }
 
   @Test
@@ -78,5 +87,47 @@ class BankBounceKpiTelemetryIdentityTest {
     assertSame(Thread.currentThread(), capturedOn.get());
     assertNotSame(Thread.currentThread(), emittedOn.get());
     assertSame(identity, seen.get());
+  }
+
+  @Test
+  void everyBounceEventCarriesTheInternalFlagOfTheTenant() throws Exception {
+    for (String event : new String[] {NeoTelemetryEvents.BACKEND_BANK_BOUNCE_PAIR_DECIDED,
+        NeoTelemetryEvents.BACKEND_BANK_BOUNCE_PAIR_RESTORED,
+        NeoTelemetryEvents.BACKEND_BANK_BOUNCE_SUGGESTIONS_APPLIED}) {
+      assertEquals(true, internalSent(event, true));
+      assertEquals(false, internalSent(event, false));
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Object internalSent(String event, boolean internal) throws Exception {
+    java.lang.reflect.Method reset = NeoInternalTenant.class.getDeclaredMethod("resetForTests");
+    reset.setAccessible(true);
+    reset.invoke(null);
+    if (internal) {
+      ((java.util.Set<String>) field("INTERNAL_TRUE")).add(CLIENT_ID);
+    } else {
+      ((java.util.Map<String, Long>) field("INTERNAL_UNTIL")).put(CLIENT_ID, Long.MAX_VALUE);
+    }
+    NeoTelemetryService service = mock(NeoTelemetryService.class);
+    BankBounceKpiTelemetry.setTelemetryService(service);
+    AtomicReference<Object> sent = new AtomicReference<>();
+    java.util.concurrent.CountDownLatch emitted = new java.util.concurrent.CountDownLatch(1);
+    doAnswer(invocation -> {
+      sent.set(((java.util.Map<String, Object>) invocation.getArgument(1)).get("internal"));
+      emitted.countDown();
+      return null;
+    }).when(service).emit(eq(event), anyMap(), eq(CLIENT_ID));
+
+    BankBounceKpiTelemetry.sendNow(event, new HashMap<String, Object>(), CLIENT_ID);
+
+    assertEquals(true, emitted.await(2, java.util.concurrent.TimeUnit.SECONDS));
+    return sent.get();
+  }
+
+  private static Object field(String name) throws Exception {
+    java.lang.reflect.Field f = NeoInternalTenant.class.getDeclaredField(name);
+    f.setAccessible(true);
+    return f.get(null);
   }
 }

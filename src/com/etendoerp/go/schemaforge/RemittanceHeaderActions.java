@@ -52,7 +52,8 @@ final class RemittanceHeaderActions {
   static boolean serves(String action) {
     return RemittanceSepaFileData.serves(action) || RemittanceFileAction.serves(action)
         || RemittanceStatusAction.serves(action) || RemittanceReturnAction.serves(action)
-        || RemittanceDueItems.serves(action) || RemittanceProcessAction.serves(action);
+        || RemittanceDueItems.serves(action) || RemittanceLineRefresh.serves(action)
+        || RemittanceProcessAction.serves(action) || RemittanceAccountPreparation.serves(action);
   }
 
   /**
@@ -77,6 +78,9 @@ final class RemittanceHeaderActions {
     if (RemittanceReturnAction.serves(action)) {
       return RemittanceReturnAction.handle(handler, context);
     }
+    if (RemittanceAccountPreparation.serves(action)) {
+      return RemittanceAccountPreparation.handle(handler, context);
+    }
     return handleDueItems(handler, context);
   }
 
@@ -92,7 +96,7 @@ final class RemittanceHeaderActions {
   static NeoResponse handleDueItems(RemittanceHeaderHandler handler, NeoContext context) {
     String action = context.getFieldName();
     boolean post = "POST".equals(context.getHttpMethod());
-    boolean write = RemittanceDueItems.isWrite(action)
+    boolean write = RemittanceDueItems.isWrite(action) || RemittanceLineRefresh.serves(action)
         || RemittanceProcessAction.serves(action);
     if (write && !post) {
       return NeoResponse.error(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
@@ -125,13 +129,17 @@ final class RemittanceHeaderActions {
       if (RemittanceDueItems.ACTION_SYNC.equals(action)) {
         return handler.syncDueItems(remittance, params);
       }
+      if (RemittanceLineRefresh.serves(action)) {
+        return handler.refreshLine(remittance, params);
+      }
       return RemittanceDueItems.ACTION_AVAILABLE.equals(action)
           ? handler.availableDueItems(remittance, params)
           : handler.selectDueItems(remittance, params);
     } catch (Exception e) {
       log.error("remittance action {} failed on {}", action, context.getRecordId(), e);
-      // syncDueItems deletes lines before the Classic run: an unexpected failure after that must
-      // not leave the deletes pending in the session (unless a batch owns the transaction).
+      // syncDueItems and refreshLine delete lines before the Classic run: an unexpected failure
+      // after that must not leave the deletes pending in the session (unless a batch owns the
+      // transaction).
       NeoErrorResponses.rollbackUnlessBatchOwned();
       return NeoResponse.error(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
           "Could not run " + action + ". Please check logs for details.");

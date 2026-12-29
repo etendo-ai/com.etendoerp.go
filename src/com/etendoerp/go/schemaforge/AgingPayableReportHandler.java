@@ -21,8 +21,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
-import javax.inject.Named;
-
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.NeoReportParam;
 
@@ -47,19 +45,15 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * contract/self-description ({@link #reportParameters()}, {@link #reportName()}, {@link
  * #reportDescription()}).
  *
- * <p>The existing {@code agingReportHandler} bean (backing {@code generate_aging_receivable})
+ * <p>{@link AgingReportHandler} (backing {@code generate_aging_receivable})
  * keeps honoring {@code recOrPay} in its request body for backward compatibility: the Schema
  * Forge SPA's {@code artifacts/aging-payable/report-contract.json} may still be deployed pointing
  * at {@code /sws/neo/aging-receivable} with {@code recOrPay: "PAYABLES"} until both repos are
  * redeployed together, since this Java module and the Schema Forge SPA ship independently.
  *
- * <p>Registered under its own {@code @Named} qualifier deliberately — {@code @Named} is not
- * {@code @Inherited}, so a subclass that relied on the parent's annotation would not be
- * resolvable by {@code WeldUtils.getInstances(NeoHandler.class)}/{@code NeoHandlerLookup} at all,
- * and must NOT be {@code @ApplicationScoped} (or any other normal scope) for the same reason —
- * see {@code docs/neo-headless-extensibility.md} §2.2.
+ * <p>Each handler binds to its own report spec and entity via {@link NeoExtension}.
  */
-@Named("agingPayableReportHandler")
+@NeoExtension(spec = "aging-payable", entity = "aging-payable")
 public class AgingPayableReportHandler extends AgingReportHandler {
 
   /**

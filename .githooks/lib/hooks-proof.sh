@@ -69,7 +69,10 @@ hooks_patchid_of_commit() {
 
 # patch-id of the currently staged diff (index vs HEAD) — the would-be commit's diff.
 hooks_patchid_staged() {
-  git diff --cached 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1; exit}'
+  # Plumbing, like hooks_patchid_of_commit: porcelain `git diff` honours user config
+  # (diff.mnemonicPrefix, diff.algorithm…), so the staged patch-id would never match the
+  # commit's and every rebase would report a stale seal.
+  git diff-index -p --cached HEAD 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1; exit}'
 }
 
 # Record that the pre-commit checks passed for the currently staged tree.

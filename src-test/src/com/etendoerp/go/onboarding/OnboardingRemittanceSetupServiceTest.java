@@ -52,7 +52,7 @@ import com.etendoerp.go.schemaforge.RemittanceSepaProvisioning;
  * Specifies the ETP-6148 onboarding step that gives a new tenant's Bank accounts the SEPA
  * remittance payment methods while the {@code sepa-remittances} flag is on for the account
  * receiving the tenant: flag off or no Bank account answers {@code false} (the caller commits
- * nothing), every Bank account found is provisioned through
+ * nothing), only Bank accounts in euros are queried (ETP-6247), every one found is provisioned through
  * {@link RemittanceSepaProvisioning#provisionAccount}, and the flag is read for that account and
  * tenant, not for the System user the onboarding runs as.
  *
@@ -148,6 +148,10 @@ class OnboardingRemittanceSetupServiceTest {
     assertTrue(bankQueryHql.contains("a.type = :bank"), bankQueryHql);
     verify(bankQuery).setNamedParameter("client", CLIENT_ID);
     verify(bankQuery).setNamedParameter("bank", "B");
+    // ETP-6247: SEPA remittances are EUR only; an account in another currency is never linked.
+    assertTrue(bankQueryHql.contains("a.currency.id = :eur"), bankQueryHql);
+    verify(bankQuery).setNamedParameter("eur", RemittanceSepaProvisioning.EUR_CURRENCY_ID);
+    assertEquals("102", RemittanceSepaProvisioning.EUR_CURRENCY_ID);
     verify(bankQuery).setFilterOnReadableClients(false);
     verify(bankQuery).setFilterOnReadableOrganization(false);
     obContextStatic.verify(() -> OBContext.setAdminMode(true));

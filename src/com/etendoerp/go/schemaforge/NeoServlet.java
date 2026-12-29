@@ -25,6 +25,7 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.ui.Tab;
 
 import com.etendoerp.go.common.MalformedJsonException;
+import com.etendoerp.go.common.NeoRequestLogContext;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.email.DocumentDownloadTokenService;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -190,6 +191,15 @@ public class NeoServlet extends HttpBaseServlet {
     }
     // ETP-6158: the language the Classic message remap answers in, fixed before any Classic call.
     String previousLanguage = NeoLanguage.captureRequestCode();
+    // ETP-6456: tell the caller which language the answer (success or error) uses; the public
+    // API gateway relays it to its clients as BCP 47. It names the language captured above: a
+    // handler that switches the OBContext language mid-request (SiiSendHandler) does not change it.
+    String requestLanguage = NeoLanguage.requestCode();
+    if (requestLanguage != null) {
+      response.setHeader("Content-Language", requestLanguage);
+    }
+    // The answer depends on Accept-Language: keep a shared cache from mixing languages.
+    response.addHeader("Vary", "Accept-Language");
     try {
       dispatchAuthenticated(request, response, method);
     } finally {
@@ -203,7 +213,19 @@ public class NeoServlet extends HttpBaseServlet {
     if (pathInfo == null) {
       return;
     }
+    // ETP-6750: what a slow line of this request says (method, spec, entity; never ids).
+    NeoSlowRequestDetail.publishRoute(request, method, pathInfo.specName, pathInfo.entityName);
 
+    // ETP-6278: the route of this request (neo_spec / neo_entity) for every log line it
+    // produces, the catch-all below included; restored on close, also when the dispatch throws.
+    try (NeoRequestLogContext.Scope routeScope = NeoRequestLogContext.route(pathInfo.specName,
+        pathInfo.entityName)) {
+      dispatchWithinRoute(pathInfo, method, request, response);
+    }
+  }
+
+  private void dispatchWithinRoute(NeoPathInfo pathInfo, String method, HttpServletRequest request,
+      HttpServletResponse response) throws IOException {
     AccountingKpiTelemetry.beginRestRequest(pathInfo.specName, pathInfo.entityName, method,
         pathInfo.actionName);
     try {
@@ -214,14 +236,16 @@ public class NeoServlet extends HttpBaseServlet {
         return null;
       });
     } catch (MalformedJsonException e) {
-      // A body or JSON parameter the client sent could not be parsed: its error, not ours.
-      sendError(response, HttpServletResponse.SC_BAD_REQUEST, "Invalid JSON body: " + e.getMessage());
+      // A body or JSON parameter the client sent could not be parsed, or was larger than the cap
+      // (ETP-4558, stable code REQUEST_TOO_LARGE): its error, not ours.
+      NeoRequestBodyParser.sendInvalidBody(this, response, e);
     } catch (Exception e) {
       // ETP-5782: classified by what the exception is (a refused access is a 403, a trigger
       // refusal a 422, a lost connection a 503…), logged once, rolled back; anything unrecognised
-      // stays a sanitized 500.
+      // stays a sanitized 500. ETP-6276: the log line names spec, entity and route kind.
+      // follow-up: Classify the NEO GET 500 once its source is logged
       writeResponse(response, NeoErrorResponses.fromException(e, method,
-          "NEO " + method + " request", null));
+          NeoErrorResponses.requestContext("NEO " + method + " request", pathInfo), null));
     } finally {
       OBContext.restorePreviousMode();
       AccountingKpiTelemetry.endRestRequest();
@@ -230,6 +254,13 @@ public class NeoServlet extends HttpBaseServlet {
 
   private void dispatch(NeoPathInfo pathInfo, String method, HttpServletRequest request,
       HttpServletResponse response) throws Exception {
+    // ETP-6712: before any route runs, so no route can hand core a list parameter whose text it
+    // would splice into the HQL.
+    String refused = findRefusedQueryParameter(request);
+    if (refused != null) {
+      writeResponse(response, NeoQueryParamGuard.refusal(refused));
+      return;
+    }
     if (builtInEndpointHandler.handle(pathInfo, method, request, response)) {
       return;
     }
@@ -319,7 +350,7 @@ public class NeoServlet extends HttpBaseServlet {
     }
     try {
       OBContext.setAdminMode(true);
-      NeoDocumentDownloadService.handle(token, response);
+      NeoDocumentDownloadService.handle(token, request.getHeader("User-Agent"), response);
     } catch (Exception e) {
       log.error("Error processing document download request", e);
       if (!response.isCommitted()) {
@@ -346,6 +377,29 @@ public class NeoServlet extends HttpBaseServlet {
     criteria.setMaxResults(1);
     List<SFEntity> results = criteria.list();
     return results.isEmpty() ? null : results.get(0);
+  }
+
+  /**
+   * ETP-6712: the first {@link NeoQueryParamGuard#GUARDED_PARAMS guarded} request parameter with
+   * a refused value. Every value of a repeated parameter is checked, not only the first one
+   * {@link #extractQueryParams} keeps.
+   *
+   * @param request the request
+   * @return the refused parameter name, or {@code null}
+   */
+  static String findRefusedQueryParameter(HttpServletRequest request) {
+    for (String name : NeoQueryParamGuard.GUARDED_PARAMS) {
+      String[] values = request.getParameterValues(name);
+      if (values == null) {
+        continue;
+      }
+      for (String value : values) {
+        if (!NeoQueryParamGuard.isAcceptableOnRequest(name, value)) {
+          return name;
+        }
+      }
+    }
+    return null;
   }
 
   Map<String, String> extractQueryParams(HttpServletRequest request) {

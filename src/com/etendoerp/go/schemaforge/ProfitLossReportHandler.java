@@ -23,7 +23,8 @@ import java.util.Optional;
 
 import javax.inject.Named;
 
-import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
+import com.etendoerp.go.schemaforge.util.GoFeature;
+import com.etendoerp.go.schemaforge.util.GoFeatureAccess;
 import com.etendoerp.go.schemaforge.util.NeoReportParam;
 import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
 
@@ -93,6 +94,9 @@ import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
 @Named("profitLossReportHandler")
 public class ProfitLossReportHandler extends AbstractAccountTreeReportHandler {
 
+  private static final String CASE_PREFIX = "CASE WHEN ";
+  private static final String CASE_SUFFIX = " THEN fa.amtacctdr - fa.amtacctcr ELSE 0 END";
+
   // -------------------------------------------------------------------------
   // Access gate
   // -------------------------------------------------------------------------
@@ -106,7 +110,7 @@ public class ProfitLossReportHandler extends AbstractAccountTreeReportHandler {
    */
   @Override
   public boolean isAccessibleForCurrentRole() {
-    return NeoAccessHelper.hasWindowAccess(ReportAccessCatalog.FINANCIAL_REPORTS_WINDOW_ID);
+    return GoFeatureAccess.hasReadAccess(GoFeature.FINANCIAL_REPORTS);
   }
 
   // -------------------------------------------------------------------------
@@ -114,8 +118,9 @@ public class ProfitLossReportHandler extends AbstractAccountTreeReportHandler {
   // -------------------------------------------------------------------------
 
   /**
-   * The shared account-tree parameters, with two P&amp;L-only changes (ETP-5850): {@code yearId}
-   * is optional when both dates are given, and {@code breakdown} adds month or quarter columns.
+   * The shared account-tree parameters, with two changes (ETP-5850): {@code yearId} is optional
+   * when both dates are given (P&amp;L only), and {@code breakdown} adds month or quarter columns
+   * (the Balance Sheet has it too since ETP-6292, as snapshots per column).
    */
   @Override
   public Optional<List<NeoReportParam>> reportParameters() {
@@ -236,16 +241,37 @@ public class ProfitLossReportHandler extends AbstractAccountTreeReportHandler {
       }
       condition.append("fa.dateacct <= :").append(toParam);
     }
-    return "CASE WHEN " + condition + " THEN fa.amtacctdr - fa.amtacctcr ELSE 0 END";
+    return CASE_PREFIX + condition + CASE_SUFFIX;
+  }
+
+  /**
+   * The {@code WHERE} date bound of {@code facts}: a line outside every period it is summed into
+   * adds 0 to both columns, so it is skipped before the aggregation instead of after (ETP-6147,
+   * mirrors ETP-6080 in the contract). {@code refCase} is {@link #buildPeriodCase}'s output when
+   * comparing, and the constant {@code "0"} otherwise.
+   */
+  private static String periodBound(String mainCase, String refCase) {
+    String bound = "(" + periodCondition(mainCase) + ")";
+    if (refCase.startsWith(CASE_PREFIX)) {
+      bound = "(" + bound + " OR (" + periodCondition(refCase) + "))";
+    }
+    return "    AND " + bound + " ";
+  }
+
+  private static String periodCondition(String caseSql) {
+    return caseSql.substring(CASE_PREFIX.length(), caseSql.length() - CASE_SUFFIX.length());
   }
 
   /**
    * One {@code facts} row per account, already aggregated — no {@code income_summary}/{@code
-   * net_income} union (see this class's javadoc), hence no outer {@code GROUP BY}.
+   * net_income} union (see this class's javadoc), hence no outer {@code GROUP BY}. Only the lines
+   * of the main (or, when comparing, the reference) period are read: see {@link #periodBound}.
    */
   @Override
   String factsCtes(String mainCase, String refCase, String orgFilter) {
-    return "facts AS ( "
+    // MATERIALIZED: with the org IN-list, an inlined facts is re-aggregated once per tree node
+    // (ETP-6147). Never drop it.
+    return "facts AS MATERIALIZED ( "
         + "  SELECT fa.account_id, "
         + "    SUM(" + mainCase + ") AS own_amt, "
         + "    SUM(" + refCase + ") AS own_amt_ref "
@@ -253,6 +279,7 @@ public class ProfitLossReportHandler extends AbstractAccountTreeReportHandler {
         + "  WHERE fa.ad_client_id = :clientId AND fa.factaccttype NOT IN ('R', 'C') "
         + orgFilter
         + "    AND fa.c_acctschema_id = :acctSchemaId "
+        + periodBound(mainCase, refCase)
         + "  GROUP BY fa.account_id "
         + ") ";
   }

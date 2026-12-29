@@ -33,6 +33,19 @@ Rejected provider passthrough shape:
 }
 ```
 
+### Server-only contracts
+
+This endpoint accepts only the document-send contracts (the subclasses of
+`DefaultDocumentSendEmailContract`). Every other registered contract, `login-alert` and
+`organization-joined` included, answers 403 `UNAUTHORIZED` here (ETP-6784) and can only be sent by
+server code through `TransactionalEmailService.send`. A new contract is server-only unless it
+extends that class.
+
+In addition, `company-invitation`, `reset-password`, `set-password`, `new-account`,
+`verify-email` and `new-account-invitee` take their link from the command, so
+`TransactionalEmailService.send` also refuses them outside `ServerEmailScope`, which
+`TransactionalAuthEmailSender` sets after building the link server side.
+
 ## Runtime Components
 
 | Component | Responsibility |
@@ -124,6 +137,15 @@ Each contract must implement these steps in order:
 
 Feature implementations should provide contracts through `EmailContractProvider`. Document contracts should inject an `EmailDocumentRecordResolver` owned by the document implementation. Do not add document-specific resolver methods to the framework package.
 
+Edge cases of `account-exists` (ETP-6782), triggered by an anonymous request:
+
+- The support account's address: nothing is sent and the account is not looked up.
+- The throttle is exceeded (2 per recipient per 15 minutes, one per account per 15-minute window): the send is dropped silently and the HTTP answer is unchanged.
+- No public app base URL is configured: no link to give, so no mail.
+- The provider fails: the failure is swallowed and the HTTP answer is unchanged.
+- The caller's name or language never reaches the mail: the greeting and language are the account's own.
+- It carries no token, so a request that triggers it cannot obtain a credential.
+
 Edge cases every contract family must cover:
 
 - The caller references a record they cannot access.
@@ -192,8 +214,9 @@ the hour — indistinguishable, from the operator's side, from the email system 
 | `etendo.go.email.throttle.maxPerUser` | `ETGO_EMAIL_THROTTLE_MAX_PER_USER` | 50 | sending operator |
 | `etendo.go.email.throttle.maxPerTenant` | `ETGO_EMAIL_THROTTLE_MAX_PER_TENANT` | 100 | client |
 | `etendo.go.email.throttle.maxPerDomain` | `ETGO_EMAIL_THROTTLE_MAX_PER_DOMAIN` | 200 | recipient domain |
+| `etendo.go.email.throttle.maxPerTenantFreeDaily` | `ETGO_EMAIL_THROTTLE_MAX_PER_TENANT_FREE_DAILY` | 30 | client, **trial tenants only**, per 24 h (ETP-6784) |
 
-All windows are one rolling hour. Set them in the Etendo root `gradle.properties`; the defaults are
+All windows are one rolling hour, except the trial daily ceiling, which is 24 hours. Set them in the Etendo root `gradle.properties`; the defaults are
 the production values, so an environment that configures nothing behaves exactly as before this
 existed.
 
@@ -209,6 +232,37 @@ Two behaviours worth knowing:
 - **A malformed override is ignored**, with a warning logged. This is deliberate: `EmailThrottleRule`
   clamps with `Math.max(1, maxAttempts)`, so a typo parsing as `0` would silently mean *one* email
   per hour — a far worse failure than the limit staying where it was.
+
+### Trial tenants: recipients restricted to the document's contacts (ETP-6784)
+
+A trial tenant is one whose `TenantPlanService.resolvePlan` is `free`. Its document emails leave
+Etendo's sender, so the document-send family limits where they can go and how many can go:
+
+- **Recipients.** An address added in `recipientEdits` (`to.add` or `cc.add`) must be one of: the
+  business partner's own email (`C_BPartner.EM_ETGO_EMAIL`), the email of one of its active contact
+  persons, the address the document would go to anyway, or the operator's own login address
+  (`AD_User.USERNAME` when it is an email, not `AD_User.EMAIL`, which the user can edit). Stored
+  fields holding several addresses count each one, trimmed and case-insensitive
+  (`BusinessPartnerContactEmails`, shared with the portal link renewal rule of ETP-6209).
+- **Refusal.** One address outside the set refuses the whole send: HTTP 400, `VALIDATION_FAILED`,
+  `reasonCode: RECIPIENT_NOT_CONTACT`. Nothing is sent, and the response and the WARN log name no
+  address, so they cannot be used to find out which addresses are contacts. Removing recipients is
+  never refused. The rule runs in `DefaultDocumentSendEmailContract.resolveRecipient`, so the SPA,
+  the MCP tool `etendo_send_document_email` and direct API calls all meet it.
+- **Daily ceiling.** On top of the hourly rules, a trial tenant has 30 sends per 24 hours
+  (`etendo.go.email.throttle.maxPerTenantFreeDaily`). Over it the usual `THROTTLED` (429) answer
+  applies.
+- **Fail closed.** `resolvePlan` degrades to `free` when the plan cannot be read, and unreadable
+  contacts leave only the base and operator addresses. Paying tenants are unchanged.
+
+Not covered here, marked in code and tracked in `follow-ups.md`:
+
+- follow-up: Verify non-contact recipient addresses for trial tenants. A trial user can still create
+  a business partner or contact with any address and send to it, within the daily ceiling.
+- follow-up: Alert on document email abuse signals. Each refusal logs one WARN line and each
+  over-limit send leaves a `THROTTLED` audit row, but no monitor alerts on them yet.
+- follow-up: Rate-limit invalid document download tokens. The `document-download` links are signed
+  and work without a session by design; failed attempts are not counted.
 
 `EmailSafetyStore` is the persistence boundary for:
 
@@ -227,12 +281,12 @@ Auth transactional emails are created server-side by the `/sws/go/*` endpoints. 
 
 | Endpoint | Transactional email behavior |
 |----------|------------------------------|
-| `POST /sws/go/register` | Creates the local account, commits it, issues a hashed 24h email-verification token, then sends `new-account` best-effort with the confirmation link as its call to action and the selected UI language when provided (ETP-4798) |
+| `POST /sws/go/register` and `POST /sws/go/session/register` | Answers a neutral `202 {"status":"check_email"}` for every well-formed request, with no session, so the response does not tell whether the address already has an account (ETP-6782). A new address: creates the local account, commits it, issues a hashed 7-day one-time login-link token (ETP-6081), then sends `new-account` best-effort with that link as its call to action and the selected UI language when provided. An address that owes its confirmation: sends `verify-email` with a fresh link, unless the link already mailed is under 15 minutes old. A confirmed account: sends `account-exists` (sign-in link, no token). The support address: nothing. Every send is best-effort; a refused, throttled or failed one never changes the answer |
 | `POST /sws/go/password-reset/request` | Returns neutral success for known, unknown, disabled, throttled, or provider-failed cases; known active accounts receive a hashed expiring reset token only when the best-effort `reset-password` email is accepted for delivery |
-| `POST /sws/go/password-reset/confirm` | Accepts one valid unexpired token once, changes the password, clears/consumes reset token fields, and clears the platform session token |
-| `POST /sws/go/change-password` | Requires a valid platform bearer token and current password, changes the password, rotates the platform token, and sends `password-changed` best-effort |
+| `POST /sws/go/password-reset/confirm` | Accepts one valid unexpired token once, changes the password, clears/consumes reset token fields, clears the platform session token, and revokes every cookie session of the account (ETP-6789) |
+| `POST /sws/go/change-password` | Requires a valid platform bearer token and current password, changes the password, rotates the platform token, revokes the account's other cookie sessions (the caller's is rotated, ETP-6789), and sends `password-changed` best-effort |
 | `POST /sws/go/verify-email` | Unauthenticated — the mailed token is the credential. Accepts one valid unexpired token, stamps `ETGO_Account.Email_Verified`, and is idempotent: the token hash is intentionally left in place so a re-clicked link answers 200 instead of "invalid" (ETP-4798) |
-| `POST /sws/go/verify-email/resend` | Requires a platform bearer token. Re-issues the token and sends `verify-email` best-effort, but only when a confirmation is genuinely pending. Answers a neutral 200 in every one of those cases so the response carries no account state; a genuine server failure is still a 500, since the endpoint is authenticated (ETP-4798) |
+| `POST /sws/go/verify-email/resend` | Requires a platform bearer token. Re-issues the token and sends `verify-email` best-effort, but only when a confirmation is genuinely pending. Answers a neutral 200 in every one of those cases so the response carries no account state; a genuine server failure is still a 500, since the endpoint is authenticated (ETP-4798). Over 3 resends per account or 10 per IP in 15 minutes it answers `429 RATE_LIMITED` with `Retry-After` before anything is re-issued or sent (ETP-6780); this endpoint limit sits in front of the per-recipient email throttle |
 | `POST /sws/go/onboarding` | Refused with `403 EMAIL_NOT_VERIFIED` before the NDJSON stream opens when the account still owes an email confirmation (ETP-4798), then paywalled (ETP-4686). Otherwise commits onboarding first, then sends `environment-ready` best-effort |
 
 When a company administrator creates an `AD_User` (ETP-4830, superseding an earlier ETP-4829
@@ -293,8 +347,15 @@ Email delivery failure is audited and must not roll back registration, onboardin
 
 ### Email ownership confirmation and its fail-open rule (ETP-4798)
 
-`/sws/go/register` still returns a usable session token — the account exists and can call `/me`,
-`/verify-email/resend` and `/logout`. What an unconfirmed address blocks is entering onboarding at
+Since ETP-6782 `/sws/go/register` returns no session at all (`202 check_email`): the session comes
+from the link in the welcome mail (`POST /sws/go/session/link`), which also confirms the address. Until
+then the account exists but nobody holds a session for it. For a session that does exist while the
+address is unconfirmed (an SSO sign-in, an older account), the account can call `/me`,
+`/verify-email/resend` and `/logout`. Any such session, the legacy token and any password set before
+the confirmation live only until the address is first proven: confirming (`/session/link`,
+`/verify-email` or an SSO sign-in) revokes every session of the account and drops those credentials
+(ETP-6778), so whoever registered somebody else's address does not keep access when its owner
+confirms. What an unconfirmed address blocks is entering onboarding at
 all: the web client lands on a confirm-your-email wall instead of step 1, and the backend
 independently refuses the one irreversible, costly step (creating the tenant) with
 `403 EMAIL_NOT_VERIFIED`. The wall is UX; the 403 is the gate, and it stands on its own for a
@@ -339,12 +400,21 @@ SSO accounts are born confirmed, and signing in through the identity provider cl
 confirmation still pending on that address — the assertion is stronger proof of ownership than a
 link we mailed.
 
+**Second gate: entering a tenant (ETP-6778).** Environments are matched to an account by email, so
+an `AD_User` that exists before its person registers can be entered by whoever typed that address,
+and the Etendo JWT, OAuth2 tokens and API keys minted there outlive any session revocation. While
+the address is pending (same predicate as above), `GET /environments` lists nothing and
+`POST /session/environment` and `GET /login` answer `403 EMAIL_NOT_VERIFIED`. Unlike the onboarding
+gate this one **fails closed**: an error while reading the state answers 500, never entry, because
+what it guards hands out credentials rather than starting a costly step.
+
 ## Built-In v1 Contracts
 
 | Contract | Provider template | Recipient source | Required command fields |
 |----------|-------------------|------------------|-------------------------|
 | `reset-password` | `reset-password` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link` |
 | `new-account` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link`; optional `language` |
+| `account-exists` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link` (the sign-in screen, never a token); the account's stored name and language are used, and the `recordId` is built by the server as `accountId:<epochSecond/900>` (the account and a 15-minute window), never taken from the caller |
 | `verify-email` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link`, `recordId` (the verification token hash); optional `language` |
 | `environment-ready` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `recordId` |
 | `company-invitation` | `custom` | `ETGO_Invitation.email` resolved by `recordId` | `version`, `recordId`, `link`; optional `language` |
@@ -358,9 +428,9 @@ link we mailed.
 | `return-to-vendor-send` | `custom` | `C_BPartner.EM_Etgo_Email`, falling back to active contact email, resolved from the vendor-return business partner | `version`, `recordId` |
 | `return-material-receipt-send` | `custom` | `C_BPartner.EM_Etgo_Email`, falling back to active contact email, resolved from the return receipt business partner | `version`, `recordId` |
 | `return-to-vendor-shipment-send` | `custom` | `C_BPartner.EM_Etgo_Email`, falling back to active contact email, resolved from the return shipment business partner | `version`, `recordId` |
-| `portal-quotation-decision-confirm` | `custom` | The **first To** stored on the root `ETGO_Portal_Link` row of the session's link — never CC, never an address from the caller | `linkId`, `recordId` (the quotation), `tenantId`, `language`, `decision`, `reasonCode`?, `reasonText`?. Only inside `PortalDecisionScope` (set by `PortalDecisionService#request`); else 403. Mints the `ETGO_PORTAL_DECISION` row in `resolve`, usable from `onDelivered`. Card design and Etendo footer (see *Portal email design* below). Its button names the decision ("Confirmar rechazo" / "Confirmar aceptación", `confirm.cta.<DECISION>`) and is the confirmation itself: the landing auto-submits the confirm POST on open, a bare GET applies nothing |
+| `portal-quotation-decision-confirm` | `custom` | **Every To of the quotation's original send, never its CC** (QA CP-45 as revised): the newest `sales-quotation-send` row of `ETGO_EMAIL_SEND_LOG` with status `SENT` that reached the To/CC of the session's link (`PortalQuotationSends`) — never an address from the caller. Its own subject (`confirm.subject.<DECISION>`), a standalone email: no "Re:" until the gateway carries `In-Reply-To`/`References` | `linkId`, `recordId` (the quotation), `tenantId`, `language`, `decision`, `reasonCode`?, `reasonText`?. Only inside `PortalDecisionScope` (set by `PortalDecisionService#request`); else 403. Mints the `ETGO_PORTAL_DECISION` row in `resolve`, usable from `onDelivered`. Card design and etendo.ai footer (see *Portal email design* below). Its button names the decision ("Confirmar rechazo" / "Confirmar aceptación", `confirm.cta.<DECISION>`) and is the confirmation itself: the landing auto-submits the confirm POST on open, a bare GET applies nothing |
 | `portal-quotation-decision-notice` | `custom` | The ETGO_ACCOUNT email of the user who created the decision's root link (the sender of the quotation) | `decisionId`, `recordId`, `tenantId`, `language`. Only inside `PortalDecisionScope`, after the confirmation's commit |
-| `portal-link-renewal` | `custom` | The To and CC stored on the expired `ETGO_Portal_Link` row named by `linkId` — never the person who opened the link | `linkId`, `recordId` (the document), `tenantId`, `language`. Accepted only inside `PortalRenewalScope` (set by `PortalLinkService#renew`); any other caller gets 403 |
+| `portal-link-renewal` | `custom` | The To and CC stored on the expired `ETGO_Portal_Link` row named by `linkId`, filtered to those that are still the customer's email or an active contact person's (`PortalLinkService#renewalRecipients`; a CC becomes the To when no To qualifies) — never the person who opened the link | `linkId`, `recordId` (the document), `tenantId`, `language`. Accepted only inside `PortalRenewalScope` (set by `PortalLinkService#renew`); any other caller gets 403. Card design (issuer logo or initials, title, button, fallback, validity note, etendo.ai footer), no Etendo signature |
 
 ### Customer portal link (ETP-5267, ETP-6209)
 
@@ -374,7 +444,7 @@ return contracts) the email is byte-identical to before. The base class only ask
 was declared and whether a link was minted; it names no window or table.
 The portal side (endpoints, renewal checks, rate limits, PDF) is in `customer-portal.md`.
 
-### Portal email design: the decision card and the Etendo footer (ETP-6209)
+### Portal email design: the decision card and the etendo.ai footer (ETP-6209)
 
 - **`portal-quotation-decision-confirm` uses the card design** (Figma): issuer avatar + "Confirmación
   pendiente" badge, title and subtitle per decision, a "Datos del presupuesto" box with three
@@ -399,19 +469,39 @@ The portal side (endpoints, renewal checks, rate limits, PDF) is in `customer-po
     initials avatar.
   - The "¿El botón no funciona?" block is centred; the "¿No reconoces esta solicitud?" block is
     left-aligned, as in the design.
-- **The "Creado con Etendo" footer** (`EmailFooter`, copy `footer.*`) closes the emails our
-  customers' customers receive through the portal: both decision confirmations, the
-  `portal-link-renewal`, and the four portal document sends **only when a portal link was minted**
+- **The «Creado con etendo.ai» footer** (`EmailFooter`, copy `footer.prefix`) closes the emails
+  our customers' customers receive through the portal: both decision confirmations, the
+  `portal-link-renewal`, and the sales document sends **only when a portal link was minted**
   (`CallToAction#isPortal`). Flag off, purchase/return sends, account emails and the seller's
-  `portal-quotation-decision-notice` render byte-identical: the footer exists only when the
-  content asks for it. The icon is the hosted `EmailLayout.LOGO_URL` (the lime Etendo tile) on a
-  lime cell, so it still reads with images blocked.
-- **Footer URLs are provisional.** `EmailFooter.PRICING_URL` is `https://etendo.ai`.
-  `EmailFooter.PRIVACY_URL` is empty, so the "Política de cookies y privacidad" row is **not
-  rendered** (a privacy link to the home page would mislead); setting marketing's real URL there
-  brings it back, copy `footer.privacy` is kept. Marketing will send the final ones plus a UTM per piece: fill
-  `EmailFooter.Piece`'s tracking query (`DOCUMENT_SEND`, `LINK_RENEWAL`, `DECISION_ACCEPT`,
-  `DECISION_REJECT`); `EmailFooter.link` appends it to every footer link, no contract changes.
+  `portal-quotation-decision-notice` carry none: the footer exists only when the content asks for
+  it.
+- **Footer design (marketing / legal spec, ETP-6209 QA).** One small centred line: «Creado con» /
+  «Built with» followed by the horizontal etendo.ai logo published by marketing
+  (`EmailFooter.LOGO_URL` =
+  `https://etendo.ai/wp-content/uploads/2026/11/etendoai-logo-email-200.png`, a 200×30 asset drawn
+  at 100×15: `width`/`height` attributes for Outlook plus inline `width`/`height`, `border:0`,
+  `vertical-align:baseline`), `alt="etendo.ai"` so the brand still reads when the client blocks
+  remote images. The words are 14px (`line-height:20px`) in `#4B5563` (`EmailLayout.FOOTER_TEXT_COLOR`),
+  separated from the logo by a `&nbsp;`. The logo is **baseline-aligned** because the wordmark's
+  baseline is the image's bottom edge, so words and wordmark sit on one line; `vertical-align:middle`
+  read as the words dropping below the logo in Gmail. Words and logo are **one** anchor to the
+  footer link below. No button, no «Conoce más», no social, no privacy link (dropped from the spec). These emails have no
+  plain-text part, so there is no text variant of the footer.
+- **The footer logo is a marketing-owned asset** on etendo.ai (the WordPress uploads path above),
+  not shipped with this module: if marketing moves or renames it, update `EmailFooter.LOGO_URL`,
+  or every email silently falls back to the `alt` text — nothing fails or logs.
+- **Footer link.** `https://etendo.ai/` with the email's UTM, declared per `EmailFooter.Piece`
+  (each contract passes its own piece; the layout names no contract):
+  `utm_source=portal_clientes&utm_medium=email&utm_campaign=portal_clientes&utm_content=` +
+  `mail_envio_documento` (`DOCUMENT_SEND`), `mail_reenvio_enlace` (`LINK_RENEWAL`),
+  `mail_aceptacion` (`DECISION_ACCEPT`), `mail_rechazo` (`DECISION_REJECT`).
+- **No tracking in the markup.** None of these emails adds an open pixel, and every link points
+  straight at its target (no click-redirect wrapping). The only images are the issuer's logo
+  (`/sws/portal/public-logo/…`, which records nothing), the footer's etendo.ai logo (a static,
+  shared asset with no per-email parameter, so it identifies no recipient) and, in the letter
+  design, the Etendo header icon. SES open/click tracking would come from an SES configuration set, which the gateway
+  Lambda does not pass (`send_email` without `ConfigurationSetName`); a default configuration set
+  on the sending identity is infra configuration, outside this repo.
 
 - **One link per send.** `PortalLinkService#mintForSend` inserts an `ETGO_Portal_Link` row in
   `resolve()` with `SENT_AT` null (pending) and the email's To and CC. The link id travels as
@@ -523,18 +613,40 @@ Document-send contracts generate `download_link` from server configuration:
 
 | Property | Environment Variable | Purpose |
 |----------|----------------------|---------|
-| `etendo.go.email.documentDownloadBaseUrl` | `ETGO_EMAIL_DOCUMENT_DOWNLOAD_BASE_URL` | Base URL for signed document download links, normally `/etendo/sws/neo/document-download` |
-| `etendo.go.email.documentDownloadTokenSecret` | `ETGO_EMAIL_DOCUMENT_DOWNLOAD_TOKEN_SECRET` | Server-side HMAC secret used to sign document download tokens |
-| `etendo.go.email.documentDownloadTokenTtlSeconds` | `ETGO_EMAIL_DOCUMENT_DOWNLOAD_TOKEN_TTL_SECONDS` | Optional token lifetime in seconds. Defaults to 7 days and never allows less than 60 seconds |
+| `etendo.go.email.documentDownloadBaseUrl` | `ETGO_EMAIL_DOCUMENT_DOWNLOAD_BASE_URL` | Base URL for document download links, normally `/etendo/sws/neo/document-download` |
+| `etendo.go.email.documentDownloadTokenSecret` | `ETGO_EMAIL_DOCUMENT_DOWNLOAD_TOKEN_SECRET` | Server-side HMAC secret used to sign document download tokens. Required for any link, share links included, because the signed token is their fallback |
+| `etendo.go.email.documentDownloadTokenTtlSeconds` | `ETGO_EMAIL_DOCUMENT_DOWNLOAD_TOKEN_TTL_SECONDS` | Optional link lifetime in seconds, for share links and signed tokens alike. Defaults to 7 days and never allows less than 60 seconds |
 
-Document download links are generated as `{base}/{token}`. The token is tied to the email send
-event through the resolved idempotency key and contains the trusted document record id and client
-id resolved by the server-side contract. The public download endpoint treats the signed token as a
-short-lived bearer authorization: it validates the HMAC signature and expiration, then serves only
-the cached `ETGO_PREVIEW_FILE` file for the token client/spec/record tuple. The send attempt is
-still audited by `TransactionalEmailService`, but the download endpoint does not depend on
-process-local audit state so links keep working across restarts and clustered nodes until their
-token expires.
+Document download links come in two formats (ETP-5035; full contract in `docs/neo-headless.md`
+§4.8):
+
+- **Share link, `{base}/{shareCode}`** — what new emails carry. The code is 10 random characters of
+  `[A-Za-z0-9]`, and the contract, spec, record id, client id, idempotency key and expiry live in
+  one `ETGO_Doc_Share_Link` row (`DocShareLinkService`). The row is committed on a pooled
+  connection of its own before the email is sent, so a later rollback of the send transaction
+  cannot leave the recipient with a dead link. An unknown, expired or revoked code answers
+  `404 Document not found`, the same answer as a missing file, so the response never tells whether
+  a record exists.
+- **Signed token, `{base}/{token}`** — the fallback when the share-link row cannot be stored (a WARN
+  names the send's idempotency key), and the format of every link sent before ETP-5035. The token
+  carries the same claims, signed with HMAC; the endpoint validates the signature and expiration
+  and answers `403 Invalid or expired link` when either fails, `404 Document file not found` when
+  the file is gone.
+
+Either way the endpoint serves the record's main attachment for the link's client/spec/record
+tuple, and does not depend on process-local audit state, so links keep working across restarts
+and clustered nodes until they expire. The send attempt is still audited by
+`TransactionalEmailService`; the link a recipient got is the `download_link` of its
+`ETGO_Email_Send_Log` row. Every send attempt mints a new share link, also one that ends up not
+sent (duplicate, throttled, suppressed), and the stored idempotency key is per record, so all the
+links of one document share it.
+
+Each download of a live share link that serves the file counts one open (`Open_Count`, and
+`First_Opened_At` once). Downloads whose `User-Agent` names a known email security scanner or link
+previewer (Microsoft Safe Links, Google's image proxy, Mimecast, Proofpoint, Barracuda and others;
+the list is `NeoDocumentDownloadService.EMAIL_SCANNER_USER_AGENT_TOKENS`) get the file but are not
+counted. Scanners that present a plain browser `User-Agent` still count, so the open count is an
+upper bound. Expired and revoked share-link rows are kept: nothing deletes them automatically.
 
 ## Document summary block (ETP-5003)
 

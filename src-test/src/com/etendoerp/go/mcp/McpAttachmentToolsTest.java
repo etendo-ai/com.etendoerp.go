@@ -898,11 +898,11 @@ class McpAttachmentToolsTest {
       // ETP-5715: the document PDF tool rides on the read scope, next to the list.
       assertEquals(List.of(McpConstants.TOOL_NEO_LIST_ATTACHMENTS,
           McpConstants.TOOL_NEO_GET_DOCUMENT_PDF), names(read));
-      // ETP-5715: purchase-invoice is declared in the OCR configuration, so the two document-reading
-      // tools ride on the write scope after the attachment ones.
-      assertEquals(List.of(McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD,
-          McpConstants.TOOL_NEO_DELETE_ATTACHMENT,
-          McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD,
+      // ETP-5715: purchase-invoice is declared in the OCR configuration, so the extraction tool
+      // rides on the write scope after the attachment delete. The two upload requests are no
+      // longer published here: McpUploadTools offers them as purposes of etendo_request_upload
+      // (ETP-6568).
+      assertEquals(List.of(McpConstants.TOOL_NEO_DELETE_ATTACHMENT,
           McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT), names(write));
       assertTrue(none.isEmpty());
     }
@@ -922,9 +922,8 @@ class McpAttachmentToolsTest {
       }
 
       assertFalse(names(without).contains(McpConstants.TOOL_NEO_SEND_DOCUMENT_EMAIL));
-      assertEquals(List.of(McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD,
-          McpConstants.TOOL_NEO_DELETE_ATTACHMENT, McpConstants.TOOL_NEO_SEND_DOCUMENT_EMAIL,
-          McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD,
+      assertEquals(List.of(McpConstants.TOOL_NEO_DELETE_ATTACHMENT,
+          McpConstants.TOOL_NEO_SEND_DOCUMENT_EMAIL,
           McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT), names(with));
     }
 

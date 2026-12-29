@@ -139,10 +139,34 @@ by `OAuth2Filter.validateToken` (`Token has been revoked`).
 - Missing/invalid authentication returns `401`; an inactive or unauthorized role returns `403`
   without revealing tenant data.
 - Inactive, deleted, or revoked credentials cannot issue new tokens.
+- A credential whose identity is not active cannot issue tokens, and its issued tokens are refused
+  ([Active identity](#active-identity)).
+
+### Active identity
+
+Every OAuth2 token, of a public API key or of an MCP client, requires an active identity: the user,
+the role, the user's assignment to that role, the token's organization and the tenant
+(`OAuth2ActiveIdentity`). It is evaluated on every request and never cached, so a change applies
+from the next request.
+
+| Where | Answer while any part is inactive |
+|---|---|
+| `/sws/neo/*` with an issued token | `401`, `Invalid or expired token` |
+| MCP with an issued token (`OAuth2Filter`) | `401 invalid_token`, `Invalid or expired token` |
+| `/oauth2/token`, `client_credentials` | `401 invalid_client`, the same body as a wrong secret; no token is issued. For a public API key it is recorded as a `tokenExchange` and not billed ([`public-api-usage.md`](public-api-usage.md) §2.2) |
+| `/oauth2/token`, `refresh_token` | `401 invalid_grant`, `Invalid or expired token`; nothing is written, so the token pair is not rotated |
+
+Nothing is revoked: once every part is active again, the same key works again, and so do its tokens
+that have not expired. To retire a key for good, delete it or rotate its secret. An MCP client that
+received `invalid_grant` may have to reconnect.
+
+Tokens of dynamically registered MCP clients belong to organization `*`, so `*` is the organization
+checked and the tenant is the role's: deactivating one organization does not affect them, while
+deactivating the user, the role, the assignment or the tenant does.
 
 The `client_credentials` grant returns an opaque token. `/sws/neo/*` accepts it through
 `NeoAuthenticator`'s existing `OAuth2Filter.validateToken` fallback, so the resolved identity,
-expiry, revocation, and the scope checks (with their deprecated `neo:` aliases) remain server-side:
+its active state, expiry, revocation, and the scope checks (with their deprecated `neo:` aliases) remain server-side:
 `etendo:read` for `GET`/`HEAD`, `etendo:write` for other writes, and `etendo:process` — not
 `etendo:write` — for an action route (`.../{id}/action/{name}`: complete, void, close a document)
 and for a process spec (ETP-5783; see `neo-headless.md` §4.1.1). A key without the needed scope gets
@@ -153,8 +177,11 @@ claim that flow.
 ## Tests
 
 - `OAuth2ServletTest` — the endpoint contract over a mocked `PublicApiKeyStore` (statuses,
-  capabilities in every response, reactivation rules, body validation).
+  capabilities in every response, reactivation rules, body validation), and the answers of the
+  `client_credentials` and `refresh_token` grants for an inactive identity.
 - `PublicApiKeyStoreTest` — revoke and delete go through SQL, never a token entity.
 - `PublicApiKeyStoreIntegrationTest` — needs a database: revoke and delete of a key with tokens
-  present, and the DAL refusal that makes SQL necessary.
+  present, the DAL refusal that makes SQL necessary, and each part of the active identity refused
+  while inactive and accepted again once reactivated.
+- `OAuth2FilterTest` — the refusal of an inactive identity and its order among the other refusals.
 - `NeoOpenAPIEndpointTest` — the documented contract.

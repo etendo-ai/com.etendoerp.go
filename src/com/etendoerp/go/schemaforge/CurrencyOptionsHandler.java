@@ -304,7 +304,9 @@ public class CurrencyOptionsHandler implements NeoHandler {
    * <p>The header customizations that route {@code currencyOptions} here answer
    * {@link NeoHandler#offersReference} through this method, so the write validation of the header
    * currency accepts exactly what the app's currency picker lists, on every channel, while the
-   * generic {@code Currency} selector keeps its EUR/USD/GBP allowlist for every other picker.
+   * generic {@code Currency} selector keeps its EUR/USD/GBP allowlist for every other picker. The
+   * financial account validates through this same method (ETP-6665): one rule for every currency
+   * the app lets a user pick on a header or an account.
    *
    * <p>Scope: {@code organization} / {@code client} of the record (stored or sent), else the
    * session's — the same fallback the action uses for a new record. Empty when the organization or

@@ -1,7 +1,7 @@
 # @covers scripts/sonar-base-branch.sh
 """Tests for scripts/sonar-base-branch.sh: a clone of a throwaway origin, on feature/x, whose local
 main lags, matches, has commits of its own or is checked out, as run-sonar.sh finds it before a
-PR-mode analysis.
+PR-mode analysis, and the merge base the scanner logged, as --verify checks it after one.
 
 Run from the module root:  python3 -m unittest discover -s scripts
 """
@@ -92,7 +92,7 @@ class SonarBaseBranchTest(unittest.TestCase):
         self.assertIn("no local main, so Sonar reads origin's", result.stdout)
         self.assertEqual(self.git(self.clone, 'branch', '--list', 'main'), '')
 
-    def test_stops_on_a_local_branch_with_commits_of_its_own_and_leaves_it_as_it_is(self):
+    def test_warns_on_a_local_branch_with_commits_of_its_own_but_goes_on_and_leaves_it_as_it_is(self):
         for diverged in (False, True):
             with self.subTest(diverged=diverged):
                 if diverged:
@@ -101,22 +101,69 @@ class SonarBaseBranchTest(unittest.TestCase):
                     self.commit_on_local_main()
                 local = self.sha('main')
                 result = self.run_script('origin/main')
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertRegex(result.stdout, r'(?m)^ERROR: Sonar compares against your local main, at \w+ \(.+\), '
-                                                r'but origin/main is at')
-                self.assertIn('It has 1 commit(s) that origin/main lacks', result.stdout)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertRegex(result.stdout, r"(?m)^==> Sonar base: origin/main @ \w+ \(.+\) "
+                                                r"\(ETP-6608: Sonar reads origin's\)$")
+                self.assertRegex(result.stdout, r'(?m)^WARNING: the local main, at \w+ \(.+\), '
+                                                r'has 1 commit\(s\) that origin/main lacks\.$')
                 self.assertIn('git branch -f main origin/main', result.stdout)
                 self.assertEqual(self.sha('main'), local)
 
-    def test_stops_on_a_branch_behind_while_checked_out_in_another_worktree(self):
+    def test_goes_on_when_the_branch_is_behind_while_checked_out_and_leaves_it_as_it_is(self):
         self.origin_moves()
         stale = self.sha('main')
         self.git(self.clone, 'worktree', 'add', '-q', os.path.join(self.tmp, 'wt'), 'main')
         result = self.run_script('origin/main')
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn('It is checked out, so it cannot be moved from here', result.stdout)
-        self.assertIn('git merge --ff-only origin/main', result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r"(?m)^==> Sonar base: origin/main @ %s\w* \(.+\) "
+                                        r"\(ETP-6608: Sonar reads origin's\)$" % self.sha('origin/main')[:7])
+        self.assertRegex(result.stdout, r'The local main, at %s\w* \(.+\), is behind but checked out, '
+                                        r'so it stays as it is' % stale[:7])
+        self.assertNotIn('ERROR', result.stdout)
         self.assertEqual(self.sha('main'), stale)
+
+    def scanner_log(self, *shas):
+        path = os.path.join(self.tmp, 'scanner.log')
+        with open(path, 'w') as handle:
+            handle.write('\n'.join(['INFO  SCM Publisher SCM provider for this project is: git',
+                                    *('12:00:00.000 INFO  Merge base sha1: %s' % sha for sha in shas),
+                                    'INFO  EXECUTION SUCCESS']))
+        return path
+
+    def feature_with_origin_main_while_local_main_lags(self):
+        self.origin_moves(2)
+        self.git(self.clone, 'merge', '-q', '--ff-only', 'origin/main')
+
+    def test_verify_passes_when_the_scanner_took_the_merge_base_of_head_and_origin(self):
+        self.feature_with_origin_main_while_local_main_lags()
+        expected = self.git(self.clone, 'merge-base', 'HEAD', 'origin/main')
+        result = self.run_script('--verify', 'origin/main', self.scanner_log(expected, expected))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r'(?m)^==> Sonar merge base: %s\w* \(.+\), '
+                                        r'the merge base of HEAD and origin/main$' % expected[:7])
+
+    def test_verify_fails_when_the_scanner_took_the_stale_local_branch(self):
+        self.feature_with_origin_main_while_local_main_lags()
+        local = self.git(self.clone, 'merge-base', 'HEAD', 'main')
+        result = self.run_script('--verify', 'origin/main', self.scanner_log(local))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r'(?m)^ERROR: the scanner took %s\w* \(.+\) as the merge base, but the '
+                                        r'merge base of HEAD and origin/main is %s' % (local[:7], self.sha('origin/main')[:7]))
+        self.assertIn('ETP-6608', result.stdout)
+        self.assertIn('git merge --ff-only origin/main', result.stdout)
+
+    def test_verify_fails_when_the_scanner_logged_no_merge_base(self):
+        self.feature_with_origin_main_while_local_main_lags()
+        result = self.run_script('--verify', 'origin/main', self.scanner_log())
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r"(?m)^ERROR: the scanner did not log 'Merge base sha1: <sha>'")
+
+    def test_verify_skips_a_base_that_is_not_an_origin_branch_and_rejects_bad_usage(self):
+        result = self.run_script('--verify', 'main', self.scanner_log())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('not checked, main is not an origin branch', result.stdout)
+        self.assertEqual(self.run_script('--verify', 'origin/main').returncode, 2)
+        self.assertEqual(self.run_script('--verify', 'origin/main', os.path.join(self.tmp, 'missing.log')).returncode, 2)
 
     def test_leaves_a_base_that_is_not_an_origin_branch_alone_and_rejects_bad_usage(self):
         self.origin_moves()

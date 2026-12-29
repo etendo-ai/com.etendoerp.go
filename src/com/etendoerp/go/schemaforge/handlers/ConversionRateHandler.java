@@ -18,6 +18,8 @@
 package com.etendoerp.go.schemaforge.handlers;
 
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import javax.servlet.http.HttpServletResponse;
 
@@ -27,10 +29,12 @@ import org.apache.logging.log4j.Logger;
 import org.openbravo.model.common.currency.ConversionRate;
 
 import com.etendoerp.go.schemaforge.AbstractNeoHandler;
+import com.etendoerp.go.schemaforge.CurrencyConversionV2Flag;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoErrorResponses;
 import com.etendoerp.go.schemaforge.NeoExtension;
+import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
 
@@ -56,6 +60,13 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *
  * <p>Reads are the generic ones; {@code etgoRateStatus} (CURRENT / HISTORIC, a list reference) is
  * a virtual AD column.</p>
+ *
+ * <p><b>Feature flag {@code currency-conversion-v2}</b> ({@link CurrencyConversionV2Flag}, per
+ * account): while it is off every write of this entity — the write actions, their preview, the
+ * delete and a generic create/update — answers 403 {@code feature_disabled} before anything else,
+ * and {@link #actionContracts()} stops declaring those actions to the MCP. What is gated lives in
+ * {@link ConversionRateFlagGate}; the {@link #featureEnabled()} checks below are its only toggle
+ * points (handle, refusalForReadOnlyTarget, actionContracts).</p>
  */
 @NeoExtension(spec = "conversion-rates", entity = "conversionRate")
 public class ConversionRateHandler extends AbstractNeoHandler {
@@ -63,6 +74,9 @@ public class ConversionRateHandler extends AbstractNeoHandler {
   private static final Logger log = LogManager.getLogger(ConversionRateHandler.class);
 
   private static final String METHOD_DELETE = "DELETE";
+
+  /** The window's name while the flag is on ({@code neo_hints_*.properties}). */
+  static final String WINDOW_NAME = "ETGO_ConvRateWindowName";
 
   /**
    * Serves the actions and the delete of the entity, and refuses a generic create or update;
@@ -73,6 +87,9 @@ public class ConversionRateHandler extends AbstractNeoHandler {
    */
   @Override
   public NeoResponse handle(NeoContext context) {
+    if (ConversionRateFlagGate.isGated(context) && !featureEnabled()) {
+      return CurrencyConversionV2Flag.featureDisabled();
+    }
     NeoEndpointType type = context.getEndpointType();
     if (type == NeoEndpointType.ACTION) {
       return ConversionRateActions.serves(context.getFieldName()) ? runAction(context) : null;
@@ -117,6 +134,9 @@ public class ConversionRateHandler extends AbstractNeoHandler {
     if (recordId == null) {
       return null;
     }
+    if (!featureEnabled()) {
+      return CurrencyConversionV2Flag.featureDisabled();
+    }
     try {
       enterAdminMode();
       new ConversionRateWrites(store()).writableRate(recordId);
@@ -153,9 +173,46 @@ public class ConversionRateHandler extends AbstractNeoHandler {
     }
   }
 
+  /**
+   * The actions declared to the MCP: all of them while {@code currency-conversion-v2} is on for the
+   * request user, only the reads while it is off ({@link ConversionRateFlagGate}).
+   *
+   * @return the declared actions
+   */
   @Override
   public Map<String, NeoActionContract> actionContracts() {
-    return ConversionRateActions.CONTRACTS;
+    return ConversionRateFlagGate.declaredContracts(featureEnabled());
+  }
+
+  /**
+   * The window's name for the MCP ({@code windowName}): "Conversión de divisas" / "Currency
+   * Conversion" while {@code currency-conversion-v2} is on, as the SPA names it; off, empty, so the
+   * AD window name ("Rangos de conversión") stays, as the old window keeps it.
+   *
+   * @return the name in the request language, or empty with the flag off
+   */
+  @Override
+  public Optional<String> windowDisplayName() {
+    return featureEnabled() ? Optional.of(NeoMessageText.text(WINDOW_NAME)) : Optional.empty();
+  }
+
+  /**
+   * The currencies whose rate against {@code orgCurrencyId} is downloaded automatically: the
+   * "auto" set of {@code currentRates}, read by {@link ConversionRateStore#autoCurrencyIds}. Public
+   * so the Currency Conversion KPI ({@code CurrencyConversionKpiTelemetry}) classifies a currency
+   * exactly as this window does instead of repeating the rule (ETP-6365).
+   *
+   * @param clientId      the tenant
+   * @param orgCurrencyId the organization currency
+   * @return the ids of the automatic currencies; empty without the downloader module
+   */
+  public static Set<String> autoCurrencyIds(String clientId, String orgCurrencyId) {
+    return new ConversionRateStore().autoCurrencyIds(clientId, orgCurrencyId);
+  }
+
+  /** The {@code currency-conversion-v2} flag for the request user; a seam for unit tests. */
+  boolean featureEnabled() {
+    return CurrencyConversionV2Flag.isEnabled();
   }
 
   /** The reads; a seam for unit tests. */

@@ -91,6 +91,10 @@ final class RemittanceSepaFileSetup {
 
   private static final Map<String, String> SCT = parameters(
       "Use_AT-02_toGenerateId", NO,
+      // A file-layout switch of the SCT generator (SEPAUtil.groupByDuedate): Y opens one PmtInf
+      // block per execution date, N (ours) one per instruction. It groups no payments: that is
+      // the remittance grouping (P / GGPD / GGP, RemittanceProcessAction), applied by REM before
+      // the file, whose instructions are already one per payment; unaffected by GGP (ETP-6247).
       "GroupBy_Duedate", NO,
       "Business_Code", "ZZZ",
       "DebtorIdentifier:Id+Business_Code", NO);
@@ -99,7 +103,9 @@ final class RemittanceSepaFileSetup {
   }
 
   /**
-   * Completes the file setup of {@code type}. The caller runs in admin mode and flushes.
+   * Completes the file setup of {@code type} and flushes it. The type belongs to organization
+   * {@code 0}, so the writes go through {@link RemittanceClientSetupWrites#writeClientSetup}; a
+   * complete type is left alone without entering it. The caller runs in admin mode.
    *
    * @param type   a provisioned remittance type
    * @param scheme its {@link RemittanceSepaProvisioning#PARAM_SCHEME} marker value; anything other
@@ -108,6 +114,28 @@ final class RemittanceSepaFileSetup {
    * @return whether anything was written
    */
   static boolean ensure(RemittanceType type, String scheme) {
+    if (type == null || generatorOf(scheme) == null || isComplete(type, scheme)) {
+      return false;
+    }
+    RemittanceClientSetupWrites.writeClientSetup(type.getClient(), () -> fill(type, scheme));
+    return true;
+  }
+
+  private static boolean isComplete(RemittanceType type, String scheme) {
+    return StringUtils.isNotBlank(type.getJavaClassName())
+        && expectedParameters(scheme).keySet().stream().allMatch(
+            name -> RemittanceSepaProvisioning.findTypeParameter(type, name) != null);
+  }
+
+  /**
+   * The writes of {@link #ensure}, for a caller already inside
+   * {@link RemittanceClientSetupWrites#writeClientSetup}, which flushes them.
+   *
+   * @param type   a provisioned remittance type
+   * @param scheme its {@link RemittanceSepaProvisioning#PARAM_SCHEME} marker value
+   * @return whether anything was written
+   */
+  static boolean fill(RemittanceType type, String scheme) {
     String generator = generatorOf(scheme);
     if (type == null || generator == null) {
       return false;

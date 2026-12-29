@@ -76,6 +76,24 @@ final class NeoRestTestClient {
    */
   static NeoResponse send(String spec, String entity, String method, String id, JSONObject body)
       throws Exception {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getInputStream()).thenReturn(inputStreamOf(body.toString()));
+    return send(spec, entity, method, id, request);
+  }
+
+  /**
+   * One REST request to {@code spec/entity} carrying the given HTTP request as is: for a test of
+   * how the body itself is read (its declared length, its stream).
+   *
+   * @param spec    the spec name
+   * @param entity  the entity name
+   * @param method  {@code GET}, {@code POST}, {@code PATCH}, …
+   * @param id      the record id, or {@code null}
+   * @param request the HTTP request
+   * @return what the dispatch answered
+   */
+  static NeoResponse send(String spec, String entity, String method, String id,
+      HttpServletRequest request) throws Exception {
     SFSpec sfSpec = NeoServletSupport.findSpec(spec);
     assumeNotNull("spec not configured: " + spec, sfSpec);
     SFEntity sfEntity = findEntity(sfSpec.getId(), entity);
@@ -98,8 +116,6 @@ final class NeoRestTestClient {
       return null;
     }).when(servlet).sendError(any(), anyInt(), anyString());
 
-    HttpServletRequest request = mock(HttpServletRequest.class);
-    when(request.getInputStream()).thenReturn(inputStreamOf(body.toString()));
     handler.handleWindowEntityCrud(sfSpec, new NeoServlet.NeoPathInfo(spec, entity, id), method,
         request, mock(HttpServletResponse.class));
     assertNotNull(method + " answered nothing", written.get());

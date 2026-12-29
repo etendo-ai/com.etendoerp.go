@@ -96,6 +96,7 @@ public class SupportOperatorRevocationObserver extends EntityPersistenceEventObs
   private void revoke(BaseOBObject target) {
     String operatorId;
     if (target instanceof User) {
+      // follow-up: Skip the support-access revocation for users that are not support operators
       operatorId = (String) target.getId();
     } else if (target instanceof UserRoles) {
       UserRoles userRole = (UserRoles) target;

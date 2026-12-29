@@ -1,5 +1,5 @@
 {
-  "description": "Backend-only fixture of the vendor a confirmed invoice inbox document creates (ETP-6051), pinning InvoiceInboxConfirmSeeds. It follows the SPA popup's seed (buildOcrContactSeed + buildOcrContactAddressSeed in CreateContactModalAdapter.jsx, resolveContactCategorySeed, and the Spain fallback of lib/defaultCountry.js); no SPA-side copy exists yet. The unique 'Proveedor' category is always seeded; with the flag off vendor=true is sent too; customer is never sent. `countries` is the list the printed country is matched against (id, ISO code, name; accents and case ignored).",
+  "description": "Backend-only fixture of the vendor a confirmed invoice inbox document creates (ETP-6051), pinning InvoiceInboxConfirmSeeds. It follows the SPA popup's seed (buildOcrContactSeed + buildOcrContactAddressSeed in CreateContactModalAdapter.jsx, resolveContactCategorySeed, and the Spain fallback of lib/defaultCountry.js); no SPA-side copy exists yet. The unique 'Proveedor' category is always seeded; with the flag off vendor=true is sent too; customer is never sent. `countries` is the list the printed country is matched against (id, ISO code, name; accents and case ignored). ETP-6843 (CP-30): the address body also carries `name`, \"<city>, <address line 1>\" with each part only when printed, never starting with a dot.",
   "countries": [
     {
       "id": "C_ES",
@@ -56,7 +56,8 @@
         "country": "C_ES",
         "addressLine1": "Calle Mayor 1",
         "postalCode": "28001",
-        "cityName": "Madrid"
+        "cityName": "Madrid",
+        "name": "Madrid, Calle Mayor 1"
       }
     },
     {
@@ -78,7 +79,8 @@
       "countryId": "C_ES",
       "address": {
         "country": "C_ES",
-        "addressLine1": "Calle Mayor 1"
+        "addressLine1": "Calle Mayor 1",
+        "name": "Calle Mayor 1"
       }
     },
     {
@@ -101,7 +103,88 @@
       "countryId": "C_FR",
       "address": {
         "country": "C_FR",
-        "cityName": "Paris"
+        "cityName": "Paris",
+        "name": "Paris"
+      }
+    },
+    {
+      "name": "CP-30 QA case: the name is the city and the whole printed line",
+      "extracted": {
+        "name": "Acme",
+        "taxId": "A1",
+        "address": "Polígono La Cerrada, parcela, 9",
+        "postalCode": "39600",
+        "city": "Maliaño",
+        "country": ""
+      },
+      "categoryType": false,
+      "categoryId": "BPG_PROVEEDOR",
+      "vendor": {
+        "name": "Acme",
+        "taxID": "A1",
+        "vendor": true,
+        "businessPartnerCategory": "BPG_PROVEEDOR"
+      },
+      "usableAddress": true,
+      "countryId": "C_ES",
+      "address": {
+        "country": "C_ES",
+        "addressLine1": "Polígono La Cerrada, parcela, 9",
+        "postalCode": "39600",
+        "cityName": "Maliaño",
+        "name": "Maliaño, Polígono La Cerrada, parcela, 9"
+      }
+    },
+    {
+      "name": "CP-30: no city, the name is the line (the city-only and vendor-name cases are in the test class)",
+      "extracted": {
+        "name": "Acme",
+        "taxId": "A2",
+        "address": "  Calle Sol 4 ",
+        "postalCode": "",
+        "city": "",
+        "country": "España"
+      },
+      "categoryType": false,
+      "categoryId": "BPG_PROVEEDOR",
+      "vendor": {
+        "name": "Acme",
+        "taxID": "A2",
+        "vendor": true,
+        "businessPartnerCategory": "BPG_PROVEEDOR"
+      },
+      "usableAddress": true,
+      "countryId": "C_ES",
+      "address": {
+        "country": "C_ES",
+        "addressLine1": "Calle Sol 4",
+        "name": "Calle Sol 4"
+      }
+    },
+    {
+      "name": "CP-30: only a postal code is printed, nothing to name the address by: the vendor name is used",
+      "extracted": {
+        "name": "Acme",
+        "taxId": "A3",
+        "address": "",
+        "postalCode": "28001",
+        "city": "",
+        "country": ""
+      },
+      "categoryType": false,
+      "categoryId": "BPG_PROVEEDOR",
+      "vendor": {
+        "name": "Acme",
+        "taxID": "A3",
+        "vendor": true,
+        "businessPartnerCategory": "BPG_PROVEEDOR"
+      },
+      "usableAddress": true,
+      "countryId": "C_ES",
+      "address": {
+        "country": "C_ES",
+        "postalCode": "28001",
+        "name": "Acme"
       }
     },
     {

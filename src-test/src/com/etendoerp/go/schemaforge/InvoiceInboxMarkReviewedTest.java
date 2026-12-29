@@ -51,6 +51,7 @@ class InvoiceInboxMarkReviewedTest {
 
   private static final String VALID = "{version:1,header:{vendor:{state:'linked',id:'V1',"
       + "name:'ACME',candidates:[],extracted:{}},documentNo:'FC-1',invoiceDate:'2026-11-02',"
+      + "paymentTerms:{id:'PT1',name:'Net 1',days:1},dueDate:'2026-11-03',paymentMethod:{id:'M1',name:'Efectivo'},paymentMethodSource:'printed',"
       + "totalAmount:121,totalSource:'lines',receiver:{check:'absent'}},lines:[{index:0,"
       + "description:'Tornillo',quantity:10,unitPrice:10,taxRate:21,product:{state:'linked',"
       + "id:'P1'},tax:{state:'resolved',id:'T21'}}],notices:[]}";
@@ -68,9 +69,18 @@ class InvoiceInboxMarkReviewedTest {
   private MockedStatic<OBMessageUtils> messages;
   private MockedStatic<InvoiceInboxEditGate> gate;
   private MockedStatic<InvoiceInboxReview> review;
+  private MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts;
+  private MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags;
 
   @BeforeEach
   void setUp() {
+    // The structured-address flag is pinned off: the real one is read from the local environment's
+    // properties (true on a dev machine), and this class asserts the legacy single-address rule.
+    accounts = mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+    accounts.when(com.etendoerp.go.common.GoAccountResolver::currentAccountEmail).thenReturn(null);
+    flags = mockStatic(com.etendoerp.go.featureflags.GoFeatureFlags.class);
+    flags.when(() -> com.etendoerp.go.featureflags.GoFeatureFlags.isEnabled(anyString(), any()))
+        .thenReturn(false);
     status = "PENDING_REVIEW";
     errorCode = null;
     reviewed = false;
@@ -114,6 +124,8 @@ class InvoiceInboxMarkReviewedTest {
 
   @AfterEach
   void tearDown() {
+    flags.close();
+    accounts.close();
     review.close();
     gate.close();
     messages.close();

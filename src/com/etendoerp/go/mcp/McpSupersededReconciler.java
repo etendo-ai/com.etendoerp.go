@@ -20,6 +20,7 @@ package com.etendoerp.go.mcp;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.codehaus.jettison.json.JSONException;
@@ -32,7 +33,8 @@ import com.etendoerp.go.schemaforge.util.NeoValueEquivalence;
 /**
  * The create-response diagnostics about what a caller's own values met on the way to persistence:
  * {@code supersededDefaults} (a callout derived a different value, IMP-45) and
- * {@code adjustedFields} (the entity's pre-hook changed a value the caller sent, ETP-5680).
+ * {@code adjustedFields} (the entity's pre-hook changed a value the caller sent, ETP-5680; on
+ * {@code etendo_update} too since ETP-6284, {@link #reportUpdateAdjustments}).
  *
  * <p>Generic: it names no entity or field. An entity opts out of the callout diagnostic through
  * {@link NeoHandler#governedCreateFields}.</p>
@@ -41,6 +43,8 @@ final class McpSupersededReconciler {
 
   /** Key of the value the caller sent, in a {@code supersededDefaults}/{@code adjustedFields} entry. */
   private static final String KEY_SENT = "sent";
+  /** Key of the sentence that explains the {@code adjustedFields} report to the caller. */
+  private static final String KEY_ADJUSTED_FIELDS_HINT = "adjustedFieldsHint";
 
   private McpSupersededReconciler() {
   }
@@ -122,7 +126,11 @@ final class McpSupersededReconciler {
    * changed ({@code preHookValues} vs {@code finalBody}), independent of any callout: a rewrite
    * no callout ever proposed anything for (a service's {@code returnable}) is as much a silent
    * change of the caller's value as one that was. Fields the caller did not send are never
-   * reported. A key the pre-hook removed reports {@code persisted: null}.</p>
+   * reported. A key the pre-hook removed reports {@code persisted: null} — <b>unless the
+   * customization declared what it will persist for it</b>
+   * ({@link NeoHandler#deferredCreateValues}, ETP-5806 QA pass 3), which is how a pre-hook that
+   * removed the key in order to own the write itself stops being reported as having dropped the
+   * value.</p>
    *
    * <p>The recorded {@code superseded} entries (callout vs sent, recorded before the pre-hook
    * ran) are then reconciled: an entry whose field was adjusted moves to {@code adjustedFields}
@@ -141,22 +149,146 @@ final class McpSupersededReconciler {
     if (body == null || preHookValues == null || finalBody == null) {
       return;
     }
-    JSONObject adjusted = changedValues(preHookValues, finalBody);
+    JSONObject adjusted = changedValues(preHookValues, finalBody,
+        deferredValues(handler, hookCtx));
     pruneSuperseded(superseded, adjusted, handler, hookCtx);
     if (adjusted.length() > 0) {
       putAdjustedReport(body, adjusted);
     }
   }
 
-  /** field -> {sent, persisted} for every snapshot key whose final value is not the same one. */
-  private static JSONObject changedValues(JSONObject preHookValues, JSONObject finalBody) {
+  /**
+   * Reports what the entity's UPDATE pre-hook changed in what the caller sent, as
+   * {@code adjustedFields} (ETP-6284) — the update counterpart of
+   * {@link #reconcileSupersededDefaults}, which an update needs without its callout half: no
+   * defaults invitation and no create cascade stand behind an update, so there is nothing to
+   * reconcile, only the pre-hook's rewrites to name.
+   *
+   * <p>Only keys still in {@code finalBody} are compared: a key the pre-hook removed on an update
+   * is one it took over (it writes the value itself, or the field is not written at all), and
+   * {@link NeoHandler#deferredCreateValues} is a create-only declaration, so reporting
+   * {@code persisted: null} for it would be a guess. Generic: it names no entity or field.</p>
+   *
+   * @param body          the flattened response body, receives {@code adjustedFields}
+   * @param preHookValues {@link #snapshotCallerValues} taken before the pre-hook dispatch
+   * @param finalBody     the update body after the pre-hook, what is handed to persistence
+   */
+  static void reportUpdateAdjustments(JSONObject body, JSONObject preHookValues,
+      JSONObject finalBody) {
+    reportUpdateAdjustments(body, preHookValues, finalBody, null);
+  }
+
+  /**
+   * {@link #reportUpdateAdjustments(JSONObject, JSONObject, JSONObject)} plus the fields the
+   * pre-hook declared it wrote although the caller did not send them
+   * ({@link NeoContext#ATTR_SERVER_WRITTEN_FIELDS}, ETP-6284): each is reported with
+   * {@code sent: null}, the value the record held before as {@code previous}, and what is saved
+   * as {@code persisted}. A declared field the caller did send is compared as usual. Generic: it
+   * names no entity or field.
+   *
+   * @param body          the flattened response body, receives {@code adjustedFields}
+   * @param preHookValues {@link #snapshotCallerValues} taken before the pre-hook dispatch
+   * @param finalBody     the update body after the pre-hook, what is handed to persistence
+   * @param hookCtx       the context the pre-hook ran under, or {@code null}
+   */
+  static void reportUpdateAdjustments(JSONObject body, JSONObject preHookValues,
+      JSONObject finalBody, NeoContext hookCtx) {
+    if (body == null || preHookValues == null || finalBody == null) {
+      return;
+    }
     JSONObject adjusted = new JSONObject();
     for (String field : keysOf(preHookValues)) {
-      if (!NeoValueEquivalence.same(preHookValues.opt(field), finalBody.opt(field))) {
+      if (finalBody.has(field)
+          && !NeoValueEquivalence.same(preHookValues.opt(field), finalBody.opt(field))) {
         putAdjusted(adjusted, field, preHookValues.opt(field), finalBody.opt(field));
       }
     }
+    boolean unsent = false;
+    for (Map.Entry<String, Object> written : serverWritten(hookCtx).entrySet()) {
+      String field = written.getKey();
+      if (!preHookValues.has(field) && finalBody.has(field)) {
+        putAdjusted(adjusted, field, null, finalBody.opt(field));
+        putPrevious(adjusted, field, written.getValue());
+        unsent = true;
+      }
+    }
+    if (adjusted.length() > 0) {
+      putAdjustedReport(body, adjusted);
+    }
+    if (unsent) {
+      appendUnsentHint(body);
+    }
+  }
+
+  private static void appendUnsentHint(JSONObject body) {
+    try {
+      body.put(KEY_ADJUSTED_FIELDS_HINT, body.optString(KEY_ADJUSTED_FIELDS_HINT, "")
+          + " An entry with \"sent\": null is a field you did not send that the same rule wrote; "
+          + "\"previous\" is what the record held before.");
+    } catch (JSONException ignored) {
+      // a missing diagnostic must not break the write
+    }
+  }
+
+  /** The pre-hook's {@link NeoContext#ATTR_SERVER_WRITTEN_FIELDS}, never {@code null}. */
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> serverWritten(NeoContext hookCtx) {
+    Object declared = hookCtx == null ? null
+        : hookCtx.getAttribute(NeoContext.ATTR_SERVER_WRITTEN_FIELDS);
+    return declared instanceof Map ? (Map<String, Object>) declared : Map.of();
+  }
+
+  private static void putPrevious(JSONObject adjusted, String field, Object previous) {
+    try {
+      adjusted.getJSONObject(field).put("previous", previous != null ? previous : JSONObject.NULL);
+    } catch (JSONException ignored) {
+      // a missing diagnostic must not break the write
+    }
+  }
+
+  /** field -> {sent, persisted} for every snapshot key whose final value is not the same one. */
+  private static JSONObject changedValues(JSONObject preHookValues, JSONObject finalBody,
+      Map<String, Object> deferred) {
+    JSONObject adjusted = new JSONObject();
+    for (String field : keysOf(preHookValues)) {
+      Object persisted = persistedValue(field, finalBody, deferred);
+      if (!NeoValueEquivalence.same(preHookValues.opt(field), persisted)) {
+        putAdjusted(adjusted, field, preHookValues.opt(field), persisted);
+      }
+    }
     return adjusted;
+  }
+
+  /**
+   * What {@code field} actually ends up holding: the body's own value while the key is still
+   * there, and otherwise whatever the customization declared it will persist for it
+   * ({@link NeoHandler#deferredCreateValues}). The body always wins — a declaration can only
+   * answer for a key the pre-hook removed, never override one it kept — and a removed key nobody
+   * declared keeps answering {@code null}, the honest result for a genuine drop.
+   */
+  private static Object persistedValue(String field, JSONObject finalBody,
+      Map<String, Object> deferred) {
+    if (finalBody.has(field)) {
+      return finalBody.opt(field);
+    }
+    return deferred.containsKey(field) ? deferred.get(field) : finalBody.opt(field);
+  }
+
+  /**
+   * The customization's {@link NeoHandler#deferredCreateValues}, never {@code null}. A diagnostic
+   * correction must never turn a successful create into a failure, so a throwing or absent
+   * customization answers "nothing declared" and the pre-existing behaviour applies.
+   */
+  private static Map<String, Object> deferredValues(NeoHandler handler, NeoContext hookCtx) {
+    if (handler == null) {
+      return Map.of();
+    }
+    try {
+      Map<String, Object> declared = handler.deferredCreateValues(hookCtx);
+      return declared != null ? declared : Map.of();
+    } catch (RuntimeException e) {
+      return Map.of();
+    }
   }
 
   /** Removes from {@code superseded}, in place, the adjusted entries and the governed ones. */
@@ -208,7 +340,7 @@ final class McpSupersededReconciler {
   private static void putAdjustedReport(JSONObject body, JSONObject adjusted) {
     try {
       body.put("adjustedFields", adjusted);
-      body.put("adjustedFieldsHint", "For each field listed, the server changed the value you "
+      body.put(KEY_ADJUSTED_FIELDS_HINT, "For each field listed, the server changed the value you "
           + "sent before saving, by a rule of this record; \"persisted\" is what was "
           + "saved. Nothing to retry: send the persisted value next time to avoid the difference.");
     } catch (JSONException ignored) {

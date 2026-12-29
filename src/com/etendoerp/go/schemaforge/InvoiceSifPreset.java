@@ -28,6 +28,8 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -160,8 +162,50 @@ final class InvoiceSifPreset {
 
   private static final List<String> RECTIFICATION_CODES = List.of("R1", "R2", "R3", "R4", "R5");
   private static final List<String> SALES_SII_KEYS = List.of("F1", "F2", "F4");
-  private static final List<String> PURCHASE_SII_KEYS = List.of("F6", "LC", "F5", "F1");
+  /**
+   * Without the import with DUA codes the SIF tab also offers (ETP-6284): every action using this
+   * class completes the invoice it creates, and an import needs its DUA and import taxes first.
+   */
+  private static final List<String> PURCHASE_SII_KEYS = List.of("F6", "F1");
   private static final List<String> VF_NORMAL_TYPES = List.of("F1", "F2");
+
+  /**
+   * Every VERI*FACTU invoice type GO offers anywhere: the normal types followed by the
+   * rectification codes — the union of the two option lists this class presents, and of the
+   * SIF tab's ({@code useSifFieldPatcher.js} {@code VERIFACTU_INV_TYPE_OPTIONS}). {@code F3} is
+   * deliberately absent (ETP-5117). Read by {@link VerifactuInvTypeGuard} (ETP-6419).
+   */
+  static final List<String> VF_OFFERED_INV_TYPES = Stream
+      .concat(VF_NORMAL_TYPES.stream(), RECTIFICATION_CODES.stream())
+      .collect(Collectors.toUnmodifiableList());
+
+  /**
+   * The kind of invoice the VERI*FACTU invoice types are offered for (ETP-6419): its document type
+   * is ordinary, rectificative, or could not be told.
+   */
+  enum VfInvoiceKind {
+    ORDINARY, RECTIFICATIVE, UNKNOWN
+  }
+
+  /**
+   * The VERI*FACTU invoice types GO offers for an invoice of the given kind (ETP-6419): the
+   * rectification codes on a rectificative document type, the normal types on an ordinary one —
+   * the same split {@link #verifactuFields} presents in the preview and the SIF tab's dropdown
+   * ({@code useSifFieldPatcher.js} {@code verifactuInvTypeOptionsFor}) presents.
+   *
+   * @param kind the invoice's kind; {@link VfInvoiceKind#UNKNOWN} (or {@code null}) answers every
+   *     offered type ({@link #VF_OFFERED_INV_TYPES})
+   * @return the offered codes, never {@code null}
+   */
+  static List<String> vfOfferedInvTypes(VfInvoiceKind kind) {
+    if (kind == VfInvoiceKind.RECTIFICATIVE) {
+      return RECTIFICATION_CODES;
+    }
+    if (kind == VfInvoiceKind.ORDINARY) {
+      return VF_NORMAL_TYPES;
+    }
+    return VF_OFFERED_INV_TYPES;
+  }
 
   private static final String TYPE_DATE = "date";
   private static final String TYPE_TEXT = "text";
@@ -555,7 +599,8 @@ final class InvoiceSifPreset {
     if (invoice == null) {
       return;
     }
-    JSONObject requested = body != null ? body.optJSONObject(PARAM_SIF_FIELDS) : null;
+    JSONObject requested = body != null
+        ? NeoActionContract.asObject(body.opt(PARAM_SIF_FIELDS)) : null;
     if (body != null && body.has(PARAM_SIF_FIELDS) && requested == null
         && !JSONObject.NULL.equals(body.opt(PARAM_SIF_FIELDS))) {
       throw invalid(PARAM_SIF_FIELDS, "must be a JSON object");
@@ -639,9 +684,12 @@ final class InvoiceSifPreset {
             + "unknown field or code, and with 422 ETGO_InvoiceRectificationCodeRequired when "
             + "a rectificative invoice is left without a code for an active system."
         : "A purchase invoice only has SII fields: " + F_OPERATION_DATE + ", "
-            + F_SII_KEY_PURCHASE + " (F6, LC, F5, F1), " + F_SII_DESCRIPTION + ", "
+            + F_SII_KEY_PURCHASE + " (F6, F1), " + F_SII_DESCRIPTION + ", "
             + F_SII_AUTHORIZATION + " and " + F_SII_ACCOUNTING_REG_DATE + "; there is no "
-            + "rectification code, not even on a purchase rectificative. Refused with 422 "
+            + "rectification code, not even on a purchase rectificative. An import with DUA cannot "
+            + "be created here: create the purchase invoice as a draft instead, with "
+            + PurchaseInvoiceImportDua.FIELD_IMPORT_DUA + " = true and its import taxes. "
+            + "Refused with 422 "
             + MSG_FIELD_INVALID + " for an unknown field or code.";
     return NeoActionContract.Param.optional(PARAM_SIF_FIELDS, NeoActionContract.TYPE_OBJECT,
         common + direction);

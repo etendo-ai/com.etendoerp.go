@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?><ob:Openbravo xmlns:ob="http://www.openbravo.com" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" defaultValues="true">
+  <OBULOG_Config id="BF500BA6669D4054A6CA0474E86D0F23" identifier="ETGO_Incoming_Document">
+    <id>BF500BA6669D4054A6CA0474E86D0F23</id>
+    <active>true</active>
+    <table id="1531A29104874CAF9246FC081422074A" entity-name="ADTable" identifier="ETGO_Incoming_Document"/>
+    <olderThan>90</olderThan>
+    <column id="56FA793C7DEB497C847F5771E34FE76E" entity-name="ADColumn" identifier="Discarded_At"/>
+    <hQLWhereClause>status = 'DISCARDED'</hQLWhereClause>
+    <truncateTable>false</truncateTable>
+    <entityAlias xsi:nil="true"/>
+  </OBULOG_Config>
+</ob:Openbravo>

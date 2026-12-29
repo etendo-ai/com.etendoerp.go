@@ -40,6 +40,7 @@ import org.openbravo.model.common.geography.Country;
 import org.openbravo.model.ad.ui.Window;
 
 import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.schemaforge.util.DocumentDirection;
 
 /**
  * Builds MCP selector context parameters and explains empty selector responses.
@@ -136,8 +137,14 @@ final class McpSelectorContextHelper {
       copySelectorContext(args.optJSONObject(McpConstants.PARAM_RECORD_CONTEXT), contextParams);
       addParentId(args, contextParams);
     }
+    // ETP-6510: read before the window's flag fills it in — a direction the caller or the parent
+    // record states counts on any table, the window's only on a table that has one.
+    boolean directionSent = contextParams.containsKey(PARAM_IS_SO_TRX)
+        || contextParams.containsKey(PARAM_IS_SO_TRX_LOWER);
     addWindowSalesContext(adTab, contextParams);
-    addBusinessPartnerRoleContext(adTab, contextParams);
+    if (directionSent || DocumentDirection.isDeclaredBy(adTab)) {
+      addBusinessPartnerRoleContext(adTab, contextParams);
+    }
 
     return contextParams;
   }

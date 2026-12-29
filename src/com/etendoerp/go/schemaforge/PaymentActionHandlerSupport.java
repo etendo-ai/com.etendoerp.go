@@ -50,6 +50,16 @@ final class PaymentActionHandlerSupport {
       PIS_TEMPLATES_ACTION, PIS_STATUS_ACTION, PIS_CANCEL_ACTION, PIS_RETRY_ACTION,
       "psd2GenerateBankPayment");
 
+  /**
+   * Why an agent is refused the PIS actions, defined once for both invoice headers (ETP-6641):
+   * the phrase the MCP puts after "is not available through MCP: ". It says what to do instead, so
+   * the agent neither retries nor invents a way to pay by bank.
+   */
+  static final String AGENT_EXCLUDED_REASON = "bank transfers are started and authorized by a "
+      + "person in Etendo, never by an agent; to record the payment without the bank, register "
+      + "a manual payment with registerPayment, or call bankConnectionGuide on the financial "
+      + "account to tell the user what to do";
+
   private static final String FIELD_PAYMENT_ID = "paymentId";
   private static final String FIELD_SCHEDULE_ID = "scheduleId";
   private static final String FIELD_AMOUNT = "actual_payment";
@@ -57,6 +67,17 @@ final class PaymentActionHandlerSupport {
   private static final String FIELD_ACCOUNT = "fin_financial_account_id";
 
   private PaymentActionHandlerSupport() {
+  }
+
+  /**
+   * The reason an action of {@link #AGENT_EXCLUDED_ACTIONS} is refused to agents, for the invoice
+   * headers' {@code agentExcludedReason(String)}.
+   *
+   * @param action the action name
+   * @return {@link #AGENT_EXCLUDED_REASON} for a PIS action, else {@code null} (the generic reason)
+   */
+  static String agentExcludedReason(String action) {
+    return action != null && AGENT_EXCLUDED_ACTIONS.contains(action) ? AGENT_EXCLUDED_REASON : null;
   }
 
   /**
@@ -96,7 +117,11 @@ final class PaymentActionHandlerSupport {
             + "creditGenerated, creditAvailable, writeoffAmount} and the invoice's new state "
             + "{outstandingAmount, totalPaid, paymentComplete}. Before calling it: "
             + "invoiceAccounts gives a valid account, the methods it accepts and the one it uses "
-            + "by default.",
+            + "by default. This registers the " + money + " in Etendo; it does not move money at "
+            + "the bank: a bank transfer started from the bank (PIS) is not available to agents, "
+            + "because a person has to authorize it in Etendo. To tell a user how an account is "
+            + "connected to its bank, or how to connect it, call bankConnectionGuide on the "
+            + "financial account and relay its answer.",
         Param.optional(FIELD_SCHEDULE_ID, NeoActionContract.TYPE_STRING,
             "Id of the invoice installment (FIN_Payment_Schedule) being paid: "
                 + installments + ". Default: the invoice's only pending installment (the one the "

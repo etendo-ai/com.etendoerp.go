@@ -17,7 +17,6 @@
 package com.etendoerp.go.rest;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
@@ -32,27 +31,16 @@ import com.etendoerp.go.onboarding.pool.TenantPoolConfigTest;
 import com.etendoerp.go.onboarding.pool.TenantPoolFiller;
 
 /**
- * ETP-5389 — the filler process is inert while the flag is off.
+ * ETP-5389 — the filler process tops the pool up to the configured size (always on since ETP-6731).
  *
  * @covers com.etendoerp.go.rest.TenantPoolFillProcess
  */
 public class TenantPoolFillProcessTest {
 
   @Test
-  public void flagOffDoesNothing() {
+  public void runsTheFillerAndReportsItsOutcome() {
     ProcessBundle bundle = mock(ProcessBundle.class, org.mockito.Mockito.CALLS_REAL_METHODS);
-    TestProcess process = new TestProcess(false);
-
-    process.doExecute(bundle);
-
-    assertFalse(process.fillerCreated);
-    assertEquals("Tenant pool disabled", ((OBError) bundle.getResult()).getTitle());
-  }
-
-  @Test
-  public void flagOnRunsTheFillerAndReportsItsOutcome() {
-    ProcessBundle bundle = mock(ProcessBundle.class, org.mockito.Mockito.CALLS_REAL_METHODS);
-    TestProcess process = new TestProcess(true);
+    TestProcess process = new TestProcess();
 
     // The filler is asked for the configured pool size; read as unset, that is the default of 3.
     try (MockedStatic<GoRuntimeProperties> props = TenantPoolConfigTest.poolSizeUnset()) {
@@ -66,17 +54,7 @@ public class TenantPoolFillProcessTest {
   }
 
   private static final class TestProcess extends TenantPoolFillProcess {
-    private final boolean enabled;
     boolean fillerCreated;
-
-    TestProcess(boolean enabled) {
-      this.enabled = enabled;
-    }
-
-    @Override
-    boolean isPoolEnabled() {
-      return enabled;
-    }
 
     @Override
     TenantPoolFiller newFiller() {

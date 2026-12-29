@@ -29,7 +29,11 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,7 +42,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.hibernate.Session;
+import org.hibernate.query.Query;
 import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentScheduleDetail;
 import org.openbravo.module.remittance.Remittance;
 import org.openbravo.module.remittance.RemittanceLine;
@@ -54,6 +61,7 @@ import org.openbravo.module.remittance.RemittanceLine;
  * toggle.
  *
  * @covers com.etendoerp.go.schemaforge.RemittanceLinesHandler
+ * @covers com.etendoerp.go.schemaforge.RemittanceLineOutstanding
  */
 class RemittanceLinesHandlerTest {
 
@@ -239,6 +247,36 @@ class RemittanceLinesHandlerTest {
     assertEquals("ETGO_RemittanceLineAmountNotEditable", messageKey(response));
   }
 
+  /**
+   * ETP-6516: a payment registered on the invoice split the due's detail; the line still points to
+   * the paid 5.00 while 9.52 is free. The detail's amount is no limit any more: the edit is refused
+   * with the «refresh the line first» message, never accepted up to the stale 5.00.
+   */
+  @Test
+  void aLineOnAPaidDetailWithFreeAmountLeftMustBeRefreshedFirst() throws Exception {
+    doReturn(lineOnPaidDetail("9.52")).when(handler).loadLine(LINE_ID);
+
+    NeoResponse response = handler.handle(update("PATCH", new JSONObject().put("amount", 5),
+        false));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals("ETGO_RemittanceLineDueSettled", messageKey(response));
+  }
+
+  /** With nothing free left in the due the line can carry nothing: the max is 0. */
+  @Test
+  void aLineOnAPaidDetailWithNothingFreeAnswersAmountInvalidWithMaxZero() throws Exception {
+    doReturn(lineOnPaidDetail(null)).when(handler).loadLine(LINE_ID);
+
+    NeoResponse response = handler.handle(update("PATCH", new JSONObject().put("amount", 5),
+        false));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals("ETGO_RemittanceLineAmountInvalid", messageKey(response));
+    assertEquals(0, BigDecimal.ZERO.compareTo(new BigDecimal(
+        response.getBody().getJSONObject("error").get("max").toString())));
+  }
+
   @Test
   void anUpdateOfAnUnknownLineIsLeftToTheGenericWrite() throws Exception {
     doReturn(null).when(handler).loadLine(LINE_ID);
@@ -328,6 +366,28 @@ class RemittanceLinesHandlerTest {
     return line;
   }
 
+  /** A line whose own 5.00 detail has a payment; {@code freeAmount} is the free detail of its due. */
+  private static RemittanceLine lineOnPaidDetail(String freeAmount) {
+    FIN_PaymentScheduleDetail paid = mock(FIN_PaymentScheduleDetail.class);
+    when(paid.getAmount()).thenReturn(new BigDecimal("5.00"));
+    when(paid.getPaymentDetails()).thenReturn(
+        mock(org.openbravo.model.financialmgmt.payment.FIN_PaymentDetail.class));
+    java.util.List<FIN_PaymentScheduleDetail> details = new java.util.ArrayList<>();
+    details.add(paid);
+    if (freeAmount != null) {
+      FIN_PaymentScheduleDetail free = mock(FIN_PaymentScheduleDetail.class);
+      when(free.getAmount()).thenReturn(new BigDecimal(freeAmount));
+      details.add(free);
+    }
+    org.openbravo.model.financialmgmt.payment.FIN_PaymentSchedule due =
+        mock(org.openbravo.model.financialmgmt.payment.FIN_PaymentSchedule.class);
+    when(due.getFINPaymentScheduleDetailInvoicePaymentScheduleList()).thenReturn(details);
+    when(paid.getInvoicePaymentSchedule()).thenReturn(due);
+    RemittanceLine line = lineOf(false);
+    when(line.getPaymentScheduleDetail()).thenReturn(paid);
+    return line;
+  }
+
   private static String messageKey(NeoResponse response) throws Exception {
     return response.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0);
   }
@@ -347,5 +407,153 @@ class RemittanceLinesHandlerTest {
     when(ctx.getHttpMethod()).thenReturn(method);
     when(ctx.getEndpointType()).thenReturn(endpoint);
     return ctx;
+  }
+
+  // ---------------------------------------------------------------- Pendiente (dueOutstanding)
+
+  private static JSONObject row(String id, String outstanding) throws Exception {
+    return new JSONObject().put("id", id).put("dueOutstanding", new BigDecimal(outstanding));
+  }
+
+  private NeoContext readOf(JSONObject... rows) throws Exception {
+    NeoContext ctx = context("GET", NeoEndpointType.CRUD);
+    JSONArray data = new JSONArray();
+    for (JSONObject row : rows) {
+      data.put(row);
+    }
+    when(ctx.getPreviousResult()).thenReturn(
+        NeoResponse.ok(new JSONObject().put("response", new JSONObject().put("data", data))));
+    return ctx;
+  }
+
+  /**
+   * Runs the afterHandle with {@code lines} = {@code [lineId, remittanceStatus, dueId]} rows from
+   * the lines query and {@code free} = due id to the due's payable amount.
+   */
+  private NeoResponse afterRead(NeoContext ctx, List<Object[]> lines, Map<String, String> free) {
+    OBContext obContext = mock(OBContext.class);
+    when(obContext.getReadableClients()).thenReturn(new String[] { "client-1" });
+    contextStatic.when(OBContext::getOBContext).thenReturn(obContext);
+    Session session = mock(Session.class);
+    @SuppressWarnings("unchecked")
+    Query<Object[]> query = mock(Query.class);
+    when(session.createQuery(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.eq(Object[].class)))
+        .thenReturn(query);
+    when(query.setParameterList(org.mockito.ArgumentMatchers.anyString(),
+        org.mockito.ArgumentMatchers.anyCollection())).thenReturn(query);
+    when(query.list()).thenReturn(lines);
+    OBDal dal = mock(OBDal.class);
+    when(dal.getSession()).thenReturn(session);
+    Map<String, BigDecimal[]> amounts = new java.util.HashMap<>();
+    free.forEach((due, payable) -> amounts.put(due,
+        new BigDecimal[] { new BigDecimal(payable), BigDecimal.ZERO }));
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+        MockedStatic<InvoicePaymentPlanHandler> plan = mockStatic(InvoicePaymentPlanHandler.class)) {
+      obDal.when(OBDal::getInstance).thenReturn(dal);
+      plan.when(() -> InvoicePaymentPlanHandler.amountsOf(org.mockito.ArgumentMatchers.anyCollection()))
+          .thenReturn(amounts);
+      return handler.afterHandle(ctx);
+    }
+  }
+
+  private static BigDecimal outstandingOf(NeoResponse response, int index) throws Exception {
+    return (BigDecimal) response.getBody().getJSONObject("response").getJSONArray("data")
+        .getJSONObject(index).get("dueOutstanding");
+  }
+
+  private static List<Object[]> rows(Object[]... rows) {
+    return new ArrayList<>(java.util.Arrays.asList(rows));
+  }
+
+  private static Object[] lineRow(String line, String status, String due) {
+    return new Object[] { line, status, due };
+  }
+
+  @Test
+  void aPendingRemittanceKeepsTheStoredPendiente() throws Exception {
+    NeoResponse out = afterRead(readOf(row("L1", "250.00")),
+        rows(lineRow("L1", "PE", "D1")), Map.of("D1", "99.99"));
+
+    assertEquals(0, new BigDecimal("250.00").compareTo(outstandingOf(out, 0)));
+  }
+
+  @Test
+  void aPartiallyRemittedDueShowsTheUnremittedRest() throws Exception {
+    NeoResponse sent = afterRead(readOf(row("L1", "100.00")),
+        rows(lineRow("L1", "SB", "D1")), Map.of("D1", "143.21"));
+    NeoResponse processed = afterRead(readOf(row("L1", "100.00")),
+        rows(lineRow("L1", "PR", "D1")), Map.of("D1", "143.21"));
+
+    assertEquals(0, new BigDecimal("143.21").compareTo(outstandingOf(sent, 0)));
+    assertEquals(0, new BigDecimal("143.21").compareTo(outstandingOf(processed, 0)));
+  }
+
+  @Test
+  void aFullyRemittedAndCollectedDueShowsZero() throws Exception {
+    NeoResponse out = afterRead(readOf(row("L1", "100.00")),
+        rows(lineRow("L1", "CT", "D1")), Map.of("D1", "0"));
+
+    assertEquals(0, BigDecimal.ZERO.compareTo(outstandingOf(out, 0)));
+  }
+
+  @Test
+  void aMixedPageOnlyRewritesTheLinesOfNonPendingRemittances() throws Exception {
+    NeoResponse out = afterRead(
+        readOf(row("L1", "100.00"), row("L2", "70.00"), row("L3", "10.00")),
+        rows(lineRow("L1", "PR", "D1"), lineRow("L2", "PE", "D2"), lineRow("L3", "CT", "D3")),
+        Map.of("D1", "143.21", "D2", "5.00", "D3", "0"));
+
+    assertEquals(0, new BigDecimal("143.21").compareTo(outstandingOf(out, 0)));
+    assertEquals(0, new BigDecimal("70.00").compareTo(outstandingOf(out, 1)));
+    assertEquals(0, BigDecimal.ZERO.compareTo(outstandingOf(out, 2)));
+  }
+
+  @Test
+  void aFailureKeepsTheStoredPendienteAndStillAnswers() throws Exception {
+    NeoContext ctx = readOf(row("L1", "100.00"));
+    OBContext obContext = mock(OBContext.class);
+    when(obContext.getReadableClients()).thenReturn(new String[] { "client-1" });
+    contextStatic.when(OBContext::getOBContext).thenReturn(obContext);
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class)) {
+      obDal.when(OBDal::getInstance).thenThrow(new IllegalStateException("db down"));
+
+      NeoResponse out = handler.afterHandle(ctx);
+
+      assertEquals(0, new BigDecimal("100.00").compareTo(outstandingOf(out, 0)));
+    }
+  }
+
+  @Test
+  void writesAndAnAbsentFieldAreNotTouched() throws Exception {
+    assertNull(handler.afterHandle(context("PATCH", NeoEndpointType.CRUD)));
+    NeoContext noField = readOf(new JSONObject().put("id", "L1"));
+    assertEquals(false, afterRead(noField, new ArrayList<>(), Map.of()).getBody()
+        .getJSONObject("response").getJSONArray("data").getJSONObject(0).has("dueOutstanding"));
+  }
+
+  /** A session with no readable client matches nothing: the query gets a placeholder, never an empty IN. */
+  @Test
+  void noReadableClientQueriesWithAPlaceholderNeverAnEmptyList() {
+    OBContext obContext = mock(OBContext.class);
+    when(obContext.getReadableClients()).thenReturn(new String[0]);
+    contextStatic.when(OBContext::getOBContext).thenReturn(obContext);
+    Session session = mock(Session.class);
+    @SuppressWarnings("unchecked")
+    Query<Object[]> query = mock(Query.class);
+    when(session.createQuery(org.mockito.ArgumentMatchers.anyString(),
+        org.mockito.ArgumentMatchers.eq(Object[].class))).thenReturn(query);
+    when(query.setParameterList(org.mockito.ArgumentMatchers.anyString(),
+        org.mockito.ArgumentMatchers.anyCollection())).thenReturn(query);
+    when(query.list()).thenReturn(new ArrayList<>());
+    OBDal dal = mock(OBDal.class);
+    when(dal.getSession()).thenReturn(session);
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class)) {
+      obDal.when(OBDal::getInstance).thenReturn(dal);
+
+      Map<String, String> due = RemittanceLineOutstanding.dueOfNonPendingLines(List.of("L1"));
+
+      assertEquals(0, due.size());
+      verify(query).setParameterList("clients", java.util.Set.of("-"));
+    }
   }
 }

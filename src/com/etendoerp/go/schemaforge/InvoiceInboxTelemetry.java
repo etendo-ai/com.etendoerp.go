@@ -17,6 +17,8 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -38,7 +40,9 @@ import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
  * <p>Sent by {@link InvoiceInboxConfirm} after the confirmation is durable (the invoice
  * completion committed), only on the first transition of the document to {@code CONFIRMED}: an
  * idempotent confirm and a failed one send nothing. It carries the {@code adjusted} flag the row had
- * (the confirm never writes it) and the tenant as {@code account_id}; <b>no record identifier
+ * (the confirm never writes it), the tenant as {@code account_id} and, ETP-6615, the processing
+ * times {@code extraction_seconds} / {@code review_seconds} / {@code processing_seconds} (all three
+ * or none); <b>no record identifier
  * leaves this class</b>. Sending is on one bounded background thread (queue 1000, dropped when full),
  * once, with no retry, and never throws into the request. The row stays the source of truth of the
  * KPI ({@code status = CONFIRMED}, {@code adjusted}); the event is a convenience that can be
@@ -48,6 +52,8 @@ final class InvoiceInboxTelemetry {
 
   private static final Logger log = LogManager.getLogger(InvoiceInboxTelemetry.class);
   private static final int QUEUE_CAPACITY = 1000;
+  /** A day: the bound of the three time properties, as in {@code NeoTelemetryService}. */
+  static final int MAX_SECONDS = 86400;
   private static final ThreadPoolExecutor SENDER = buildSender();
   private static final AtomicReference<NeoTelemetryService> TELEMETRY_SERVICE =
       new AtomicReference<>();
@@ -60,10 +66,12 @@ final class InvoiceInboxTelemetry {
    *
    * @param adjusted  the {@code ADJUSTED} flag of the document at the confirmation
    * @param accountId the tenant ({@code AD_Client_ID}), may be {@code null}
+   * @param times     the frozen processing times (ETP-6615), {@link InvoiceInboxTiming.Times#NONE}
+   *                  or {@code null} when the document was not measured
    */
-  static void documentConfirmed(boolean adjusted, String accountId) {
+  static void documentConfirmed(boolean adjusted, String accountId, InvoiceInboxTiming.Times times) {
     try {
-      Map<String, Object> properties = properties(adjusted, accountId);
+      Map<String, Object> properties = properties(adjusted, accountId, times);
       // The service (test seam or runtime) is resolved on the request thread, so a queued event
       // never drifts to a later seam. The runtime config reads properties only, no DAL.
       NeoTelemetryService service = telemetry();
@@ -85,12 +93,41 @@ final class InvoiceInboxTelemetry {
   }
 
   static Map<String, Object> properties(boolean adjusted, String accountId) {
+    return properties(adjusted, accountId, InvoiceInboxTiming.Times.NONE);
+  }
+
+  /**
+   * The event properties. The three times travel ALL or NONE (a partial set would skew the KPI's
+   * averages): only when each is known and within 0-{@value #MAX_SECONDS} seconds, as Doubles of one
+   * decimal; the sanitizer of the telemetry service bounds them again.
+   */
+  static Map<String, Object> properties(boolean adjusted, String accountId,
+      InvoiceInboxTiming.Times times) {
     Map<String, Object> properties = new LinkedHashMap<>();
     if (accountId != null) {
       properties.put("account_id", accountId);
     }
     properties.put("adjusted", adjusted);
+    if (times != null && times.measured()) {
+      if (within(times.extraction()) && within(times.review()) && within(times.processing())) {
+        properties.put("extraction_seconds", oneDecimal(times.extraction()));
+        properties.put("review_seconds", oneDecimal(times.review()));
+        properties.put("processing_seconds", oneDecimal(times.processing()));
+      } else {
+        // The row keeps its values; only the event omits them, so the KPI leaves out the slowest cases.
+        log.debug("Invoice inbox telemetry: the processing times are out of 0-{} s; sent without them",
+            MAX_SECONDS);
+      }
+    }
     return properties;
+  }
+
+  private static boolean within(BigDecimal seconds) {
+    return seconds.signum() >= 0 && seconds.compareTo(BigDecimal.valueOf(MAX_SECONDS)) <= 0;
+  }
+
+  private static double oneDecimal(BigDecimal seconds) {
+    return seconds.setScale(1, RoundingMode.HALF_UP).doubleValue();
   }
 
   /** Package-private seam for tests; pass {@code null} to restore the runtime service. */

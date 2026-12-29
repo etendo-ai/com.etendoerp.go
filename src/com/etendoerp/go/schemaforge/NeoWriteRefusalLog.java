@@ -2,6 +2,7 @@ package com.etendoerp.go.schemaforge;
 
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -67,6 +68,25 @@ final class NeoWriteRefusalLog {
     log.error("Update rejected: no '{}' token on {} /{}/{}/{} — the caller did not read the"
         + " record before writing it (ETP-5073 concurrency check)",
         fieldUpdated, context.getHttpMethod(), context.getSpecName(), context.getEntityName(),
+        context.getRecordId());
+  }
+
+  /**
+   * ETP-6561: an update whose concurrency token is not a timestamp at all, e.g. a literal the
+   * caller invented because its read returned none. ERROR for the same reason as
+   * {@link #missingUpdated}: always a client bug. The raw value is logged (control characters
+   * replaced, so it cannot forge log lines; abbreviated) because it is what tells an invented token
+   * from a truncated one.
+   *
+   * @param context      the request being refused
+   * @param fieldUpdated the name of the concurrency-token field
+   * @param raw          the value the caller sent
+   */
+  static void invalidUpdated(NeoContext context, String fieldUpdated, String raw) {
+    log.error("Update rejected: '{}' is not a timestamp ('{}') on {} /{}/{}/{} — the caller did"
+        + " not echo the token it read (ETP-6561)", fieldUpdated,
+        StringUtils.abbreviate(raw.replaceAll("\\p{Cntrl}", "?"), 40),
+        context.getHttpMethod(), context.getSpecName(), context.getEntityName(),
         context.getRecordId());
   }
 

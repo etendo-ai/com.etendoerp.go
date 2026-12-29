@@ -131,7 +131,7 @@
 <!--B4C1BDC7106D46E1BF5337B46AB56300-->  <VALUE><![CDATA[ETGO_TenantPoolFill]]></VALUE>
 <!--B4C1BDC7106D46E1BF5337B46AB56300-->  <NAME><![CDATA[Tenant Pool Filler]]></NAME>
 <!--B4C1BDC7106D46E1BF5337B46AB56300-->  <DESCRIPTION><![CDATA[Keeps the onboarding tenant pool topped up with pre-provisioned tenants]]></DESCRIPTION>
-<!--B4C1BDC7106D46E1BF5337B46AB56300-->  <HELP><![CDATA[Keeps the onboarding tenant pool topped up with pre-provisioned tenants. Does nothing while the onboarding-tenant-pool flag is off.]]></HELP>
+<!--B4C1BDC7106D46E1BF5337B46AB56300-->  <HELP><![CDATA[Keeps the onboarding tenant pool topped up with pre-provisioned tenants, up to the configured pool size.]]></HELP>
 <!--B4C1BDC7106D46E1BF5337B46AB56300-->  <ACCESSLEVEL><![CDATA[4]]></ACCESSLEVEL>
 <!--B4C1BDC7106D46E1BF5337B46AB56300-->  <ISUSERSTARTABLE><![CDATA[N]]></ISUSERSTARTABLE>
 <!--B4C1BDC7106D46E1BF5337B46AB56300-->  <ISREPORT><![CDATA[N]]></ISREPORT>

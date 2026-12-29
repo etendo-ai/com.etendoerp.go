@@ -222,6 +222,7 @@ public class FinancialAccountsPageHandler implements NeoHandler {
    * this account either as its regular or its PO financial account (two separate FK columns on the
    * same table). Bind order: (clientId, orgs) repeated once per branch, in source order.
    */
+  // follow-up: Align the financial account list delete flags with the DELETE checks
   private static final String DELETE_BLOCKERS_BY_ACCOUNT_SQL =
       "SELECT ft.fin_financial_account_id, 'TRANSACTIONS' AS reason "
           + "  FROM fin_finacc_transaction ft "
@@ -263,11 +264,15 @@ public class FinancialAccountsPageHandler implements NeoHandler {
           + " UNION ALL "
           + "SELECT c.fin_financial_account_id, 'BANK_CONNECTION' "
           + "  FROM psd2_finacc_connection c "
-          + " WHERE c.ad_client_id = ? AND c.ad_org_id = ANY (?)";
+          + " WHERE c.ad_client_id = ? AND c.ad_org_id = ANY (?) "
+          + " UNION ALL "
+          + "SELECT rm.fin_financial_account_id, 'REMITTANCES' "
+          + "  FROM rem_remittance rm "
+          + " WHERE rm.ad_client_id = ? AND rm.ad_org_id = ANY (?)";
 
   /** Number of {@code UNION ALL} branches in {@link #DELETE_BLOCKERS_BY_ACCOUNT_SQL}, each bound
    *  with (clientId, orgs) — kept in sync manually with the SQL above. */
-  private static final int DELETE_BLOCKERS_SQL_BRANCH_COUNT = 10;
+  private static final int DELETE_BLOCKERS_SQL_BRANCH_COUNT = 11;
 
   /** Maps each {@code DELETE_BLOCKERS_BY_ACCOUNT_SQL} reason code to the exact wording
    *  {@code FinancialAccountDeleteSupport.findDeleteBlockers} uses for the same check, so the
@@ -286,6 +291,7 @@ public class FinancialAccountsPageHandler implements NeoHandler {
         FinancialAccountDeleteSupport.REASON_BANK_FILE_EXCEPTIONS);
     DELETE_BLOCKER_REASON_BY_CODE.put("BPARTNER_DEFAULT", FinancialAccountDeleteSupport.REASON_BPARTNER_DEFAULT);
     DELETE_BLOCKER_REASON_BY_CODE.put("BANK_CONNECTION", FinancialAccountDeleteSupport.REASON_BANK_CONNECTION);
+    DELETE_BLOCKER_REASON_BY_CODE.put("REMITTANCES", FinancialAccountDeleteSupport.REASON_REMITTANCES);
   }
 
   @Override
@@ -541,8 +547,6 @@ public class FinancialAccountsPageHandler implements NeoHandler {
    * @throws JSONException if the JSON assembly fails
    */
   JSONObject buildSummary(List<AccountRow> accounts, OrgCurrency orgCurrency) throws JSONException {
-    JSONObject summary = new JSONObject();
-
     Map<String, CurrencyTotal> byCurrency = new LinkedHashMap<>();
     int accountsWithPending = 0;
 
@@ -559,10 +563,46 @@ public class FinancialAccountsPageHandler implements NeoHandler {
       }
     }
 
-    putTotalBalance(summary, byCurrency.values(), orgCurrency);
+    return assembleSummary(byCurrency.values(), accountsWithPending, orgCurrency);
+  }
+
+  /**
+   * Builds the sidebar summary from the whole-set grouped query of the list
+   * ({@link FinancialAccountListSummary#load}), so it covers every account of the filtered set and
+   * not only the loaded page. Same output shape as {@link #buildSummary(List, OrgCurrency)}, but
+   * it follows the list's filter literally: archived accounts are counted when the filter includes
+   * them (the page-based summary always skips them).
+   *
+   * @param groups one group per currency of the filtered set, in the order the sidebar lists them
+   * @param orgCurrency the organization's functional currency, or {@code null} when unresolvable
+   * @return the summary JSON
+   * @throws JSONException if the JSON assembly fails
+   */
+  JSONObject buildSummaryFromGroups(Collection<FinancialAccountListSummary.Group> groups,
+      OrgCurrency orgCurrency) throws JSONException {
+    Map<String, CurrencyTotal> byCurrency = new LinkedHashMap<>();
+    int accountsWithPending = 0;
+    for (FinancialAccountListSummary.Group group : groups) {
+      byCurrency.computeIfAbsent(group.currencyIso,
+          k -> new CurrencyTotal(new Currency(group.currencyId, group.currencyIso)))
+          .add(group.balance);
+      accountsWithPending += group.pendingAccounts;
+    }
+    return assembleSummary(byCurrency.values(), accountsWithPending, orgCurrency);
+  }
+
+  /**
+   * The one place that writes the summary shape the sidebar reads: converted total, per-currency
+   * subtotals and the pending-accounts counter. Shared by the page-based and the whole-set paths so
+   * they cannot drift apart.
+   */
+  private JSONObject assembleSummary(Collection<CurrencyTotal> totals, int accountsWithPending,
+      OrgCurrency orgCurrency) throws JSONException {
+    JSONObject summary = new JSONObject();
+    putTotalBalance(summary, totals, orgCurrency);
 
     JSONArray currencyArr = new JSONArray();
-    for (CurrencyTotal entry : byCurrency.values()) {
+    for (CurrencyTotal entry : totals) {
       JSONObject c = new JSONObject();
       c.put("currencyIso", entry.currency.iso);
       c.put("total", entry.total);

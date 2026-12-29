@@ -33,7 +33,8 @@ import com.etendoerp.go.schemaforge.util.NeoActionAvailability;
 /**
  * What the invoice header customizations say about ONE invoice's actions (ETP-5714): the
  * {@code documentAction} value Reactivate is ruled out when {@link InvoiceReactivationGuard} would
- * refuse it (the invoice is fiscally accepted and already rectified by a completed rectificativa).
+ * refuse it: the invoice is fiscally accepted and already rectified by a completed rectificativa,
+ * or (ETP-6247 CP-43) a live remittance holds it, or (ETP-6759) it was sent to TicketBAI.
  *
  * <p>Out of {@link AbstractInvoiceHeaderHandler} for size, called explicitly by it. Advisory only:
  * the guard itself stays the enforcement, and a lookup that fails rules nothing out.</p>
@@ -83,15 +84,33 @@ final class InvoiceDocumentAvailability {
       if (block == null) {
         return Collections.emptyMap();
       }
-      List<String> docNos = block.rectificativaDocNos;
       return Map.of(NeoActionAvailability.valueKey(ACTION_DOCUMENT_ACTION, VALUE_REACTIVATE),
-          "This invoice cannot be reactivated: it was accepted by " + block.fiscalSystem
-              + " and is already rectified by " + docNos.stream().collect(Collectors.joining(", "))
-              + ".");
+          reason(block));
     } catch (RuntimeException e) {
       log.debug("Could not evaluate the reactivation of invoice {}: {}", invoice.getId(),
           e.getMessage());
       return Collections.emptyMap();
     }
+  }
+
+  /** The advisory text of the reason that rules Reactivate out. */
+  private static String reason(InvoiceReactivationGuard.Block block) {
+    if (InvoiceReactivationGuard.REASON_REMITTANCE.equals(block.reason)) {
+      // ETP-6247 CP-43: a live remittance holds the invoice.
+      return "This invoice cannot be reactivated: it is in " + block.remittanceSummary()
+          + ". " + block.remittanceHint();
+    }
+    if (InvoiceReactivationGuard.REASON_TBAI_SENT.equals(block.reason)) {
+      // ETP-6759: TicketBAI's own TBAI_REACTIVATE_INV refuses it in the database.
+      return "This invoice cannot be reactivated: it has already been sent to TicketBAI.";
+    }
+    if (InvoiceReactivationGuard.REASON_VOIDED_PAYMENTS.equals(block.reason)) {
+      // ETP-6247 CP-61: the invoice links to voided or returned payments.
+      return "This invoice cannot be reactivated: it has voided or returned payments ("
+          + String.join(", ", block.voidedPayments) + ").";
+    }
+    return "This invoice cannot be reactivated: it was accepted by " + block.fiscalSystem
+        + " and is already rectified by "
+        + block.rectificativaDocNos.stream().collect(Collectors.joining(", ")) + ".";
   }
 }

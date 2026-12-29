@@ -31,6 +31,7 @@ import org.openbravo.model.financialmgmt.calendar.Year;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.Date;
 import java.util.List;
@@ -154,6 +155,33 @@ public class OnboardingPeriodControlService extends OnboardingContextSupport {
       openNeverOpenedPeriodsThrough(resolveCalendarPeriods(calendar), Date.from(trialEnd));
       flushChanges();
     });
+  }
+
+  /**
+   * ETP-6495 — makes the organization's calendar cover the sample data's dates, which are moved to
+   * end on the import date (see {@link OnboardingSampleDataDefinition#shiftDate}) and so can fall in
+   * years the calendar lacks: it only holds the dataset's year plus the trial years ensured by
+   * {@link #openDemoTrialWindow}, which runs BEFORE the sample data import. Ensures every calendar
+   * year in [from, to] and opens every never-opened period starting on or before {@code to},
+   * exactly as the demo trial window does, so the sample documents can be posted and its drafts
+   * completed.
+   *
+   * <p>Runs in the caller's DAL context; the sample-data import already runs as the tenant admin.
+   *
+   * @param clientId tenant identifier
+   * @param orgId    tenant business organization
+   * @param from     earliest sample date after the shift
+   * @param to       the import date
+   */
+  public void openPeriodsCovering(String clientId, String orgId, LocalDate from, LocalDate to) {
+    Calendar calendar = resolveOrgCalendar(clientId, orgId);
+    for (int year = from.getYear(); year <= to.getYear(); year++) {
+      FiscalCalendarSupport.ensureYear(calendar, year);
+    }
+    flushChanges();
+    openNeverOpenedPeriodsThrough(resolveCalendarPeriods(calendar),
+        Date.from(to.atStartOfDay(ZoneId.systemDefault()).toInstant()));
+    flushChanges();
   }
 
   /** Ensures every calendar year touched by [from, to], in the server's time zone. */

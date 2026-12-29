@@ -61,6 +61,8 @@ import org.openbravo.service.json.JsonUtils;
  * recognise has to yield {@code null} so every caller passes the original value through
  * untouched. A canonicalizer that guesses is more dangerous than the lenient parser it replaces,
  * so the rejection cases below are as load-bearing as the conversion ones.
+ *
+ * @covers com.etendoerp.go.schemaforge.util.NeoDateFormat
  */
 class NeoDateFormatTest {
 
@@ -583,6 +585,73 @@ class NeoDateFormatTest {
   }
 
   /**
+   * ETP-6620 — {@code toWireInstant}: a process timestamp is an instant, so unlike the civil
+   * {@code toWireDateTime} it carries the server zone's real offset.
+   */
+  @Nested
+  @DisplayName("toWireInstant — an instant with the server offset")
+  class WireInstant {
+
+    private String renderIn(String zone, String literal) {
+      TimeZone.setDefault(TimeZone.getTimeZone(zone));
+      // Built INSIDE the zone: the stored wall clock is read in the server zone.
+      return NeoDateFormat.toWireInstant(Timestamp.valueOf(literal));
+    }
+
+    @Test
+    @DisplayName("null in, null out")
+    void nullYieldsNull() {
+      assertNull(NeoDateFormat.toWireInstant(null));
+    }
+
+    @Test
+    @DisplayName("renders the server offset, never forced to UTC, and UTC is +00:00 not Z")
+    void rendersTheServerOffset() {
+      TimeZone original = TimeZone.getDefault();
+      try {
+        assertEquals("2026-12-05T01:30:00+00:00", renderIn("UTC", "2026-12-05 01:30:00"));
+        assertEquals("2026-12-05T01:30:00-03:00", renderIn("America/Argentina/Cordoba", "2026-12-05 01:30:00"));
+        assertEquals("2026-12-05T01:30:00+05:30", renderIn("Asia/Kolkata", "2026-12-05 01:30:00"));
+      } finally {
+        TimeZone.setDefault(original);
+      }
+    }
+
+    @Test
+    @DisplayName("the offset follows DST for the instant rendered; fractions are dropped")
+    void followsDstAndDropsFractions() {
+      TimeZone original = TimeZone.getDefault();
+      try {
+        assertEquals("2026-07-15T23:30:05+02:00", renderIn("Europe/Madrid", "2026-07-15 23:30:05.987"));
+        assertEquals("2026-01-15T23:30:05+01:00", renderIn("Europe/Madrid", "2026-01-15 23:30:05.987"));
+      } finally {
+        TimeZone.setDefault(original);
+      }
+    }
+
+    @Test
+    @DisplayName("the output is the same instant: parsed back it equals the input, and ECMAScript-parseable")
+    void roundTripsTheInstant() {
+      TimeZone original = TimeZone.getDefault();
+      try {
+        TimeZone.setDefault(TimeZone.getTimeZone("America/Argentina/Cordoba"));
+        Date instant = Date.from(Instant.parse("2026-12-05T01:30:00Z"));
+        String out = NeoDateFormat.toWireInstant(instant);
+        assertEquals("2026-12-04T22:30:00-03:00", out);
+        assertEquals(instant.toInstant(), OffsetDateTime.parse(out).toInstant());
+      } finally {
+        TimeZone.setDefault(original);
+      }
+    }
+
+    @Test
+    @DisplayName("a java.sql.Date argument works")
+    void acceptsSqlDate() {
+      assertTrue(NeoDateFormat.toWireInstant(java.sql.Date.valueOf(CIVIL_DATE)).startsWith(CIVIL_DATE + "T"));
+    }
+  }
+
+  /**
    * The property that would have caught the original bug, and that also fails a naive "just drop
    * the {@code Z}" fix: a civil value renders identically whatever the server's zone is, while an
    * instant does not. Both tests set the default zone explicitly and restore it in a
@@ -791,5 +860,36 @@ class NeoDateFormatTest {
     // No Openbravo.properties is available in a plain unit test, so the lookup fails and the
     // documented default must apply — this is the pattern the whole conversion depends on.
     assertEquals("dd-MM-yyyy", NeoDateFormat.getUiDatePattern());
+  }
+
+  private static void configuredPattern(String pattern) throws ReflectiveOperationException {
+    Field cache = NeoDateFormat.class.getDeclaredField("cachedUiDatePattern");
+    cache.setAccessible(true);
+    cache.set(null, pattern);
+  }
+
+  @Test
+  @DisplayName("formatUiDate renders a calendar date in the configured UI pattern")
+  void formatUiDateUsesTheConfiguredPattern() throws ReflectiveOperationException {
+    LocalDate date = LocalDate.of(2026, 12, 3);
+
+    configuredPattern("dd/MM/yyyy");
+    assertEquals("03/12/2026", NeoDateFormat.formatUiDate(date));
+    configuredPattern("MM-dd-yyyy");
+    assertEquals("12-03-2026", NeoDateFormat.formatUiDate(date));
+  }
+
+  @Test
+  @DisplayName("formatUiDate uses the dd-MM-yyyy default when dateFormat.java is unreadable")
+  void formatUiDateFallsBackToTheDefaultPattern() {
+    assertEquals("03-12-2026", NeoDateFormat.formatUiDate(LocalDate.of(2026, 12, 3)));
+  }
+
+  @Test
+  @DisplayName("formatUiDate answers the ISO form for an unusable pattern and empty for no date")
+  void formatUiDateDegradesToIsoAndEmpty() throws ReflectiveOperationException {
+    configuredPattern("dd-MM-yyyy {bad");
+    assertEquals("2026-12-03", NeoDateFormat.formatUiDate(LocalDate.of(2026, 12, 3)));
+    assertEquals("", NeoDateFormat.formatUiDate(null));
   }
 }

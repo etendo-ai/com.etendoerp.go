@@ -635,6 +635,8 @@ public class OrderPendingDocsAnnotationTest {
     TaxRate tax = mock(TaxRate.class);
     when(tax.getId()).thenReturn("tax-21");
     when(tax.getRate()).thenReturn(new BigDecimal("21"));
+    // C_Tax.BaseAmount is NOT NULL, default LNA (on the line net); a null one now taxes 0 (ETP-6323)
+    when(tax.getBaseAmount()).thenReturn("LNA");
     OrderLine line = mock(OrderLine.class);
     when(line.getId()).thenReturn("l1");
     when(line.getUnitPrice()).thenReturn(new BigDecimal("10.00"));

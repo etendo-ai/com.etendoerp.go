@@ -314,12 +314,16 @@ public class JdbcSupportAccessStore implements SupportAccessStore {
         ps.setString(6, operatorUserId);
         closed = ps.executeUpdate();
       }
-      try (PreparedStatement ps = connection.prepareStatement(REVOKE_SESSIONS_OF_OPERATOR_SQL)) {
-        ps.setString(1, SupportEndReason.REVOKED.getCode());
-        ps.setTimestamp(2, toTimestamp(now));
-        ps.setString(3, operatorUserId);
-        ps.setString(4, operatorUserId);
-        ps.executeUpdate();
+      // ETP-6750: the subquery only matches accesses this call just closed, so with none closed
+      // the UPDATE cannot change anything; skipping it spares every AD_User delete a useless statement.
+      if (closed > 0) {
+        try (PreparedStatement ps = connection.prepareStatement(REVOKE_SESSIONS_OF_OPERATOR_SQL)) {
+          ps.setString(1, SupportEndReason.REVOKED.getCode());
+          ps.setTimestamp(2, toTimestamp(now));
+          ps.setString(3, operatorUserId);
+          ps.setString(4, operatorUserId);
+          ps.executeUpdate();
+        }
       }
       return closed;
     });

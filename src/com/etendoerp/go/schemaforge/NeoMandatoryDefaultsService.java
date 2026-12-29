@@ -101,12 +101,18 @@ public class NeoMandatoryDefaultsService {
       if (dalEntity == null) {
         return;
       }
+      // ETP-6704: a child create that names its parent only through the link-to-parent property
+      // (e.g. an order line with `salesOrder` and no `parentId`) must inherit the header values
+      // (`@DateOrdered@`, `@C_BPartner_ID@`...) exactly like one that sends `parentId`.
+      String effectiveParentId = isBlankId(parentId)
+          ? parentIdFromLinkColumn(body, adTab, dalEntity)
+          : parentId;
 
       // Build resolution infrastructure once for all columns
       VariablesSecureApp vars = NeoDefaultsService.buildVariablesSecureApp(ctx.getObContext(), adTab);
       DalConnectionProvider conn = new DalConnectionProvider(false);
       String windowId = ctx.getSfEntity() != null ? NeoDefaultsService.resolveWindowId(ctx.getSfEntity()) : "";
-      Map<String, Object> parentValues = NeoParentValuesLoader.load(adTab, parentId);
+      Map<String, Object> parentValues = NeoParentValuesLoader.load(adTab, effectiveParentId);
 
       // ETP-4783: Inject ISSOTRX so that @issotrx@ in @SQL= defaults (e.g. aeatsiiDescripcionSii)
       // resolves to the correct sales/purchase value rather than falling back to Utility.getContext,
@@ -119,7 +125,7 @@ public class NeoMandatoryDefaultsService {
       // so that the CREATE path honours the same window-level defaults as the /defaults endpoint.
       Map<String, String> sfFieldDefaults = buildSfFieldDefaultsMap(ctx);
 
-      MandatoryDefaultContext mCtx = new MandatoryDefaultContext(parentId, vars, conn,
+      MandatoryDefaultContext mCtx = new MandatoryDefaultContext(effectiveParentId, vars, conn,
           windowId, ctx, parentValues, sfFieldDefaults);
 
       // ETP-4784: snapshot the field names present in the body AS SUBMITTED BY THE CLIENT,
@@ -153,6 +159,51 @@ public class NeoMandatoryDefaultsService {
       log.error("Error injecting mandatory defaults for tab {}: {}",
           adTab.getName(), e.getMessage(), e);
     }
+  }
+
+  /**
+   * Reads the parent record id from the body's link-to-parent property, for a child tab whose
+   * caller did not send {@code parentId}. Decided by structure (the column flagged as link to
+   * parent), never by entity name, so it applies to every child tab.
+   *
+   * @param body      the create body
+   * @param adTab     the tab being written
+   * @param dalEntity the DAL entity of the tab's table
+   * @return the parent id carried by the link-to-parent property, or {@code null} when the tab
+   *         is a header tab or the body does not name its parent
+   */
+  static String parentIdFromLinkColumn(JSONObject body, Tab adTab, Entity dalEntity) {
+    if (body == null || adTab.getTabLevel() == null || adTab.getTabLevel() <= 0) {
+      return null;
+    }
+    for (Column col : adTab.getTable().getADColumnList()) {
+      if (Boolean.TRUE.equals(col.isLinkToParentColumn()) && Boolean.TRUE.equals(col.isActive())) {
+        String id = linkValue(body, dalEntity, col);
+        if (!isBlankId(id)) {
+          return id;
+        }
+      }
+    }
+    return null;
+  }
+
+  private static String linkValue(JSONObject body, Entity dalEntity, Column col) {
+    try {
+      Property prop = dalEntity.getPropertyByColumnName(col.getDBColumnName());
+      if (prop == null || !body.has(prop.getName()) || body.isNull(prop.getName())) {
+        return null;
+      }
+      JSONObject ref = body.optJSONObject(prop.getName());
+      return ref != null ? ref.optString("id", null) : body.optString(prop.getName(), null);
+    } catch (RuntimeException e) {
+      log.debug("Could not read link-to-parent column '{}': {}", col.getDBColumnName(),
+          e.getMessage());
+      return null;
+    }
+  }
+
+  private static boolean isBlankId(String id) {
+    return id == null || id.isBlank() || "null".equals(id);
   }
 
   /**

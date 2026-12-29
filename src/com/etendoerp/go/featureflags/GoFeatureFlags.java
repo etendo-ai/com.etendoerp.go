@@ -149,16 +149,6 @@ public final class GoFeatureFlags {
   public static final String FLAG_BP_PORTAL_LINK = "bp-portal-link";
 
   /**
-   * ETP-5389 — pre-provisioned tenant pool for onboarding. On, {@code POST /sws/go/onboarding}
-   * claims a READY tenant from {@code ETGO_TENANT_POOL} (when the request is the supported
-   * EUR/ES/es_ES combination) and the pool filler process keeps the pool topped up; off, both the
-   * claim and the filler are inert and onboarding is the classic from-scratch path. Environment
-   * level and backend-only: the browser never reads it. Its only caller is
-   * {@code TenantPoolConfig}.
-   */
-  public static final String FLAG_ONBOARDING_TENANT_POOL = "onboarding-tenant-pool";
-
-  /**
    * ETP-5047 — the kill switch of commercial environment-access enforcement: the HTTP 402 that
    * NEO (every scheme), the {@code NEO_DATA} surfaces (favorites, fiscal test mode, report
    * selectors, OAuth2 API keys), MCP, the {@code /sws/go} tenant-session endpoints and the legacy
@@ -195,46 +185,6 @@ public final class GoFeatureFlags {
    */
   public static final String FLAG_ENVIRONMENT_ACCESS_ENFORCEMENT_OFF =
       "environment-access-enforcement-off";
-
-  /**
-   * ETP-5640 — kill switch for the stateless MCP era (spec 2026-07-28). <b>Inverted on
-   * purpose:</b> {@code true} turns the modern era <em>off</em> and {@code /sws/mcp} answers
-   * exactly as before it existed — {@code server/discover} gets {@code -32601}, per-request
-   * {@code _meta} is ignored and every request is served under the {@code initialize}-based era.
-   * Unset or {@code false} is the normal state: the server is dual-era.
-   *
-   * <p>The inversion follows from this class's failure behaviour: every flag resolves to
-   * {@code false} when it is missing, when the hosted control plane is unreachable or when
-   * evaluation fails. A flag that <em>enabled</em> the modern era would switch it off on any
-   * control-plane hiccup; this one leaves the default in place and only a deliberate {@code true}
-   * rolls back — live without a restart on a hosted arm (Datadog or ConfigCat); on the local arm
-   * the value comes from {@code etendo.go.flags.mcp-modern-era-disabled} and needs a restart.
-   *
-   * <p><b>Environment level only — never target it per account.</b> MCP clients cache the era per
-   * origin, and one origin serves every tenant, so a per-account answer would hand one cached
-   * decision to callers the flag treats differently. It is evaluated with an empty context.
-   *
-   * <p><b>Backend-only.</b> Nothing in the browser reads it; never add it to the web client's
-   * {@code flag-keys.js}. Its only caller is {@code McpRequestEra}. Retire it (keeping the modern
-   * path) once the modern era is stable in production.
-   */
-  public static final String FLAG_MCP_MODERN_ERA_DISABLED = "mcp-modern-era-disabled";
-
-  /**
-   * ETP-5676 — kill switch for the per-batch redundant-callout skip. <b>Inverted on purpose</b>,
-   * for the same reason as {@link #FLAG_MCP_MODERN_ERA_DISABLED}: unset or {@code false} is the
-   * normal state, in which a batch sent with {@code _skipRedundantCallouts: true} may skip a
-   * create-cascade callout whose outputs an earlier operation of the same batch proved discarded.
-   * {@code true} turns the skip off for every batch, whatever the request asks, so each callout
-   * runs as on a batch without the option. Live within one ConfigCat poll where
-   * {@value #CONFIGCAT_SDK_KEY_PROPERTY} is set; otherwise read from
-   * {@code etendo.go.flags.batch-callout-skip-disabled} and needs a restart.
-   *
-   * <p><b>Environment level and backend-only.</b> Evaluated with an empty context, once per batch,
-   * by {@code NeoBatchScope}, its only caller; nothing in the browser reads it. Retire it (keeping
-   * the skip) once the skip has run in production without a wrong default.
-   */
-  public static final String FLAG_BATCH_CALLOUT_SKIP_DISABLED = "batch-callout-skip-disabled";
 
   /**
    * ETP-5791 — contact types driven by the contact category. On, a contact category
@@ -304,8 +254,7 @@ public final class GoFeatureFlags {
    * request before it shipped (TTL 2026-11-15 — by then the feature must be live, or this flag is
    * reclassified as a permanent toggle).
    *
-   * <p><b>Positive polarity, not inverted</b> — unlike {@link #FLAG_MCP_MODERN_ERA_DISABLED} or
-   * {@link #FLAG_BATCH_CALLOUT_SKIP_DISABLED}. {@code true} = feature visible/active; the default
+   * <p><b>Positive polarity, not inverted.</b> {@code true} = feature visible/active; the default
    * ({@code false}, every failure of this class) is "hidden", which is the required pre-launch
    * state.
    *
@@ -411,6 +360,21 @@ public final class GoFeatureFlags {
   public static final String FLAG_INVOICE_INBOX = "invoice-inbox";
 
   /**
+   * ETP-6587 — whether custom fields (etendo-ai/etendo-ai#12) are switched on for a tenant: the
+   * {@code attribute-definition} spec and the {@code customFields} capability of
+   * {@code SFWindowAccessMap}. Gates behaviour only: the {@code ETGO_ATTR_*} tables ship
+   * unconditionally.
+   *
+   * <p><b>Targeted per tenant on every channel</b> (ETP-6831, ETP-6882): the context carries the
+   * email of the tenant owner's account and {@code clientId}, never the request user's email, so
+   * every user and API key of a tenant gets the same answer (see
+   * {@code CustomFieldsFlag#isEnabled()}). The local arm is {@code etendo.go.flags.custom-fields} /
+   * {@code ETGO_FLAG_CUSTOM_FIELDS}. Backend-only; TTL 2027-03-31, a placeholder until the alpha
+   * rollout (ETP-6592) is planned with product.
+   */
+  public static final String FLAG_CUSTOM_FIELDS = "custom-fields";
+
+  /**
    * ETP-5889 — whether the Product window's "Movements" tab (the history of stock movements of a
    * product) is switched on for an account. Gates behaviour only: the two stored computed columns of
    * {@code M_Transaction} ({@code EM_Etgo_Warehouse_ID}, {@code EM_Etgo_Doc_Kind}), their triggers, the
@@ -438,6 +402,171 @@ public final class GoFeatureFlags {
    */
   public static final String FLAG_PRODUCT_MOVEMENTS_TAB = "product-movements-tab";
 
+  /**
+   * Epic ETP-3504 (11-26) — <b>unified help and support</b>: the Copilot (AI BFF) is the one help and
+   * support window. It answers support questions through ValerIA (the BFF's {@code consult_support}
+   * tool, one support case per Copilot chat, handed to the person once one takes it), "Ayuda y
+   * soporte" opens it, the floating support bubble goes away, and a closed case shows
+   * its satisfaction survey inside the chat. It also turns on the app context sent with each support
+   * message (screen, last actions, failed calls with their request id) and, through the ADK session
+   * state, ValerIA's own diagnostics (server log, GitHub, known errors).
+   *
+   * <p><b>Backend-only.</b> Evaluated per account here and published as
+   * {@code capabilities.unifiedSupportCopilot} by {@code SFWindowAccessMap} (the browser reads it,
+   * never evaluates the flag) and by {@code GET /sws/support/capabilities} (read by the AI BFF with
+   * the user's own credential, so the BFF never trusts the browser either). Off (the default and
+   * every failure), everything behaves as before. Locally {@code etendo.go.flags.unified-support-copilot}
+   * / {@code ETGO_FLAG_UNIFIED_SUPPORT_COPILOT}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_UNIFIED_SUPPORT_COPILOT = "unified-support-copilot";
+  /**
+   * Epic ETP-3504 (11-30) — <b>native support in the Copilot</b>: the Copilot (AI BFF) answers
+   * support itself, without ValerIA — the manual, the escalation to a person (the case lives in the
+   * core) and the diagnostics. Only meaningful when {@link #FLAG_UNIFIED_SUPPORT_COPILOT} is on: it
+   * is the second step of the same unified help, so with the unified flag off this one reads off
+   * too. Off (the default and every failure), the Copilot keeps consulting ValerIA as before.
+   *
+   * <p><b>Backend-only.</b> Evaluated per account by {@code SupportFeatureFlags} and published as
+   * {@code capabilities.copilotNativeSupport} by {@code GET /sws/support/capabilities} (read by the
+   * AI BFF with the user's own credential, so the BFF never trusts the browser). Locally
+   * {@code etendo.go.flags.copilot-native-support} / {@code ETGO_FLAG_COPILOT_NATIVE_SUPPORT}.
+   * TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_COPILOT_NATIVE_SUPPORT = "copilot-native-support";
+  /**
+   * Epic ETP-3504 (11-26) — ValerIA opens the EGS ticket <b>only when a person is needed</b>
+   * (the user asks for one, accepts the offer, or a system failure escalates directly); what she
+   * answers on her own stays a conversation without ticket. Off: a ticket on the first answered
+   * turn of every conversation, as before.
+   *
+   * <p><b>Backend-only.</b> Evaluated per account when the support conversation is created and
+   * handed to ValerIA in the ADK session state ({@code flags}); ValerIA has no flag client of her
+   * own. Locally {@code etendo.go.flags.support-ticket-on-escalation-only}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY = "support-ticket-on-escalation-only";
+  /**
+   * Epic ETP-3504 (11-26) — on a <b>system failure</b> (an error the user cannot fix, not one of
+   * Etendo's own {@code @Code@} validations nor a known error) ValerIA escalates directly without
+   * asking and answers discreetly (no technical detail, cause or severity). Off: she offers to
+   * escalate, as before.
+   *
+   * <p><b>Backend-only.</b> Same channel as {@link #FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY}.
+   * Locally {@code etendo.go.flags.support-direct-escalation}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_DIRECT_ESCALATION = "support-direct-escalation";
+  /**
+   * Epic ETP-3504 (12-14) — <b>roadmap tool and support tickets for ideas and reports</b> in the
+   * Copilot's native support: the AI BFF gets {@code check_roadmap} ({@code POST /sws/support/roadmap}: a
+   * complete GitHub Projects v2 roadmap lookup with the real status of each item), and a product idea or a
+   * failure the user reports reaches support as an EGS Jira ticket ({@code kind} {@code suggestion} /
+   * {@code bug} of the escalation) instead of only a usage-telemetry row. Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT}: with that one off this reads off too. Off (the default and
+   * every failure), the roadmap keeps being the short per-turn prefetch of {@code /diagnostics} and the
+   * escalation refuses the two new kinds.
+   *
+   * <p><b>Backend-only.</b> Evaluated per account by {@code SupportFeatureFlags} and published as
+   * {@code supportRoadmapTool} by {@code GET /sws/support/capabilities} (read by the AI BFF with the
+   * user's own credential). Locally {@code etendo.go.flags.support-roadmap-tool} /
+   * {@code ETGO_FLAG_SUPPORT_ROADMAP_TOOL}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_ROADMAP_TOOL = "support-roadmap-tool";
+  /**
+   * Epic ETP-3504 (12-14) — <b>answer-quality prompt rules</b> of the Copilot's native support (read the
+   * whole message, check the configuration before recommending a change, no closing offer in every answer,
+   * no claims about what the team knows or plans without a tool result). Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT}. Off (the default and every failure), the prompt is byte for
+   * byte the old one.
+   *
+   * <p><b>Backend-only.</b> Evaluated per account by {@code SupportFeatureFlags} and published as
+   * {@code supportAnswerQuality} by {@code GET /sws/support/capabilities}. Locally
+   * {@code etendo.go.flags.support-answer-quality} / {@code ETGO_FLAG_SUPPORT_ANSWER_QUALITY}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_ANSWER_QUALITY = "support-answer-quality";
+  /**
+   * Epic ETP-3504 (12-14) — <b>one structured diagnostics log line per turn</b> in the AI BFF (chat id,
+   * model, duration, finish reason, tool calls with duration and outcome; never message text, tool
+   * arguments, emails or tokens). Only meaningful on top of {@link #FLAG_COPILOT_NATIVE_SUPPORT}.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportTurnLogging} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-turn-logging} / {@code ETGO_FLAG_SUPPORT_TURN_LOGGING}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_TURN_LOGGING = "support-turn-logging";
+  /**
+   * Epic ETP-3504 (12-14) — the Copilot's native support runs on the <b>stronger model</b> the AI BFF reads from
+   * its {@code SUPPORT_STRONG_MODEL} environment variable (intended value {@code anthropic/claude-sonnet-5-5})
+   * instead of {@code OPENCODE_MODEL}. Only meaningful on top of {@link #FLAG_COPILOT_NATIVE_SUPPORT}.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportStrongModel} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-strong-model} / {@code ETGO_FLAG_SUPPORT_STRONG_MODEL}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_STRONG_MODEL = "support-strong-model";
+  /**
+   * Epic ETP-3504 (12-14) — <b>read-only code access</b> for the Copilot's native support: the AI BFF gets the
+   * internal {@code search_code} tool, served by {@code POST /sws/support/code-search} (GitHub code search
+   * restricted to the product organization, secrets masked). Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT}; off, the endpoint answers 404.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportCodeSearch} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-code-search} / {@code ETGO_FLAG_SUPPORT_CODE_SEARCH}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_CODE_SEARCH = "support-code-search";
+  /**
+   * Epic ETP-3504 (12-15) — <b>the product features the user already has</b>, for the Copilot's native support.
+   * The roadmap says "in progress" or "beta" for features that are already switched on for the account, and the
+   * agent cannot see product flags. On: {@code POST /sws/support/features} (AI BFF only) answers the state of every
+   * product flag for the caller's account, {@code custom-fields} for its tenant ({@code SupportUserFeatures}), and
+   * {@code POST /sws/support/roadmap} adds to each item the flag it matches and whether it is enabled for the user. Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT}; off, the endpoint answers 404 and the roadmap answer is unchanged.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportUserFeatures} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-user-features} / {@code ETGO_FLAG_SUPPORT_USER_FEATURES}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_USER_FEATURES = "support-user-features";
+  /**
+   * Epic ETP-3504 — <b>follow-up of the user's own support tickets</b>, for the Copilot's native support. The agent
+   * could open tickets but not read them: asked about one, it answered without checking, and an addition to it became
+   * a second ticket. On: {@code GET /sws/support/tickets} (the user's own tickets, their state and the team's last
+   * public replies) and {@code POST /sws/support/tickets/{key}/comments} (add to an open one), both AI BFF only, and
+   * {@code /escalate} accepts {@code previousTicket} to follow up on a closed one. Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT} and {@link #FLAG_SUPPORT_ROADMAP_TOOL}; off, the endpoints answer 404 and
+   * {@code previousTicket} is ignored.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportTicketFollowup} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-ticket-followup} / {@code ETGO_FLAG_SUPPORT_TICKET_FOLLOWUP}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_TICKET_FOLLOWUP = "support-ticket-followup";
+  /**
+   * Epic ETP-3504 — <b>the assistant stays quiet while the user talks to a person</b>, for the Copilot's native
+   * support. A support person replying to the ticket of a suggestion or a failure report left the chat with the
+   * agent, so the AI answered what was meant for that person and the message never reached the ticket. On: such a
+   * reply puts the open chat under human takeover (evaluated for the account that owns the chat), the assignee
+   * check no longer gives it back while a person has replied on the current ticket, and a new suggestion or report
+   * from that chat still gets its own ticket. The AI BFF decides, turn by turn, whether a message is for the
+   * person or for the assistant. Only meaningful on top of {@link #FLAG_COPILOT_NATIVE_SUPPORT}.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportHumanTurns} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-human-turns} / {@code ETGO_FLAG_SUPPORT_HUMAN_TURNS}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_HUMAN_TURNS = "support-human-turns";
+  /**
+   * Epic ETP-3504 (12-15) — <b>verified ticket creation</b> of the support escalation. Jira sometimes creates
+   * the ticket but the answer does not arrive in time (the 8 s create timeout), and the user was told the
+   * escalation failed. On: the create call waits longer, carries a unique reference in the ticket description
+   * and, when it times out or fails in transport (or with a 5xx), looks the ticket up by that reference before
+   * reporting a failure; an idea or a failure report repeated within minutes for the same chat returns the
+   * ticket it already opened. Only meaningful on top of {@link #FLAG_COPILOT_NATIVE_SUPPORT}.
+   *
+   * <p><b>Backend-only.</b> Locally {@code etendo.go.flags.support-jira-create-verify} /
+   * {@code ETGO_FLAG_SUPPORT_JIRA_CREATE_VERIFY}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_JIRA_CREATE_VERIFY = "support-jira-create-verify";
   /**
    * ETP-5581 — the automatic <b>bounce-pair suggestions</b> of the bank reconciliation of
    * PSD2-synced financial accounts. A bounce is an outgoing bank-statement line plus the line that
@@ -545,20 +674,149 @@ public final class GoFeatureFlags {
       "psd2-statement-import-settings";
 
   /**
-   * ETP-6236 — whether the MCP offers {@code etendo_routine}: several tool calls in one call, and
-   * personal, versioned routines saved to run them again. <b>Positive polarity, off by default</b>:
-   * unset, unreachable or not a boolean reads {@code false}, and the tool is neither listed in
-   * {@code tools/list} nor routed (a call by name answers {@code tool_disabled}). Saved routines
-   * and executions stay in their tables while it is off.
+   * ETP-6500 — <b>refresh first</b> on the manual bank sync ("Sync now") of a PSD2-connected
+   * financial account. Positive polarity: {@code true} = the new behaviour; the default and every
+   * failure read {@code false}, which is the behaviour before ETP-6500.
    *
-   * <p><b>Per account</b> on a hosted arm (Datadog or ConfigCat), evaluated for the
-   * {@code ETGO_ACCOUNT} email of the request user; locally {@code etendo.go.flags.mcp-routines} /
-   * {@code ETGO_FLAG_MCP_ROUTINES} is a plain per-environment boolean. Its only evaluator is
-   * {@code McpRoutinesFlag}.
+   * <p><b>What it gates.</b> The {@code sync} action of {@code financial-account-bank-connection}
+   * (REST, and the MCP's {@code syncBank}, which calls the same endpoint). On: Salt Edge is asked to
+   * refresh the connection (waiting at most 20 s), then what it holds is imported, and the answer
+   * adds {@code importedCount}, {@code refreshOutcome} and {@code nextRefreshInMinutes} plus a
+   * translated message and, for the non-OK cases, a {@code code}. Off: no refresh and the answer
+   * is the one before ETP-6500. The scheduled process and Classic's Get Bank Statement never
+   * refresh, flag or no flag.
    *
-   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. TTL 2027-03-31 (placeholder).
+   * <p><b>One reader.</b> Only {@code Psd2SyncRefreshFlag} reads this key, evaluated per request
+   * and never cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the request
+   * user, resolved as {@link #FLAG_BP_PORTAL_LINK} does; no account, no email or a failed lookup
+   * reads off. Locally {@code etendo.go.flags.psd2-sync-refresh} /
+   * {@code ETGO_FLAG_PSD2_SYNC_REFRESH}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}; the SPA shows the message the
+   * backend returns. TTL 2027-03-31 (placeholder).
    */
-  public static final String FLAG_MCP_ROUTINES = "mcp-routines";
+  public static final String FLAG_PSD2_SYNC_REFRESH = "psd2-sync-refresh";
+
+  /**
+   * ETP-6365 — the redesigned <b>Currency Conversion</b> window: manual conversion rates written
+   * through the {@code conversion-rates} actions. Positive polarity: {@code true} = the new
+   * behaviour; the default and every failure read {@code false}, which is the window as it was
+   * before ETP-6365 (read-only).
+   *
+   * <p><b>What it gates.</b> On the {@code conversion-rates/conversionRate} customization
+   * ({@code ConversionRateHandler}): the write actions {@code createManualCurrency},
+   * {@code createManualRate} and {@code updateManualRate} (each writes the rate and its inverse),
+   * their dry run {@code previewManualRate}, the {@code DELETE} of a rate and any generic create or
+   * update — off, 403 {@code feature_disabled} ({@code ETGO_CurrencyConversionV2Disabled}) on
+   * every channel (REST single, batch, MCP), and the customization stops declaring those actions
+   * to the MCP. <b>Not gated:</b> the reads, {@code serverClock}, {@code currentRates},
+   * {@code manualCurrencyOptions} and the {@code etgoRateStatus} column.
+   *
+   * <p><b>One reader.</b> Only {@code CurrencyConversionV2Flag} reads this key, evaluated per
+   * request and never cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the
+   * request user, resolved as {@link #FLAG_BP_PORTAL_LINK} does; no account, no email or a failed
+   * lookup reads off. Locally {@code etendo.go.flags.currency-conversion-v2} /
+   * {@code ETGO_FLAG_CURRENCY_CONVERSION_V2}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. The web client reads
+   * {@code capabilities.currencyConversionV2} off {@code SFWindowAccessMap} and never evaluates
+   * the flag. TTL 2027-03-31 (placeholder).
+   */
+  public static final String FLAG_CURRENCY_CONVERSION_V2 = "currency-conversion-v2";
+
+  /**
+   * ETP-6520 — the automatic matching of a PURCHASE invoice's lines to vendor receipt and purchase
+   * order lines when the invoice is completed ({@code InvoiceCompletionMatchingHook}), and the
+   * per-line {@code matching} result the Invoice Inbox confirm answers. Positive polarity:
+   * {@code true} = the engine runs; the default and every failure read {@code false}, which is the
+   * completion as it was before ETP-6520 (nothing linked, {@code matching: []}).
+   *
+   * <p><b>What it gates.</b> Everything of the feature, on every channel (REST, batch, MCP, the
+   * Inbox confirm and the classic window, all of which complete through
+   * {@code ProcessInvoiceUtil}): the hook does nothing, and the Inbox answer carries
+   * {@code matching: []} even for lines a user linked by hand.
+   *
+   * <p><b>One reader.</b> Only {@code PurchaseInvoiceAutoMatchingFlag} reads this key, evaluated
+   * per request and never cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the
+   * user completing the invoice plus their tenant ({@code clientId}); no account, no email or a
+   * failed lookup reads off. Locally {@code etendo.go.flags.purchase-invoice-auto-matching} /
+   * {@code ETGO_FLAG_PURCHASE_INVOICE_AUTO_MATCHING}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}; the SPA only shows what the
+   * answer carries.
+   */
+  public static final String FLAG_PURCHASE_INVOICE_AUTO_MATCHING =
+      "purchase-invoice-auto-matching";
+
+  /**
+   * ETP-6618 — the <b>Tax Report</b> on the dynamic report engine. Positive polarity: {@code true}
+   * = the new behaviour; the default and every failure read {@code false}, which is the Tax Report
+   * as it was before ETP-6618.
+   *
+   * <p><b>What it gates.</b> {@code TaxReportHandler}: on, it honours the view parameters
+   * ({@code groupBy}, {@code taxIds}, {@code taxCategoryIds}, {@code search}, {@code sort},
+   * {@code sortDirection}), answers the {@code view} block only (groups per transaction side,
+   * KPIs, Etendo document-type names; no classic {@code purchase} / {@code sales} sections) and
+   * declares those parameters to the MCP ({@code generate_tax_report}), dropping {@code taxId},
+   * {@code showDetails}, {@code groupByBp}, {@code bpNameType}, {@code taxType} (always the
+   * deductible taxes) and {@code currencyId} (always the organization's currency), with
+   * {@code transactionType} defaulting to {@code S}; off, the answer and the declared
+   * parameters are exactly the pre-ETP-6618 ones. Independent of {@code dynamic-reports} and
+   * {@code dynamic-balance-reports}: neither turns the Tax Report dynamic, and this one turns no
+   * Finance report dynamic.
+   *
+   * <p><b>One reader.</b> Only {@code TaxReportFlag} reads this key, evaluated per request and
+   * never cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the request user;
+   * no account, no email or a failed lookup reads off. Locally
+   * {@code etendo.go.flags.dynamic-tax-report} / {@code ETGO_FLAG_DYNAMIC_TAX_REPORT}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. The web client reads
+   * {@code capabilities.dynamicTaxReport} off {@code SFWindowAccessMap} and never evaluates the
+   * flag. TTL 2027-03-31 (placeholder).
+   */
+  public static final String FLAG_DYNAMIC_TAX_REPORT = "dynamic-tax-report";
+
+  /**
+   * ETP-6733 — answering invitations and acting on a company from the app. Positive polarity,
+   * <b>off by default</b>: unset, unreachable or not a boolean reads {@code false}, which is the
+   * product before ETP-6733 (an invitation is accepted from its email link only).
+   *
+   * <p><b>What it gates.</b> {@code POST /sws/go/company-invitations/mine/accept|decline},
+   * {@code POST /sws/go/companies/rename|leave}, the NEO {@code revokeinvitation} webhook and the
+   * resend of a {@code REVOKED} invitation; off, each answers {@code 403 feature_disabled} (the
+   * resend its usual {@code INVITATION_NOT_RESENDABLE}). Not gated, because they are fixes: an
+   * unaccepted invitee is not a member of the company, the user count follows the seat rule and an
+   * invitee without a company of its own is not a HubSpot lead.
+   *
+   * <p><b>One reader.</b> Only {@code CompanyActionsFlag} reads this key, per request and never
+   * cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the caller; no account,
+   * no email or a failed lookup reads off. Locally {@code etendo.go.flags.company-actions} /
+   * {@code ETGO_FLAG_COMPANY_ACTIONS}. The SPA evaluates the same key ({@code COMPANY_ACTIONS} in
+   * {@code flag-keys.js}) to show the actions. TTL 2027-03-31.
+   */
+  public static final String FLAG_COMPANY_ACTIONS = "company-actions";
+
+  /**
+   * ETP-6322 — charging the VAT with <b>Stripe Tax</b> at the checkout. Positive polarity, <b>off
+   * by default</b>: unset, unreachable or not a boolean reads {@code false}, which is the checkout
+   * as it was before ETP-6322 (no VAT charged, no billing address or tax id asked).
+   *
+   * <p><b>Turn it on only where Stripe Tax is configured</b> (active, with a default tax behavior
+   * and tax code, and a VAT registration in Spain): without it Stripe refuses every session, and
+   * without the registration it charges 0 % and says nothing. See {@code docs/payments-api.md}.
+   *
+   * <p><b>What it gates.</b> The {@code automatic_tax}, {@code billing_address_collection} and
+   * {@code tax_id_collection} parameters of a new Checkout Session. Not gated: how a payment is
+   * recorded, which follows what its own Stripe invoice says.
+   *
+   * <p><b>One reader.</b> Only {@code StripeTaxCheckoutFlag} reads this key, once per session
+   * created. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the buyer. Locally
+   * {@code etendo.go.flags.stripe-tax-checkout} / {@code ETGO_FLAG_STRIPE_TAX_CHECKOUT}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}; the buyer sees the tax on
+   * Stripe's page. TTL 2027-03-31 (placeholder).
+   */
+  public static final String FLAG_STRIPE_TAX_CHECKOUT = "stripe-tax-checkout";
 
   /**
    * ConfigCat SDK key. Set ⇒ flags come from ConfigCat and can be flipped without a restart; unset

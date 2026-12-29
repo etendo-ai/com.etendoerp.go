@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -67,6 +68,7 @@ import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.model.common.invoice.InvoiceLine;
 import org.openbravo.model.common.invoice.ReversedInvoice;
+import org.openbravo.model.common.order.Order;
 import org.openbravo.model.common.order.OrderLine;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
 
@@ -89,6 +91,14 @@ import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
  *
  * @covers com.etendoerp.go.schemaforge.PurchaseOrderLineHandler
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceLineHandler
+ * @covers com.etendoerp.go.schemaforge.SalesOrderLineHandler
+ * @covers com.etendoerp.go.schemaforge.SalesOrderHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.SalesInvoiceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceLineHandler
+ * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.PurchaseOrderHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.PurchaseOrderLineHandler
+ * @covers com.etendoerp.go.schemaforge.InactiveDimensionFence
  * @covers com.etendoerp.go.schemaforge.SalesRectificativeLineLinkSupport
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceShipmentLineResolver
  */
@@ -108,6 +118,67 @@ class SalesLineCustomizationHandlersTest {
             "lines", invoiceLine, "grossAmount"),
         Arguments.of(PurchaseInvoiceLineHandler.class, InvoiceLineHandler.class,
             "purchase-invoice", "lines", invoiceLine, "grossAmount"));
+  }
+
+  /** Rows: handler, its DAL entity, the document base types it passes, the line's parent property. */
+  static Stream<Arguments> dimensionGatedHandlers() {
+    return Stream.of(
+        Arguments.of(new SalesOrderHeaderHandler(), Order.ENTITY_NAME,
+            InactiveDimensionFence.SALES_ORDER_DOC_BASE_TYPES, null),
+        Arguments.of(new SalesOrderLineHandler(), OrderLine.ENTITY_NAME,
+            InactiveDimensionFence.SALES_ORDER_DOC_BASE_TYPES, "salesOrder"),
+        Arguments.of(new SalesInvoiceHeaderHandler(), Invoice.ENTITY_NAME,
+            InactiveDimensionFence.SALES_INVOICE_DOC_BASE_TYPES, null),
+        Arguments.of(new SalesInvoiceLineHandler(), InvoiceLine.ENTITY_NAME,
+            InactiveDimensionFence.SALES_INVOICE_DOC_BASE_TYPES, "invoice"),
+        Arguments.of(new PurchaseInvoiceHeaderHandler(), Invoice.ENTITY_NAME,
+            InactiveDimensionFence.PURCHASE_INVOICE_DOC_BASE_TYPES, null),
+        Arguments.of(new PurchaseInvoiceLineHandler(), InvoiceLine.ENTITY_NAME,
+            InactiveDimensionFence.PURCHASE_INVOICE_DOC_BASE_TYPES, "invoice"),
+        Arguments.of(new PurchaseOrderHeaderHandler(), Order.ENTITY_NAME,
+            InactiveDimensionFence.PURCHASE_ORDER_DOC_BASE_TYPES, null),
+        Arguments.of(new PurchaseOrderLineHandler(), OrderLine.ENTITY_NAME,
+            InactiveDimensionFence.PURCHASE_ORDER_DOC_BASE_TYPES, "salesOrder"));
+  }
+
+  /**
+   * Every sales and purchase document handler runs the inactive-dimension fence with its own document types
+   * (and, for a line, its parent property) and answers the fence's 422 unchanged. The checks that
+   * run before it in each handler are stubbed away; the fence's own decision is
+   * {@code InactiveDimensionFenceTest}'s.
+   */
+  @ParameterizedTest
+  @MethodSource("dimensionGatedHandlers")
+  void handleAnswersTheInactiveDimensionRefusal(NeoHandler handler, String entityName,
+      Set<String> docBaseTypes, String parentProperty) {
+    NeoContext context = NeoContext.builder().specName("sales").entityName("e").httpMethod("POST")
+        .endpointType(NeoEndpointType.CRUD).requestBody(new JSONObject()).build();
+    NeoResponse refusal = NeoResponse.error(422, "inactive");
+
+    try (MockedStatic<InactiveDimensionFence> fence = mockStatic(InactiveDimensionFence.class);
+        MockedStatic<HeaderCurrencySelector> selector = mockStatic(HeaderCurrencySelector.class);
+        MockedStatic<ProcessedOrderDimensionFence> processed =
+            mockStatic(ProcessedOrderDimensionFence.class);
+        MockedStatic<InvoicePostingGate> gate = mockStatic(InvoicePostingGate.class)) {
+      fence.when(() -> InactiveDimensionFence.checkWrite(same(context), eq(docBaseTypes),
+          eq(parentProperty))).thenReturn(refusal);
+
+      assertSame(refusal, handler.handle(context));
+    }
+  }
+
+  @ParameterizedTest
+  @MethodSource("dimensionGatedHandlers")
+  void schemaWithheldFieldsAreTheFencesForTheHandlersEntity(NeoHandler handler, String entityName,
+      Set<String> docBaseTypes, String parentProperty) {
+    Set<String> withheld = Set.of("project", "costcenter");
+
+    try (MockedStatic<InactiveDimensionFence> fence = mockStatic(InactiveDimensionFence.class)) {
+      fence.when(() -> InactiveDimensionFence.withheldFields(entityName, docBaseTypes))
+          .thenReturn(withheld);
+
+      assertEquals(withheld, handler.schemaWithheldFields());
+    }
   }
 
   @BeforeEach
@@ -274,7 +345,37 @@ class SalesLineCustomizationHandlersTest {
 
     assertNull(response);
     assertAmount(handler.getSimpleName(), "490", patch, "lineNetAmount");
+    // ETP-6477: the stored price and tax ride along, for the derivation REST runs after the hook.
+    assertAmount(handler.getSimpleName(), "24.5", patch, "unitPrice");
+    assertEquals(TAX_ID, patch.optString("tax"), handler.getSimpleName());
     assertAmount("plain parent", null, plainPatch, "lineNetAmount");
+  }
+
+  /**
+   * ETP-6107: the invoice-line pre-hooks (sales and purchase) re-price a line whose product changes
+   * on a PATCH; removing the {@code setPriceFromPriceListOnProductChange} call from either fails
+   * here. The real support runs, so the update still completes.
+   */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("invoiceCustomizations")
+  void handleRePricesALineWhoseProductChangesOnUpdate(Class<? extends NeoHandler> handler,
+      String spec) throws Exception {
+    NeoContext ctx = NeoContext.builder().specName(spec).entityName("lines").httpMethod("PATCH")
+        .endpointType(NeoEndpointType.CRUD).recordId(LineAmountTestSupport.STORED_LINE_ID)
+        .requestBody(new JSONObject("{\"product\":\"P2\",\"invoicedQuantity\":20}")).build();
+
+    NeoResponse response;
+    try (MockedStatic<OBDal> dal = LineAmountTestSupport.taxRate(21.0,
+        LineAmountTestSupport.storedInvoiceLine("10", "24.5", "25", "2", "0", TAX_ID));
+        MockedStatic<InvoiceLineAmountSupport> support = mockStatic(
+            InvoiceLineAmountSupport.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      response = handler.getDeclaredConstructor().newInstance().handle(ctx);
+
+      support.verify(() -> InvoiceLineAmountSupport.setPriceFromPriceListOnProductChange(
+          same(ctx)), times(1));
+    }
+
+    assertNull(response, handler.getSimpleName());
   }
 
   static Stream<Arguments> invoiceCustomizations() {
@@ -533,6 +634,35 @@ class SalesLineCustomizationHandlersTest {
   void salesInvoiceLineHandlerDeclaresSourceInvoiceLineIdAsACreateDirective() {
     assertTrue(new SalesInvoiceLineHandler().createDirectives().containsKey("sourceInvoiceLineId"));
     assertFalse(new InvoiceLineHandler().createDirectives().containsKey("sourceInvoiceLineId"));
+  }
+
+  /** ETP-6481: both invoice-line customizations keep the tax base equal to the net saved. */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("invoiceLineHandlers")
+  void invoiceLineHandlersCompleteTheFilteredWriteWithTheTaxBaseFollowingTheNet(String label,
+      NeoHandler handler) throws Exception {
+    JSONObject body = new JSONObject("{\"lineNetAmount\":245,\"taxableAmount\":0}");
+
+    handler.completeFilteredWrite(null, body);
+
+    assertAmount(label, "245", body, "taxableAmount");
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("invoiceLineHandlers")
+  void invoiceLineHandlersLeaveANetlessFilteredBodyAlone(String label, NeoHandler handler)
+      throws Exception {
+    JSONObject body = new JSONObject("{\"project\":\"P1\"}");
+
+    handler.completeFilteredWrite(null, body);
+
+    assertFalse(body.has("taxableAmount"), label);
+  }
+
+  static Stream<Arguments> invoiceLineHandlers() {
+    return Stream.of(
+        Arguments.of("sales-invoice/lines", new SalesInvoiceLineHandler()),
+        Arguments.of("purchase-invoice/lines", new PurchaseInvoiceLineHandler()));
   }
 
   private static final String PARENT_ID_KEY = "parentId";

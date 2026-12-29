@@ -326,6 +326,24 @@ public class InvoiceSifPresetTest {
     }
   }
 
+  /** A purchase step offers F6 and F1, F1 by default: never an import with DUA (F5 / LC). */
+  @Test
+  public void aPurchaseNeverOffersNorAcceptsAnImportType() throws Exception {
+    String field = Invoice.PROPERTY_AEATSIICLAVETIPOFC;
+    for (boolean rectificative : new boolean[] { false, true }) {
+      InvoiceSifPreset.Facts facts = purchaseFacts(rectificative);
+      assertEquals(List.of("F6", "F1"), InvoiceSifPreset.fields(facts).stream()
+          .filter(spec -> field.equals(spec.name())).findFirst().get().options());
+      assertEquals("F1", InvoiceSifPreset.defaults(facts).get(field));
+      for (String type : List.of("F5", "LC")) {
+        assertRefusedAs(InvoiceSifPreset.MSG_FIELD_INVALID, field, refusal(type,
+            () -> InvoiceSifPreset.merge(facts, new JSONObject().put(field, type))));
+      }
+    }
+    String contract = CreatePurchaseInvoiceHandler.ORDER_CONTRACT.toJson().toString();
+    assertTrue(contract, contract.contains(field + " (F6, F1)"));
+  }
+
   /** A VERI*FACTU or TicketBAI field sent for a purchase is refused, not silently dropped. */
   @Test
   public void aPurchaseRefusesVerifactuAndTicketBaiFields() throws Exception {
@@ -690,6 +708,26 @@ public class InvoiceSifPresetTest {
       verify(invoice, never()).set(Invoice.PROPERTY_AEATSIIMOTIVORECTIF, "R1");
       verify(invoice).set(Invoice.PROPERTY_TBAIREVERSEINVOICECODE, "R1");
       verify(invoice).set(Invoice.PROPERTY_ETVFACINVTYPE, "R1");
+      verify(env.dal, never()).rollbackAndClose();
+    }
+  }
+
+  /**
+   * A return whose sifFields arrives as a string holding the JSON object (an MCP client that
+   * serializes nested objects, ETP-6179 CP-16): it is read as that object, not refused.
+   */
+  @Test
+  public void aReturnWithSifFieldsAsAJsonStringIsReadAsTheObject() throws Exception {
+    Invoice invoice = recordingInvoice();
+    JSONObject body = new JSONObject().put(InvoiceSifPreset.PARAM_SIF_FIELDS,
+        new JSONObject().put(Invoice.PROPERTY_ETVFACINVTYPE, "R2").toString());
+
+    try (Env env = new Env(true, true)) {
+      InvoiceSifPreset.applyBeforeCompletion(invoice, body,
+          InvoiceSifPreset.RETURN_RECTIFICATION_DEFAULT);
+
+      verify(invoice).set(Invoice.PROPERTY_ETVFACINVTYPE, "R2");
+      verify(invoice, never()).set(Invoice.PROPERTY_ETVFACINVTYPE, "R1");
       verify(env.dal, never()).rollbackAndClose();
     }
   }

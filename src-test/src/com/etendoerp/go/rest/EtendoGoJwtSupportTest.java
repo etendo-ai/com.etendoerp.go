@@ -131,8 +131,23 @@ class EtendoGoJwtSupportTest {
     void exactMatch() {
       mockUser("user-id", true, "user@example.com");
 
-      assertTrue(EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(
-          "user@example.com", "user-id"));
+      try (MockedStatic<EtendoGoJwtDalHelper> dalHelper = mockStatic(EtendoGoJwtDalHelper.class)) {
+        assertTrue(EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(
+            "user@example.com", "user-id"));
+      }
+    }
+
+    @Test
+    @DisplayName("returns false for a matching user whose invitation is not accepted yet")
+    void unacceptedInvitee() {
+      mockUser("user-id", true, "user@example.com");
+
+      try (MockedStatic<EtendoGoJwtDalHelper> dalHelper = mockStatic(EtendoGoJwtDalHelper.class)) {
+        dalHelper.when(() -> EtendoGoJwtDalHelper.isUnacceptedInvitee("user-id")).thenReturn(true);
+
+        assertFalse(EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(
+            "user@example.com", "user-id"));
+      }
     }
 
     @Test
@@ -140,8 +155,10 @@ class EtendoGoJwtSupportTest {
     void prefixMatch() {
       mockUser("user-id", true, "user@example.com+myclient");
 
-      assertTrue(EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(
-          "user@example.com", "user-id"));
+      try (MockedStatic<EtendoGoJwtDalHelper> dalHelper = mockStatic(EtendoGoJwtDalHelper.class)) {
+        assertTrue(EtendoGoJwtSupport.isEnvironmentUserOwnedByAccount(
+            "user@example.com", "user-id"));
+      }
     }
 
     @Test

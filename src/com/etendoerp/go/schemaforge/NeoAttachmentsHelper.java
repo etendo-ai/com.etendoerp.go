@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import javax.servlet.ServletException;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.Part;
 
@@ -402,7 +403,10 @@ public final class NeoAttachmentsHelper {
    * @param markAsMain when {@code true}, marks the newly-uploaded attachment as
    *                   the record's main document (see {@link #handleMarkMain}),
    *                   deleting any previously-marked one, in the same request
-   * @return 201 Created on success, 400/404/500 on failure
+   * <p>The container's multipart failures are client errors: 413 when it refuses the part or
+   * request for its size, 400 when the body cannot be read (truncated, malformed or aborted).</p>
+   *
+   * @return 201 Created on success, 400/404/413/500 on failure
    */
   public static NeoResponse handleUpload(String tableName, String recordId,
       HttpServletRequest request, boolean markAsMain) {
@@ -414,11 +418,25 @@ public final class NeoAttachmentsHelper {
       return NeoResponse.error(400, "Expected multipart/form-data");
     }
 
+    Part filePart;
     try {
-      Part filePart = request.getPart(MULTIPART_FILE_PART);
-      if (filePart == null) {
-        return NeoResponse.error(400, "Missing 'file' part");
-      }
+      filePart = request.getPart(MULTIPART_FILE_PART);
+    } catch (IllegalStateException e) {
+      // The container refuses a part above maxFileSize or a request above maxRequestSize.
+      log.warn("Attachment upload for {}/{} refused by the container limits ({}): {}",
+          tableName, recordId, e.getClass().getSimpleName(), e.getMessage());
+      return NeoResponse.error(413,
+          "File exceeds the maximum allowed size of " + NeoAttachmentPolicy.MAX_SIZE_MB + " MB");
+    } catch (IOException | ServletException e) {
+      // Truncated or malformed body, or the client went away mid-upload: a client-side failure.
+      log.warn("Attachment upload for {}/{}: the multipart body could not be read ({}): {}",
+          tableName, recordId, e.getClass().getSimpleName(), e.getMessage());
+      return NeoResponse.error(400, "The uploaded file could not be read");
+    }
+    if (filePart == null) {
+      return NeoResponse.error(400, "Missing 'file' part");
+    }
+    try {
       // ETP-5715: everything after the part is in hand lives in NeoAttachmentStore, shared with
       // the MCP upload link — one policy, one storage path, one main-document replacement.
       return NeoAttachmentStore.store(new NeoAttachmentUpload(tableName, recordId,

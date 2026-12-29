@@ -75,6 +75,17 @@ class DalHubSpotOutboxStore implements HubSpotOutboxStore {
       + " from etgo_hubspot_outbox where etgo_account_id = :account and event_type = :type"
       + " and event_key = :environment and status = 'SENT'";
 
+  // ETP-6733: the productive deal first; a demo's own deal when the environment is the demo.
+  private static final String DEAL_OF_ENVIRONMENT_SQL = "select hubspot_object_id,"
+      + " case when cast(payload as varchar) = :owned then 'Y' else 'N' end, 1 as rank"
+      + " from etgo_hubspot_outbox where etgo_account_id = :account"
+      + " and event_type = 'PRODUCTIVE_DEAL' and event_key = :environment and status = 'SENT'"
+      + " union all select hubspot_object_id,"
+      + " case when coalesce(cast(payload as varchar), '') like :booked then 'N' else 'Y' end,"
+      + " 2 as rank from etgo_hubspot_outbox where etgo_account_id = :account"
+      + " and event_type = 'DEMO_READY' and environment_id = :environment and status = 'SENT'"
+      + " order by 3";
+
   /** How long after its expiry a demo is still watched for a late payment. */
   static final int EXPIRED_WATCH_DAYS = 90;
 
@@ -148,7 +159,7 @@ class DalHubSpotOutboxStore implements HubSpotOutboxStore {
 
   private static final String PENDING_SQL = "select o.etgo_hubspot_outbox_id, o.etgo_account_id,"
       + " o.event_type, o.environment_id, o.payload, o.attempt_count, o.next_attempt_at,"
-      + " a.email, a.name, o.occurred_at, a.phone, a.sector, a.countrycode"
+      + " a.email, a.name, o.occurred_at, a.phone, a.sector, a.countrycode, a.signup_channel"
       + " from etgo_hubspot_outbox o join etgo_account a on a.etgo_account_id = o.etgo_account_id"
       + " where o.status = 'PENDING' and o.isactive = 'Y'"
       + " order by o.created, o.etgo_hubspot_outbox_id";
@@ -221,6 +232,24 @@ class DalHubSpotOutboxStore implements HubSpotOutboxStore {
     Object[] c = (Object[]) rows.get(0);
     return Optional.of(new EnvironmentDeal((String) c[0],
         HubSpotOutbox.OWNED_DEAL_PAYLOAD.equals(c[1])));
+  }
+
+  @Override
+  public Optional<EnvironmentDeal> findDealOfEnvironment(String accountId,
+      String environmentId) {
+    for (Object row : query(DEAL_OF_ENVIRONMENT_SQL)
+        .setParameter(PARAM_ACCOUNT, accountId)
+        .setParameter(PARAM_ENVIRONMENT, environmentId)
+        .setParameter("owned", HubSpotOutbox.OWNED_DEAL_PAYLOAD)
+        .setParameter("booked", "%\"" + HubSpotOutbox.FIELD_DEMO_DEAL + "\"%")
+        .getResultList()) {
+      Object[] c = (Object[]) row;
+      String dealId = StringUtils.trimToNull((String) c[0]);
+      if (dealId != null) {
+        return Optional.of(new EnvironmentDeal(dealId, "Y".equals(String.valueOf(c[1]))));
+      }
+    }
+    return Optional.empty();
   }
 
   @Override
@@ -328,9 +357,19 @@ class DalHubSpotOutboxStore implements HubSpotOutboxStore {
       pending.add(new PendingEvent((String) c[0], (String) c[1], (String) c[2], (String) c[3],
           (String) c[4], c[5] == null ? 0 : ((Number) c[5]).intValue(), instant(c[6]),
           (String) c[7], (String) c[8], instant(c[9]), (String) c[10], (String) c[11],
-          (String) c[12]));
+          (String) c[12], (String) c[13]));
     }
     return pending;
+  }
+
+  @Override
+  public String findAccountDealId(String accountId) {
+    List<?> rows = query("select hubspot_object_id from etgo_hubspot_outbox"
+        + " where etgo_account_id = :account and event_type = 'ACCOUNT_CREATED'"
+        + " and status = 'SENT'")
+        .setParameter(PARAM_ACCOUNT, accountId)
+        .getResultList();
+    return rows.isEmpty() ? null : StringUtils.trimToNull((String) rows.get(0));
   }
 
   @Override

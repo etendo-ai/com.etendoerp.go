@@ -48,6 +48,13 @@ inputs:
     description: "'1' uploads a new snapshot to the shared cache (needs the read-write keys), '0' only reads."
     required: false
     default: '0'
+  gradle_cache:
+    description: >-
+      'restore' only reads the Gradle cache, 'save' also saves it at the job's end when its key had
+      no exact entry, 'warm' resolves the dependencies into it and saves it without building the
+      environment.
+    required: false
+    default: restore
 
 outputs:
   schema_forge_branch:
@@ -58,12 +65,13 @@ runs:
   using: composite
   steps:
     # Same branch choice as the mini pipeline (moduleBranchUtils.groovy): the PR's branch when
-    # the module has it (never for develop, main, hotfix/* or mergeblock/*), otherwise the core's.
+    # the module has it (never for develop, main, hotfix/* or mergeblock/*), otherwise the one
+    # jenkinsExtraModulesBranches.txt gives it (module=branch per line), else the core's.
     - name: Clone the extra modules
       shell: bash
       env:
         BITBUCKET_SSH_KEY: ${{ inputs.bitbucket_ssh_key }}
-        ETENDOBOT_TOKEN: ${{ inputs.etendobot_token }}
+        ETENDO_AI_BOT_TOKEN: ${{ inputs.etendobot_token }}
         CORE_BRANCH: ${{ inputs.core_branch }}
         MODULE_BRANCH: ${{ inputs.module_branch }}
       run: |
@@ -82,14 +90,16 @@ runs:
         cd etendo_core/modules
         for url in $(tr ',' ' ' < com.etendoerp.go/jenkinsExtraModules.txt); do
           name="$(basename "$url" .git)"
+          base="$(sed -n "s/^${name}=//p" com.etendoerp.go/jenkinsExtraModulesBranches.txt 2>/dev/null | head -1)"
+          base="${base:-$CORE_BRANCH}"
           case "$url" in
-            git@github.com:*) url="https://x-access-token:${ETENDOBOT_TOKEN}@github.com/${url#git@github.com:}" ;;
+            git@github.com:*) url="https://x-access-token:${ETENDO_AI_BOT_TOKEN}@github.com/${url#git@github.com:}" ;;
           esac
           if [ -n "$try_branch" ] && git clone -q --depth 1 --branch "$try_branch" "$url" "$name" 2>/dev/null; then
             echo "$name: $try_branch"
           else
-            git clone -q --depth 1 --branch "$CORE_BRANCH" "$url" "$name"
-            echo "$name: $CORE_BRANCH"
+            git clone -q --depth 1 --branch "$base" "$url" "$name"
+            echo "$name: $base"
           fi
         done
 
@@ -100,11 +110,11 @@ runs:
       id: sf
       shell: bash
       env:
-        ETENDOBOT_TOKEN: ${{ inputs.etendobot_token }}
+        ETENDO_AI_BOT_TOKEN: ${{ inputs.etendobot_token }}
         MODULE_BRANCH: ${{ inputs.module_branch }}
         BASE_REF: ${{ inputs.base_ref }}
       run: |
-        repo="https://x-access-token:${ETENDOBOT_TOKEN}@github.com/etendo-ai/etendo_schema_forge.git"
+        repo="https://x-access-token:${ETENDO_AI_BOT_TOKEN}@github.com/etendo-ai/etendo_schema_forge.git"
         case "$BASE_REF:$MODULE_BRANCH" in
           main:*|*:main|*:hotfix/*) fallback=main ;;
           *) fallback=develop ;;
@@ -127,6 +137,7 @@ runs:
         path: etendo_core/schema_forge
 
     - name: Checkout etendo-localenv
+      if: inputs.gradle_cache != 'warm'
       uses: actions/checkout@v4
       with:
         repository: etendo-ai/etendo-localenv
@@ -134,12 +145,68 @@ runs:
         ref: main
         path: etendo-localenv
 
-    # After the checkouts: the Gradle cache keys on the build files of the core and the modules.
     - uses: actions/setup-java@v4
       with:
         distribution: temurin
         java-version: '17'
-        cache: gradle
+
+    # After the checkouts: the Gradle cache keys on the build files of the core and the modules.
+    # ETP-6809: setup-java's `cache: gradle` only restored an exact key, and a PR can only read the
+    # entries of its own ref and of main, so every mergeblock PR downloaded everything in its three
+    # jobs at once (Maven Central answered 429) and saved a ~320 MB copy no other run could use.
+    # As in the mini pipeline, a PR restores read-only, falling back through restore-keys, and only
+    # main saves: its full runs, and the gradle-cache job of a push that skips them.
+    - name: Gradle cache
+      id: gradle-cache
+      if: inputs.gradle_cache != 'restore'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: gradle-${{ runner.os }}-${{ hashFiles('etendo_core/**/*.gradle*', 'etendo_core/**/gradle-wrapper.properties') }}
+        restore-keys: |
+          gradle-${{ runner.os }}-
+
+    - name: Gradle cache (read-only)
+      if: inputs.gradle_cache == 'restore'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: gradle-${{ runner.os }}-${{ hashFiles('etendo_core/**/*.gradle*', 'etendo_core/**/gradle-wrapper.properties') }}
+        restore-keys: |
+          gradle-${{ runner.os }}-
+
+    # ETP-6465: `up` downloads PostgreSQL (zonky, from Maven Central) and Tomcat into
+    # $LOCALENV_CACHE/bin on every fresh runner, and Maven Central answers 429 to the shared runner
+    # IPs. Keys carry the versions pinned in local-env.sh, so a bump refreshes them. pgvector goes
+    # into the PostgreSQL tree, hence its version in that key. Tomcat has its own entry because
+    # this action runs `up --no-tomcat`: it is saved by the first job that starts Tomcat.
+    - name: Binary versions
+      if: inputs.gradle_cache != 'warm'
+      id: le-bins
+      shell: bash
+      run: |
+        f=etendo-localenv/bin/local-env.sh
+        for v in PG_VERSION PGVECTOR_VERSION TOMCAT_VERSION; do
+          echo "$v=$(sed -n "s/^$v=//p" "$f" | head -1)" >> "$GITHUB_OUTPUT"
+        done
+
+    - name: Cache the PostgreSQL binaries
+      if: inputs.gradle_cache != 'warm'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/localenv-cache/bin/pg-*
+        key: localenv-pg-${{ runner.os }}-${{ runner.arch }}-${{ steps.le-bins.outputs.PG_VERSION }}-vec${{ steps.le-bins.outputs.PGVECTOR_VERSION }}
+
+    - name: Cache the Tomcat binaries
+      if: inputs.gradle_cache != 'warm'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/localenv-cache/bin/apache-tomcat-*
+        key: localenv-tomcat-${{ runner.os }}-${{ steps.le-bins.outputs.TOMCAT_VERSION }}
 
     # The same properties as the Jenkins Building Environment stage. local-env points bbdd.* at
     # its own PostgreSQL (backing this file up). The email provider goes to the sink the
@@ -150,7 +217,7 @@ runs:
       env:
         NEXUS_USER: ${{ inputs.nexus_user }}
         NEXUS_PASSWORD: ${{ inputs.nexus_password }}
-        ETENDOBOT_TOKEN: ${{ inputs.etendobot_token }}
+        ETENDO_AI_BOT_TOKEN: ${{ inputs.etendobot_token }}
       run: |
         cat > gradle.properties <<EOF
         context.name=etendo
@@ -162,12 +229,10 @@ runs:
         bbdd.password=tad
         nexusUser=${NEXUS_USER}
         nexusPassword=${NEXUS_PASSWORD}
-        githubUser=etendobot
-        githubToken=${ETENDOBOT_TOKEN}
+        githubUser=EtendoAI-bot
+        githubToken=${ETENDO_AI_BOT_TOKEN}
         ETENDO_HOST=http://localhost:8080/etendo
         docker_com.etendoerp.go=true
-        JSREPORT_PORT=5488
-        SCHEMA_FORGE_DIR=${GITHUB_WORKSPACE}/etendo_core/schema_forge
         etendo.go.email.provider.enabled=true
         etendo.go.email.provider.baseUrl=http://127.0.0.1:8025/send
         etendo.go.email.provider.apiKey=e2e-only-secret
@@ -188,7 +253,16 @@ runs:
     # With LOCALENV_PUSH=1 `up` uploads the new snapshot in a detached background sync that the
     # job's end would cut, so `cache sync` waits for it (it says "sync already running" until the
     # lock is free).
+    - name: Resolve the Gradle dependencies
+      if: inputs.gradle_cache == 'warm' && steps.gradle-cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: etendo_core
+      run: |
+        ./gradlew prepareConfig
+        ./gradlew --init-script "$GITHUB_ACTION_PATH/resolve-dependencies.gradle" resolveAllDependencies
+
     - name: Build the environment
+      if: inputs.gradle_cache != 'warm'
       shell: bash
       working-directory: etendo_core
       env:
@@ -231,6 +305,7 @@ runs:
 
     # Jenkins copies these into the deployed webapp too: onboarding reads them from the classpath.
     - name: Copy the onboarding sampledata into the webapp
+      if: inputs.gradle_cache != 'warm'
       shell: bash
       working-directory: etendo_core
       run: |
