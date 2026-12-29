@@ -9134,6 +9134,7 @@ Other MCP-only refusals declared in §4.12.6:
 | `aPRMProcessPayment` with a value other than `P` | served | **422** + `allowedValues:["P"]`; `view:"actions"` lists only `P` |
 | `financial-account/account` Core and PSD2 buttons (§4.12.6 table) | served | **405**, not listed |
 | writes on `<invoice>/paymentDetails`, `<invoice>/paymentPlan`, `financial-account/transaction`, `financial-account/reconciliations` | served by the flags | **405** (`MCP_CONFIG.verbs`) |
+| a sales order / quotation line whose sent `discount` contradicts its prices (ETP-6940, §4.12.20) | REST single and `/sws/neo/batch` (the form included): not checked, the values are stored as sent | `etendo_create`, `etendo_update` and `etendo_batch`: **422** `contradictoryLineDiscount`, the line is not written. `etendo_batch` with `async:false` rolls back the whole batch; async (the default) rolls back only the refused line's row, and the job can end `PARTIAL` | declared: the check needs to know what the caller sent apart from what the server wrote into the body, which only the MCP verbs record; the form always sends a `unitPrice` computed from its discount |
 
 The account's movement actions (§4.12.1.4) are a **route divergence, declared**: the SPA writes a
 movement through `POST /sws/neo/financial-account-transactions?action=create|update|process|reactivate|delete`
@@ -16614,7 +16615,8 @@ How:
   price; the unit price is the caller's when sent (the net, on MCP too: with a product change a
   lone `unitPrice` is not the ETP-5852 Precio), else the list less a sent discount, else the
   catalog's standard price, and the standard price follows it; the discount is the caller's when
-  sent, else the gap. A sent `listPrice` and a tax-included list are left to the callout. On REST
+  sent, else the gap (on the sales entities over MCP, a sent discount that contradicts the price is
+  refused first: see "A discount that contradicts the prices" below, ETP-6940). A sent `listPrice` and a tax-included list are left to the callout. On REST
   the body is what the caller sent; on MCP the re-fire and the agent price rule rewrote it first,
   so the caller's values are a snapshot `McpToolRouter.handleUpdate` takes before them
   (`NeoContext.ATTR_CLIENT_SENT_VALUES`).
@@ -16802,6 +16804,49 @@ The three QA-reopen rules were checked against the same payloads (`useLineGrossA
 - **The `listPrice` fill never fires on the form.** The form's add-line POST always carries a
   non-zero `listPrice` for such a product (the standard price, above), and a line the user priced
   at 0 carries `unitPrice 0`.
+
+##### A discount that contradicts the prices is refused over MCP (ETP-6940)
+
+`sales-order/lines` and `sales-quotation/quotationLine` only (`OrderLineDiscountContradiction`,
+called by `SalesOrderLineHandler` and `SalesQuotationLineHandler` before the parent's pre-hook).
+`purchase-order/lines` is not checked. Before, such a line was saved as sent: `{listPrice:100,
+unitPrice:90, discount:50}`, or `{product: <new>, unitPrice:15, discount:0}` on an update, which
+kept discount 0 next to the new tariff's list price. It is refused, never recalculated.
+
+The check runs when the caller sent `discount` and `unitPrice` and either also sent `listPrice`
+(create or update), or changes the product without one (update; re-sending the stored product is
+not a change). In the second case the list price is the new product's tariff, resolved as the
+reprice does (`OrderLineProductChangePrice.tariff`: converted to the order's currency, the
+standard price when the product has no list price). "Sent" is read from
+`ATTR_CLIENT_PROVIDED_FIELDS` on a create (`etendo_create`, `etendo_batch`) and from
+`ATTR_CLIENT_SENT_VALUES` on `etendo_update`; a request with neither (REST, the form) is never
+refused.
+
+Accepted as coherent: `unitPrice` within 0.005 of `listPrice × (1 − discount/100)`, or `discount`
+within 0.005 of `(listPrice − unitPrice) / listPrice × 100` (the values a line reads back, such as
+23 / 15 / 34.78). With a sent `listPrice`, `unitPrice == listPrice` with a non-zero discount is
+also accepted and keeps the form's behaviour (the discount is applied) — except on an update that
+changes the product, where it is refused: that path never applies the discount. The check abstains on a
+non-zero `grossUnitPrice`, a missing or zero list price (a tax-included list on a product change,
+a product with no price), a null or non-numeric value, and a create with `unitPrice` 0.
+
+The text names the values and what to send instead: `listPrice` and `discount`, or the prices
+without `discount`; on a product change, only `unitPrice` without `discount` and without
+`listPrice`, or `discount` without `unitPrice` and without `listPrice` (with a sent `listPrice` the
+reprice abstains and the line would keep a value of the previous product). Like
+`invalidLineDiscount`, it is English and not localized. What the agent receives (no `message` key):
+
+- `etendo_create` / `etendo_update`: `status` 422, `error` `validation_error`, `code`
+  `contradictoryLineDiscount`, the text in `detail`.
+- `etendo_batch`: the same keys under `error`, next to `failedAt`, with `detail` prefixed by the
+  rejected operation.
+
+What a batch keeps depends on `async`. With `async:false` the batch is one transaction and nothing
+is committed. By default it is async and commits row by row (`BatchRowGrouper`: a row is an
+operation and everything linked to it by `parentRef` / `$ref`): only the row holding the refused
+line is rolled back, with the header and lines linked to it, the other rows stay committed, and the
+job ends `PARTIAL` (`FAILED` when no row committed). The row's entry in `etendo_job_status` carries
+`failedAt` and `error`.
 
 ##### Known gaps
 
