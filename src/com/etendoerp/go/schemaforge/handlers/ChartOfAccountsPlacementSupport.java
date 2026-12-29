@@ -97,7 +97,7 @@ class ChartOfAccountsPlacementSupport {
     if (StringUtils.isBlank(parentId)) {
       return null;
     }
-    OBContext.setAdminMode(true);
+    OBContext.setAdminMode(false);
     try {
       ElementValue parent = TenantOwnership.loadOwned(ElementValue.class, parentId);
       if (parent == null || !matchesPrefix(parent, body.optString(ChartOfAccountsHandler.FIELD_SEARCH_KEY))
@@ -119,7 +119,7 @@ class ChartOfAccountsPlacementSupport {
     if (code == null || context.getRecordId() == null) {
       return;
     }
-    OBContext.setAdminMode(true);
+    OBContext.setAdminMode(false);
     try {
       ElementValue account = TenantOwnership.loadOwned(ElementValue.class, context.getRecordId());
       if (account == null || code.equals(account.getSearchKey())) {
@@ -138,11 +138,14 @@ class ChartOfAccountsPlacementSupport {
    * Moves the saved account under the recorded parent, keeping its siblings in code order. Goes
    * through DAL, as core does: in a batch, core places the next account from the same session.
    *
+   * <p>The admin frame must keep the organization check off: the standard chart's nodes are in
+   * organization 0, which the role of an invited user (level {@code "  O"}) cannot write.
+   *
    * @return {@code null} when the account is under that parent, or a 500 that says it is not
    */
   NeoResponse apply(NeoContext context, String accountId) {
     String code = accountId;
-    OBContext.setAdminMode(true);
+    OBContext.setAdminMode(false);
     try {
       ElementValue account = accountId == null ? null
           : OBDal.getInstance().get(ElementValue.class, accountId);
@@ -172,6 +175,11 @@ class ChartOfAccountsPlacementSupport {
     }
     if (parentId.equals(node.getReportSet())) {
       return;
+    }
+    ElementValue parent = OBDal.getInstance().get(ElementValue.class, parentId);
+    // A root node has no parent account.
+    if (parent != null && !tree.getId().equals(treeOf(parent).getId())) {
+      throw new OBException("Parent " + parentId + " is in another accounts tree");
     }
     List<Object[]> siblings = OBDal.getInstance().getSession()
         .createQuery(HQL_SIBLINGS, Object[].class)

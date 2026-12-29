@@ -17,9 +17,12 @@
 package com.etendoerp.go.schemaforge.handlers;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
+import java.lang.reflect.Method;
 import java.util.List;
 
 import org.codehaus.jettison.json.JSONArray;
@@ -40,6 +43,7 @@ import org.openbravo.model.financialmgmt.accounting.coa.Element;
 import org.openbravo.model.financialmgmt.accounting.coa.ElementValue;
 import org.openbravo.test.base.OBBaseTest;
 
+import com.etendoerp.go.schemaforge.BatchService;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoResponse;
@@ -70,13 +74,7 @@ public class ChartOfAccountsPlacementIntegrationTest extends OBBaseTest {
   public void buildChart() {
     setTestUserContext();
     tree = newTree();
-    element = OBProvider.getInstance().get(Element.class);
-    element.setClient(client());
-    element.setOrganization(organization());
-    element.setName(tree.getName());
-    element.setType("A");
-    element.setTree(tree);
-    OBDal.getInstance().save(element);
+    element = newElement(tree);
     headingA = account("4300A", true, "D", ROOT, 10);
     headingB = account("4300B", true, "D", ROOT, 20);
   }
@@ -164,6 +162,88 @@ public class ChartOfAccountsPlacementIntegrationTest extends OBBaseTest {
     OBDal.getInstance().flush();
     place(account, headingB.getId(), 20);
     assertNull(handler.afterHandle(ctx));
+
+    assertEquals(headingA.getId(), node(account).getReportSet());
+  }
+
+  @Test
+  public void theChosenParentIsSetThroughTheCreateHooks() throws Exception {
+    NeoContext ctx = context("POST", null, new JSONObject()
+        .put("searchKey", "43006108").put("parentAccountId", headingB.getId()));
+
+    assertNull(handler.handle(ctx));
+    // The default create, with core's guess from the nearest lower code.
+    ElementValue created = leaf("43006108", headingA, 20);
+    ctx.setPreviousResult(NeoResponse.ok(new JSONObject().put("response", new JSONObject()
+        .put("data", new JSONArray().put(new JSONObject().put("id", created.getId()))))));
+    assertNull(handler.afterHandle(ctx));
+
+    assertPosition(created, headingB, 10);
+  }
+
+  @Test
+  public void aParentFromAnotherTreeIsReportedAndNothingMoves() throws Exception {
+    ElementValue created = leaf("43006108", headingA, 20);
+    Tree ownTree = tree;
+    Element ownElement = element;
+    tree = newTree();
+    element = newElement(tree);
+    ElementValue foreign = account("4300C", true, "D", ROOT, 10);
+    tree = ownTree;
+    element = ownElement;
+
+    // Batch-owned, so the failure does not roll the fixture back before it can be read.
+    batchTransaction("beginCallerOwnedTransaction");
+    try {
+      assertNotPlaced(placement.apply(chosen(foreign), created.getId()), "43006108");
+    } finally {
+      batchTransaction("endCallerOwnedTransaction");
+    }
+
+    assertPosition(created, headingA, 20);
+  }
+
+  // ── a user who cannot write organization * (every invited GO user) ────────
+
+  @Test
+  public void aLevelOUserShiftsASiblingWhoseNodeIsInStarOrganization() {
+    ElementValue sibling = leaf("43001000", headingA, 10);
+    moveNodeToStarOrganization(sibling);
+    ElementValue created = leaf("43000107", headingB, 10);
+    becomeLevelOUser();
+
+    OBContext.setAdminMode(); // the frame NEO holds around the hooks
+    try {
+      assertNull(placement.apply(chosen(headingA), created.getId()));
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+
+    assertPosition(created, headingA, 10);
+    assertPosition(sibling, headingA, 20);
+  }
+
+  @Test
+  public void aLevelOUserKeepsTheParentOfAStarOrganizationNodeOnCodeChange() throws Exception {
+    ElementValue account = leaf("43006108", headingA, 10);
+    moveNodeToStarOrganization(account);
+    becomeLevelOUser();
+    NeoContext ctx = context("PATCH", account.getId(),
+        new JSONObject().put("searchKey", "43000108"));
+
+    OBContext.setAdminMode();
+    try {
+      assertNull(handler.handle(ctx));
+      // What the save and core's re-guess do next, without the organization check.
+      account.setSearchKey("43000108");
+      TreeNode reGuessed = node(account);
+      reGuessed.setReportSet(headingB.getId());
+      OBDal.getInstance().flush();
+
+      assertNull(handler.afterHandle(ctx));
+    } finally {
+      OBContext.restorePreviousMode();
+    }
 
     assertEquals(headingA.getId(), node(account).getReportSet());
   }
@@ -295,6 +375,46 @@ public class ChartOfAccountsPlacementIntegrationTest extends OBBaseTest {
     newTree.setAllNodes(true);
     OBDal.getInstance().save(newTree);
     return newTree;
+  }
+
+  private static Element newElement(Tree ofTree) {
+    Element newElement = OBProvider.getInstance().get(Element.class);
+    newElement.setClient(client());
+    newElement.setOrganization(organization());
+    newElement.setName(ofTree.getName());
+    newElement.setType("A");
+    newElement.setTree(ofTree);
+    OBDal.getInstance().save(newElement);
+    return newElement;
+  }
+
+  private void moveNodeToStarOrganization(ElementValue account) {
+    TreeNode node = node(account);
+    OBContext.setAdminMode();
+    try {
+      node.setOrganization(OBDal.getInstance().get(Organization.class, "0"));
+      OBDal.getInstance().flush();
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /** Narrows the context to user level "  O", whose writable organizations lack "0". */
+  private static void becomeLevelOUser() {
+    OBDal.getInstance().flush();
+    OBContext context = OBContext.getOBContext();
+    context.setUserLevel("  O");
+    // Adding and removing drops the cached organization lists, so the level is applied to them.
+    context.addWritableOrganization("0");
+    context.removeWritableOrganization("0");
+    assertFalse(context.getWritableOrganizations().contains("0"));
+    assertTrue(context.getWritableOrganizations().contains(TEST_ORG_ID));
+  }
+
+  private static void batchTransaction(String methodName) throws Exception {
+    Method method = BatchService.class.getDeclaredMethod(methodName);
+    method.setAccessible(true);
+    method.invoke(null);
   }
 
   private ElementValue leaf(String code, ElementValue parent, long sequence) {
