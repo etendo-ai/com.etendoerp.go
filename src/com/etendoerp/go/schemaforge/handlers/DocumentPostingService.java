@@ -387,25 +387,17 @@ public class DocumentPostingService {
    * shape (one {@code M_Transaction} per document line, validated line by line in
    * {@code createFact}).
    *
-   * <p>{@code DocInventory#createFact} (classic core, {@code DocInventory.java}) throws a bare
-   * {@code IllegalStateException()} when a line's {@code MaterialTransaction.isCostCalculated()}
-   * is false — no message, no status. That exception falls into {@code AcctServer.createFacts}'s
-   * generic {@code catch (Exception e)} branch (only {@code OBException} is special-cased there),
-   * so the specific {@code STATUS_NotCalculatedCost} core would otherwise set is discarded before
-   * we ever see it, and {@code postLogic} returns the generic {@code STATUS_Error} instead. Even if
-   * that status did survive, core's resolved text is the per-product
-   * {@code NotCalculatedCostWithTransaction} variant, not the clean generic message this ticket
-   * wants, and it would carry the same classic-session locale bug fixed for {@code InvalidAccount}
-   * in ETP-5175 (see {@link #errorMessageOf}). Rather than patch {@code AcctServer}'s status/message
-   * propagation (a core change, out of scope here), this pre-check runs BEFORE {@code acct.post()}
-   * is ever called, so the swallowed exception never happens and we return our own clean, correctly
-   * localized message directly.
+   * <p>{@code DocInventory#createFact} (classic core, {@code DocInventory.java}) sets
+   * {@code STATUS_NotCalculatedCost} and throws a bare {@code IllegalStateException()} when a line's
+   * {@code MaterialTransaction.isCostCalculated()} is false. A core without ETP-6971 overwrites that
+   * status with {@code STATUS_Error} in {@code AcctServer.createFacts}; ETP-6971 keeps it. The
+   * pre-check is still useful: it answers BEFORE {@code acct.post()} is called, so there is no
+   * posting attempt or document lock, {@code Posted} is not stamped {@code NC}, the message is the
+   * generic GO-locale one, and the answer is the same on either core.
    *
    * <p>ETP-5445 extends the same gate to Internal Consumption: core's
-   * {@code DocInternalConsumption#validateCostCalculation} ({@code DocInternalConsumption.java},
-   * lines 223-228) has the identical shape — it sets {@code STATUS_NotCalculatedCost} and then
-   * throws a bare {@code IllegalStateException()}, which {@code AcctServer.createFacts} swallows
-   * the same way. The table-specific part (header → lines) is resolved in
+   * {@code DocInternalConsumption#validateCostCalculation} has the identical shape.
+   * The table-specific part (header → lines) is resolved in
    * {@link #uncalculatedInventory(String)} and
    * {@link #uncalculatedInternalConsumption(String)}; the per-line transaction scan is
    * shared in {@link #hasUncalculatedTransaction(List)}. Both helpers are called inside this
@@ -518,12 +510,12 @@ public class DocumentPostingService {
 
   /**
    * {@code M_Movement} branch of {@link #uncalculatedCostDocument} (ETP-6406): resolves the Goods
-   * Movement header and scans each line's transactions. Core's {@code DocMovement#createFact}
-   * ({@code DocMovement.java}, line 180) has the same shape as Internal Consumption: it sets
-   * {@code STATUS_NotCalculatedCost} with a {@code @product@} parameter core never substitutes,
-   * then throws a bare {@code IllegalStateException()} that {@code AcctServer.createFacts}
-   * swallows, so the caller got a 422 {@code validation_error} reading "The cost of the product
-   * product has not been calculated." with no retry guidance, in the app and through MCP alike.
+   * Movement header and scans each line's transactions. Core's {@code DocMovement#createFact} has the
+   * same shape as Internal Consumption: it sets {@code STATUS_NotCalculatedCost} and throws a bare
+   * {@code IllegalStateException()}. A core without ETP-6971 loses that status, so the caller got a
+   * 422 {@code validation_error} reading "The cost of the product product has not been calculated."
+   * with no retry guidance, in the app and through MCP alike. See
+   * {@link #uncalculatedCostDocument} for why the pre-check is kept.
    * {@code null} when the record does not exist. Exceptions propagate to the caller's fail-open
    * {@code catch}.
    */
