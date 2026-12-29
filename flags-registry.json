@@ -1826,6 +1826,37 @@
           }
         ]
       }
+    },
+    {
+      "id": "stripe-tax-checkout",
+      "flagKey": "stripe-tax-checkout",
+      "symbols": [
+        "FLAG_STRIPE_TAX_CHECKOUT",
+        "ETGO_FLAG_STRIPE_TAX_CHECKOUT",
+        "etendo.go.flags.stripe-tax-checkout",
+        "StripeTaxCheckoutFlag",
+        "stripeTaxIdempotencyKey"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/payment/StripeTaxCheckoutFlag.java"
+      ],
+      "$gatingComment": "ETP-6322. One toggle point: HostedCheckoutService.createProviderSession, per buyer account. NOT gated: the recording of a payment (payment/invoicing), which follows automatic_tax.enabled of each Stripe invoice.",
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/payment/HostedCheckoutSessionPlanTest.java",
+            "note": "Flag off, unset or not a boolean: no tax parameter and the usual idempotency key. On: the four Stripe Tax parameters under a key of its own. Evaluated for the buyer's account."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/payment/invoicing/StripeInvoicePaymentTest.java",
+            "note": "An invoice with and without automatic tax: billing details only with it."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/payment/invoicing/PaymentLedgerTest.java",
+            "note": "Without Stripe Tax the snapshot is the tenant's company, never the cardholder."
+          }
+        ]
+      }
     }
   ]
 }
