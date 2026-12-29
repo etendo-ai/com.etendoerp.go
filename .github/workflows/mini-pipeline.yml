@@ -288,3 +288,37 @@ jobs:
           python3 scripts/compare-sonar-coverage.py --context ci --pull-request "$PR_NUMBER" \
             --base-branch "$BASE_BRANCH" --report-task .scannerwork/report-task.txt $gate \
             | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The pull request analysis above only shows issues on changed lines. This one analyzes the
+      # same code as a branch and fails on any issue the base branch does not have, in the files the
+      # pull request touches (ETP-6877). Sonar purges these branches after a time without analyses.
+      - name: Sonar analysis as a branch
+        id: sonar-branch
+        if: github.event_name == 'pull_request' && github.head_ref != 'main'
+        uses: sonarsource/sonarqube-scan-action@d209202bc7d53ff1cc128f7f907dac145c9d6ae9 # v8.3.0
+        env:
+          SONAR_SCANNER_OPTS: "-Xmx4096m"
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        with:
+          projectBaseDir: etendo_core/modules/com.etendoerp.go
+          args: -Dsonar.branch.name=pr-issues-${{ github.event.pull_request.number }} -Dsonar.scanner.socketTimeout=${{ vars.SONAR_SOCKET_TIMEOUT || '60' }} -Dsonar.scanner.responseTimeout=${{ vars.SONAR_RESPONSE_TIMEOUT || '60' }}
+
+      - name: New issues on any line of the changed files
+        if: steps.sonar-branch.outcome == 'success'
+        working-directory: etendo_core/modules/com.etendoerp.go
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_READ_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_BRANCH: ${{ github.base_ref }}
+        run: |
+          set -o pipefail
+          # The script comes from the PR head, which can predate it.
+          if [ ! -f scripts/check-new-issues.py ]; then
+            echo "::warning::This branch predates scripts/check-new-issues.py: update it from $BASE_BRANCH."
+            exit 0
+          fi
+          python3 scripts/check-new-issues.py --branch "pr-issues-$PR_NUMBER" --base-branch "$BASE_BRANCH" \
+            --base-ref "origin/$BASE_BRANCH" --report-task .scannerwork/report-task.txt \
+            | tee -a "$GITHUB_STEP_SUMMARY"
