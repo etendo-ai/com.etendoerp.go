@@ -21,24 +21,32 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.SQLException;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
 
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.exception.ConstraintViolationException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.openbravo.base.provider.OBProvider;
 import org.openbravo.dal.core.OBContext;
@@ -699,11 +707,10 @@ class CompanyInvitationServiceTest {
 
   // ─── findLatestInvitationStatus live-computed EXPIRED (ETP-4830) ──────────────
   //
-  // Nothing in the codebase ever writes STATUS_EXPIRED to the DB column (verified via grep
-  // before this fix) — a PENDING/SENT invitation whose deadline has passed stayed PENDING/SENT
-  // forever, so the grid/detail pill kept showing "pending" indefinitely for a dead invite even
-  // though accept-time already correctly rejected it via isClosedInvitation's own expiresAt
-  // check. These tests lock in the read-time fallback that closes that gap.
+  // EXPIRED is stored only when the invitation is reissued (ETP-6973); otherwise a PENDING/SENT
+  // row past its deadline keeps its stored status and EXPIRED is computed on read, so the
+  // grid/detail pill does not show "pending" for a dead invite. These tests lock in that
+  // read-time computation.
 
   private static Invitation invitationWith(String status, Date expiresAt) {
     Invitation invitation = mock(Invitation.class);
@@ -1016,44 +1023,227 @@ class CompanyInvitationServiceTest {
    * invitation lookup, then the mint-and-send mechanics shared with {@code createInvitation}.
    */
   private JSONObject runResendInvitationSuccess(Invitation latest) throws Exception {
-    Client client = mock(Client.class);
-    when(client.getId()).thenReturn("client-1");
-    Organization org = mock(Organization.class);
-    OBContext obContext = mock(OBContext.class);
-    when(obContext.getCurrentClient()).thenReturn(client);
-    when(obContext.getCurrentOrganization()).thenReturn(org);
+    return new MintFixture(latest, null).resend();
+  }
 
-    User user = mock(User.class);
-    when(user.getClient()).thenReturn(client);
-    when(user.getEmail()).thenReturn("user@example.com");
-    when(user.isActive()).thenReturn(true);
+  /**
+   * A client-1 admin and the eligible user-1 (user@example.com), for the paths that mint an
+   * invitation. {@code latest} is what a resend starts from, {@code open} the row still holding the
+   * PENDING/SENT unique index for that email ({@code null}: none).
+   */
+  private static final class MintFixture {
+    private final Invitation latest;
+    private final Invitation open;
+    private final Client client = mock(Client.class);
+    private final OBContext obContext = mock(OBContext.class);
+    private final User user = mock(User.class);
+    private final Invitation fresh = mock(Invitation.class);
+    private final TransactionalAuthEmailSender sender = mock(TransactionalAuthEmailSender.class);
+    private final OBDal dal = mock(OBDal.class);
+    private final OBProvider provider = mock(OBProvider.class);
 
-    Invitation freshInvitation = mock(Invitation.class);
-    when(freshInvitation.getEmail()).thenReturn("user@example.com");
-    when(freshInvitation.getStatus()).thenReturn("SENT");
-
-    TransactionalAuthEmailSender sender = mock(TransactionalAuthEmailSender.class);
-    when(sender.sendCompanyInvitation(any(), any(), any())).thenReturn(true);
-
-    OBDal dal = mock(OBDal.class);
-    when(dal.get(User.class, "user-1")).thenReturn(user);
-    OBProvider provider = mock(OBProvider.class);
-    when(provider.get(Invitation.class)).thenReturn(freshInvitation);
-
-    try (MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
-        MockedStatic<OBProvider> obProviderMock = mockStatic(OBProvider.class);
-        MockedStatic<CompanyInvitationDalHelper> dalHelperMock =
-            mockStatic(CompanyInvitationDalHelper.class)) {
-      obDalMock.when(OBDal::getInstance).thenReturn(dal);
-      obProviderMock.when(OBProvider::getInstance).thenReturn(provider);
-      dalHelperMock.when(() -> CompanyInvitationDalHelper.findLatestInvitation("client-1",
-          "user@example.com")).thenReturn(latest);
-      dalHelperMock.when(() -> CompanyInvitationDalHelper.existsInvitationForUser("client-1",
-          "user-1")).thenReturn(true);
-
-      CompanyInvitationService service = new CompanyInvitationService(sender);
-      return service.resendInvitation(obContext, "user-1", "https://app.test", "en_US");
+    MintFixture(Invitation latest, Invitation open) {
+      this.latest = latest;
+      this.open = open;
+      when(client.getId()).thenReturn("client-1");
+      Organization org = mock(Organization.class);
+      when(obContext.getCurrentClient()).thenReturn(client);
+      when(obContext.getCurrentOrganization()).thenReturn(org);
+      when(user.getClient()).thenReturn(client);
+      when(user.getOrganization()).thenReturn(org);
+      when(user.getEmail()).thenReturn("user@example.com");
+      when(user.isActive()).thenReturn(true);
+      when(fresh.getEmail()).thenReturn("user@example.com");
+      when(fresh.getStatus()).thenReturn("SENT");
+      when(sender.sendCompanyInvitation(any(), any(), any())).thenReturn(true);
+      when(dal.get(User.class, "user-1")).thenReturn(user);
+      when(provider.get(Invitation.class)).thenReturn(fresh);
     }
+
+    JSONObject resend() throws Exception {
+      return run(service -> service.resendInvitation(obContext, "user-1", "https://app.test",
+          "en_US"));
+    }
+
+    JSONObject create() throws Exception {
+      Account account = mock(Account.class);
+      when(account.getEmail()).thenReturn("admin@example.com");
+      return run(service -> service.createInvitation(account, "user@example.com",
+          "https://app.test", "en_US"));
+    }
+
+    JSONObject createForNewUser() throws Exception {
+      return run(service -> service.createInvitationForNewlyCreatedUser(obContext,
+          "user@example.com", "https://app.test", "en_US"));
+    }
+
+    private JSONObject run(MintCall call) throws Exception {
+      try (MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+          MockedStatic<OBProvider> obProviderMock = mockStatic(OBProvider.class);
+          MockedStatic<CompanyInvitationDalHelper> dalHelperMock =
+              mockStatic(CompanyInvitationDalHelper.class)) {
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        obProviderMock.when(OBProvider::getInstance).thenReturn(provider);
+        dalHelperMock.when(() -> CompanyInvitationDalHelper.findLatestInvitation("client-1",
+            "user@example.com")).thenReturn(latest);
+        dalHelperMock.when(() -> CompanyInvitationDalHelper.findOpenInvitation("client-1",
+            "user@example.com")).thenReturn(open);
+        dalHelperMock.when(() -> CompanyInvitationDalHelper.existsInvitationForUser("client-1",
+            "user-1")).thenReturn(true);
+        dalHelperMock.when(() -> CompanyInvitationDalHelper.findInviterHomeUser(
+            "admin@example.com")).thenReturn(user);
+        dalHelperMock.when(() -> CompanyInvitationDalHelper.findUserForClientEmail(client,
+            "user@example.com")).thenReturn(user);
+        dalHelperMock.when(() -> CompanyInvitationDalHelper.hasActiveRoleForOrganization(any(),
+            any())).thenReturn(true);
+
+        return call.apply(new CompanyInvitationService(sender));
+      }
+    }
+
+    void assertNoMail() {
+      verify(sender, never()).sendCompanyInvitation(any(), any(), any());
+    }
+  }
+
+  @FunctionalInterface
+  private interface MintCall {
+    JSONObject apply(CompanyInvitationService service) throws Exception;
+  }
+
+  // ─── ETP-6973: reissuing over a dead or contended open invitation ─────────────
+
+  private static Date past() {
+    return new Date(System.currentTimeMillis() - 1000);
+  }
+
+  private static RuntimeException duplicateOpenInvitation() {
+    return new ConstraintViolationException("duplicate open invitation",
+        new SQLException("duplicate key", "23505"), "open_invitation_unique");
+  }
+
+  private static void assertResendConflict(MintFixture fixture, JSONObject response) {
+    assertTrue(response.optBoolean("error"));
+    assertEquals(409, response.optInt("httpStatus"));
+    assertEquals("INVITATION_RESEND_CONFLICT", response.optString("code"));
+    verify(fixture.dal).rollbackAndClose();
+  }
+
+  private void assertResendStoresExpired(String storedStatus) throws Exception {
+    Invitation old = invitationWith(storedStatus, past());
+
+    JSONObject response = new MintFixture(old, old).resend();
+
+    assertEquals("SENT", response.getJSONObject("invitation").getString("status"));
+    verify(old).setStatus("EXPIRED");
+    verify(old, never()).setStatus("REVOKED");
+  }
+
+  @Test
+  @DisplayName("resendInvitation stores EXPIRED on a PENDING row past its deadline")
+  void resendInvitationStoresExpiredOnAPastPendingInvitation() throws Exception {
+    assertResendStoresExpired("PENDING");
+  }
+
+  @Test
+  @DisplayName("resendInvitation stores EXPIRED on a SENT row past its deadline")
+  void resendInvitationStoresExpiredOnAPastSentInvitation() throws Exception {
+    assertResendStoresExpired("SENT");
+  }
+
+  @Test
+  @DisplayName("an expired open invitation is flushed as EXPIRED before the new row is inserted")
+  void expiredOpenInvitationIsFlushedBeforeTheNewRowIsInserted() throws Exception {
+    Invitation old = invitationWith("SENT", past());
+    MintFixture fixture = new MintFixture(old, old);
+
+    JSONObject response = fixture.createForNewUser();
+
+    assertFalse(response.optBoolean("error"));
+    // Hibernate runs inserts before updates, so without its own flush the old row would still
+    // hold the unique index when the new one is inserted.
+    InOrder order = inOrder(old, fixture.dal);
+    order.verify(old).setStatus("EXPIRED");
+    order.verify(fixture.dal).save(old);
+    order.verify(fixture.dal).flush();
+    order.verify(fixture.dal).save(fixture.fresh);
+  }
+
+  @Test
+  @DisplayName("createInvitation leaves a still-valid open invitation alone")
+  void createInvitationLeavesAValidOpenInvitationAlone() throws Exception {
+    Invitation open = invitationWith("SENT", new Date(System.currentTimeMillis() + 60000));
+    MintFixture fixture = new MintFixture(open, open);
+
+    JSONObject response = fixture.create();
+
+    assertEquals("success", response.getString("status"));
+    assertEquals("An invitation is already pending for this email",
+        response.getString("message"));
+    verify(fixture.provider, never()).get(Invitation.class);
+    verify(fixture.dal, never()).save(any());
+    fixture.assertNoMail();
+    verify(open, never()).setStatus(anyString());
+  }
+
+  @Test
+  @DisplayName("resendInvitation answers 409 when the new row collides on insert")
+  void resendInvitationAnswersConflictWhenTheInsertCollides() throws Exception {
+    MintFixture fixture = new MintFixture(invitationWith("DELIVERY_FAILED", null), null);
+    doThrow(duplicateOpenInvitation()).when(fixture.dal).flush();
+
+    JSONObject response = fixture.resend();
+
+    assertResendConflict(fixture, response);
+    fixture.assertNoMail();
+  }
+
+  @Test
+  @DisplayName("resendInvitation answers 409 when the flush after the mail collides")
+  void resendInvitationAnswersConflictWhenTheFlushAfterTheMailCollides() throws Exception {
+    MintFixture fixture = new MintFixture(invitationWith("DELIVERY_FAILED", null), null);
+    doNothing().doThrow(duplicateOpenInvitation()).when(fixture.dal).flush();
+
+    JSONObject response = fixture.resend();
+
+    assertResendConflict(fixture, response);
+    verify(fixture.sender).sendCompanyInvitation(any(), any(), any());
+  }
+
+  @Test
+  @DisplayName("resendInvitation rethrows a failure that is not a concurrency one")
+  void resendInvitationRethrowsAnUnrelatedFailure() {
+    MintFixture fixture = new MintFixture(invitationWith("DELIVERY_FAILED", null), null);
+    IllegalStateException failure = new IllegalStateException("boom");
+    doThrow(failure).when(fixture.dal).flush();
+
+    assertSame(failure, assertThrows(IllegalStateException.class, fixture::resend));
+
+    verify(fixture.dal, never()).rollbackAndClose();
+  }
+
+  @Test
+  @DisplayName("createInvitation answers 409 when the new row collides on insert")
+  void createInvitationAnswersConflictWhenTheInsertCollides() throws Exception {
+    MintFixture fixture = new MintFixture(null, null);
+    doThrow(duplicateOpenInvitation()).when(fixture.dal).flush();
+
+    JSONObject response = fixture.create();
+
+    assertResendConflict(fixture, response);
+    fixture.assertNoMail();
+  }
+
+  @Test
+  @DisplayName("createInvitationForNewlyCreatedUser rethrows a collision, its callers swallow it")
+  void createInvitationForNewlyCreatedUserRethrowsACollision() {
+    MintFixture fixture = new MintFixture(null, null);
+    RuntimeException failure = duplicateOpenInvitation();
+    doThrow(failure).when(fixture.dal).flush();
+
+    assertSame(failure, assertThrows(RuntimeException.class, fixture::createForNewUser));
+
+    verify(fixture.dal, never()).rollbackAndClose();
   }
 
   // ─── ETP-5194: resend never invites a contact ─────────────────────────────────

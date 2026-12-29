@@ -40,9 +40,9 @@ final class CompanyInvitationStatus {
 
   /**
    * Returns {@code invitation}'s status as it should be OBSERVED, without requiring a
-   * scheduled sweep to have already flipped the stored {@code STATUS} column (ETP-4830). Nothing
-   * ever writes {@code EXPIRED} once {@code expiresAt} passes — a {@code PENDING}/{@code SENT}
-   * row stays that way in the DB forever past its deadline, even though {@link
+   * scheduled sweep to have already flipped the stored {@code STATUS} column (ETP-4830). {@code
+   * EXPIRED} is only stored when the invitation is reissued (ETP-6973); until then a {@code
+   * PENDING}/{@code SENT} row stays that way in the DB past its deadline, even though {@link
    * #isClosed} already correctly rejects an accept attempt against it via the same
    * {@code expiresAt} check. Computing this at read time (instead of a batch job) means there is
    * no missed-sweep window where the exposed status lags reality.

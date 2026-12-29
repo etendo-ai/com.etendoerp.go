@@ -41,6 +41,7 @@ import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.enterprise.Organization;
 
 import com.etendoerp.go.common.PublicUrlResolver;
+import com.etendoerp.go.roles.RoleWriteConflicts;
 import com.etendoerp.go.schemaforge.data.Account;
 import com.etendoerp.go.schemaforge.data.Invitation;
 import com.etendoerp.go.schemaforge.email.EmailContractCommandSupport;
@@ -132,8 +133,8 @@ public class CompanyInvitationService {
       return errorResponse(400, "INVALID_EMAIL_FORMAT", "Invalid email format");
     }
 
-    return createInvitationForInviter(resolveInviter(inviterAccount), normalizedEmail, appBaseUrl,
-        language);
+    return rejectingConcurrentIssue(() -> createInvitationForInviter(
+        resolveInviter(inviterAccount), normalizedEmail, appBaseUrl, language));
   }
 
   /**
@@ -255,7 +256,8 @@ public class CompanyInvitationService {
    * unconditionally, with no dedup/"already pending" check of its own. Extracted (ETP-4830 item
    * #2) out of {@link #createInvitationForInviter} so {@link #resendInvitation} can reuse the
    * exact same mint+send mechanics without going through that method's dedup-then-mint wrapper,
-   * which is deliberately bypassed for an explicit admin-triggered resend.
+   * which is deliberately bypassed for an explicit admin-triggered resend. An expired invitation
+   * for the same email is closed first (ETP-6973).
    */
   private JSONObject issueFreshInvitation(InviterContext inviter, Organization organization,
       User invitedUser, String email, String appBaseUrl, String language) throws JSONException {
@@ -264,6 +266,7 @@ public class CompanyInvitationService {
       // technical support account's address.
       return errorResponse(400, "INVITATION_EMAIL_RESERVED", "This email address is reserved");
     }
+    closeExpiredInvitation(inviter.client.getId(), email);
     String rawToken = generateToken();
     Date expiresAt = Date.from(Instant.now().plus(INVITATION_TTL_DAYS, ChronoUnit.DAYS));
     Invitation invitation = persistInvitation(inviter, organization, invitedUser, email,
@@ -295,6 +298,38 @@ public class CompanyInvitationService {
     OBDal.getInstance().flush();
     OBDal.getInstance().commitAndClose();
     return invitationResponse(invitation);
+  }
+
+  /** An expired row keeps its PENDING/SENT status and still holds the open-invitation unique index. */
+  private static void closeExpiredInvitation(String clientId, String email) {
+    Invitation open = CompanyInvitationDalHelper.findOpenInvitation(clientId, email);
+    if (open == null || !STATUS_EXPIRED.equals(CompanyInvitationStatus.effective(open))) {
+      return;
+    }
+    open.setStatus(STATUS_EXPIRED);
+    OBDal.getInstance().save(open);
+    // Hibernate runs inserts before updates, so the index must be freed in its own flush.
+    OBDal.getInstance().flush();
+  }
+
+  /**
+   * Answers 409 when another request issued an invitation for the same user first. Not for the
+   * user window's post-hooks: they swallow the error, so nobody would get the 409.
+   */
+  private static JSONObject rejectingConcurrentIssue(InvitationOperation operation)
+      throws JSONException {
+    try {
+      return operation.execute();
+    } catch (RuntimeException e) {
+      if (!RoleWriteConflicts.isConcurrencyFailure(e)) {
+        throw e;
+      }
+      // No throwable: its message carries the full INSERT, with the email and the token hash.
+      log.warn("Concurrent company invitation rejected");
+      OBDal.getInstance().rollbackAndClose();
+      return errorResponse(409, "INVITATION_RESEND_CONFLICT",
+          "Another invitation for this user is being sent; refresh and try again");
+    }
   }
 
   /**
@@ -366,8 +401,8 @@ public class CompanyInvitationService {
 
     Organization invitationOrganization = inviter.org != null ? inviter.org
         : OBDal.getInstance().get(Organization.class, "0");
-    return issueFreshInvitation(inviter, invitationOrganization, invitedUser, email, appBaseUrl,
-        language);
+    return rejectingConcurrentIssue(() -> issueFreshInvitation(inviter, invitationOrganization,
+        invitedUser, email, appBaseUrl, language));
   }
 
   /**

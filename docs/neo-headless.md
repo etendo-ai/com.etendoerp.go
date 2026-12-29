@@ -15399,8 +15399,8 @@ caller's own client — a client-admin cannot resend an invitation for another t
 **Eligibility gate** — matches the frontend button's own visibility check exactly (the button is a UX
 nicety only; this server-side gate is the real boundary): the target user's latest invitation (via
 `CompanyInvitationService#effectiveStatus` — computed live from `expiresAt` at read time, so a
-`PENDING`/`SENT` row past its deadline reads as `EXPIRED` without any stored-column write or batch
-sweep job; see `etendo_schema_forge`'s `docs/generated-custom-windows/user.md` "Invite-on-create
+`PENDING`/`SENT` row past its deadline reads as `EXPIRED` without a batch sweep job; the column itself
+is only written when the invitation is reissued, see below; see `etendo_schema_forge`'s `docs/generated-custom-windows/user.md` "Invite-on-create
 flow" section for the resulting pill states) must
 read `PENDING`, `SENT`, `EXPIRED`, or `DELIVERY_FAILED`. A `REVOKED` invitation is rejected
 (`INVITATION_NOT_RESENDABLE`) rather than silently resurrected — an admin who revoked an invite on purpose
@@ -15411,8 +15411,18 @@ user with no invitation history at all is rejected (`NO_INVITATION_TO_RESEND`).
 AND `expiresAt` has not passed), it is flipped to `REVOKED` before a brand-new token/row is minted — so the
 OLD invite link stops working the instant the new one is issued. There is never a window where two links
 for the same invitation are simultaneously valid. An already-`EXPIRED`/`DELIVERY_FAILED` invitation has
-nothing open to revoke, so this step is a no-op for those two source states — only the mint-and-send step
-runs.
+nothing open to revoke, so this step is a no-op for those two source states.
+
+**An expired row is closed before the new one is inserted (ETP-6973).** A `PENDING`/`SENT` row past its
+deadline still holds the partial unique index `ETGO_INV_OPEN_CLIENT_EMAIL_UQ` (client + email, open statuses,
+blind to `EXPIRES_AT`), so inserting its replacement used to fail with a unique violation.
+`issueFreshInvitation` now stores `EXPIRED` on it first, in its own flush because Hibernate runs inserts
+before updates. This covers every caller: resend, `POST /sws/go/company-invitations`, user creation and
+email correction. Rows nobody reissues keep their stored status.
+
+**Two requests at once.** When another request issues an invitation for the same user first, resend and
+`POST /sws/go/company-invitations` answer `INVITATION_RESEND_CONFLICT` (`httpStatus` 409). The `user`
+window's post-hooks do not map it: they swallow invitation failures, so nobody would receive the code.
 
 **Shares its mint-and-send mechanics with `createInvitation` itself**, not a second, divergent
 implementation: `CompanyInvitationService#createInvitationForInviter`'s own token-generation/persist/send
