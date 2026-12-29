@@ -11839,6 +11839,15 @@ Both creation and active-state synchronization are best-effort secondary effects
 
 **`updated` on the custom native-SQL GET paths (ETP-5101).** This handler's list/detail reads (`fetchElementValuesDirectly`/`fetchElementValueByIdDirectly`) bypass the generic `DataSourceServlet` read path entirely, so they are responsible for their own response shape. They now also select and format the `updated` column — through `NeoDateFormat.toCanonical`, since a native-SQL `Timestamp` prints in the raw Postgres shape (`yyyy-MM-dd HH:mm:ss.ffffff`), not the ISO wire format the concurrency check and the client both expect — per the generic optimistic-concurrency contract in §4.3.3. Before this, a chart-of-accounts client had no `updated` value to echo back, so every `PATCH`/`PUT` through this handler — an edit or an active/inactive toggle — was refused as `missing_updated`, regardless of how recently the record had been read.
 
+**Placement under the chosen parent — `parentAccountId` (ETP-6986).** Core's `ElementValueEventHandler` places a new account next to the active account with the nearest lower code, and does it again when the code changes. Two headings that share their 4 digits (4300A / 4300B) make that guess wrong, and the Balance Sheet, which walks `AD_TREENODE`, then adds the balance to the wrong heading. `ChartOfAccountsPlacementSupport` fixes the node after core:
+
+- **Create** (REST, batch, MCP): the optional body key `parentAccountId` is the id of the heading. The pre-hook takes it out of the body and answers `400` "The selected parent account is not valid for this code." when it belongs to another tenant, cannot hold subaccounts (neither level `D` nor a heading that already holds some), or starts with 4 digits other than the code's. Without the key, core's placement stands.
+- **Code change** (PUT/PATCH): the parent the account had is kept.
+- The move goes through DAL and keeps siblings in code order with core's own step of 10. On REST single and MCP the save is already committed when the post-hook runs, so a failed move answers `500` "Account … was saved, but not under the selected parent account."; in a batch the whole set rolls back.
+- Declared in `createDirectives()` (accepted and published for MCP) and `deferredCreateValues()` (not reported as lost in `adjustedFields`).
+
+**Which tree is read (ETP-6986).** The list and the code prefix use the tree linked to the ledger's account element, not the first `EV` tree of the client: some tenants own a second, root-only tree.
+
 **Duplicate-code validation — `409` on create (ETP-5101).** `POST`ing a new subaccount whose `searchKey` (the 8-digit PGC code) is already used by another account in the same client is now rejected by `ChartOfAccountsSaveValidationSupport#validateSave` before it reaches the database's own unique constraint, as `409` with the flat `NeoResponse.error(int, String)` envelope:
 
 ```json

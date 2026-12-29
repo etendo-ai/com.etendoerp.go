@@ -51,8 +51,9 @@ com.etendoerp.go.schemaforge.util.PostingAccountCombinationsTest
 com.etendoerp.go.schemaforge.util.PostingAccountGuardTest
 com.etendoerp.go.schemaforge.webhooks.SFAcctProcessMonitorTest
 
-# --- integración (BD) (4)
-com.etendoerp.go.schemaforge.YearCloseHandlerPeriodControlsIntegrationTest
+# --- integración (BD) (5)
+com.etendoerp.go.schemaforge.ClosingEntryPredicatesIntegrationTest
 com.etendoerp.go.schemaforge.EtgoYearStoredFunctionsIntegrationTest
 com.etendoerp.go.schemaforge.JournalEntriesReportHandlerDescriptionSqlIntegrationTest
-com.etendoerp.go.schemaforge.ClosingEntryPredicatesIntegrationTest
+com.etendoerp.go.schemaforge.YearCloseHandlerPeriodControlsIntegrationTest
+com.etendoerp.go.schemaforge.handlers.ChartOfAccountsPlacementIntegrationTest

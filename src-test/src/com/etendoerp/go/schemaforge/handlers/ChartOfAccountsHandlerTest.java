@@ -68,6 +68,7 @@ import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoExtension;
 import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.schemaforge.TenantOwnership;
 import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 import com.etendoerp.go.schemaforge.util.NeoRecordVersion;
 
@@ -84,11 +85,15 @@ import com.etendoerp.go.schemaforge.util.NeoRecordVersion;
  * {@link ChartOfAccountsHandler#applyYtdBalances applyYtdBalances},
  * {@link ChartOfAccountsHandler#collectIds collectIds},
  * {@code toAccountJson} (via reflection — private static, see ETP-4884 regression tests),
- * and handler routing / annotation contracts.
+ * handler routing / annotation contracts, and the parent-account pre-hook refusals that need no
+ * query. Placement itself is in {@code ChartOfAccountsPlacementIntegrationTest}.
  *
  * <p>Methods that require OBDal ({@code loadTreeData}, {@code computeYtdBalances},
  * {@code querySummaryLevels}, {@code validateSave}) are integration-test territory
  * and are excluded here.
+ *
+ * @covers com.etendoerp.go.schemaforge.handlers.ChartOfAccountsHandler
+ * @covers com.etendoerp.go.schemaforge.handlers.ChartOfAccountsPlacementSupport
  */
 @RunWith(MockitoJUnitRunner.Silent.class)
 public class ChartOfAccountsHandlerTest {
@@ -2028,11 +2033,152 @@ public class ChartOfAccountsHandlerTest {
 
   // ── list afterHandle: which YTD query runs ────────────────────────────────
 
+  @Test
+  public void listWithoutAnyAccountsTreeReadsNoNodesAndRaisesNothing() throws Exception {
+    treeId = null;
+
+    ListRun run = runListAfterHandle(Collections.singletonMap("LEAF", false));
+
+    assertNull("a null tree id means no tree: no node query", run.queries.get("nodes"));
+    assertEquals(JSONObject.NULL, run.data.getJSONObject(0).get("parentId"));
+  }
+
+  // ── parent account chosen by the user ─────────────────────────────────────
+
+  private static NeoContext writeContext(String method, String recordId, JSONObject body) {
+    Client client = mock(Client.class);
+    OBContext obCtx = mock(OBContext.class);
+    when(obCtx.getCurrentClient()).thenReturn(client);
+    return NeoContext.builder()
+        .specName("chart-of-accounts").entityName("elementValue")
+        .endpointType(NeoEndpointType.CRUD).httpMethod(method).recordId(recordId)
+        .requestBody(body).obContext(obCtx).build();
+  }
+
+  private static JSONObject createBody(String code, String parentId) throws Exception {
+    return new JSONObject().put("searchKey", code).put("name", "New")
+        .put("parentAccountId", parentId);
+  }
+
+  /** A level-D heading of this tenant, e.g. {@code 4300A}. */
+  private static ElementValue breakdownHeading(String code) {
+    ElementValue parent = mock(ElementValue.class);
+    when(parent.getSearchKey()).thenReturn(code);
+    when(parent.getElementLevel()).thenReturn("D");
+    return parent;
+  }
+
+  /** Runs the pre-hook; {@code PARENT} resolves to {@code parent} (null: not this tenant's). */
+  @SuppressWarnings("unchecked")
+  private NeoResponse handleCreate(NeoContext ctx, ElementValue parent) {
+    OBDal dal = mock(OBDal.class);
+    OBCriteria<ElementValue> criteria = mock(OBCriteria.class);
+    when(dal.createCriteria(ElementValue.class)).thenReturn(criteria);
+    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<OBContext> obCtxStatic = mockStatic(OBContext.class);
+        MockedStatic<TenantOwnership> ownership = mockStatic(TenantOwnership.class)) {
+      obDalStatic.when(OBDal::getInstance).thenReturn(dal);
+      ownership.when(() -> TenantOwnership.loadOwned(ElementValue.class, "PARENT"))
+          .thenReturn(parent);
+      return handler.handle(ctx);
+    }
+  }
+
+  private static void assertInvalidParent(NeoResponse response, NeoContext ctx) throws Exception {
+    assertNotNull("the parent must be refused", response);
+    assertEquals(400, response.getHttpStatus());
+    assertEquals(ChartOfAccountsPlacementSupport.ERR_INVALID_PARENT,
+        response.getBody().getJSONObject("error").getString("message"));
+    assertNull(ctx.getAttribute(ChartOfAccountsPlacementSupport.ATTR_PARENT_ID));
+  }
+
+  @Test
+  public void createWithAValidParentKeepsItAsAnAttributeAndOutOfTheBody() throws Exception {
+    NeoContext ctx = writeContext("POST", null, createBody("43006108", "PARENT"));
+
+    assertNull(handleCreate(ctx, breakdownHeading("4300A")));
+
+    assertFalse(ctx.getRequestBody().has("parentAccountId"));
+    assertEquals("PARENT", ctx.getAttribute(ChartOfAccountsPlacementSupport.ATTR_PARENT_ID));
+  }
+
+  @Test
+  public void createWithABlankParentDropsTheKeyAndChoosesNothing() throws Exception {
+    NeoContext ctx = writeContext("POST", null, createBody("43006108", ""));
+
+    assertNull(handleCreate(ctx, null));
+
+    assertFalse(ctx.getRequestBody().has("parentAccountId"));
+    assertNull(ctx.getAttribute(ChartOfAccountsPlacementSupport.ATTR_PARENT_ID));
+  }
+
+  @Test
+  public void createRefusesAParentOfAnotherTenant() throws Exception {
+    NeoContext ctx = writeContext("POST", null, createBody("43006108", "PARENT"));
+
+    assertInvalidParent(handleCreate(ctx, null), ctx);
+    assertFalse(ctx.getRequestBody().has("parentAccountId"));
+  }
+
+  @Test
+  public void createRefusesAParentWhoseFourDigitsDoNotMatchTheCode() throws Exception {
+    NeoContext ctx = writeContext("POST", null, createBody("43006108", "PARENT"));
+
+    assertInvalidParent(handleCreate(ctx, breakdownHeading("4000B")), ctx);
+  }
+
+  @Test
+  public void createDeclaresTheParentDirective() {
+    String description = handler.createDirectives().get("parentAccountId");
+
+    assertNotNull(description);
+    assertFalse(description.trim().isEmpty());
+  }
+
+  @Test
+  public void createDeclaresTheParentItWillPersist() throws Exception {
+    NeoContext ctx = writeContext("POST", null, createBody("43006108", "PARENT"));
+    handleCreate(ctx, breakdownHeading("4300A"));
+
+    assertEquals(Collections.singletonMap("parentAccountId", "PARENT"),
+        handler.deferredCreateValues(ctx));
+  }
+
+  @Test
+  public void createDeclaresNothingDeferredWithoutAnAcceptedParent() throws Exception {
+    NeoContext ctx = writeContext("POST", null, createBody("43006108", "PARENT"));
+    handleCreate(ctx, null);
+
+    assertTrue(handler.deferredCreateValues(ctx).isEmpty());
+  }
+
+  @Test
+  public void updateWithoutACodeChangeChoosesNoParent() throws Exception {
+    ElementValue stored = mock(ElementValue.class);
+    when(stored.getSearchKey()).thenReturn("43006108");
+    OBDal dal = mock(OBDal.class);
+    when(dal.get(ElementValue.class, "ACC")).thenReturn(stored);
+
+    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<OBContext> obCtxStatic = mockStatic(OBContext.class)) {
+      obDalStatic.when(OBDal::getInstance).thenReturn(dal);
+      for (JSONObject body : List.of(new JSONObject().put("name", "Renamed"),
+          new JSONObject().put("searchKey", "43006108"))) {
+        NeoContext ctx = writeContext("PATCH", "ACC", body);
+        assertNull(handler.handle(ctx));
+        assertNull(ctx.getAttribute(ChartOfAccountsPlacementSupport.ATTR_PARENT_ID));
+      }
+    }
+  }
+
   /** Native queries the list afterHandle created, by a marker of their SQL. */
   private static final class ListRun {
     final Map<String, NativeQuery<Object>> queries = new HashMap<>();
     JSONArray data;
   }
+
+  /** What the tree lookup of {@link #runListAfterHandle} answers. */
+  private String treeId = "TREE";
 
   /**
    * Runs the list afterHandle over a page of {@code id -> isSummary} rows, with an active fiscal
@@ -2080,7 +2226,7 @@ public class ChartOfAccountsHandlerTest {
         rows.add("YEAR");
       } else if (sql.contains("FROM ad_tree ")) {
         key = "tree";
-        rows.add("TREE");
+        rows.add(treeId);
       } else if (sql.contains("FROM ad_treenode")) {
         key = "nodes";
         rows.add(new Object[] { "LEAF", "SUM" });
