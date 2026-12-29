@@ -18804,7 +18804,8 @@ Movement pre-check (ETP-5360, ETP-5445, ETP-6406) gives the same answer without 
 
 Since ETP-6971 core keeps `NC` on every `Doc*` path that reports a pending cost (before, the paths that throw ended in
 `E`). A matched invoice (`M_MatchInv`, no pre-check) with a pending cost therefore ends in `NC` and gets this retryable
-answer from `failureOf`.
+answer from its own window's `action/post`. The Not Posted Documents `post` action does not use this shape: it answers a
+flat 422 with the same `message` and `messageKeys`.
 
 ##### "Documento ya procesado" (message key `20501`)
 
