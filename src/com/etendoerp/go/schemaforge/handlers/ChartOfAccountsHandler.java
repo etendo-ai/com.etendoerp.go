@@ -51,7 +51,7 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  * NeoHandler for the {@code chart-of-accounts} spec, bound to the
  * {@code elementValue} entity (table {@code C_ElementValue}).
  *
- * <p>Implements five behaviours:
+ * <p>Behaviours:
  * <ul>
  *   <li><b>A — isLeaf enrichment</b> (afterHandle, CRUD GET): injects an {@code isLeaf}
  *       boolean into every record of the GET response based on {@code IsSummary}.
@@ -99,6 +99,10 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  *       {@link GlItemProvisioningSupport#ensureGlItemForSubaccount} — until this was added,
  *       only the POST path (F) ever refreshed the composed name, so a rename via PUT/PATCH left
  *       the GL Item's name silently stale.</li>
+ *   <li><b>I — placement under the chosen parent</b> (handle + afterHandle, CRUD
+ *       POST/PUT/PATCH — ETP-6986): puts a new subaccount under {@code parentAccountId} and keeps
+ *       the parent when the code changes. Delegated to {@link ChartOfAccountsPlacementSupport}.
+ *       Unlike F–H it is not best-effort: a failure is answered.</li>
  * </ul>
  *
  * <p>Bound by {@code @NeoExtension} (ETP-6104; was {@code @Named("chart-of-accounts")} + the row's
@@ -115,6 +119,9 @@ public class ChartOfAccountsHandler implements NeoHandler {
   /** ETP-5101 — save validation. See class javadoc E and {@link ChartOfAccountsSaveValidationSupport}. */
   private final ChartOfAccountsSaveValidationSupport saveValidation = new ChartOfAccountsSaveValidationSupport();
 
+  /** ETP-6986 — tree placement under the chosen parent. See class javadoc I. */
+  private final ChartOfAccountsPlacementSupport placement = new ChartOfAccountsPlacementSupport();
+
   /** API field name for the account code (mapped from DB column {@code Value}). */
   static final String FIELD_SEARCH_KEY = "searchKey";
 
@@ -123,7 +130,8 @@ public class ChartOfAccountsHandler implements NeoHandler {
   private static final String RESP_RESPONSE = "response";
 
   /** Query param name for the parent account on new-record defaults calls. */
-  private static final String PARAM_PARENT_ACCOUNT_ID = "parentAccountId";
+  private static final String PARAM_PARENT_ACCOUNT_ID =
+      ChartOfAccountsPlacementSupport.FIELD_PARENT_ACCOUNT_ID;
 
   /** API/body field name for the record's active flag. */
   private static final String FIELD_ACTIVE = "active";
@@ -152,13 +160,19 @@ public class ChartOfAccountsHandler implements NeoHandler {
   static final int MAX_TREE_DEPTH = 30;
 
   /**
-   * SQL that finds the {@code AD_Tree_ID} for the {@code EV} (Element Value) tree
-   * belonging to a given client. One tree per chart of accounts per client.
+   * SQL that finds the tree of the client's chart of accounts: the one its ledger's account
+   * element is linked to. A client can own a second, unused {@code EV} tree (ETP-6986), so that
+   * type alone is only the fallback for a client without a ledger. Always one row; {@code null}
+   * when there is no tree.
    */
   private static final String SQL_FIND_EV_TREE =
-      "SELECT ad_tree_id FROM ad_tree "
-      + "WHERE treetype = 'EV' AND ad_client_id = :clientId "
-      + "LIMIT 1";
+      "SELECT COALESCE("
+      + "(SELECT e.ad_tree_id FROM c_acctschema_element ase "
+      + "JOIN c_element e ON e.c_element_id = ase.c_element_id "
+      + "WHERE ase.ad_client_id = :clientId AND ase.elementtype = 'AC' AND ase.isactive = 'Y' "
+      + "AND e.ad_tree_id IS NOT NULL ORDER BY e.ad_tree_id LIMIT 1), "
+      + "(SELECT t.ad_tree_id FROM ad_tree t WHERE t.ad_client_id = :clientId "
+      + "AND t.treetype = 'EV' ORDER BY t.ad_tree_id LIMIT 1))";
 
   /**
    * SQL that loads all {@code (node_id, parent_id)} pairs for a given tree.
@@ -270,7 +284,14 @@ public class ChartOfAccountsHandler implements NeoHandler {
           : fetchElementValueByIdDirectly(context);
     }
     if ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method)) {
-      return saveValidation.validateSave(context);
+      NeoResponse refusal = saveValidation.validateSave(context);
+      if (refusal != null) {
+        return refusal;
+      }
+      if ("POST".equals(method)) {
+        return placement.prepareCreate(context);
+      }
+      placement.prepareCodeChange(context);
     }
     return null;
   }
@@ -314,6 +335,33 @@ public class ChartOfAccountsHandler implements NeoHandler {
    */
   @Override
   public NeoResponse afterHandle(NeoContext context) {
+    NeoResponse result = runAfterHooks(context);
+    // Outside the best-effort block of runAfterHooks: a subaccount left under another parent is
+    // reported, not swallowed (ETP-6986).
+    if (context.getAttribute(ChartOfAccountsPlacementSupport.ATTR_PARENT_ID) == null) {
+      return result;
+    }
+    return placement.apply(context, "POST".equals(context.getHttpMethod())
+        ? extractCreatedRecordId(context)
+        : context.getRecordId());
+  }
+
+  /** {@code parentAccountId} is a request option read by the pre-hook, not a field (ETP-6986). */
+  @Override
+  public Map<String, String> createDirectives() {
+    return Map.of(PARAM_PARENT_ACCOUNT_ID,
+        "Id of the heading the new subaccount goes under. Needed when two headings share the "
+            + "4 digits (4300A / 4300B); without it the nearest lower code decides. Create only.");
+  }
+
+  /** Keeps MCP from reporting the parent as lost: the pre-hook took it out of the body. */
+  @Override
+  public Map<String, Object> deferredCreateValues(NeoContext context) {
+    Object parentId = context.getAttribute(ChartOfAccountsPlacementSupport.ATTR_PARENT_ID);
+    return parentId == null ? Collections.emptyMap() : Map.of(PARAM_PARENT_ACCOUNT_ID, parentId);
+  }
+
+  private NeoResponse runAfterHooks(NeoContext context) {
     try {
       if (context.getEndpointType() == NeoEndpointType.CRUD) {
         String method = context.getHttpMethod();
@@ -814,7 +862,7 @@ public class ChartOfAccountsHandler implements NeoHandler {
           .createNativeQuery(SQL_FIND_EV_TREE);
       treeQry.setParameter(PARAM_CLIENT_ID, clientId);
       List<Object> treeRows = treeQry.list();
-      if (treeRows.isEmpty()) {
+      if (treeRows.isEmpty() || treeRows.get(0) == null) {
         log.debug("ChartOfAccountsHandler: no EV tree found for clientId={}", clientId);
         return new TreeData(Collections.emptyMap(), Collections.emptyMap(),
             Collections.emptyMap(), Collections.emptyMap(), Collections.emptySet(),

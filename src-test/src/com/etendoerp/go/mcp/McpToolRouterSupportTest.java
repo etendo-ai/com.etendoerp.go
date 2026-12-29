@@ -2345,6 +2345,28 @@ class McpToolRouterSupportTest {
     }
 
     @Test
+    @DisplayName("keeps the fields, params and own hint of a keyed refusal")
+    void keyedRefusalKeepsItsFieldsParamsAndHint() throws Exception {
+      JSONObject keyed = new JSONObject().put("status", 409).put("code", "duplicate_key")
+          .put("message", "A contact category with this search key already exists.")
+          .put("fields", new JSONArray().put("searchKey"))
+          .put("messageKeys", new JSONArray().put("ETGO_BPGroupSearchKeyDuplicate"))
+          .put("messageParams", new JSONObject().put("categoryId", "CAT"))
+          .put("hint", "Use the existing contact category 'CAT'.");
+      JSONObject error = new JSONObject().put("status", 409)
+          .put("message", "Operation 'c' rejected by server")
+          .put("detail", new JSONObject().put("error", keyed));
+      JSONObject body = new JSONObject().put("committed", false)
+          .put("failedAt", new JSONObject().put("index", 0).put("id", "c")).put("error", error);
+
+      JSONObject out = McpBatchEnvelope.toMcpBatchFailure(body).getJSONObject("error");
+
+      assertEquals("searchKey", out.getJSONArray("fields").getString(0));
+      assertEquals("CAT", out.getJSONObject("messageParams").getString("categoryId"));
+      assertEquals("Use the existing contact category 'CAT'.", out.getString("hint"));
+    }
+
+    @Test
     @DisplayName("replaces the raw DAL detail with the IMP-5 envelope, keeping the failedAt pointer")
     void rewritesTheFailure() throws Exception {
       JSONObject result = McpBatchEnvelope.toMcpBatchFailure(rawDalFailure());

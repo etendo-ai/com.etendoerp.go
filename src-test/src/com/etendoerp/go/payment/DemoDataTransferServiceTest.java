@@ -50,6 +50,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -581,6 +583,41 @@ class DemoDataTransferServiceTest {
     setCustomer.invoke(verify(copiedCategory), Boolean.TRUE);
     setVendor.invoke(verify(copiedCategory), Boolean.FALSE);
     verify(targetContact).setBusinessPartnerCategory(copiedCategory);
+  }
+
+  /**
+   * The search key is what the database keeps unique: a target category holding it under another
+   * name is reused instead of inserting a second one. A name match still wins, with no key lookup.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void anExistingTargetCategoryIsReusedByNameAndThenBySearchKey(boolean sameName)
+      throws Exception {
+    Client source = client(SOURCE_ID);
+    Organization targetOrg = organization("target-org");
+    BusinessPartner sourceContact = mock(BusinessPartner.class);
+    BusinessPartner targetContact = mock(BusinessPartner.class);
+    Currency systemCurrency = currency(SYSTEM_ID);
+    Category sourceCategory = mock(Category.class);
+    Category existingCategory = mock(Category.class);
+    when(sourceCategory.getClient()).thenReturn(source);
+    when(sourceCategory.getName()).thenReturn("Clientes");
+    when(sourceCategory.getSearchKey()).thenReturn("CLI");
+    when(sourceContact.getCurrency()).thenReturn(systemCurrency);
+    when(sourceContact.getBusinessPartnerCategory()).thenReturn(sourceCategory);
+    givenOneContactToUpsert(sourceContact, targetContact);
+    OBQuery<Category> byName = queryWithUniqueResult(sameName ? existingCategory : null);
+    OBQuery<Category> bySearchKey = queryWithUniqueResult(existingCategory);
+    when(obDal.createQuery(eq(Category.class), anyString())).thenReturn(byName, bySearchKey);
+
+    invokeCopy("copyContacts", Client.class, Client.class, Organization.class, source,
+        client(TARGET_ID), targetOrg);
+
+    verify(targetContact).setBusinessPartnerCategory(existingCategory);
+    verify(obDal, times(sameName ? 1 : 2)).createQuery(eq(Category.class), anyString());
+    verify(bySearchKey, times(sameName ? 0 : 1)).setNamedParameter("searchKey", "CLI");
+    verify(obProvider, never()).get(Category.class);
+    verify(obDal, never()).save(existingCategory);
   }
 
   /**
