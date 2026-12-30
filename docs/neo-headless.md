@@ -19926,6 +19926,22 @@ design. The SPA's bundle-identity check (D16/D17) sees a fresh file and may keep
 
 **Document data.** Each `NeoPrintableDataBuilder` uses the REST GET pipeline, including READ customizations, through `NeoPrintableReads`.
 `PrintableDataTest` and `printableSources.vitest.js` share fixtures with the original JavaScript builders.
+The keys below are built only in Java.
+
+**Customer tax ID and tax rows (issue #471, ETP-6991).** `NeoPrintableTaxes` adds two keys for the sales documents only: the invoice,
+the sales order and the quotation. The purchase order's data carries neither and it gets no pending-discount adjustment. `customerTaxId` is the header's `businessPartner.taxID`, requested with `_extraProperties` (JSON `null` when blank). `taxRows` holds one `{name, rate, hasRate, isWithholding, isSurcharge, amount}` per tax, read in
+admin mode from the builder's own tax entity (`InvoiceTax` or `OrderTax`, active rows by `lineNo`) after the document was authorized.
+`name` is the first word of the tax category when it is `IVA`, `IGIC` or `IPSI`, otherwise the stored tax name (with no rate).
+Withholdings (`IsWithholdingTax`) carry the absolute rate and surcharges (`EM_Obspti_Isequivalentcharge`) their rate; the template
+writes their translated word. Rows with the same label and rate are merged, withholdings go last, and a zero-amount row is skipped
+unless its rate is 0 and it has a taxable base. The list is empty, and the template prints one aggregated row, when there are no rows
+or they do not add up to grand total minus net at the currency precision (a warning is logged).
+
+A draft with a total discount is read with `grandTotalAmount` already discounted and everything else not (the discount becomes a
+line on Complete). The helper detects it from the amounts: net plus rows is not the grand total, and discounted as the header read
+does it, it is. It then discounts each row, takes net as grand total minus rows (a rounding cent lands there) and rewrites
+`netAmount`, `taxAmount` and `totalDiscountAmt`. A completed document reconciles as stored and is left untouched.
+
 Java encodes fiscal QR codes with zxing at level M, matching the `qrcode` geometry `{width:400, margin:1}`. An encoding failure stops the render.
 
 **Sales invoice fiscal QR — TicketBAI or Verifactu (ETP-6598).** `SalesInvoicePrintableData` reads the header with

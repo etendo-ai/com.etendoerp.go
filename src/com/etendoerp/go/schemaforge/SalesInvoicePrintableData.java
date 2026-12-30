@@ -36,6 +36,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.model.common.invoice.InvoiceTax;
 import org.openbravo.service.json.JsonConstants;
 
 /**
@@ -52,7 +53,8 @@ import org.openbravo.service.json.JsonConstants;
  * data is built twice. A key added to, renamed in or recomputed by {@code buildInvoiceData} MUST be
  * mirrored here by hand, and vice versa; otherwise the server-rendered PDF (what the MCP returns and
  * emails) silently differs from the one the user previews. {@code PrintableDataTest} pins the
- * key set the browser builds.</p>
+ * key set the browser builds. {@code customerTaxId} and {@code taxRows} are the exception: only the
+ * server builds them ({@link NeoPrintableTaxes}), and it is what every render path reads.</p>
  *
  * <p>The fiscal QR is encoded verbatim, as the browser does (D1/D2): the TicketBAI one (ETP-6598)
  * from {@code tbaiUrl}, with {@code tbaiIdtbai} printed above it, or else the Verifactu one
@@ -70,8 +72,9 @@ public class SalesInvoicePrintableData implements NeoPrintableDataBuilder {
   static final String DOCUMENT = "sales-invoice";
   /** The line's per-product discount percentage ({@code buildInvoiceData} reads the same key). */
   static final String DISCOUNT_FIELD = "etgoDiscount";
-  /** {@code INVOICE_PDF_HEADER_EXTRA_PROPERTIES} of {@code useInvoicePdf.js} (ETP-6598). */
-  static final String HEADER_EXTRA_PROPERTIES = "tbaiUrl,tbaiIdtbai";
+  /** The TicketBAI columns (ETP-6598) and the customer's tax ID. */
+  static final String HEADER_EXTRA_PROPERTIES =
+      "tbaiUrl,tbaiIdtbai," + NeoPrintableTaxes.PARTNER_TAX_ID_PROPERTY;
   static final String TBAI_URL_FIELD = "tbaiUrl";
   static final String TBAI_ID_FIELD = "tbaiIdtbai";
   static final String VERIFACTU_URL_FIELD = "etvfacQRURL";
@@ -97,7 +100,8 @@ public class SalesInvoicePrintableData implements NeoPrintableDataBuilder {
     NeoResponse sessionResponse = NeoSessionService.resolveSession();
     JSONObject session = sessionResponse.getHttpStatus() < 400 ? sessionResponse.getBody() : null;
     try {
-      return build(header, linesRaw, session);
+      return build(header, linesRaw, session, NeoPrintableTaxes.read(InvoiceTax.class,
+          InvoiceTax.PROPERTY_INVOICE, recordId, header));
     } catch (Exception e) {
       throw new PrintableDataException("The invoice data could not be built", e);
     }
@@ -109,10 +113,11 @@ public class SalesInvoicePrintableData implements NeoPrintableDataBuilder {
    * @param header   {@code sales-invoice/header/<id>}
    * @param linesRaw {@code sales-invoice/lines?parentId=<id>}
    * @param session  {@code /session}, or {@code null} when it could not be read
-   * @return {@code buildInvoiceData}'s result
+   * @param taxes    the invoice's tax rows
+   * @return {@code buildInvoiceData}'s result plus {@link NeoPrintableTaxes}' keys
    */
-  static JSONObject build(JSONObject header, JSONArray linesRaw, JSONObject session)
-      throws Exception {
+  static JSONObject build(JSONObject header, JSONArray linesRaw, JSONObject session,
+      NeoPrintableTaxes.Breakdown taxes) throws Exception {
     JSONObject data = NeoPrintableCommons.companyFields(session, header, value(header, "bpAddress"));
 
     List<JSONObject> sorted = NeoPrintableCommons.sortDocumentLines(linesRaw);
@@ -175,6 +180,7 @@ public class SalesInvoicePrintableData implements NeoPrintableDataBuilder {
         : JSONObject.NULL);
     data.put("hasAnyDiscount", hasLineDiscount || etgoTotalDiscount > 0);
     data.put("hasTotalDiscount", etgoTotalDiscount > 0);
+    NeoPrintableTaxes.putInto(data, header, taxes);
     putFiscalQr(data, header);
     return data;
   }
