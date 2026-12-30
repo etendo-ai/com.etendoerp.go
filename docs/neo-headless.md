@@ -15750,7 +15750,8 @@ writes an `AD_PROCESS_RUN` row with status `ERR` and duration `"00:00:00.000"` �
 genuine sub-millisecond failure, since `getDuration(0)` renders the same string — and puts its
 explanation in `LOG`, which this endpoint never exposes. Neither path writes `RESULT` or `REPORT`
 (they are not even parameters of `ProcessRunData.insert`). **Do not build logic that branches on
-"zero-duration `ERR` means it was skipped".**
+"zero-duration `ERR` means it was skipped".** The one exception is `LAST_SWEEP_SQL` (see `running`
+below), where a wrong guess only delays the release of an orphan.
 
 **`AD_PROCESS_RUN.LOG` and `REPORT` are never read into the response** — not in the list, not
 truncated, not behind a drill-down. The log is a CLOB of raw process output that can carry
@@ -15795,7 +15796,7 @@ status object or a refusal. Timestamps are ISO-8601 **with the server's UTC offs
   `ProcessMonitor` when the job finishes, so a JVM killed mid-run would otherwise leave the manual
   trigger disabled for the life of the instance. The same bound applies to the pending-one-shot
   guard. Both also ignore anything started before the last **completed** automatic run (`SUC`, or
-  `ERR` with a non-zero runtime; a vetoed attempt has zero), so an orphan, automatic or manual,
+  `ERR` with a non-zero runtime; a vetoed attempt has zero; interactive `Direct` runs do not count), so an orphan, automatic or manual,
   frees the button after the next sweep (ETP-6484).
 - A refusal is a **200** with `{"error": true, "reason": "...", "message": "..."}` — the
   "answer, don't 403" convention this family uses. `reason` is `notAuthorized` or `notInstalled`;

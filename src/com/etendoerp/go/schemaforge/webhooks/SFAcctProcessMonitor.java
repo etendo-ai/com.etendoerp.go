@@ -201,7 +201,8 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
   /**
    * Start of the newest automatic (System) run after {@code :cutoff} that ran to its end. An
    * {@code ERR} counts too: the sweep ends that way when any tenant has a document it cannot post.
-   * The zero runtime leaves out vetoed attempts, which never ran. Same fence as above.
+   * The zero runtime leaves out vetoed attempts, which never ran. The interactive form's runs are
+   * left out too, since they may cover a single table. Same fence as above.
    */
   static final String LAST_SWEEP_SQL = "SELECT MAX(x.start_time)"
       + " FROM ad_process_request r"
@@ -213,6 +214,7 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
       + " AND pr.start_time > :cutoff"
       + " OFFSET 0) x"
       + " WHERE r.ad_process_id = :processId"
+      + " AND r.channel <> '" + CHANNEL_INTERACTIVE + "'"
       + " AND x.status IN ('" + STATUS_SUCCESS + "', '" + STATUS_ERROR + "')"
       + " AND x.runtime <> '00:00:00.000'";
 
@@ -399,10 +401,10 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
    * completed automatic run, or {@link #STALE_RUN_MS} ago when there is none.
    *
    * <p>The automatic run also posts the caller's documents, so whatever an older run was doing has
-   * been covered. If that older run is in fact still alive, a new manual run is harmless: core
-   * vetoes a second one for the same client, and {@code AcctServer} only posts unposted
-   * documents. A killed JVM leaves no better signal: every node writes the same
-   * {@code scheduler_instance}.</p>
+   * been covered. If that older run is in fact still alive, a new manual run cannot post twice:
+   * {@code AcctServer} locks each document ({@code Processing}) before posting it, on any node. On
+   * the same node core also vetoes the second run, which the user sees as a failed row. A killed
+   * JVM leaves no better signal: every node writes the same {@code scheduler_instance}.</p>
    */
   private Date inProgressCutoff(Process process) {
     Date oldest = new Date(System.currentTimeMillis() - STALE_RUN_MS);
@@ -583,7 +585,8 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
    * log: {@code getDuration(jec.getJobRunTime())} renders the identical duration string for any
    * real failure that dies inside a millisecond, and neither path ever writes {@code RESULT} or
    * {@code REPORT} (they are not even parameters of {@code ProcessRunData.insert}). Do not build
-   * behaviour that branches on "zero-duration ERR means it was skipped".</p>
+   * behaviour that branches on "zero-duration ERR means it was skipped". The one exception is
+   * {@link #LAST_SWEEP_SQL}, where a wrong guess only delays the release of an orphan.</p>
    */
   private JSONObject triggerResult(boolean started, String reason) throws JSONException {
     JSONObject result = new JSONObject();

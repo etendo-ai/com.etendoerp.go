@@ -740,6 +740,7 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
     assertTrue(sql.substring(0, fence).contains("pr.ad_client_id = '0'"), sql);
     assertTrue(sql.substring(fence).contains("x.status IN ('SUC', 'ERR')"), sql);
     assertTrue(sql.substring(fence).contains("x.runtime <> '00:00:00.000'"), sql);
+    assertTrue(sql.substring(fence).contains("r.channel <> 'Direct'"), sql);
   }
 
   @Test
