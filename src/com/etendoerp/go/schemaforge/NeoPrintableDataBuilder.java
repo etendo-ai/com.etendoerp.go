@@ -24,8 +24,9 @@ import org.codehaus.jettison.json.JSONObject;
  * (ETP-6013).
  *
  * <p>The template comes from the published manifest ({@link NeoPrintableTemplates}); only the data is
- * built here, and it must have <b>the shape the browser builds</b> ({@code buildInvoiceData} for
- * {@code sales-invoice}, ...), key for key, because the same Handlebars template consumes it.</p>
+ * built here, in the shape of the JavaScript builder it was ported from ({@code buildInvoiceData}
+ * for {@code sales-invoice}, ...), because the same Handlebars template consumes it. The keys of
+ * {@link NeoPrintableTaxes} exist only here.</p>
  *
  * <p><b>Binding.</b> An entity opts in with {@code MCP_CONFIG.pdf.print.document = "<key>"}
  * ({@link NeoPdfSourceConfig#printDocumentOf}); the builder whose {@link #document()} returns that

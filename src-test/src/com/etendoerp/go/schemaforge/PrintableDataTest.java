@@ -48,10 +48,12 @@ import org.junit.jupiter.api.Test;
  * @covers com.etendoerp.go.schemaforge.OrderPrintableData
  * @covers com.etendoerp.go.schemaforge.QuotationPrintableData
  * @covers com.etendoerp.go.schemaforge.MovementPrintableData
+ * @covers com.etendoerp.go.schemaforge.NeoPrintableTaxes
  */
 @DisplayName("ETP-6013 — the printables' data ports and NeoPrintableCommons")
 class PrintableDataTest {
 
+  private static final NeoPrintableTaxes.Breakdown NO_TAXES = NeoPrintableTaxes.Breakdown.NONE;
   private static final String HEADER = "{\"documentNo\":\"INV-001\",\"grandTotalAmount\":121,"
       + "\"summedLineAmount\":100,\"businessPartner$_identifier\":\"ACME Corp\","
       + "\"currency$_identifier\":\"EUR\",\"invoiceDate\":\"2026-10-30\","
@@ -81,13 +83,13 @@ class PrintableDataTest {
       + "\"grossSubtotal\":110,\"discountPerProduct\":-10,\"etgoTotalDiscount\":null,"
       + "\"totalDiscountPct\":null,\"totalDiscountAmt\":null,\"hasAnyDiscount\":true,"
       + "\"hasTotalDiscount\":false,\"verifactuQrDataUrl\":null,\"ticketbaiQrDataUrl\":null,"
-      + "\"ticketbaiId\":null}";
+      + "\"ticketbaiId\":null,\"customerTaxId\":null,\"taxRows\":[]}";
 
   @Test
   @DisplayName("the same data as buildInvoiceData for the shared fixture, key for key and value for value")
   void sameDataAsTheBrowserBuilder() throws Exception {
     JSONObject data = SalesInvoicePrintableData.build(new JSONObject(HEADER),
-        new JSONArray(LINES), new JSONObject(SESSION));
+        new JSONArray(LINES), new JSONObject(SESSION), NO_TAXES);
 
     assertJsonEquals(new JSONObject(EXPECTED), data, "$");
   }
@@ -97,7 +99,7 @@ class PrintableDataTest {
   void totalDiscountAndNoSession() throws Exception {
     JSONObject header = new JSONObject(HEADER).put("etgoTotalDiscount", 10)
         .put("organization$_identifier", "Header Org");
-    JSONObject data = SalesInvoicePrintableData.build(header, new JSONArray(LINES), null);
+    JSONObject data = SalesInvoicePrintableData.build(header, new JSONArray(LINES), null, NO_TAXES);
 
     assertEquals(10L, ((Number) data.get("etgoTotalDiscount")).longValue());
     assertEquals(-10L, ((Number) data.get("totalDiscountAmt")).longValue(), "10% of a 100 net");
@@ -111,7 +113,7 @@ class PrintableDataTest {
     JSONArray lines = new JSONArray("[{\"lineNo\":1,\"invoicedQuantity\":2,\"unitPrice\":5,"
         + "\"lineNetAmount\":10}]");
     JSONObject data = SalesInvoicePrintableData.build(new JSONObject(HEADER), lines,
-        new JSONObject(SESSION));
+        new JSONObject(SESSION), NO_TAXES);
 
     assertTrue(data.isNull("grossAmount"));
     assertTrue(data.isNull("discountPerProduct"));
@@ -174,7 +176,7 @@ class PrintableDataTest {
     JSONObject header = new JSONObject(HEADER).put("tbaiUrl", TBAI_URL).put("tbaiIdtbai", TBAI_ID)
         .put("etvfacQRURL", AEAT_URL);
     JSONObject data = SalesInvoicePrintableData.build(header, new JSONArray(LINES),
-        new JSONObject(SESSION));
+        new JSONObject(SESSION), NO_TAXES);
 
     assertEquals("ticketbai", SalesInvoicePrintableData.fiscalQr(header));
     assertEquals(NeoPrintableCommons.fiscalQrDataUrl(TBAI_URL), data.getString("ticketbaiQrDataUrl"));
@@ -188,7 +190,7 @@ class PrintableDataTest {
     JSONObject header = new JSONObject(HEADER).put("tbaiUrl", "  ").put("tbaiIdtbai", TBAI_ID)
         .put("etvfacQRURL", AEAT_URL);
     JSONObject data = SalesInvoicePrintableData.build(header, new JSONArray(LINES),
-        new JSONObject(SESSION));
+        new JSONObject(SESSION), NO_TAXES);
 
     assertEquals("verifactu", SalesInvoicePrintableData.fiscalQr(header));
     assertEquals(NeoPrintableCommons.fiscalQrDataUrl(AEAT_URL), data.getString("verifactuQrDataUrl"));
@@ -202,7 +204,7 @@ class PrintableDataTest {
     assertNull(SalesInvoicePrintableData.fiscalQr(new JSONObject(HEADER)
         .put("tbaiUrl", JSONObject.NULL)));
     JSONObject data = SalesInvoicePrintableData.build(new JSONObject(HEADER).put("tbaiUrl", TBAI_URL),
-        new JSONArray(LINES), new JSONObject(SESSION));
+        new JSONArray(LINES), new JSONObject(SESSION), NO_TAXES);
     assertTrue(data.getString("ticketbaiQrDataUrl").startsWith("data:image/png;base64,"));
     assertTrue(data.isNull("ticketbaiId"));
     assertTrue(data.isNull("verifactuQrDataUrl"));
@@ -262,9 +264,10 @@ class PrintableDataTest {
         + "\"taxName\":\"VAT 10%\",\"lineTotal\":100}],\"netAmount\":100,\"taxAmount\":10,"
         + "\"grandTotal\":110,\"grossAmount\":null,\"discountPerProduct\":null,"
         + "\"etgoTotalDiscount\":null,\"totalDiscountAmt\":null,\"exchangeRate\":null,"
-        + "\"orgCurrencyCode\":null,\"orgGrandTotal\":null,\"rateDecimals\":4}";
+        + "\"orgCurrencyCode\":null,\"orgGrandTotal\":null,\"rateDecimals\":4,\"customerTaxId\":null,"
+        + "\"taxRows\":[]}";
 
-    assertJsonEquals(new JSONObject(expected), QuotationPrintableData.build(header, lines, session),
+    assertJsonEquals(new JSONObject(expected), QuotationPrintableData.build(header, lines, session, NO_TAXES),
         "$");
   }
 
@@ -390,7 +393,8 @@ class PrintableDataTest {
     try (org.mockito.MockedStatic<NeoPrintableReads> reads =
             org.mockito.Mockito.mockStatic(NeoPrintableReads.class);
         org.mockito.MockedStatic<NeoSessionService> session =
-            org.mockito.Mockito.mockStatic(NeoSessionService.class)) {
+            org.mockito.Mockito.mockStatic(NeoSessionService.class);
+        org.mockito.MockedStatic<NeoPrintableTaxes> taxes = mockTaxRead()) {
       session.when(NeoSessionService::resolveSession)
           .thenReturn(NeoResponse.ok(new JSONObject(SESSION)));
       reads.when(() -> NeoPrintableReads.children(org.mockito.ArgumentMatchers.anyString(),
@@ -410,7 +414,7 @@ class PrintableDataTest {
       }
       // ETP-6598: the invoice header is read with the browser's _extraProperties (TicketBAI columns)
       reads.when(() -> NeoPrintableReads.readRecord("sales-invoice", "header", "R1",
-              java.util.Map.of("_extraProperties", "tbaiUrl,tbaiIdtbai")))
+              java.util.Map.of("_extraProperties", "tbaiUrl,tbaiIdtbai,businessPartner.taxID")))
           .thenReturn(new JSONObject(HEADER));
       assertEquals("INV-001", new SalesInvoicePrintableData().build("R1").getString("documentNo"));
       reads.when(() -> NeoPrintableReads.readRecord("goods-shipment", "goodsShipment", "R1"))
@@ -441,13 +445,18 @@ class PrintableDataTest {
     JSONObject session = new JSONObject(SESSION).put("currencyCode", "USD").put("currencyId", "org");
     try (org.mockito.MockedStatic<NeoPrintableReads> reads = org.mockito.Mockito.mockStatic(NeoPrintableReads.class);
         org.mockito.MockedStatic<NeoSessionService> sessions = org.mockito.Mockito.mockStatic(NeoSessionService.class);
-        org.mockito.MockedStatic<NeoExchangeRateService> rates = org.mockito.Mockito.mockStatic(NeoExchangeRateService.class)) {
+        org.mockito.MockedStatic<NeoExchangeRateService> rates = org.mockito.Mockito.mockStatic(NeoExchangeRateService.class);
+        org.mockito.MockedStatic<NeoPrintableTaxes> taxes = mockTaxRead()) {
       sessions.when(NeoSessionService::resolveSession).thenReturn(NeoResponse.ok(session));
       NeoPrintableDataBuilder.WithExchangeRate[] builders = {
           new SalesOrderPrintableData(), new PurchaseOrderPrintableData(), new QuotationPrintableData()};
       for (NeoPrintableDataBuilder.WithExchangeRate builder : builders) {
-        reads.when(() -> NeoPrintableReads.readRecord(builder.document(), builder.headerEntity(), "R1"))
-            .thenReturn(header);
+        // The purchase order neither asks for the partner tax ID nor carries the sales-only keys.
+        boolean sales = !(builder instanceof PurchaseOrderPrintableData);
+        java.util.Map<String, String> params = sales
+            ? java.util.Map.of("_extraProperties", "businessPartner.taxID") : java.util.Map.of();
+        reads.when(() -> NeoPrintableReads.readRecord(builder.document(), builder.headerEntity(), "R1",
+            params)).thenReturn(header);
         reads.when(() -> NeoPrintableReads.children(org.mockito.ArgumentMatchers.anyString(),
             org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString()))
             .thenReturn(new JSONArray());
@@ -455,6 +464,8 @@ class PrintableDataTest {
         assertEquals(1.21, preview.getDouble("exchangeRate"));
         assertEquals(100.0, preview.getDouble("orgGrandTotal"), 0.000001);
         assertEquals("USD", preview.getString("orgCurrencyCode"));
+        assertEquals(sales, preview.has("customerTaxId"), builder.document());
+        assertEquals(sales, preview.has("taxRows"), builder.document());
         assertTrue(builder.build("R1").isNull("exchangeRate"));
       }
       rates.verifyNoInteractions();
@@ -479,6 +490,108 @@ class PrintableDataTest {
       assertEquals(1, pegged.getDouble("exchangeRate"));
       assertFalse(pegged.has("orgGrandTotal"));
     }
+  }
+
+  // ── issue #471: partner tax ID and one row per tax ─────────────────────────────
+
+  private static NeoPrintableTaxes.Entry tax(String name, String category, String rate, String base,
+      String amount, boolean withholding, boolean surcharge) {
+    return new NeoPrintableTaxes.Entry(name, category, new java.math.BigDecimal(rate),
+        new java.math.BigDecimal(base), new java.math.BigDecimal(amount), withholding, surcharge);
+  }
+
+  /** Each row as {@code label|rate|amount}, the label being the name or the flag the template reads. */
+  private static List<String> printed(double taxAmount, NeoPrintableTaxes.Entry... entries)
+      throws Exception {
+    JSONArray rows = NeoPrintableTaxes.rows(
+        new NeoPrintableTaxes.Breakdown(List.of(entries), 2), taxAmount);
+    List<String> out = new java.util.ArrayList<>();
+    for (int i = 0; i < rows.length(); i++) {
+      JSONObject row = rows.getJSONObject(i);
+      String label = row.getBoolean("isWithholding") ? "withholding"
+          : row.getBoolean("isSurcharge") ? "surcharge" : row.getString("name");
+      out.add(label + "|" + (row.getBoolean("hasRate") ? row.get("rate") : "-") + "|"
+          + row.get("amount"));
+    }
+    return out;
+  }
+
+  @Test
+  @DisplayName("tax rows: label parts, merge, withholdings last, zero rows, fallback when they do not add up")
+  void taxRows() throws Exception {
+    NeoPrintableTaxes.Entry vat = tax("Servicios 21% -1%R (+21%)", "IVA Normal Servicios", "21", "960",
+        "201.60", false, false);
+    NeoPrintableTaxes.Entry withheld = tax("Servicios 21% -1%R (-1%)", "IVA Normal Servicios", "-1",
+        "960", "-9.60", true, false);
+
+    assertEquals(List.of("IVA|21|201.6", "withholding|1|-9.6"), printed(192, withheld, vat));
+    assertEquals(List.of("IVA|21|201.6"), printed(201.6, vat));
+    assertEquals(List.of("IVA|21|403.2"), printed(403.2, vat, vat), "same label and rate merge");
+    // A leftover of a changed draft tax is skipped; a real 0 % with a base is kept.
+    assertEquals(List.of("IVA|21|201.6", "IVA|0|0"), printed(201.6, vat,
+        tax("IVA 10%", "IVA Reducido", "10", "0", "0", false, false),
+        tax("IVA 0%", "IVA Cero", "0", "0", "0", false, false),
+        tax("IVA 0%", "IVA Cero", "0", "50", "0", false, false)));
+    assertEquals(List.of("surcharge|5.2|52", "Exento art. 20|-|0"), printed(52,
+        tax("RE 5.2", "IVA Normal", "5.2", "1000", "52", false, true),
+        tax("Exento art. 20", "Exento Servicios", "0", "100", "0", false, false)));
+    assertEquals(List.of(), printed(200, vat), "rows that do not add up print none");
+    assertEquals(List.of(), printed(0));
+  }
+
+  @Test
+  @DisplayName("the partner tax ID is trimmed, and JSON null when blank or absent")
+  void partnerTaxId() throws Exception {
+    // Columns: header value (null: absent), expected.
+    String[][] cases = { { " B12345678 ", "B12345678" }, { "  ", null }, { null, null } };
+    for (String[] c : cases) {
+      JSONObject data = new JSONObject();
+      JSONObject header = new JSONObject();
+      if (c[0] != null) {
+        header.put("businessPartner$taxID", c[0]);
+      }
+      NeoPrintableTaxes.putInto(data, header, NO_TAXES);
+      assertEquals(c[1], data.isNull("customerTaxId") ? null : data.getString("customerTaxId"));
+    }
+  }
+
+  @Test
+  @DisplayName("a draft's pending total discount is applied to net and tax rows; a completed document is left as is")
+  void totalDiscountNotYetApplied() throws Exception {
+    // Columns: net, grand total as read, percentage, discount row, two stored tax amounts,
+    // expected net, expected discount row, expected printed amounts (none: aggregated fallback).
+    double[][] cases = {
+        // draft: the read discounted only the grand total
+        { 960, 915.84, 10, -96, 201.60, -144.00, 864, -96, 181.44, -129.60 },
+        // completed: stored amounts already discounted, never twice
+        { 864, 915.84, 10, -96, 181.44, -129.60, 864, -96, 181.44, -129.60 },
+        // draft where rounding each row leaves a cent: it lands in the subtotal
+        { 247, 235.64, 10, -24.70, 51.87, -37.05, 222.31, -24.69, 46.68, -33.35 },
+        // rows that do not add up in any state still fall back
+        { 960, 900, 10, -96, 201.60, -144.00, 960, -96 },
+    };
+    for (double[] c : cases) {
+      JSONObject data = new JSONObject().put("netAmount", c[0]).put("grandTotal", c[1])
+          .put("etgoTotalDiscount", c[2]).put("totalDiscountAmt", c[3]);
+      NeoPrintableTaxes.putInto(data, new JSONObject(), new NeoPrintableTaxes.Breakdown(List.of(
+          tax("IVA 21%", "IVA Normal", "21", "1", String.valueOf(c[4]), false, false),
+          tax("Ret 15%", "IVA Normal", "-15", "1", String.valueOf(c[5]), true, false)), 2));
+
+      String label = java.util.Arrays.toString(c);
+      assertEquals(c[6], data.getDouble("netAmount"), 1e-9, label);
+      assertEquals(c[7], data.getDouble("totalDiscountAmt"), 1e-9, label);
+      JSONArray rows = data.getJSONArray("taxRows");
+      assertEquals(c.length - 8, rows.length(), label);
+      for (int i = 0; i < rows.length(); i++) {
+        assertEquals(c[8 + i], rows.getJSONObject(i).getDouble("amount"), 1e-9, label);
+      }
+    }
+  }
+
+  private static org.mockito.MockedStatic<NeoPrintableTaxes> mockTaxRead() {
+    return org.mockito.Mockito.mockStatic(NeoPrintableTaxes.class,
+        invocation -> "read".equals(invocation.getMethod().getName()) ? NO_TAXES
+            : invocation.callRealMethod());
   }
 
   /** Recursive equality with numbers compared by value, JSON null as null. */

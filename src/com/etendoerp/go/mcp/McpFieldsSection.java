@@ -318,9 +318,12 @@ final class McpFieldsSection {
    * shared code. It works in both directions: {@code true} promotes a field the structural rule
    * misses.</p>
    *
-   * <p><b>It changes the advice, never the contract.</b> The raw {@code required} key (AD's NOT
-   * NULL) is left as it is, and nothing here relaxes a check on write: if neither the agent nor a
-   * customization ends up supplying the value, the write is refused exactly as before. A
+   * <p><b>{@code false} changes the advice, never the contract.</b> The raw {@code required} key
+   * (AD's NOT NULL) is left as it is, and nothing here relaxes a check on write: if neither the
+   * agent nor a customization ends up supplying the value, the write is refused exactly as before.
+   * {@code true} is also enforced (ETP-6988): {@code etendo_create}, {@code etendo_batch} and an
+   * {@code etendo_update} that clears the field answer 422 naming it, even when AD leaves the
+   * column optional. It is how a rule that lives in a database check is announced. A
    * precondition requirement ({@code ETGO_SF_ENTITY.preconditions}) is applied after this override
    * and can still force {@code userRequired:true} — an explicit business rule outranks it. Meant for
    * the field level; at entity or spec level it would set the flag on every field of the scope.</p>

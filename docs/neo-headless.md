@@ -376,6 +376,21 @@ group's callout, as the SPA form shows. Because fallback picks (the first combo 
 protected from the callout cascade, a placeholder document type is now re-applied from the tab filter
 by `DocTypeResolver`.
 
+**A placeholder that moves another field (ETP-6987).** The first combo row can also be a wrong *input*
+for a callout. On `manual-journals/gLJournal`, a guessed `period` made `SL_Journal_Period` set the
+accounting date to that period's last day (30/04/2025), and `etendo_create` booked the journal there.
+Two changes, both owned by the entity: the field's default (`ETGO_SF_FIELD.DEFAULTVALUE`) proposes the
+period containing today, open or not, and `GlJournalHeaderHandler` puts the date back to today when no
+period contains it (DEFAULTS: the guessed period is removed; MCP create: the save is refused with
+`PeriodNotValid`). A date or period the caller sent is never touched. A period default that resolves is
+also a *genuine* default, protected from the cascade, so on REST and batch a create dated 10/11 kept
+today's period: when the caller sends only the date or only the period, the handler's pre-hook declares the
+other a placeholder (`context.addFallbackDefault(...)`) and the core callout sets it, as `etendo_create`
+does: the period of the date, or the last day of a period that does not contain today.
+`completeFilteredWrite` then copies the final date into `documentDate`. Trap for `@SQL=` defaults: an
+unresolved non-session token is bound as an **empty string**, not NULL, so
+`COALESCE(@DateAcct@,@#Date@)` never reaches its second argument.
+
 **Interactive callouts and the tab's doc-type filter (ETP-5837).** The `/callout` endpoint applies
 the same rule to what it returns: `NeoCalloutService#executeCallout` passes every callout response
 through `DocTypeResolver#dropDocTypesOutsideTabFilter`, which removes a proposed
@@ -2092,6 +2107,14 @@ nothing), so each record is deleted in its own transaction, a record in use fail
 `processedRows` / `totalRows` give the progress. The SPA's grid "Delete selected" uses this path for two
 or more rows (`useBulkRowDelete`): one request instead of one `DELETE` per row, paced by the job workers
 rather than by the browser.
+
+**Session variables on the job thread (ETP-6987).** The worker has no HTTP request, and core's
+`DocumentNoHandlerLegacy` numbers a document with `RequestContext.getVariablesSecureApp()`, which then
+threw "No request object set" (every manual journal in an `etendo_batch` failed with 500).
+`BatchJobService.OBContextBinder.bind` sets those variables from the owner's context; `unbind` clears them.
+Code that swaps the request must put the variables back even when there was no request
+(`NeoCustomizedSelectorCheck`, `NeoCalloutService.CalloutRequestSwap`): `RequestContext.setRequest` drops them.
+There is still no request on that thread: code that reads `RequestContext.getRequest()` gets null.
 
 **Per-job batch state (ETP-6540).** Each row of an async job is its own `executeBatch` (own scope, own
 commit), which used to make every row pay the "first row" cost the synchronous batch pays once: a new
@@ -7858,8 +7881,16 @@ metadata.
   `BusinessPartnerHandler` inherits it from the business partner category when a create omits it
   (with the `contact-category-type` flag on; off, the omitted value falls to the mandatory-defaults
   `false`, see §5.3.6).
-  It changes the advice, never the contract: the raw `required` (AD NOT NULL) is left as it is and
-  no write-side check is relaxed. Ignored on buttons. Applied before the precondition overlay
+  `false` changes the advice, never the contract: the raw `required` (AD NOT NULL) is left as it is and
+  no write-side check is relaxed. `true` is also **enforced** on MCP writes (ETP-6988): `etendo_create`,
+  `etendo_batch` and an `etendo_update` that clears the field answer 422 with the field in
+  `missingFields`, even when AD leaves the column optional
+  (`McpCallerRequiredFields.addGaps`). Use it for a rule that lives in a database check:
+  `manual-journals/gLJournalLine.accountingCombination` (nullable in AD, required by
+  `gl_journalline_mgl_glj_check`). Its `foreignCurrencyDebit` / `foreignCurrencyCredit` carry `false`: a
+  line has one amount and the server stores 0 in the other. `etendo_create` checks after the defaults, so a
+  default satisfies it; `etendo_batch` checks what the caller sent, before them, for fields AD leaves optional.
+  REST does not read this key. Ignored on buttons. Applied before the precondition overlay
   (`ETGO_SF_ENTITY.preconditions`), which can still force `userRequired:true`. An absent key leaves
   the derived flag standing. `true` is for the opposite case, a mandatory field whose AD default
   resolves to nothing over the API: `manual-journals/gLJournal.description` (default `@DESCRIPTION0@`,
@@ -19895,6 +19926,22 @@ design. The SPA's bundle-identity check (D16/D17) sees a fresh file and may keep
 
 **Document data.** Each `NeoPrintableDataBuilder` uses the REST GET pipeline, including READ customizations, through `NeoPrintableReads`.
 `PrintableDataTest` and `printableSources.vitest.js` share fixtures with the original JavaScript builders.
+The keys below are built only in Java.
+
+**Customer tax ID and tax rows (issue #471, ETP-6991).** `NeoPrintableTaxes` adds two keys for the sales documents only: the invoice,
+the sales order and the quotation. The purchase order's data carries neither and it gets no pending-discount adjustment. `customerTaxId` is the header's `businessPartner.taxID`, requested with `_extraProperties` (JSON `null` when blank). `taxRows` holds one `{name, rate, hasRate, isWithholding, isSurcharge, amount}` per tax, read in
+admin mode from the builder's own tax entity (`InvoiceTax` or `OrderTax`, active rows by `lineNo`) after the document was authorized.
+`name` is the first word of the tax category when it is `IVA`, `IGIC` or `IPSI`, otherwise the stored tax name (with no rate).
+Withholdings (`IsWithholdingTax`) carry the absolute rate and surcharges (`EM_Obspti_Isequivalentcharge`) their rate; the template
+writes their translated word. Rows with the same label and rate are merged, withholdings go last, and a zero-amount row is skipped
+unless its rate is 0 and it has a taxable base. The list is empty, and the template prints one aggregated row, when there are no rows
+or they do not add up to grand total minus net at the currency precision (a warning is logged).
+
+A draft with a total discount is read with `grandTotalAmount` already discounted and everything else not (the discount becomes a
+line on Complete). The helper detects it from the amounts: net plus rows is not the grand total, and discounted as the header read
+does it, it is. It then discounts each row, takes net as grand total minus rows (a rounding cent lands there) and rewrites
+`netAmount`, `taxAmount` and `totalDiscountAmt`. A completed document reconciles as stored and is left untouched.
+
 Java encodes fiscal QR codes with zxing at level M, matching the `qrcode` geometry `{width:400, margin:1}`. An encoding failure stops the render.
 
 **Sales invoice fiscal QR — TicketBAI or Verifactu (ETP-6598).** `SalesInvoicePrintableData` reads the header with

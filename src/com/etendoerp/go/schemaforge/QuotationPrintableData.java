@@ -31,6 +31,7 @@ import javax.enterprise.context.Dependent;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.model.common.order.OrderTax;
 
 /**
  * The sales quotation's printable data — the Java port of {@code buildQuotationData}
@@ -43,7 +44,8 @@ import org.codehaus.jettison.json.JSONObject;
  *
  * <p><b>Dual-implementation drift risk — read before changing either side.</b> A key added to,
  * renamed in or recomputed by {@code buildQuotationData} MUST be mirrored here by hand; the parity
- * fixture shared with {@code printableSources.vitest.js} pins it ({@code PrintableDataTest}).</p>
+ * fixture shared with {@code printableSources.vitest.js} pins it ({@code PrintableDataTest}).
+ * {@code customerTaxId} and {@code taxRows} are built only here ({@link NeoPrintableTaxes}).</p>
  */
 @Dependent
 public class QuotationPrintableData implements NeoPrintableDataBuilder.WithExchangeRate {
@@ -79,7 +81,8 @@ public class QuotationPrintableData implements NeoPrintableDataBuilder.WithExcha
 
   @Override
   public JSONObject build(String recordId, boolean showExchangeRate) throws PrintableDataException {
-    JSONObject header = NeoPrintableReads.readRecord(DOCUMENT, headerEntity(), recordId);
+    JSONObject header = NeoPrintableReads.readRecord(DOCUMENT, headerEntity(), recordId,
+        NeoPrintableTaxes.HEADER_PARAMS);
     if (header == null) {
       throw new PrintableDataException("The quotation could not be read");
     }
@@ -87,7 +90,8 @@ public class QuotationPrintableData implements NeoPrintableDataBuilder.WithExcha
     NeoResponse sessionResponse = NeoSessionService.resolveSession();
     JSONObject session = sessionResponse.getHttpStatus() < 400 ? sessionResponse.getBody() : null;
     try {
-      JSONObject data = build(header, linesRaw, session);
+      JSONObject data = build(header, linesRaw, session, NeoPrintableTaxes.read(OrderTax.class,
+          OrderTax.PROPERTY_SALESORDER, recordId, header));
       if (showExchangeRate) {
         NeoPrintableCommons.applyExchangeRate(data, header, session);
       }
@@ -100,10 +104,11 @@ public class QuotationPrintableData implements NeoPrintableDataBuilder.WithExcha
   /**
    * The pure half: {@code buildQuotationData}'s result from its three reads.
    *
+   * @param taxes the quotation's tax rows
    * @return the data
    */
-  static JSONObject build(JSONObject header, JSONArray linesRaw, JSONObject session)
-      throws Exception {
+  static JSONObject build(JSONObject header, JSONArray linesRaw, JSONObject session,
+      NeoPrintableTaxes.Breakdown taxes) throws Exception {
     // buildQuotationData passes no address fallback to buildCompanyFields.
     JSONObject data = NeoPrintableCommons.companyFields(session, header, null);
 
@@ -162,6 +167,7 @@ public class QuotationPrintableData implements NeoPrintableDataBuilder.WithExcha
     data.put("orgCurrencyCode", JSONObject.NULL);
     data.put("orgGrandTotal", JSONObject.NULL);
     data.put("rateDecimals", coalesce(value(session, "currencyStandardPrecision"), 4));
+    NeoPrintableTaxes.putInto(data, header, taxes);
     return data;
   }
 

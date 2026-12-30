@@ -842,6 +842,9 @@ public final class BatchJobService {
           owner.language(), owner.warehouseId());
       OBContext.setAdminMode();
       adminModeSet.set(Boolean.TRUE);
+      // ETP-6987: no HTTP request here, and core numbers a document with these variables.
+      RequestContext.get().setVariableSecureApp(
+          NeoDefaultsService.buildVariablesSecureApp(OBContext.getOBContext()));
     }
 
     @Override
