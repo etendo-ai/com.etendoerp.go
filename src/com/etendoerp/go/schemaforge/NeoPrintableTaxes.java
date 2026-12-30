@@ -75,6 +75,11 @@ final class NeoPrintableTaxes {
   /** Tax category first words that name the tax itself; any other category prints the tax name. */
   private static final Set<String> TAX_FAMILIES = Set.of("IVA", "IGIC", "IPSI");
   private static final int DEFAULT_PRECISION = 2;
+  private static final String NET_AMOUNT_KEY = "netAmount";
+  private static final String GRAND_TOTAL_KEY = "grandTotal";
+  private static final String TAX_AMOUNT_KEY = "taxAmount";
+  private static final String TOTAL_DISCOUNT_AMT_KEY = "totalDiscountAmt";
+  private static final String IS_WITHHOLDING_KEY = "isWithholding";
 
   private NeoPrintableTaxes() {
   }
@@ -131,7 +136,7 @@ final class NeoPrintableTaxes {
       row.put("name", label == null ? JSONObject.NULL : label);
       row.put("rate", printedRate == null ? JSONObject.NULL : json(printedRate.doubleValue()));
       row.put("hasRate", printedRate != null);
-      row.put("isWithholding", withholding);
+      row.put(IS_WITHHOLDING_KEY, withholding);
       row.put("isSurcharge", !withholding && surcharge);
       return row;
     }
@@ -175,7 +180,7 @@ final class NeoPrintableTaxes {
       for (T row : criteria.list()) {
         TaxRate tax = (TaxRate) row.get("tax");
         entries.add(new Entry(tax.getName(), tax.getTaxCategory().getName(), tax.getRate(),
-            (BigDecimal) row.get("taxableAmount"), (BigDecimal) row.get("taxAmount"),
+            (BigDecimal) row.get("taxableAmount"), (BigDecimal) row.get(TAX_AMOUNT_KEY),
             Boolean.TRUE.equals(tax.isWithholdingTax()),
             Boolean.TRUE.equals(tax.isOBSPTIEquivalentCharge())));
       }
@@ -206,7 +211,7 @@ final class NeoPrintableTaxes {
     data.put("customerTaxId", taxId == null ? JSONObject.NULL : taxId);
     Breakdown printed = applyPendingDiscount(data, taxes);
     data.put("taxRows", rows(printed,
-        number(value(data, "grandTotal")) - number(value(data, "netAmount"))));
+        number(value(data, GRAND_TOTAL_KEY)) - number(value(data, NET_AMOUNT_KEY))));
   }
 
   /**
@@ -225,9 +230,9 @@ final class NeoPrintableTaxes {
   private static Breakdown applyPendingDiscount(JSONObject data, Breakdown taxes)
       throws JSONException {
     double pct = number(value(data, "etgoTotalDiscount"));
-    double net = number(value(data, "netAmount"));
-    double grand = number(value(data, "grandTotal"));
-    if (!(pct > 0) || !Double.isFinite(net) || !Double.isFinite(grand)) {
+    double net = number(value(data, NET_AMOUNT_KEY));
+    double grand = number(value(data, GRAND_TOTAL_KEY));
+    if (Double.isNaN(pct) || pct <= 0 || !Double.isFinite(net) || !Double.isFinite(grand)) {
       return taxes;
     }
     BigDecimal undiscounted = BigDecimal.valueOf(net).add(sumOf(taxes.entries));
@@ -242,10 +247,10 @@ final class NeoPrintableTaxes {
       entries.add(entry.discounted(factor, taxes.precision));
     }
     BigDecimal printedNet = BigDecimal.valueOf(grand).subtract(sumOf(entries));
-    data.put("netAmount", json(printedNet.doubleValue()));
-    data.put("taxAmount", json(sumOf(entries).doubleValue()));
-    if (value(data, "totalDiscountAmt") != null) {
-      data.put("totalDiscountAmt",
+    data.put(NET_AMOUNT_KEY, json(printedNet.doubleValue()));
+    data.put(TAX_AMOUNT_KEY, json(sumOf(entries).doubleValue()));
+    if (value(data, TOTAL_DISCOUNT_AMT_KEY) != null) {
+      data.put(TOTAL_DISCOUNT_AMT_KEY,
           json(printedNet.subtract(BigDecimal.valueOf(net)).doubleValue()));
     }
     return new Breakdown(entries, taxes.precision);
@@ -291,7 +296,7 @@ final class NeoPrintableTaxes {
     List<JSONObject> withholdings = new ArrayList<>();
     for (Map.Entry<String, JSONObject> row : merged.entrySet()) {
       JSONObject printed = row.getValue().put("amount", json(amounts.get(row.getKey()).doubleValue()));
-      (printed.getBoolean("isWithholding") ? withholdings : taxRows).add(printed);
+      (printed.getBoolean(IS_WITHHOLDING_KEY) ? withholdings : taxRows).add(printed);
     }
     taxRows.addAll(withholdings);
     return new JSONArray(taxRows);
