@@ -15410,10 +15410,10 @@ caller's own client — a client-admin cannot resend an invitation for another t
 
 **Eligibility gate** — matches the frontend button's own visibility check exactly (the button is a UX
 nicety only; this server-side gate is the real boundary): the target user's latest invitation (via
-`CompanyInvitationService#effectiveStatus` — computed live from `expiresAt` at read time, so a
-`PENDING`/`SENT` row past its deadline reads as `EXPIRED` without any stored-column write or batch
-sweep job; see `etendo_schema_forge`'s `docs/generated-custom-windows/user.md` "Invite-on-create
-flow" section for the resulting pill states) must
+`CompanyInvitationStatus#effective` — computed live from `expiresAt` at read time, so a
+`PENDING`/`SENT` row past its deadline reads as `EXPIRED` without a batch sweep job; the column itself
+is only written when the invitation is reissued, see below; see `etendo_schema_forge`'s
+`docs/generated-custom-windows/user.md` "Invite-on-create flow" section for the resulting pill states) must
 read `PENDING`, `SENT`, `EXPIRED`, or `DELIVERY_FAILED`. A `REVOKED` invitation is rejected
 (`INVITATION_NOT_RESENDABLE`) rather than silently resurrected — an admin who revoked an invite on purpose
 should not have that undone by a stale button click; `ACCEPTED` is rejected too (nothing left to resend); a
@@ -15423,8 +15423,21 @@ user with no invitation history at all is rejected (`NO_INVITATION_TO_RESEND`).
 AND `expiresAt` has not passed), it is flipped to `REVOKED` before a brand-new token/row is minted — so the
 OLD invite link stops working the instant the new one is issued. There is never a window where two links
 for the same invitation are simultaneously valid. An already-`EXPIRED`/`DELIVERY_FAILED` invitation has
-nothing open to revoke, so this step is a no-op for those two source states — only the mint-and-send step
-runs.
+nothing open to revoke, so this step is a no-op for those two source states.
+
+**An expired row is closed before the new one is inserted (ETP-6973).** A `PENDING`/`SENT` row past its
+deadline still holds the partial unique index `ETGO_INV_OPEN_CLIENT_EMAIL_UQ` (client + email, open statuses,
+blind to `EXPIRES_AT`), so inserting its replacement used to fail with a unique violation.
+`issueFreshInvitation` now stores `EXPIRED` on it first, in its own flush because Hibernate runs inserts
+before updates. This covers every caller: resend, `POST /sws/go/company-invitations`, user creation and
+email correction. Rows nobody reissues keep their stored status.
+
+**Two requests at once.** When another request issues an invitation for the same user first, resend and
+`POST /sws/go/company-invitations` answer `INVITATION_RESEND_CONFLICT`: the latter as a real HTTP 409, the
+resend as HTTP 200 with `httpStatus` 409 in the body, like its other refusals. The `user` window's
+post-hooks do not map it: they swallow invitation failures, so nobody would receive the code. Known limit:
+if the second resend starts while the first is still sending its mail, the first one gets the conflict with
+its mail already out, and that link is revoked; the second mail's link is the valid one.
 
 **Shares its mint-and-send mechanics with `createInvitation` itself**, not a second, divergent
 implementation: `CompanyInvitationService#createInvitationForInviter`'s own token-generation/persist/send
@@ -15702,14 +15715,17 @@ Excluding them would make the page look as though the process had never run. Ano
 client only, because another tenant's queued run must not disable this caller's button.
 
 **Read queries go request by request (ETP-6484).** `AD_PROCESS_RUN` holds the runs of every
-scheduled process of the instance (millions of rows), so both reads are native SQL with a `LATERAL`
+scheduled process of the instance (millions of rows), so these reads are native SQL with a `LATERAL`
 over this process's requests: `RECENT_RUN_IDS_SQL` takes the newest ids and the rows are then loaded
-through the DAL, and `RUN_IN_PROGRESS_SQL` looks for a `PRC` run of the last hour. In the second one
+through the DAL, `RUN_IN_PROGRESS_SQL` looks for a `PRC` run newer than the
+cutoff, and `LAST_SWEEP_SQL` finds that cutoff (see `running` below). In the second one
 `status` is filtered **outside** the `OFFSET 0` fence on purpose: every run is born `PRC`, the status
 index is full of dead entries, and PostgreSQL always picks it when it can see the filter.
 `EM_ETGO_PREQ_PROCESS_IDX` (`AD_PROCESS_REQUEST.AD_PROCESS_ID`) keeps the outer side cheap even when
 that heavily updated table is bloated. How long history is kept is not decided here: it is configured
-in *Log Clean Up Configuration* and applied by the *Log Clean Up Process*.
+in *Log Clean Up Configuration* and applied by the *Log Clean Up Process*. Query cost grows with the
+run history of each of those requests; an index on `ad_process_run (ad_process_request_id,
+start_time)` is an option, not tested.
 
 **Mechanism — a one-shot sibling request, never the recurring row.** Triggering calls
 `OBScheduler.schedule(ProcessBundle)` (the no-requestId overload), which mints a fresh id, INSERTs
@@ -15741,7 +15757,8 @@ documents — and far better than a run that silently posts nothing.
 job as concurrent only when it matches on **both** client and organization, comparing
 `ProcessBundle.getContext().getClient()`. The manual run is the caller's client; the recurring run
 is System. Different client, mutually invisible. The only reachable veto is same-client-same-org
-(a second manual run through the TOCTOU gap, or a tenant holding its own recurring request), where
+(a second manual run through the TOCTOU gap or after a completed sweep released the button while the
+first one was still alive, or a tenant holding its own recurring request), where
 vetoing is **correct** and must not be worked around — the in-flight run is already posting exactly
 those documents. An automatic retry was evaluated and rejected on those grounds.
 
@@ -15750,7 +15767,8 @@ writes an `AD_PROCESS_RUN` row with status `ERR` and duration `"00:00:00.000"` �
 genuine sub-millisecond failure, since `getDuration(0)` renders the same string — and puts its
 explanation in `LOG`, which this endpoint never exposes. Neither path writes `RESULT` or `REPORT`
 (they are not even parameters of `ProcessRunData.insert`). **Do not build logic that branches on
-"zero-duration `ERR` means it was skipped".**
+"zero-duration `ERR` means it was skipped".** The one exception is `LAST_SWEEP_SQL` (see `running`
+below), where a wrong guess only delays the release of an orphan.
 
 **`AD_PROCESS_RUN.LOG` and `REPORT` are never read into the response** — not in the list, not
 truncated, not behind a drill-down. The log is a CLOB of raw process output that can carry
@@ -15767,19 +15785,19 @@ would announce a nightly tenant job while a five-minute System sweep was about t
 documents.
 
 **Response.** The bridge's usual envelope — `{"result": "<JSON string>"}` — carrying either the
-status object or a refusal. Timestamps are `yyyy-MM-dd'T'HH:mm:ss` with **no zone**, because the
-underlying columns are `timestamp without time zone` (server wall clock); the browser formats them.
+status object or a refusal. Timestamps are ISO-8601 **with the server's UTC offset**
+(`yyyy-MM-dd'T'HH:mm:ssXXX`); the browser shows them in the user's local time.
 
 ```json
 {
   "error": false,
   "processName": "<AD_Process.Name for AcctServerProcess>",
   "scheduled": true,
-  "nextRunTime": "2026-09-10T18:35:00",
+  "nextRunTime": "2026-09-10T18:35:00Z",
   "running": false,
   "lastRun": {
     "id": "A1B2...", "status": "SUC",
-    "startTime": "2026-09-10T18:30:00", "endTime": "2026-09-10T18:30:00",
+    "startTime": "2026-09-10T18:30:00Z", "endTime": "2026-09-10T18:30:00Z",
     "duration": "00:00:00.085", "manual": false
   },
   "history": [ "…same row shape, newest first, at most Limit rows…" ],
@@ -15794,7 +15812,11 @@ underlying columns are `timestamp without time zone` (server wall clock); the br
 - `running` is bounded by a 1-hour staleness window: a `PRC` row is only moved out of that state by
   `ProcessMonitor` when the job finishes, so a JVM killed mid-run would otherwise leave the manual
   trigger disabled for the life of the instance. The same bound applies to the pending-one-shot
-  guard.
+  guard. Both also ignore anything started before the last **completed** automatic run (`SUC`, or
+  `ERR` with a non-zero runtime; a vetoed attempt has zero; interactive `Direct` runs do not count), so an orphan, automatic or manual,
+  frees the button after the next sweep (ETP-6484). Known limit: a manual run still alive when a
+  later sweep completes also releases the button early; documents are not posted twice
+  (`AcctServer` locks each one), but on the same node a second click shows as a failed row.
 - A refusal is a **200** with `{"error": true, "reason": "...", "message": "..."}` — the
   "answer, don't 403" convention this family uses. `reason` is `notAuthorized` or `notInstalled`;
   it exists so callers never string-match `message`, since those two states need very different UI.
@@ -15814,7 +15836,7 @@ frontend hook does exactly that, on a bounded deadline.
 | `systemClientNotScopable` | `false` | The caller's session is the System context, which has no single company to scope the run to. |
 | `scheduleFailed` | `false` | The scheduler threw; logged server-side and reported rather than escaping to the bridge. |
 
-Covered by `SFAcctProcessMonitorTest` (31 tests) and the two `NeoPseudoSpecDispatcherTest` routing
+Covered by `SFAcctProcessMonitorTest` (37 tests) and the two `NeoPseudoSpecDispatcherTest` routing
 cases — see §9.
 
 ---
@@ -16152,7 +16174,7 @@ The module includes unit tests that run without a backend:
 | `OwnerSupportTest` (ETP-4830) | -- | Unit test for §7 item 10's `EM_ETGO_Is_Owner` read/write helper, mirroring `SFWindowAccessMapTest`'s native-query mocking convention (`MockedStatic<OBDal>` + a mocked `Session`/`NativeQuery`, `Character` rows for the `char(1)` column, never `String`): `isOwner` true/false/null-column/missing-user, and `false` for a blank/`null` id without ever touching `OBDal`; `clientHasOwner` true/false, same blank/`null` short-circuit; `markAsOwnerIfNoneExists` executes the `UPDATE` only when `clientHasOwner` first reads empty (2 native queries), is a complete no-op (only 1 native query, the check) when the client already has an owner, and never touches `OBDal` at all for a missing client id or user id. |
 | `UserRoleAssignmentHandlerTest` (owner-protection additions, ETP-4830) | -- | `rejectNonOwnerEditingOwner` (§7 item 10's path (a)): a non-owner's PATCH/PUT on an `EM_ETGO_Is_Owner`-flagged record is rejected with `400` regardless of which field it touches (separate cases for `name`, `email`, and `active`, the last two proving the owner guard's own message wins over the ALSO-400 email-immutability/self-lockout guards it runs before — and that `OBDal` is never even reached for those); the owner editing their own record is a no-op that falls through to the other guards unchanged; a target NOT flagged as owner is unaffected regardless of caller (baseline); and an `OwnerSupport.isOwner` lookup failure fails CLOSED (`500`), same convention as every other guard in this handler. Every PRE-EXISTING PUT/PATCH test in this file also gained a `MockedStatic<OwnerSupport>` stub (`isOwner` → `false`) plus, where the test did not already mock it, a matching `MockedStatic<OBContext>` stub — the new guard's own `OBContext.setAdminMode`/`OwnerSupport.isOwner` calls run unconditionally on every PUT/PATCH now, ahead of the email/deactivation guards those tests actually target. **ETP-4830 item #4 additions (`attachOwnerFlag`):** `isOwner` attached `true`/`false` per row on a list GET (`OwnerSupport.isOwner` mocked statically, one stub per row id); attached on a single-record GET the same way; attached with NO `obContext`/`clientId` at all (unlike `invitationStatus`, confirming the two attach steps are independently scoped); and left unattached (best-effort, no field written, `afterHandle` itself never throws) when `OwnerSupport.isOwner` throws. |
 
-| `SFAcctProcessMonitorTest` (ETP-5269) | -- | Unit test (31 tests) for §8k, `OBDal`/`OBContext`/`OBScheduler`/`NeoAccessHelper` as Mockito static mocks. Access gate: non-admin, no role, and a restricted role that explicitly asks to trigger are all refused without reading or scheduling; client-admin and System Administrator are allowed. Action semantics: a bare GET never reaches the scheduler, an unrelated `Action` value is treated as a read, matching is case-insensitive. The trigger's two load-bearing invariants: **the one-shot `ProcessBundle` is built from the CALLING client, not the recurring System row**, and **its channel is `BACKGROUND`, never `DIRECT`** (the defect that would have made a run report success while posting nothing) — plus a System-context caller refused with `systemClientNotScopable` and nothing scheduled, and an assertion that triggering never writes or mutates the recurring request. Scope: history is the caller's client PLUS System and nobody else; the in-progress probe shares that scope; the pending-one-shot guard is caller's-client-only. Lookup determinism: the recurring query excludes both one-shot channels (so it cannot pick up our own run) and is ordered, so `setMaxResults(1)` picks the same row every time. Non-exposure: the run log and report never reach the response. Plus `lastRun`/history ordering, the `manual` label derived from the owning request's channel, the four refusal paths (`alreadyRunning` from a run in progress and from a queued one-shot, `schedulerUnavailable`, `notScheduled`, `scheduleFailed`), `notInstalled` on an instance with no accounting process, and the post-trigger read ORDER — history and the in-progress flag are both captured after scheduling, exactly once, so the response's fields agree with each other. |
+| `SFAcctProcessMonitorTest` (ETP-5269) | -- | Unit test (37 tests) for §8k, `OBDal`/`OBContext`/`OBScheduler`/`NeoAccessHelper` as Mockito static mocks. Access gate: non-admin, no role, and a restricted role that explicitly asks to trigger are all refused without reading or scheduling; client-admin and System Administrator are allowed. Action semantics: a bare GET never reaches the scheduler, an unrelated `Action` value is treated as a read, matching is case-insensitive. The trigger's two load-bearing invariants: **the one-shot `ProcessBundle` is built from the CALLING client, not the recurring System row**, and **its channel is `BACKGROUND`, never `DIRECT`** (the defect that would have made a run report success while posting nothing) — plus a System-context caller refused with `systemClientNotScopable` and nothing scheduled, and an assertion that triggering never writes or mutates the recurring request. Scope: history is the caller's client PLUS System and nobody else; the in-progress probe shares that scope; the pending-one-shot guard is caller's-client-only. Lookup determinism: the recurring query excludes both one-shot channels (so it cannot pick up our own run) and is ordered, so `setMaxResults(1)` picks the same row every time. Non-exposure: the run log and report never reach the response. Plus `lastRun`/history ordering, the `manual` label derived from the owning request's channel, the four refusal paths (`alreadyRunning` from a run in progress and from a queued one-shot, `schedulerUnavailable`, `notScheduled`, `scheduleFailed`), `notInstalled` on an instance with no accounting process, and the post-trigger read ORDER — history and the in-progress flag are both captured after scheduling, exactly once, so the response's fields agree with each other. ETP-6484 adds the release by the last completed automatic run (runs and one-shots older than it stop blocking), which System runs count as completed, and the UTC offset on timestamps. |
 | `NeoPseudoSpecDispatcherTest#assignUserRoles*`/`promoteUserRole*`/`resendInvitation*`/`revokeInvitation*` (ETP-6777) | -- | §4.10/§8d/§8h/§8h.1/§8i routing: a `POST` dispatches through `NeoGoWebhookBridge` with the matching `SF*` instance; GET/HEAD/PUT/DELETE return `405 "<Name> endpoint only supports POST"` and never reach the bridge, so a forged cross-site GET cannot change roles. |
 | `NeoPseudoSpecDispatcherTest#acctProcessMonitor*` (ETP-5269) | -- | §8k routing: a `GET` on `acctprocessmonitor` dispatches through `NeoGoWebhookBridge` with a real `SFAcctProcessMonitor` instance (captured and type-asserted) and writes the bridge's response; a non-`GET` returns `405 "Acctprocessmonitor endpoint only supports GET"` with the bridge never invoked. |
 
