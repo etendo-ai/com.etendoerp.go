@@ -470,7 +470,7 @@ class SupportConversationsServletTest {
           flagsMock.when(() -> SupportFeatureFlags.supportCodeSearch(any(), any())).thenReturn(on);
           flagsMock.when(() -> SupportFeatureFlags.supportUserFeatures(any(), any())).thenReturn(on);
           flagsMock.when(() -> SupportFeatureFlags.supportTicketFollowup(any(), any())).thenReturn(on);
-          flagsMock.when(() -> SupportFeatureFlags.supportHumanTurns(any(), any())).thenReturn(on);
+          flagsMock.when(() -> SupportFeatureFlags.copilotNativeSupport(any(), any())).thenReturn(on);
 
           new SupportConversationsServlet().doGet(request, response);
         }
@@ -1613,9 +1613,9 @@ class SupportConversationsServletTest {
 
     /**
      * A message on a taken-over case whose ticket is still on the bot, with {@code earlier} already in the chat;
-     * {@code turnsOn} = support-human-turns. Returns the case, to check whether the takeover was given back.
+     * {@code nativeOn} = copilot-native-support. Returns the case, to check whether the takeover was given back.
      */
-    private SupportConversation sendWithTicketOnTheBot(boolean turnsOn, List<SupportMessage> earlier)
+    private SupportConversation sendWithTicketOnTheBot(boolean nativeOn, List<SupportMessage> earlier)
         throws Exception {
       StringWriter capture = new StringWriter();
       HttpServletResponse response = mockResponse(capture);
@@ -1632,7 +1632,7 @@ class SupportConversationsServletTest {
       try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
            MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class);
            MockedStatic<SupportIntegrationClient> sicMock = mockStatic(SupportIntegrationClient.class)) {
-        flagsMock.when(() -> SupportFeatureFlags.supportHumanTurns(any(), any())).thenReturn(turnsOn);
+        flagsMock.when(() -> SupportFeatureFlags.copilotNativeSupport(any(), any())).thenReturn(nativeOn);
         when(store.findConversation("conv-1")).thenReturn(conv);
         stubNewRows(null, mock(SupportMessage.class));
         when(store.listMessages("conv-1")).thenReturn(earlier);
@@ -1662,7 +1662,7 @@ class SupportConversationsServletTest {
     }
 
     @Test
-    @DisplayName("support-human-turns on: a ticket still on the bot does not end the takeover once a person replied "
+    @DisplayName("Native support: a ticket still on the bot does not end the takeover once a person replied "
         + "on it; the message goes to the ticket, not to the AI")
     void personReplyKeepsTheTakeover() throws Exception {
       SupportConversation conv = sendWithTicketOnTheBot(true, List.of(stored("human", "jira:SUP-5:c1")));
@@ -1671,7 +1671,7 @@ class SupportConversationsServletTest {
     }
 
     @Test
-    @DisplayName("support-human-turns on: with no person's reply on the CURRENT ticket (none at all, the reporter's "
+    @DisplayName("Native support: with no person's reply on the CURRENT ticket (none at all, the reporter's "
         + "own, or one from the ticket before a reopen, even with a longer key) the bot assignee gives the chat back")
     void noPersonReplyGivesTheChatBack() throws Exception {
       for (List<SupportMessage> earlier : List.of(
@@ -1685,8 +1685,8 @@ class SupportConversationsServletTest {
     }
 
     @Test
-    @DisplayName("support-human-turns off: the bot assignee gives the chat back whoever replied, as before")
-    void flagOffGivesTheChatBack() throws Exception {
+    @DisplayName("Without native support the bot assignee gives the chat back whoever replied")
+    void withoutNativeSupportTheChatIsGivenBack() throws Exception {
       SupportConversation conv = sendWithTicketOnTheBot(false, List.of(stored("human", "jira:SUP-5:c1")));
 
       verify(conv).setHumanTakeover(false);
@@ -2287,14 +2287,13 @@ class SupportConversationsServletTest {
     }
 
     @Test
-    @DisplayName("support-human-turns on: a suggestion or a bug from a taken-over chat gets its own new ticket, the case "
+    @DisplayName("A suggestion or a bug from a taken-over chat gets its own new ticket, the case "
         + "(ticket, takeover) is left alone")
     void reportFromATakenOverChatGetsItsOwnTicket() throws Exception {
       for (String kind : new String[] { "suggestion", "bug" }) {
         jira.calls.clear();
         Run run = new Run();
         run.roadmapFlag = true;
-        run.humanTurnsFlag = true;
         run.existing = openCase("EGS-5", true, "open");
 
         run.post("{\"reason\":\"Otra cosa\",\"kind\":\"" + kind + "\"}");
@@ -2308,23 +2307,18 @@ class SupportConversationsServletTest {
     }
 
     @Test
-    @DisplayName("support-human-turns: asking for a person with one already there still answers alreadyEscalated; "
-        + "with the flag off so does a report, as before")
+    @DisplayName("Asking for a person with one already there still answers alreadyEscalated")
     void alreadyEscalatedFromATakenOverChat() throws Exception {
-      for (String[] c : new String[][] { { "on", "person" }, { "off", "suggestion" }, { "off", "bug" } }) {
-        jira.calls.clear();
-        Run run = new Run();
-        run.roadmapFlag = true;
-        run.humanTurnsFlag = "on".equals(c[0]);
-        run.existing = openCase("EGS-5", true, "open");
+      Run run = new Run();
+      run.roadmapFlag = true;
+      run.existing = openCase("EGS-5", true, "open");
 
-        run.post("{\"reason\":\"x\",\"kind\":\"" + c[1] + "\"}");
+      run.post("{\"reason\":\"x\",\"kind\":\"person\"}");
 
-        verify(run.response).setStatus(200);
-        assertEquals("EGS-5", run.json().getString("ticket"), c[1]);
-        assertEquals(true, run.json().getBoolean("alreadyEscalated"), c[1]);
-        assertTrue(jira.calls.stream().noneMatch(call -> call.url.endsWith("/rest/servicedeskapi/request")), c[1]);
-      }
+      verify(run.response).setStatus(200);
+      assertEquals("EGS-5", run.json().getString("ticket"));
+      assertEquals(true, run.json().getBoolean("alreadyEscalated"));
+      assertTrue(jira.calls.stream().noneMatch(call -> call.url.endsWith("/rest/servicedeskapi/request")));
     }
 
     /** Everything the handler touches, wired: flag, auth, DAL, entity factory, email, transcript. */
@@ -2349,7 +2343,6 @@ class SupportConversationsServletTest {
       boolean unifiedFlag = false;
       boolean roadmapFlag = false;
       boolean verifyFlag = false;
-      boolean humanTurnsFlag = false;
       long contentLength = 0;
 
       Run() throws Exception {
@@ -2373,7 +2366,6 @@ class SupportConversationsServletTest {
           flagsMock.when(() -> SupportFeatureFlags.unifiedSupportCopilot(any(), any())).thenReturn(unifiedFlag);
           flagsMock.when(() -> SupportFeatureFlags.supportRoadmapTool(any(), any())).thenReturn(roadmapFlag);
           flagsMock.when(() -> SupportFeatureFlags.supportJiraCreateVerify(any(), any())).thenReturn(verifyFlag);
-          flagsMock.when(() -> SupportFeatureFlags.supportHumanTurns(any(), any())).thenReturn(humanTurnsFlag);
           OBDal obDal = mockObDal(dalMock);
           dal = obDal;
           User authUser = mockUser(USER_ID);
@@ -3184,20 +3176,6 @@ class SupportConversationsServletTest {
         verify(run.response).setStatus(200);
         verify(run.created).setHumanTakeover(true);
       }
-    }
-
-    @Test
-    @DisplayName("Roadmap tool flag on: the insisting user does not get a second ticket, the first one is answered alreadyEscalated")
-    void insistingUserGetsNoSecondTicket() throws Exception {
-      Run run = new Run();
-      run.roadmapFlag = true;
-      run.existing = openCase("EGS-5", true, "open");
-
-      run.post("{\"reason\":\"Que admita ARS\",\"kind\":\"suggestion\"}");
-
-      verify(run.response).setStatus(200);
-      assertEquals(true, run.json().getBoolean("alreadyEscalated"));
-      assertTrue(jira.to("/rest/servicedeskapi/request").isEmpty());
     }
 
     @Test

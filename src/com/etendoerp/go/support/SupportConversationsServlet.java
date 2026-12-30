@@ -603,9 +603,9 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
   /**
    * Polls the linked Jira ticket's real current assignee and reconciles {@code humanTakeover}
    * against it, in either direction — see the call site in {@link #handleSendMessage} for why
-   * this can't rely on webhooks alone. No-op when there is no linked ticket. With flag
-   * {@code support-human-turns} a ticket still on the bot does not end a takeover once a person has
-   * replied on it, see {@link SupportJiraWebhookHandler#personHasReplied}.
+   * this can't rely on webhooks alone. No-op when there is no linked ticket. With native support
+   * a ticket still on the bot does not end a takeover once a person has replied on it, see
+   * {@link SupportJiraWebhookHandler#personHasReplied}.
    */
   private void syncHumanTakeoverFromJira(SupportConversation conv, AuthContext ctx) {
     String jiraKey = conv.getJiraTicketKey();
@@ -939,7 +939,7 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_TICKET_FOLLOWUP,
           SupportFeatureFlags.supportTicketFollowup(accountEmail, ctx.clientId));
       result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_HUMAN_TURNS,
-          SupportFeatureFlags.supportHumanTurns(accountEmail, ctx.clientId));
+          SupportFeatureFlags.copilotNativeSupport(accountEmail, ctx.clientId));
       writeJson(store, response, HttpServletResponse.SC_OK, result);
     } catch (Exception e) {
       log.error("Error resolving support capabilities", e);
