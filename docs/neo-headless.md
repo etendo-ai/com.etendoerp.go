@@ -384,8 +384,10 @@ period containing today, open or not, and `GlJournalHeaderHandler` puts the date
 period contains it (DEFAULTS: the guessed period is removed; MCP create: the save is refused with
 `PeriodNotValid`). A date or period the caller sent is never touched. A period default that resolves is
 also a *genuine* default, protected from the cascade, so on REST and batch a create dated 10/11 kept
-today's period: when the caller sends the date without the period, the handler's pre-hook declares it a
-placeholder (`context.addFallbackDefault("period")`) and the date callout sets the right one. Trap for `@SQL=` defaults: an
+today's period: when the caller sends only the date or only the period, the handler's pre-hook declares the
+other a placeholder (`context.addFallbackDefault(...)`) and the core callout sets it, as `etendo_create`
+does: the period of the date, or the last day of a period that does not contain today.
+`completeFilteredWrite` then copies the final date into `documentDate`. Trap for `@SQL=` defaults: an
 unresolved non-session token is bound as an **empty string**, not NULL, so
 `COALESCE(@DateAcct@,@#Date@)` never reaches its second argument.
 

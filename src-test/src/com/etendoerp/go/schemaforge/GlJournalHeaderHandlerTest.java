@@ -884,13 +884,25 @@ public class GlJournalHeaderHandlerTest {
         java.util.Set.of()).getString("accountingDate"));
   }
 
-  /** The period default is today's: a date sent alone must be able to replace it. */
+  /** Both defaults are today's: the one sent alone must be able to replace the other. */
   @Test
-  public void aDateSentWithoutPeriodLeavesThePeriodToTheCallout() throws Exception {
+  public void theDateOrPeriodSentAloneLeavesTheOtherToTheCallout() throws Exception {
     assertEquals(java.util.Set.of("period"), fallbacksAfterCreate("POST", "accountingDate"));
+    assertEquals(java.util.Set.of("accountingDate"), fallbacksAfterCreate("POST", "period"));
     assertEquals(java.util.Set.of(), fallbacksAfterCreate("POST", "accountingDate", "period"));
     assertEquals(java.util.Set.of(), fallbacksAfterCreate("POST", "description"));
     assertEquals(java.util.Set.of(), fallbacksAfterCreate("PATCH", "accountingDate"));
+  }
+
+  @Test
+  public void aDateMovedByTheCalloutIsMirroredBeforeTheCreateIsSaved() throws Exception {
+    for (String method : java.util.List.of("POST", "PATCH")) {
+      JSONObject body = new JSONObject().put("accountingDate", "2026-11-30")
+          .put("documentDate", TODAY);
+      new GlJournalHeaderHandler().completeFilteredWrite(crudContext(method, body), body);
+      assertEquals(method, "POST".equals(method) ? "2026-11-30" : TODAY,
+          body.getString("documentDate"));
+    }
   }
 
   private static java.util.Set<String> fallbacksAfterCreate(String method, String... sent)

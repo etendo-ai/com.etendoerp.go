@@ -177,7 +177,7 @@ public class GlJournalHeaderHandler implements NeoHandler {
       return runDocumentAction(context, docAction);
     }
     restoreTodayOnMcpCreate(context);
-    letTheDateChooseThePeriod(context);
+    letTheSentOneChooseTheOther(context);
     mirrorAccountingDate(context);
     if ("POST".equalsIgnoreCase(context.getHttpMethod()) && context.getRequestBody() != null) {
       injectSchemaAndCurrency(context, context.getRequestBody());
@@ -272,15 +272,27 @@ public class GlJournalHeaderHandler implements NeoHandler {
   }
 
   /**
-   * REST and batch creates: the period default is today's, so with a date and no period from the
-   * caller it is only a placeholder that the core date callout replaces with the date's period.
+   * REST and batch creates: the date and period defaults are today's. When the caller sends only one
+   * of the two, the default of the other is a placeholder the core period callout may replace: the
+   * period containing the date, or the last day of a period that does not contain today.
    */
-  private static void letTheDateChooseThePeriod(NeoContext context) {
+  private static void letTheSentOneChooseTheOther(NeoContext context) {
     JSONObject body = context.getRequestBody();
-    if (body != null && NeoEndpointType.CRUD.equals(context.getEndpointType())
-        && "POST".equalsIgnoreCase(context.getHttpMethod())
-        && body.has(FIELD_ACCOUNTING_DATE) && !body.has(FIELD_PERIOD)) {
-      context.addFallbackDefault(FIELD_PERIOD);
+    if (body == null || !NeoEndpointType.CRUD.equals(context.getEndpointType())
+        || !"POST".equalsIgnoreCase(context.getHttpMethod())) {
+      return;
+    }
+    boolean dateSent = body.has(FIELD_ACCOUNTING_DATE);
+    if (dateSent != body.has(FIELD_PERIOD)) {
+      context.addFallbackDefault(dateSent ? FIELD_PERIOD : FIELD_ACCOUNTING_DATE);
+    }
+  }
+
+  /** REST and batch creates: the callout may have moved the date after {@link #handle} ran. */
+  @Override
+  public void completeFilteredWrite(NeoContext context, JSONObject body) {
+    if ("POST".equalsIgnoreCase(context.getHttpMethod())) {
+      NeoHandlerUtils.mirrorFieldValue(body, FIELD_ACCOUNTING_DATE, FIELD_DOCUMENT_DATE);
     }
   }
 
