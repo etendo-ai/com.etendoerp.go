@@ -177,6 +177,7 @@ public class GlJournalHeaderHandler implements NeoHandler {
       return runDocumentAction(context, docAction);
     }
     restoreTodayOnMcpCreate(context);
+    letTheDateChooseThePeriod(context);
     mirrorAccountingDate(context);
     if ("POST".equalsIgnoreCase(context.getHttpMethod()) && context.getRequestBody() != null) {
       injectSchemaAndCurrency(context, context.getRequestBody());
@@ -267,6 +268,19 @@ public class GlJournalHeaderHandler implements NeoHandler {
       }
     } catch (JSONException | RuntimeException e) {
       log.warn("[GL-JOURNAL] Could not restore today's date on create: {}", e.getMessage(), e);
+    }
+  }
+
+  /**
+   * REST and batch creates: the period default is today's, so with a date and no period from the
+   * caller it is only a placeholder that the core date callout replaces with the date's period.
+   */
+  private static void letTheDateChooseThePeriod(NeoContext context) {
+    JSONObject body = context.getRequestBody();
+    if (body != null && NeoEndpointType.CRUD.equals(context.getEndpointType())
+        && "POST".equalsIgnoreCase(context.getHttpMethod())
+        && body.has(FIELD_ACCOUNTING_DATE) && !body.has(FIELD_PERIOD)) {
+      context.addFallbackDefault(FIELD_PERIOD);
     }
   }
 

@@ -382,7 +382,10 @@ accounting date to that period's last day (30/04/2025), and `etendo_create` book
 Two changes, both owned by the entity: the field's default (`ETGO_SF_FIELD.DEFAULTVALUE`) proposes the
 period containing today, open or not, and `GlJournalHeaderHandler` puts the date back to today when no
 period contains it (DEFAULTS: the guessed period is removed; MCP create: the save is refused with
-`PeriodNotValid`). A date or period the caller sent is never touched. Trap for `@SQL=` defaults: an
+`PeriodNotValid`). A date or period the caller sent is never touched. A period default that resolves is
+also a *genuine* default, protected from the cascade, so on REST and batch a create dated 10/11 kept
+today's period: when the caller sends the date without the period, the handler's pre-hook declares it a
+placeholder (`context.addFallbackDefault("period")`) and the date callout sets the right one. Trap for `@SQL=` defaults: an
 unresolved non-session token is bound as an **empty string**, not NULL, so
 `COALESCE(@DateAcct@,@#Date@)` never reaches its second argument.
 
@@ -2107,6 +2110,8 @@ rather than by the browser.
 `DocumentNoHandlerLegacy` numbers a document with `RequestContext.getVariablesSecureApp()`, which then
 threw "No request object set" (every manual journal in an `etendo_batch` failed with 500).
 `BatchJobService.OBContextBinder.bind` sets those variables from the owner's context; `unbind` clears them.
+Code that swaps the request must put the variables back even when there was no request
+(`NeoCustomizedSelectorCheck`, `NeoCalloutService.CalloutRequestSwap`): `RequestContext.setRequest` drops them.
 There is still no request on that thread: code that reads `RequestContext.getRequest()` gets null.
 
 **Per-job batch state (ETP-6540).** Each row of an async job is its own `executeBatch` (own scope, own

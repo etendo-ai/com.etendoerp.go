@@ -884,6 +884,26 @@ public class GlJournalHeaderHandlerTest {
         java.util.Set.of()).getString("accountingDate"));
   }
 
+  /** The period default is today's: a date sent alone must be able to replace it. */
+  @Test
+  public void aDateSentWithoutPeriodLeavesThePeriodToTheCallout() throws Exception {
+    assertEquals(java.util.Set.of("period"), fallbacksAfterCreate("POST", "accountingDate"));
+    assertEquals(java.util.Set.of(), fallbacksAfterCreate("POST", "accountingDate", "period"));
+    assertEquals(java.util.Set.of(), fallbacksAfterCreate("POST", "description"));
+    assertEquals(java.util.Set.of(), fallbacksAfterCreate("PATCH", "accountingDate"));
+  }
+
+  private static java.util.Set<String> fallbacksAfterCreate(String method, String... sent)
+      throws Exception {
+    JSONObject body = new JSONObject().put("multigeneralLedger", "Y");
+    for (String field : sent) {
+      body.put(field, "2026-11-10");
+    }
+    NeoContext ctx = crudContext(method, body);
+    assertNull(handlerWithToday(TODAY).handle(ctx));
+    return ctx.getFallbackDefaults();
+  }
+
   @Test
   public void anUnavailableTodayChangesNothing() throws Exception {
     GlJournalHeaderHandler failing = spy(new GlJournalHeaderHandler());
