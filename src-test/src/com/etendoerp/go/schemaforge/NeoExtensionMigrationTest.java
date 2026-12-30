@@ -98,6 +98,7 @@ import com.etendoerp.go.schemaforge.util.NeoReportCallability;
  * mocked, so the index is built from the handlers' own annotations exactly as in production.
  *
  * @covers com.etendoerp.go.schemaforge.FinancialAccountHandler
+ * @covers com.etendoerp.go.schemaforge.GlJournalHeaderHandler
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceHeaderHandler
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceHeaderHandler
  * @covers com.etendoerp.go.schemaforge.PeriodOpenCloseHandler
@@ -164,7 +165,9 @@ class NeoExtensionMigrationTest {
       new Binding(GeneralLedgerConfigurationHandler.class, "general-ledger-configuration",
           "General"),
       // ETP-6104: the chart of accounts, its row's qualifier removed.
-      new Binding(ChartOfAccountsHandler.class, "chart-of-accounts", "elementValue") };
+      new Binding(ChartOfAccountsHandler.class, "chart-of-accounts", "elementValue"),
+      // ETP-6987: the manual journal header, its row's qualifier removed.
+      new Binding(GlJournalHeaderHandler.class, "manual-journals", "gLJournal") };
 
   /** The bean classes to deploy in the mocked CDI container, one per migrated binding. */
   private static final List<Class<? extends NeoHandler>> MIGRATED_TYPES = Stream.of(MIGRATED)

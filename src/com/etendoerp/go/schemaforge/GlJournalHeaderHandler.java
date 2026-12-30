@@ -23,9 +23,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import javax.inject.Inject;
-import javax.inject.Named;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -37,6 +37,7 @@ import org.openbravo.base.secureApp.VariablesSecureApp;
 import org.openbravo.client.kernel.RequestContext;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.erpCommon.utility.Utility;
 import org.openbravo.model.ad.ui.Process;
 import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.financialmgmt.accounting.coa.AcctSchema;
@@ -81,8 +82,14 @@ import com.etendoerp.go.schemaforge.util.NeoDateFormat;
  * accounting schema currency. {@code @C_Currency_ID@} resolves to the organization currency first,
  * so for {@code Multi_Gl = 'N'} the hook overwrites {@code currency} on DEFAULTS (what the form
  * shows) and on POST (what is persisted, also for MCP/REST callers).
+ *
+ * <p><b>A guessed period never moves the date (ETP-6987):</b> when no period contains today, the
+ * generic defaults take the first period of the selector, and the core period callout then sets the
+ * accounting date to that period's last day. Unless the caller sent a date or a period, the date
+ * goes back to today: on DEFAULTS the guessed period is removed, and on an MCP create the save is
+ * then refused with {@code PeriodNotValid} instead of booking the journal in another month.
  */
-@Named("glJournalHeaderHandler")
+@NeoExtension(spec = "manual-journals", entity = "gLJournal")
 public class GlJournalHeaderHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(GlJournalHeaderHandler.class);
@@ -95,6 +102,7 @@ public class GlJournalHeaderHandler implements NeoHandler {
   private static final String COLUMN_DOC_ACTION = "DocAction";
   private static final String FIELD_ACCOUNTING_DATE = "accountingDate";
   private static final String FIELD_DOCUMENT_DATE = "documentDate";
+  private static final String FIELD_PERIOD = "period";
   private static final String FIELD_CURRENCY = "currency";
   private static final String SUFFIX_IDENTIFIER = "$_identifier";
   private static final String KEY_DEFAULTS = "defaults";
@@ -168,6 +176,8 @@ public class GlJournalHeaderHandler implements NeoHandler {
       }
       return runDocumentAction(context, docAction);
     }
+    restoreTodayOnMcpCreate(context);
+    letTheSentOneChooseTheOther(context);
     mirrorAccountingDate(context);
     if ("POST".equalsIgnoreCase(context.getHttpMethod()) && context.getRequestBody() != null) {
       injectSchemaAndCurrency(context, context.getRequestBody());
@@ -235,7 +245,86 @@ public class GlJournalHeaderHandler implements NeoHandler {
     if (!NeoEndpointType.DEFAULTS.equals(context.getEndpointType())) {
       return null;
     }
+    restoreTodayOnDefaults(context);
     return injectSchemaCurrencyDefault(context);
+  }
+
+  /**
+   * MCP runs this pre-hook after the create defaults, so a date moved by a guessed period is
+   * already in the body. REST runs it before them and refuses that create on its own.
+   */
+  private void restoreTodayOnMcpCreate(NeoContext context) {
+    JSONObject body = context.getRequestBody();
+    if (body == null || !NeoEndpointType.CRUD.equals(context.getEndpointType())
+        || !"POST".equalsIgnoreCase(context.getHttpMethod())
+        || !(context.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS) instanceof Set<?> sent)
+        || sent.contains(FIELD_ACCOUNTING_DATE) || sent.contains(FIELD_PERIOD)) {
+      return;
+    }
+    try {
+      String today = today(context);
+      if (today != null) {
+        body.put(FIELD_ACCOUNTING_DATE, today);
+      }
+    } catch (JSONException | RuntimeException e) {
+      log.warn("[GL-JOURNAL] Could not restore today's date on create: {}", e.getMessage(), e);
+    }
+  }
+
+  /**
+   * REST and batch creates: the date and period defaults are today's. When the caller sends only one
+   * of the two, the default of the other is a placeholder the core period callout may replace: the
+   * period containing the date, or the last day of a period that does not contain today.
+   */
+  private static void letTheSentOneChooseTheOther(NeoContext context) {
+    JSONObject body = context.getRequestBody();
+    if (body == null || !NeoEndpointType.CRUD.equals(context.getEndpointType())
+        || !"POST".equalsIgnoreCase(context.getHttpMethod())) {
+      return;
+    }
+    boolean dateSent = body.has(FIELD_ACCOUNTING_DATE);
+    if (dateSent != body.has(FIELD_PERIOD)) {
+      context.addFallbackDefault(dateSent ? FIELD_PERIOD : FIELD_ACCOUNTING_DATE);
+    }
+  }
+
+  /** REST and batch creates: the callout may have moved the date after {@link #handle} ran. */
+  @Override
+  public void completeFilteredWrite(NeoContext context, JSONObject body) {
+    if ("POST".equalsIgnoreCase(context.getHttpMethod())) {
+      NeoHandlerUtils.mirrorFieldValue(body, FIELD_ACCOUNTING_DATE, FIELD_DOCUMENT_DATE);
+    }
+  }
+
+  /** Undoes, in the DEFAULTS response, a date moved by a guessed period, and drops that period. */
+  private void restoreTodayOnDefaults(NeoContext context) {
+    NeoResponse previous = context.getPreviousResult();
+    JSONObject body = previous == null ? null : previous.getBody();
+    JSONObject defaults = body == null ? null : body.optJSONObject(KEY_DEFAULTS);
+    Map<String, String> sent = context.getQueryParams();
+    if (defaults == null || (sent != null
+        && (sent.containsKey(FIELD_ACCOUNTING_DATE) || sent.containsKey(FIELD_PERIOD)))) {
+      return;
+    }
+    try {
+      String today = today(context);
+      if (today != null && !today.equals(defaults.optString(FIELD_ACCOUNTING_DATE, today))) {
+        defaults.put(FIELD_ACCOUNTING_DATE, today);
+        defaults.remove(FIELD_PERIOD);
+        defaults.remove(FIELD_PERIOD + SUFFIX_IDENTIFIER);
+      }
+    } catch (JSONException | RuntimeException e) {
+      log.warn("[GL-JOURNAL] Could not restore today's date default: {}", e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Today as {@code yyyy-MM-dd}, from the same source as the {@code @#Date@} default of
+   * {@code accountingDate}, so both always agree. Package-private seam for unit tests.
+   */
+  String today(NeoContext context) {
+    return NeoDateFormat.toCanonical(Utility.getContext(new DalConnectionProvider(false),
+        NeoDefaultsService.buildVariablesSecureApp(context.getObContext()), "#Date", ""), false);
   }
 
   /**
@@ -383,7 +472,7 @@ public class GlJournalHeaderHandler implements NeoHandler {
     }
     String isoDate = new SimpleDateFormat(NeoDateFormat.ISO_DATE).format(date);
     JSONObject params = new JSONObject();
-    params.put("period", period.getName());
+    params.put(FIELD_PERIOD, period.getName());
     params.put(FIELD_ACCOUNTING_DATE, isoDate);
     JSONObject body = new JSONObject();
     body.put("success", false);
