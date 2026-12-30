@@ -176,6 +176,10 @@ public final class ReportAccessCatalog {
    */
   public static final String TAXES_CATEGORY = "Taxes";
 
+  private static final String GENERAL_LEDGER_REPORT_ID = "report-general-ledger";
+  private static final String JOURNAL_ENTRIES_REPORT_ID = "report-journal-entries";
+  private static final String TRIAL_BALANCE_REPORT_ID = "report-trial-balance";
+
   /** The 9 Informes-subsection report rows, in declaration order. */
   public static final List<Row> ROWS = List.of(
       new Row("tax-report", "Tax Report",
@@ -188,19 +192,19 @@ public final class ReportAccessCatalog {
           Kind.WINDOW, FINANCIAL_REPORTS_WINDOW_ID, FINANCE_CATEGORY),
       new Row("profit-loss", "Profit & Loss",
           Kind.WINDOW, FINANCIAL_REPORTS_WINDOW_ID, FINANCE_CATEGORY),
-      new Row("report-general-ledger", "General Ledger",
+      new Row(GENERAL_LEDGER_REPORT_ID, "General Ledger",
           Kind.WINDOW, FINANCIAL_REPORTS_WINDOW_ID, FINANCE_CATEGORY),
-      new Row("report-journal-entries", "Journal Entries",
+      new Row(JOURNAL_ENTRIES_REPORT_ID, "Journal Entries",
           Kind.WINDOW, FINANCIAL_REPORTS_WINDOW_ID, FINANCE_CATEGORY),
-      new Row("report-trial-balance", "Trial Balance",
+      new Row(TRIAL_BALANCE_REPORT_ID, "Trial Balance",
           Kind.WINDOW, FINANCIAL_REPORTS_WINDOW_ID, FINANCE_CATEGORY),
       new Row("inventory-stock-report", "Stock Report",
           Kind.WINDOW, INVENTORY_STOCK_REPORT_WINDOW_ID, INVENTORY_CATEGORY));
 
   private static final List<String> FINANCIAL_REPORT_IDS = List.of("balance-sheet", "profit-loss",
-      "report-general-ledger", "report-journal-entries", "report-trial-balance");
-  private static final List<String> LEDGER_REPORT_IDS = List.of("report-general-ledger",
-      "report-journal-entries", "report-trial-balance");
+      GENERAL_LEDGER_REPORT_ID, JOURNAL_ENTRIES_REPORT_ID, TRIAL_BALANCE_REPORT_ID);
+  private static final List<String> LEDGER_REPORT_IDS = List.of(GENERAL_LEDGER_REPORT_ID,
+      JOURNAL_ENTRIES_REPORT_ID, TRIAL_BALANCE_REPORT_ID);
   private static final List<String> STOCK_REPORT_IDS = List.of("inventory-stock-report");
   private static final List<String> TAX_REPORT_IDS = List.of("tax-report");
 
@@ -208,7 +212,7 @@ public final class ReportAccessCatalog {
    * ETP-6786: each report selector type and the {@link #ROWS} ids of the reports that use it. A
    * selector is readable only by a role that can open one of them; a type missing here is refused.
    */
-  public static final Map<String, List<String>> SELECTOR_REPORTS = selectorReports();
+  private static final Map<String, List<String>> SELECTOR_REPORTS = selectorReports();
 
   private static Map<String, List<String>> selectorReports() {
     List<String> all = ROWS.stream().map(row -> row.id).collect(Collectors.toList());
@@ -234,6 +238,16 @@ public final class ReportAccessCatalog {
     map.put("tax", TAX_REPORT_IDS);
     map.put("tax-category", TAX_REPORT_IDS);
     return Collections.unmodifiableMap(map);
+  }
+
+  /**
+   * Whether {@code type} is a report selector type with a report mapping.
+   *
+   * @param type the selector type
+   * @return {@code false} for a type no report uses, which must be refused
+   */
+  public static boolean isSelector(String type) {
+    return SELECTOR_REPORTS.containsKey(type);
   }
 
   /**

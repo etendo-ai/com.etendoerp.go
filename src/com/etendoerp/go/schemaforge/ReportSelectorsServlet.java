@@ -60,7 +60,7 @@ import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
  *   GET /sws/report-selectors/{type}?q=&limit=20&offset=0
  *
  * Access (ETP-6786): 403 unless the role can open a report that uses the selector
- * ({@link ReportAccessCatalog#SELECTOR_REPORTS}); a user without a role gets 403 on all of them.
+ * ({@link ReportAccessCatalog#readableSelectors}); a user without a role gets 403 on all of them.
  *
  * Optional query params (type-specific):
  *   selectedOrgId         — filter warehouse/product/year by org
@@ -265,7 +265,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
     try {
       OBContext.setAdminMode();
       // A type with no report mapping is never queried, so a new selector cannot be left open.
-      if (!ReportAccessCatalog.SELECTOR_REPORTS.containsKey(type)) {
+      if (!ReportAccessCatalog.isSelector(type)) {
         throw new IllegalArgumentException("Unknown selector type: " + type);
       }
       if (!ReportAccessCatalog.readableSelectors(ReportAccessCatalog.resolveCallerTierMap(role))
