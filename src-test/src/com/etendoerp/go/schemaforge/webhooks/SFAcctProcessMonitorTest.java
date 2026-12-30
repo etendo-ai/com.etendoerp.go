@@ -33,6 +33,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -158,6 +159,7 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
   private List<ProcessRun> inProgressRows = new ArrayList<>();
   private List<ProcessRequest> recurringRows = new ArrayList<>();
   private List<ProcessRequest> pendingManualRows = new ArrayList<>();
+  private Date lastSweep;
 
   @BeforeEach
   void setUp() throws Exception {
@@ -176,6 +178,7 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
     historyRows = new ArrayList<>();
     inProgressRows = new ArrayList<>();
     pendingManualRows = new ArrayList<>();
+    lastSweep = null;
 
     givenCallerSession(CALLER_CLIENT_ID);
 
@@ -284,7 +287,7 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
   }
 
   /**
-   * Stubs the two native queries. Every {@code set*} call is recorded by parameter name and chains,
+   * Stubs the native queries. Every {@code set*} call is recorded by parameter name and chains,
    * whatever the overload; {@code list()} logs the query on {@link #callLog}.
    */
   @SuppressWarnings({ "unchecked", "rawtypes" })
@@ -294,11 +297,15 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
     when(session.createNativeQuery(anyString())).thenAnswer(creation -> {
       String sql = creation.getArgument(0);
       boolean history = SFAcctProcessMonitor.RECENT_RUN_IDS_SQL.equals(sql);
-      assertTrue(history || SFAcctProcessMonitor.RUN_IN_PROGRESS_SQL.equals(sql),
+      assertTrue(history || SFAcctProcessMonitor.RUN_IN_PROGRESS_SQL.equals(sql)
+          || SFAcctProcessMonitor.LAST_SWEEP_SQL.equals(sql),
           "Unexpected native query: " + sql);
       Map<String, Object> params = new HashMap<>();
       nativeParams.put(sql, params);
       return mock(NativeQuery.class, call -> {
+        if ("uniqueResult".equals(call.getMethod().getName())) {
+          return lastSweep;
+        }
         if ("list".equals(call.getMethod().getName())) {
           callLog.add(history ? EVENT_HISTORY_READ : EVENT_IN_PROGRESS_PROBE);
           if (history) {
@@ -705,6 +712,51 @@ class SFAcctProcessMonitorTest extends BaseWebhookTest {
     assertTrue(fence > 0, sql);
     assertFalse(sql.substring(0, fence).contains("status = :status"), sql);
     assertTrue(sql.substring(fence).contains("status = :status"), sql);
+  }
+
+  @Test
+  @DisplayName("Nothing older than the last completed automatic run blocks the button")
+  void lastCompletedSweepReleasesOlderRunsAndOneShots() throws Exception {
+    givenClientAdminCaller();
+    lastSweep = new Date(System.currentTimeMillis() - 60_000L);
+
+    invokeTrigger();
+
+    assertEquals(lastSweep, paramsOf(SFAcctProcessMonitor.RUN_IN_PROGRESS_SQL).get("cutoff"));
+    List<String> criterions = pendingManualQueryCriterions();
+    assertTrue(criterions.contains("creationDate>" + lastSweep), "Got: " + criterions);
+  }
+
+  @Test
+  @DisplayName("Only System runs that ran to their end count: SUC or ERR, never a vetoed attempt")
+  void lastSweepCountsOnlyCompletedSystemRuns() throws Exception {
+    givenClientAdminCaller();
+
+    invoke();
+
+    String sql = SFAcctProcessMonitor.LAST_SWEEP_SQL;
+    int fence = sql.indexOf("OFFSET 0");
+    assertEquals(PROCESS_ID, paramsOf(sql).get("processId"));
+    assertTrue(sql.substring(0, fence).contains("pr.ad_client_id = '0'"), sql);
+    assertTrue(sql.substring(fence).contains("x.status IN ('SUC', 'ERR')"), sql);
+    assertTrue(sql.substring(fence).contains("x.runtime <> '00:00:00.000'"), sql);
+  }
+
+  @Test
+  @DisplayName("Timestamps carry their UTC offset, so the browser can show the user's local time")
+  void timestampsCarryTheirOffset() throws Exception {
+    givenClientAdminCaller();
+    Date start = new Date(1_800_000_000_000L);
+    ProcessRun run = run("run-1", "SUC", "Process Scheduler");
+    when(run.getStartTime()).thenReturn(start);
+    historyRows.add(run);
+
+    JSONObject result = invoke();
+
+    assertEquals(start.toInstant(),
+        OffsetDateTime.parse(result.getJSONObject("lastRun").getString("startTime")).toInstant());
+    assertEquals(start.toInstant(),
+        OffsetDateTime.parse(result.getString("nextRunTime")).toInstant());
   }
 
   @Test
