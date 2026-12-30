@@ -248,6 +248,17 @@ public class NeoCustomizedSelectorCheckTest {
     return NeoCustomizedSelectorCheck.offers(entity, FIELD, VALUE, CONTEXT);
   }
 
+  /** ETP-6987: a batch job thread has variables but no request; core numbers documents with them. */
+  @Test
+  public void theVariablesOfAThreadWithoutRequestAreKept() {
+    when(requestContext.getRequest()).thenReturn(null);
+
+    NeoCustomizedSelectorCheck.offers(entity, FIELD, VALUE, CONTEXT);
+    NeoCustomizedSelectorCheck.query(entity, FIELD, null, 10, CONTEXT);
+
+    verify(requestContext, times(2)).setVariableSecureApp(originalVars);
+  }
+
   private void assertRequestContextRestored() {
     verify(requestContext).setRequest(originalRequest);
     verify(requestContext).setVariableSecureApp(originalVars);

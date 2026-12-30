@@ -59,6 +59,8 @@ import org.openbravo.model.financialmgmt.gl.GLJournal;
  *       currency on POST and DEFAULTS.</li>
  *   <li>ETP-5793: another tenant's journal (PATCH date mirror) and accounting schema (currency) are
  *       treated as unknown.</li>
+ *   <li>ETP-6987: a date moved by a guessed period goes back to today on DEFAULTS and on an MCP
+ *       create.</li>
  * </ul>
  *
  * @covers com.etendoerp.go.schemaforge.GlJournalHeaderHandler
@@ -783,5 +785,148 @@ public class GlJournalHeaderHandlerTest {
       assertNull(h.afterHandle(defaultsContext(defaults)));
     }
     assertEquals("ORG-CUR", defaults.getString("currency"));
+  }
+
+  // ─── ETP-6987: a guessed period never moves the date away from today ─────
+
+  private static final String TODAY = "2026-12-30";
+
+  private static GlJournalHeaderHandler handlerWithToday(String today) {
+    GlJournalHeaderHandler h = spy(new GlJournalHeaderHandler());
+    doReturn(today).when(h).today(any());
+    return h;
+  }
+
+  private static JSONObject guessedDefaults(String date) throws Exception {
+    return new JSONObject().put("accountingDate", date).put("period", "PERIOD-1")
+        .put("period$_identifier", "Jan-26");
+  }
+
+  /** Runs the DEFAULTS post-hook in a session with no accounting schema (no currency found). */
+  private static void runDefaultsHook(GlJournalHeaderHandler h, JSONObject defaults,
+      java.util.Map<String, String> queryParams) throws Exception {
+    NeoContext ctx = NeoContext.builder()
+        .endpointType(NeoEndpointType.DEFAULTS)
+        .httpMethod("GET")
+        .queryParams(queryParams)
+        .previousResult(NeoResponse.ok(new JSONObject().put("defaults", defaults)))
+        .build();
+    VariablesSecureApp vars = new VariablesSecureApp("u", "c", "o", "r", "en_US");
+    try (MockedStatic<NeoDefaultsService> neoMock = mockStatic(NeoDefaultsService.class)) {
+      neoMock.when(() -> NeoDefaultsService.buildVariablesSecureApp(any())).thenReturn(vars);
+      assertNull(h.afterHandle(ctx));
+    }
+  }
+
+  @Test
+  public void defaultsMovedByAGuessedPeriodGoBackToTodayWithoutThePeriod() throws Exception {
+    JSONObject defaults = guessedDefaults("2026-01-31");
+    runDefaultsHook(handlerWithToday(TODAY), defaults, null);
+    assertEquals(TODAY, defaults.getString("accountingDate"));
+    assertFalse(defaults.has("period"));
+    assertFalse(defaults.has("period$_identifier"));
+  }
+
+  @Test
+  public void defaultsDatedTodayKeepTheirPeriod() throws Exception {
+    JSONObject defaults = guessedDefaults(TODAY);
+    runDefaultsHook(handlerWithToday(TODAY), defaults, java.util.Map.of());
+    assertEquals(TODAY, defaults.getString("accountingDate"));
+    assertEquals("PERIOD-1", defaults.getString("period"));
+    assertEquals("Jan-26", defaults.getString("period$_identifier"));
+  }
+
+  @Test
+  public void defaultsOfACallerSentDateOrPeriodAreUntouched() throws Exception {
+    for (String sent : java.util.List.of("accountingDate", "period")) {
+      JSONObject defaults = guessedDefaults("2026-01-31");
+      runDefaultsHook(handlerWithToday(TODAY), defaults, java.util.Map.of(sent, "x"));
+      assertEquals(sent, "2026-01-31", defaults.getString("accountingDate"));
+      assertEquals(sent, "PERIOD-1", defaults.getString("period"));
+    }
+  }
+
+  /** A CRUD write; {@code sent} is the MCP's client-provided field set, null on REST. */
+  private static JSONObject runWriteHook(GlJournalHeaderHandler h, String method,
+      java.util.Set<String> sent) throws Exception {
+    JSONObject body = new JSONObject()
+        .put("multigeneralLedger", "Y") // skip the schema/currency injection (needs a session)
+        .put("accountingDate", "2026-01-31");
+    NeoContext ctx = crudContext(method, body);
+    if (sent != null) {
+      ctx.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS, sent);
+    }
+    assertNull(h.handle(ctx));
+    return body;
+  }
+
+  @Test
+  public void mcpCreateWithoutDateOrPeriodIsDatedToday() throws Exception {
+    JSONObject body = runWriteHook(handlerWithToday(TODAY), "POST",
+        java.util.Set.of("description"));
+    assertEquals(TODAY, body.getString("accountingDate"));
+    assertEquals(TODAY, body.getString("documentDate"));
+  }
+
+  @Test
+  public void mcpCreateKeepsTheDateWhenTheCallerSentTheDateOrThePeriod() throws Exception {
+    for (String sent : java.util.List.of("accountingDate", "period")) {
+      JSONObject body = runWriteHook(handlerWithToday(TODAY), "POST", java.util.Set.of(sent));
+      assertEquals(sent, "2026-01-31", body.getString("accountingDate"));
+    }
+  }
+
+  @Test
+  public void restCreateAndMcpPatchKeepTheDate() throws Exception {
+    assertEquals("2026-01-31",
+        runWriteHook(handlerWithToday(TODAY), "POST", null).getString("accountingDate"));
+    assertEquals("2026-01-31", runWriteHook(handlerWithToday(TODAY), "PATCH",
+        java.util.Set.of()).getString("accountingDate"));
+  }
+
+  /** Both defaults are today's: the one sent alone must be able to replace the other. */
+  @Test
+  public void theDateOrPeriodSentAloneLeavesTheOtherToTheCallout() throws Exception {
+    assertEquals(java.util.Set.of("period"), fallbacksAfterCreate("POST", "accountingDate"));
+    assertEquals(java.util.Set.of("accountingDate"), fallbacksAfterCreate("POST", "period"));
+    assertEquals(java.util.Set.of(), fallbacksAfterCreate("POST", "accountingDate", "period"));
+    assertEquals(java.util.Set.of(), fallbacksAfterCreate("POST", "description"));
+    assertEquals(java.util.Set.of(), fallbacksAfterCreate("PATCH", "accountingDate"));
+  }
+
+  @Test
+  public void aDateMovedByTheCalloutIsMirroredBeforeTheCreateIsSaved() throws Exception {
+    for (String method : java.util.List.of("POST", "PATCH")) {
+      JSONObject body = new JSONObject().put("accountingDate", "2026-11-30")
+          .put("documentDate", TODAY);
+      new GlJournalHeaderHandler().completeFilteredWrite(crudContext(method, body), body);
+      assertEquals(method, "POST".equals(method) ? "2026-11-30" : TODAY,
+          body.getString("documentDate"));
+    }
+  }
+
+  private static java.util.Set<String> fallbacksAfterCreate(String method, String... sent)
+      throws Exception {
+    JSONObject body = new JSONObject().put("multigeneralLedger", "Y");
+    for (String field : sent) {
+      body.put(field, "2026-11-10");
+    }
+    NeoContext ctx = crudContext(method, body);
+    assertNull(handlerWithToday(TODAY).handle(ctx));
+    return ctx.getFallbackDefaults();
+  }
+
+  @Test
+  public void anUnavailableTodayChangesNothing() throws Exception {
+    GlJournalHeaderHandler failing = spy(new GlJournalHeaderHandler());
+    org.mockito.Mockito.doThrow(new RuntimeException("no session")).when(failing).today(any());
+    for (GlJournalHeaderHandler h : java.util.List.of(handlerWithToday(null), failing)) {
+      JSONObject defaults = guessedDefaults("2026-01-31");
+      runDefaultsHook(h, defaults, null);
+      assertEquals("2026-01-31", defaults.getString("accountingDate"));
+      assertEquals("PERIOD-1", defaults.getString("period"));
+      assertEquals("2026-01-31",
+          runWriteHook(h, "POST", java.util.Set.of()).getString("accountingDate"));
+    }
   }
 }

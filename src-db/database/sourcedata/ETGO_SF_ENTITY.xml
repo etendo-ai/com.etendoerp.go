@@ -4402,7 +4402,7 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--C439DB1E3B314678A363E9118CAF00D9-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--C439DB1E3B314678A363E9118CAF00D9-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
 <!--C439DB1E3B314678A363E9118CAF00D9-->  <SEQNO><![CDATA[20]]></SEQNO>
-<!--C439DB1E3B314678A363E9118CAF00D9-->  <AGENT_PROMPT><![CDATA[A journal line has no description of its own, as in the app: write the note in the journal header's description (gLJournal.description), which covers the whole entry.]]></AGENT_PROMPT>
+<!--C439DB1E3B314678A363E9118CAF00D9-->  <AGENT_PROMPT><![CDATA[A journal line has no description of its own, as in the app: write the note in the journal header's description (gLJournal.description), which covers the whole entry. Send the account and one amount, debit or credit; the other is stored as 0.]]></AGENT_PROMPT>
 <!--C439DB1E3B314678A363E9118CAF00D9--></ETGO_SF_ENTITY>
 
 <!--C4AE262E225D42649E4BD5E60A4BD303--><ETGO_SF_ENTITY>
@@ -5287,7 +5287,6 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--E4339B7BBA754B44B491E48440CC9741-->  <ISPUT><![CDATA[Y]]></ISPUT>
 <!--E4339B7BBA754B44B491E48440CC9741-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--E4339B7BBA754B44B491E48440CC9741-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
-<!--E4339B7BBA754B44B491E48440CC9741-->  <JAVA_QUALIFIER><![CDATA[glJournalHeaderHandler]]></JAVA_QUALIFIER>
 <!--E4339B7BBA754B44B491E48440CC9741-->  <SEQNO><![CDATA[10]]></SEQNO>
 <!--E4339B7BBA754B44B491E48440CC9741-->  <MCP_CONFIG><![CDATA[{"actions":{"hidden":["posted"],"reason":"The posted button is a blind post/unpost toggle; book the journal with this entity's post action (after documentAction CO) and remove its accounting entries with its unpost action, which state their preconditions. The posted field itself stays readable"}}]]></MCP_CONFIG>
 <!--E4339B7BBA754B44B491E48440CC9741--></ETGO_SF_ENTITY>

@@ -25,9 +25,12 @@ import static com.etendoerp.go.schemaforge.NeoPrintableCommons.orNull;
 import static com.etendoerp.go.schemaforge.NeoPrintableCommons.truthy;
 import static com.etendoerp.go.schemaforge.NeoPrintableCommons.value;
 
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
 /**
@@ -47,7 +50,8 @@ import org.codehaus.jettison.json.JSONObject;
  * renamed in or recomputed by {@code buildOrderData} — or by {@code computeDocumentTotals}, whose
  * discount arithmetic is inlined in {@link #discountTotals} — MUST be mirrored here by hand. The
  * parity fixture shared with {@code printableSources.vitest.js} pins it
- * ({@code PrintableDataTest}).</p>
+ * ({@code PrintableDataTest}). A document can add server-only keys through
+ * {@link #addFiscalData}.</p>
  */
 public abstract class OrderPrintableData implements NeoPrintableDataBuilder.WithExchangeRate {
 
@@ -64,7 +68,8 @@ public abstract class OrderPrintableData implements NeoPrintableDataBuilder.With
   @Override
   public JSONObject build(String recordId, boolean showExchangeRate) throws PrintableDataException {
     String spec = document();
-    JSONObject header = NeoPrintableReads.readRecord(spec, headerEntity(), recordId);
+    JSONObject header = NeoPrintableReads.readRecord(spec, headerEntity(), recordId,
+        headerParams());
     if (header == null) {
       throw new PrintableDataException("The order could not be read");
     }
@@ -73,6 +78,7 @@ public abstract class OrderPrintableData implements NeoPrintableDataBuilder.With
     JSONObject session = sessionResponse.getHttpStatus() < 400 ? sessionResponse.getBody() : null;
     try {
       JSONObject data = build(header, linesRaw, session);
+      addFiscalData(data, header, recordId);
       if (showExchangeRate) {
         NeoPrintableCommons.applyExchangeRate(data, header, session);
       }
@@ -80,6 +86,23 @@ public abstract class OrderPrintableData implements NeoPrintableDataBuilder.With
     } catch (Exception e) {
       throw new PrintableDataException("The order data could not be built", e);
     }
+  }
+
+  /** The extra query parameters of the header read; none unless a document needs more. */
+  Map<String, String> headerParams() {
+    return Collections.emptyMap();
+  }
+
+  /**
+   * Adds the document's server-only keys to the built data; none unless a document prints them.
+   *
+   * @param data     what {@link #build(JSONObject, JSONArray, JSONObject)} returned
+   * @param header   the header read with {@link #headerParams()}
+   * @param recordId the order's id
+   * @throws JSONException when the data cannot be written
+   */
+  void addFiscalData(JSONObject data, JSONObject header, String recordId) throws JSONException {
+    // Nothing by default: the data stays what buildOrderData returns.
   }
 
   /**

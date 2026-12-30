@@ -24,6 +24,7 @@ import javax.servlet.http.HttpServletRequest;
 import org.apache.commons.lang3.StringUtils;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.base.exception.OBException;
 import org.openbravo.base.secureApp.VariablesSecureApp;
 import org.openbravo.client.kernel.RequestContext;
 import org.openbravo.dal.core.OBContext;
@@ -89,8 +90,7 @@ public final class NeoCustomizedSelectorCheck {
     }
     RequestContext requestContext = RequestContext.get();
     HttpServletRequest previousRequest = requestContext.getRequest();
-    VariablesSecureApp previousVars = previousRequest == null ? null
-        : requestContext.getVariablesSecureApp();
+    VariablesSecureApp previousVars = currentVars(requestContext);
     try {
       return readPages(requestContext, sfEntity, fieldName, valueId, context);
     } finally {
@@ -123,8 +123,7 @@ public final class NeoCustomizedSelectorCheck {
     }
     RequestContext requestContext = RequestContext.get();
     HttpServletRequest previousRequest = requestContext.getRequest();
-    VariablesSecureApp previousVars = previousRequest == null ? null
-        : requestContext.getVariablesSecureApp();
+    VariablesSecureApp previousVars = currentVars(requestContext);
     try {
       Map<String, String> params = pageParams(context, 0);
       params.put(PARAM_LIMIT, String.valueOf(limit));
@@ -138,6 +137,15 @@ public final class NeoCustomizedSelectorCheck {
       if (previousVars != null) {
         requestContext.setVariableSecureApp(previousVars);
       }
+    }
+  }
+
+  /** The caller's variables. A batch job thread has them without a request (ETP-6987). */
+  private static VariablesSecureApp currentVars(RequestContext requestContext) {
+    try {
+      return requestContext.getVariablesSecureApp();
+    } catch (OBException e) {
+      return null; // neither a request nor variables: nothing to restore
     }
   }
 

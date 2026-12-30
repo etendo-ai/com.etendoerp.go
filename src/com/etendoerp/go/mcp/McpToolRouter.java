@@ -1013,17 +1013,9 @@ public class McpToolRouter {
     // Validate mandatory fields before insert — return structured error matching etendo_schema contract
     JSONArray missingFields = McpWriteRequestSupport.validateMandatoryFields(filteredBody, adTab, dalEntity, SYSTEM_COLUMNS, SELECTOR_REFS, sfEntity, log);
     if (missingFields.length() > 0) {
-      McpSchemaResponseHints.localizeLabels(missingFields, adTab, NeoLanguage.currentCode());
       // IMP-5: stable machine-detectable code + status so the agent can distinguish an
-      // "invalid write" from a "server error"; the human text moves to `detail`, and the
-      // existing `missingFields`/`hint` guidance is preserved.
-      JSONObject errorObj = new JSONObject();
-      errorObj.put(McpConstants.KEY_STATUS, McpConstants.STATUS_UNPROCESSABLE);
-      errorObj.put(McpConstants.KEY_ERROR, McpConstants.ERROR_VALIDATION);
-      errorObj.put(McpConstants.KEY_DETAIL, "Missing required fields that could not be auto-resolved");
-      errorObj.put("missingFields", missingFields);
-      errorObj.put("hint", "Provide these fields in the request, or use etendo_selectors to find valid values for foreignKey fields");
-      errorObj.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);
+      // "invalid write" from a "server error".
+      JSONObject errorObj = McpCallerRequiredFields.buildMissingFieldsError(missingFields, adTab);
       // ETP-6284: one missing field whose selector the entity serves itself is named, with the
       // values on offer, as the entity's own refusal names it (structural, no entity named).
       McpRefusalOptions.attachCustomizedOptions(errorObj, sfEntity, filteredBody,
@@ -2137,6 +2129,14 @@ public class McpToolRouter {
       JSONObject gateError = e.toEnvelope();
       gateError.put(McpConstants.KEY_TOOL, TOOL_NEO_BATCH);
       return McpBatchEnvelope.toMcpBatchPreflightFailure(gateError, op.index(), op.opId());
+    }
+
+    // ETP-6988: the shared create reports an omitted AD-mandatory field by name, but not one only
+    // MCP_CONFIG states the caller must send; etendo_create refuses it, so a batch does too.
+    JSONObject requiredError = McpCallerRequiredFields.rejectMissing(body, adTab,
+        dalEntity, SELECTOR_REFS, sfEntity);
+    if (requiredError != null) {
+      return McpBatchEnvelope.toMcpBatchPreflightFailure(requiredError, op.index(), op.opId());
     }
 
     // This runs before any defaults pass has touched the body, so here a present uOM really is

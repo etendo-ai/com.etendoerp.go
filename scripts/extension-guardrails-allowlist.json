@@ -24,7 +24,6 @@
     "FinancialAccountAccountingHandler",
     "FinancialAccountTransactionsHandler",
     "GeneralLedgerReportHandler",
-    "GlJournalHeaderHandler",
     "GoodsMovementLineHandler",
     "GoodsMovementsHeaderHandler",
     "GoodsReceiptLineHandler",

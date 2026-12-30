@@ -1577,4 +1577,25 @@ class McpConfigSourcedataTest {
     assertTrue(McpFieldsSection.validate(fields).isEmpty(),
         String.valueOf(McpFieldsSection.validate(fields)));
   }
+
+  /**
+   * ETP-6988: a journal line needs an account (a database check over a nullable column) and only
+   * one of the two amounts, although AD declares both mandatory.
+   */
+  @Test
+  @DisplayName("gLJournalLine asks for the account and for neither amount, with a reason")
+  void manualJournalLineCallerRequirements() throws IOException, JSONException {
+    Map<String, Boolean> expected = Map.of(
+        "F93490A07A264F0D99F5B3FD60A7770B", true, // accountingCombination
+        "B0DD31F200904C0E9D005ACF4CDA2E26", false, // foreignCurrencyDebit
+        "1768572F1A984AADB5CAA8D2B8D82639", false); // foreignCurrencyCredit
+    for (Map.Entry<String, Boolean> e : expected.entrySet()) {
+      JSONObject fields = fieldPayloadOf(e.getKey()).getJSONObject(McpFieldsSection.NAME);
+
+      assertEquals(e.getValue(), fields.getBoolean("userRequired"), e.getKey());
+      assertFalse(fields.getString("reason").isBlank(), e.getKey());
+      assertTrue(McpFieldsSection.validate(fields).isEmpty(),
+          String.valueOf(McpFieldsSection.validate(fields)));
+    }
+  }
 }
