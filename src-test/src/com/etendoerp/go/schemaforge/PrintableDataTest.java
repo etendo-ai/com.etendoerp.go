@@ -550,6 +550,39 @@ class PrintableDataTest {
     }
   }
 
+  @Test
+  @DisplayName("a draft's pending total discount is applied to net and tax rows; a completed document is left as is")
+  void totalDiscountNotYetApplied() throws Exception {
+    // Columns: net, grand total as read, percentage, discount row, two stored tax amounts,
+    // expected net, expected discount row, expected printed amounts (none: aggregated fallback).
+    double[][] cases = {
+        // draft: the read discounted only the grand total
+        { 960, 915.84, 10, -96, 201.60, -144.00, 864, -96, 181.44, -129.60 },
+        // completed: stored amounts already discounted, never twice
+        { 864, 915.84, 10, -96, 181.44, -129.60, 864, -96, 181.44, -129.60 },
+        // draft where rounding each row leaves a cent: it lands in the subtotal
+        { 247, 235.64, 10, -24.70, 51.87, -37.05, 222.31, -24.69, 46.68, -33.35 },
+        // rows that do not add up in any state still fall back
+        { 960, 900, 10, -96, 201.60, -144.00, 960, -96 },
+    };
+    for (double[] c : cases) {
+      JSONObject data = new JSONObject().put("netAmount", c[0]).put("grandTotal", c[1])
+          .put("etgoTotalDiscount", c[2]).put("totalDiscountAmt", c[3]);
+      NeoPrintableTaxes.putInto(data, new JSONObject(), new NeoPrintableTaxes.Breakdown(List.of(
+          tax("IVA 21%", "IVA Normal", "21", "1", String.valueOf(c[4]), false, false),
+          tax("Ret 15%", "IVA Normal", "-15", "1", String.valueOf(c[5]), true, false)), 2));
+
+      String label = java.util.Arrays.toString(c);
+      assertEquals(c[6], data.getDouble("netAmount"), 1e-9, label);
+      assertEquals(c[7], data.getDouble("totalDiscountAmt"), 1e-9, label);
+      JSONArray rows = data.getJSONArray("taxRows");
+      assertEquals(c.length - 8, rows.length(), label);
+      for (int i = 0; i < rows.length(); i++) {
+        assertEquals(c[8 + i], rows.getJSONObject(i).getDouble("amount"), 1e-9, label);
+      }
+    }
+  }
+
   private static org.mockito.MockedStatic<NeoPrintableTaxes> mockTaxRead() {
     return org.mockito.Mockito.mockStatic(NeoPrintableTaxes.class,
         invocation -> "read".equals(invocation.getMethod().getName()) ? NO_TAXES

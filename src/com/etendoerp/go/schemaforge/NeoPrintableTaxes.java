@@ -53,6 +53,12 @@ import org.openbravo.service.json.JsonConstants;
  * array of {@code {name, rate, hasRate, isWithholding, isSurcharge, amount}}. The template writes
  * the translated word for a withholding or a surcharge. An empty array makes it print the single
  * aggregated tax row instead.</p>
+ *
+ * <p><b>A draft's total discount.</b> The header read already discounts {@code grandTotalAmount}
+ * ({@code AbstractInvoiceHeaderHandler#applyTotalDiscountToRecord},
+ * {@code OrderDraftTotalDiscount}), while the net amount and the stored tax rows are discounted
+ * only on Complete ({@link TotalDiscountService}). {@link #putInto} recognises that state from the
+ * amounts alone and discounts them for printing, see {@link #applyPendingDiscount}.</p>
  */
 final class NeoPrintableTaxes {
 
@@ -97,6 +103,41 @@ final class NeoPrintableTaxes {
     /** A zero row is printed only for a real 0 % or exempt tax: rate 0 with a taxable base. */
     private boolean isLeftover() {
       return amount.signum() == 0 && (rate.signum() != 0 || base.signum() == 0);
+    }
+
+    /** This row with its amount multiplied by {@code factor} and rounded. */
+    private Entry discounted(BigDecimal factor, int precision) {
+      return new Entry(name, categoryName, rate, base,
+          amount.multiply(factor).setScale(precision, RoundingMode.HALF_UP), withholding,
+          surcharge);
+    }
+
+    /** The label parts of the row, without its amount. */
+    private JSONObject describe() throws JSONException {
+      String family = StringUtils.substringBefore(StringUtils.trimToEmpty(categoryName), " ");
+      String label = null;
+      BigDecimal printedRate = rate;
+      if (withholding) {
+        printedRate = rate.abs();
+      } else if (!surcharge) {
+        if (TAX_FAMILIES.contains(family)) {
+          label = family;
+        } else {
+          label = name;
+          printedRate = null;
+        }
+      }
+      JSONObject row = new JSONObject();
+      row.put("name", label == null ? JSONObject.NULL : label);
+      row.put("rate", printedRate == null ? JSONObject.NULL : json(printedRate.doubleValue()));
+      row.put("hasRate", printedRate != null);
+      row.put("isWithholding", withholding);
+      row.put("isSurcharge", !withholding && surcharge);
+      return row;
+    }
+
+    private static BigDecimal orZero(BigDecimal value) {
+      return value == null ? BigDecimal.ZERO : value;
     }
   }
 
@@ -151,9 +192,11 @@ final class NeoPrintableTaxes {
   }
 
   /**
-   * Adds {@code customerTaxId} and {@code taxRows} to a printable's data.
+   * Adds {@code customerTaxId} and {@code taxRows} to a printable's data. On a draft with a total
+   * discount it also rewrites {@code netAmount}, {@code taxAmount} and {@code totalDiscountAmt}.
    *
-   * @param data   the data, already carrying {@code grandTotal} and {@code netAmount}
+   * @param data   the data, already carrying {@code grandTotal}, {@code netAmount} and the
+   *               {@code etgoTotalDiscount} percentage
    * @param header the document header, read with {@link #PARTNER_TAX_ID_PROPERTY}
    * @param taxes  the document's tax rows
    * @throws JSONException when the data cannot be written
@@ -161,8 +204,59 @@ final class NeoPrintableTaxes {
   static void putInto(JSONObject data, JSONObject header, Breakdown taxes) throws JSONException {
     String taxId = StringUtils.trimToNull(text(value(header, PARTNER_TAX_ID_FIELD)));
     data.put("customerTaxId", taxId == null ? JSONObject.NULL : taxId);
-    data.put("taxRows", rows(taxes,
+    Breakdown printed = applyPendingDiscount(data, taxes);
+    data.put("taxRows", rows(printed,
         number(value(data, "grandTotal")) - number(value(data, "netAmount"))));
+  }
+
+  /**
+   * Discounts the amounts of a draft whose total discount is not materialized yet. That state is
+   * exactly: a discount percentage, net plus tax rows that are not the grand total, and a grand
+   * total equal to that sum discounted the way the header read does it
+   * ({@link NeoHandlerUtils#roundHalfUp} on the total). A completed document's net plus tax rows is
+   * its grand total, so it is never discounted again.
+   *
+   * <p>Each tax row is discounted and rounded to the currency precision. The grand total stays the
+   * one the screen shows, and the net amount is the grand total minus the rows, so a rounding cent
+   * lands in the subtotal and every printed column adds up.</p>
+   *
+   * @return the rows to print; {@code taxes} itself when nothing is pending
+   */
+  private static Breakdown applyPendingDiscount(JSONObject data, Breakdown taxes)
+      throws JSONException {
+    double pct = number(value(data, "etgoTotalDiscount"));
+    double net = number(value(data, "netAmount"));
+    double grand = number(value(data, "grandTotal"));
+    if (!(pct > 0) || !Double.isFinite(net) || !Double.isFinite(grand)) {
+      return taxes;
+    }
+    BigDecimal undiscounted = BigDecimal.valueOf(net).add(sumOf(taxes.entries));
+    BigDecimal factor = BigDecimal.ONE.subtract(BigDecimal.valueOf(pct).movePointLeft(2));
+    double asRead = NeoHandlerUtils.roundHalfUp(
+        undiscounted.doubleValue() * (1.0 - pct / 100.0));
+    if (reconciles(undiscounted, grand, taxes.precision) || Double.compare(asRead, grand) != 0) {
+      return taxes;
+    }
+    List<Entry> entries = new ArrayList<>();
+    for (Entry entry : taxes.entries) {
+      entries.add(entry.discounted(factor, taxes.precision));
+    }
+    BigDecimal printedNet = BigDecimal.valueOf(grand).subtract(sumOf(entries));
+    data.put("netAmount", json(printedNet.doubleValue()));
+    data.put("taxAmount", json(sumOf(entries).doubleValue()));
+    if (value(data, "totalDiscountAmt") != null) {
+      data.put("totalDiscountAmt",
+          json(printedNet.subtract(BigDecimal.valueOf(net)).doubleValue()));
+    }
+    return new Breakdown(entries, taxes.precision);
+  }
+
+  private static BigDecimal sumOf(List<Entry> entries) {
+    BigDecimal sum = BigDecimal.ZERO;
+    for (Entry entry : entries) {
+      sum = sum.add(entry.amount);
+    }
+    return sum;
   }
 
   /**
@@ -177,21 +271,19 @@ final class NeoPrintableTaxes {
   static JSONArray rows(Breakdown taxes, double taxAmount) throws JSONException {
     Map<String, JSONObject> merged = new LinkedHashMap<>();
     Map<String, BigDecimal> amounts = new LinkedHashMap<>();
-    BigDecimal sum = BigDecimal.ZERO;
     for (Entry entry : taxes.entries) {
       if (entry.isLeftover()) {
         continue;
       }
-      JSONObject row = describe(entry);
+      JSONObject row = entry.describe();
       String key = row.toString();
       merged.putIfAbsent(key, row);
       amounts.merge(key, entry.amount, BigDecimal::add);
-      sum = sum.add(entry.amount);
     }
     if (merged.isEmpty()) {
       return new JSONArray();
     }
-    if (!reconciles(sum, taxAmount, taxes.precision)) {
+    if (!reconciles(sumOf(taxes.entries), taxAmount, taxes.precision)) {
       log.warn("Printable tax rows do not add up to the document taxes; printing one tax row");
       return new JSONArray();
     }
@@ -208,33 +300,5 @@ final class NeoPrintableTaxes {
   private static boolean reconciles(BigDecimal sum, double taxAmount, int precision) {
     return Double.isFinite(taxAmount) && sum.setScale(precision, RoundingMode.HALF_UP)
         .compareTo(BigDecimal.valueOf(taxAmount).setScale(precision, RoundingMode.HALF_UP)) == 0;
-  }
-
-  /** The label parts of a row, without its amount. */
-  private static JSONObject describe(Entry entry) throws JSONException {
-    String family = StringUtils.substringBefore(StringUtils.trimToEmpty(entry.categoryName), " ");
-    String name = null;
-    BigDecimal rate = entry.rate;
-    if (entry.withholding) {
-      rate = rate.abs();
-    } else if (!entry.surcharge) {
-      if (TAX_FAMILIES.contains(family)) {
-        name = family;
-      } else {
-        name = entry.name;
-        rate = null;
-      }
-    }
-    JSONObject row = new JSONObject();
-    row.put("name", name == null ? JSONObject.NULL : name);
-    row.put("rate", rate == null ? JSONObject.NULL : json(rate.doubleValue()));
-    row.put("hasRate", rate != null);
-    row.put("isWithholding", entry.withholding);
-    row.put("isSurcharge", !entry.withholding && entry.surcharge);
-    return row;
-  }
-
-  private static BigDecimal orZero(BigDecimal amount) {
-    return amount == null ? BigDecimal.ZERO : amount;
   }
 }
