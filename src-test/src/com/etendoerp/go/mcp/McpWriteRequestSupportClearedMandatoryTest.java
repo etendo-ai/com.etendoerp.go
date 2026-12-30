@@ -61,6 +61,7 @@ import com.etendoerp.go.schemaforge.selector.policy.NeoSelectorPolicy;
  * ({@code MCP_CONFIG.fields.userRequired}), on create, batch and update.
  *
  * @covers com.etendoerp.go.mcp.McpWriteRequestSupport
+ * @covers com.etendoerp.go.mcp.McpCallerRequiredFields
  * @covers com.etendoerp.go.mcp.McpToolRouter
  * @covers com.etendoerp.go.mcp.McpRefusalOptions
  */
@@ -374,7 +375,7 @@ class McpWriteRequestSupportClearedMandatoryTest {
   }
 
   private JSONObject rejectMissing(JSONObject body) throws Exception {
-    return McpWriteRequestSupport.rejectMissingCallerRequired(body, adTab, entity,
+    return McpCallerRequiredFields.rejectMissing(body, adTab, entity,
         new HashSet<>(), sfEntity);
   }
 
@@ -402,9 +403,9 @@ class McpWriteRequestSupportClearedMandatoryTest {
     String body = McpSourceScanner.stripComments(
         McpSourceScanner.methodBody(McpSourceScanner.read(ROUTER), "preprocessBatchOperation"));
     int gates = body.indexOf("applyWriteGatesToDalBody(");
-    int check = body.indexOf("rejectMissingCallerRequired(");
+    int check = body.indexOf("McpCallerRequiredFields.rejectMissing(");
     assertTrue(gates >= 0 && check > gates,
-        "expected applyWriteGatesToDalBody < rejectMissingCallerRequired");
+        "expected applyWriteGatesToDalBody < McpCallerRequiredFields.rejectMissing");
     assertTrue(body.substring(check).contains("toMcpBatchPreflightFailure(requiredError"),
         "the refusal must fail the batch");
   }

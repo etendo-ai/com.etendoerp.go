@@ -7885,7 +7885,7 @@ metadata.
   no write-side check is relaxed. `true` is also **enforced** on MCP writes (ETP-6988): `etendo_create`,
   `etendo_batch` and an `etendo_update` that clears the field answer 422 with the field in
   `missingFields`, even when AD leaves the column optional
-  (`McpWriteRequestSupport.addCallerRequiredGaps`). Use it for a rule that lives in a database check:
+  (`McpCallerRequiredFields.addGaps`). Use it for a rule that lives in a database check:
   `manual-journals/gLJournalLine.accountingCombination` (nullable in AD, required by
   `gl_journalline_mgl_glj_check`). Its `foreignCurrencyDebit` / `foreignCurrencyCredit` carry `false`: a
   line has one amount and the server stores 0 in the other. `etendo_create` checks after the defaults, so a

@@ -1015,7 +1015,7 @@ public class McpToolRouter {
     if (missingFields.length() > 0) {
       // IMP-5: stable machine-detectable code + status so the agent can distinguish an
       // "invalid write" from a "server error".
-      JSONObject errorObj = McpWriteRequestSupport.buildMissingFieldsError(missingFields, adTab);
+      JSONObject errorObj = McpCallerRequiredFields.buildMissingFieldsError(missingFields, adTab);
       // ETP-6284: one missing field whose selector the entity serves itself is named, with the
       // values on offer, as the entity's own refusal names it (structural, no entity named).
       McpRefusalOptions.attachCustomizedOptions(errorObj, sfEntity, filteredBody,
@@ -2133,7 +2133,7 @@ public class McpToolRouter {
 
     // ETP-6988: the shared create reports an omitted AD-mandatory field by name, but not one only
     // MCP_CONFIG states the caller must send; etendo_create refuses it, so a batch does too.
-    JSONObject requiredError = McpWriteRequestSupport.rejectMissingCallerRequired(body, adTab,
+    JSONObject requiredError = McpCallerRequiredFields.rejectMissing(body, adTab,
         dalEntity, SELECTOR_REFS, sfEntity);
     if (requiredError != null) {
       return McpBatchEnvelope.toMcpBatchPreflightFailure(requiredError, op.index(), op.opId());
