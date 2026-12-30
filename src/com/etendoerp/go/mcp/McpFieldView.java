@@ -203,7 +203,8 @@ final class McpFieldView {
 
   /**
    * @return whether the field is editable and its override states {@code userRequired:true}: the
-   *         caller must send it although AD has a default for it (ETP-6110)
+   *         caller must send it although AD has a default for it (ETP-6110) or leaves it optional.
+   *         MCP writes that leave it empty are refused by name (ETP-6988)
    */
   boolean isCallerRequired() {
     return isEditable() && Boolean.TRUE.equals(userRequired);

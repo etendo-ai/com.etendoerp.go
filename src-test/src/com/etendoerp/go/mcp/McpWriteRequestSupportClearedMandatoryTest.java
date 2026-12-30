@@ -57,6 +57,9 @@ import com.etendoerp.go.schemaforge.selector.policy.NeoSelectorPolicy;
  * wiring: the check runs on the MCP update path only, after the type coercion and before the
  * entity pre-hook, and the REST CRUD and batch services never call it.
  *
+ * <p>ETP-6988: it also covers the caller-required fields AD leaves optional
+ * ({@code MCP_CONFIG.fields.userRequired}), on create, batch and update.
+ *
  * @covers com.etendoerp.go.mcp.McpWriteRequestSupport
  * @covers com.etendoerp.go.mcp.McpToolRouter
  * @covers com.etendoerp.go.mcp.McpRefusalOptions
@@ -69,6 +72,8 @@ class McpWriteRequestSupportClearedMandatoryTest {
 
   private MockedStatic<NeoSelectorPolicy> policyStatic;
   private MockedStatic<McpSchemaFieldBuilder> labelsStatic;
+  private MockedStatic<McpQuerySupport> queryStatic;
+  private Set<String> callerRequired;
   private Map<String, String[]> labels;
   private Set<String> serverResolved;
   private Tab adTab;
@@ -86,6 +91,10 @@ class McpWriteRequestSupportClearedMandatoryTest {
     labelsStatic = mockStatic(McpSchemaFieldBuilder.class);
     labelsStatic.when(() -> McpSchemaFieldBuilder.loadFieldLabels(any(), any()))
         .thenAnswer(inv -> labels);
+    callerRequired = new HashSet<>();
+    queryStatic = mockStatic(McpQuerySupport.class);
+    queryStatic.when(() -> McpQuerySupport.propertyNames(any(), any(), any()))
+        .thenAnswer(inv -> callerRequired);
     adTab = mock(Tab.class);
     Table table = mock(Table.class);
     when(adTab.getTable()).thenReturn(table);
@@ -96,6 +105,7 @@ class McpWriteRequestSupportClearedMandatoryTest {
 
   @AfterEach
   void tearDown() {
+    queryStatic.close();
     labelsStatic.close();
     policyStatic.close();
   }
@@ -112,6 +122,7 @@ class McpWriteRequestSupportClearedMandatoryTest {
     Property property = mock(Property.class);
     when(property.getName()).thenReturn(prop);
     when(entity.getPropertyByColumnName(dbName)).thenReturn(property);
+    when(entity.getPropertyByColumnName(dbName, false)).thenReturn(property);
   }
 
   private JSONObject reject(JSONObject body, Set<String> systemColumns) throws Exception {
@@ -291,6 +302,111 @@ class McpWriteRequestSupportClearedMandatoryTest {
         ResourceBundleReader.english("ETGO_RequiredFieldsCleared").replace("{0}", "%0"));
     assertTrue(xml.contains("<![CDATA[" + ResourceBundleReader.english(
         "ETGO_RequiredFieldsClearedHint") + "]]>"));
+  }
+
+  // ── ETP-6988: caller-required fields AD leaves optional ──────────────────
+
+  private JSONArray validate(JSONObject body, SFEntity entityConfig) {
+    return McpWriteRequestSupport.validateMandatoryFields(body, adTab, entity, new HashSet<>(),
+        new HashSet<>(), entityConfig,
+        mock(org.apache.logging.log4j.Logger.class));
+  }
+
+  @SuppressWarnings("unchecked")
+  @Test
+  @DisplayName("create names a caller-required nullable field that has no value")
+  void createNamesAMissingCallerRequiredField() throws Exception {
+    column("AccX", "accX", false, true, "Acc X");
+    column("NoteX", "noteX", false, true, "Note X");
+    callerRequired.add("accX");
+
+    JSONArray missing = validate(new JSONObject(), sfEntity);
+
+    assertEquals(1, missing.length());
+    assertEquals("accX", missing.getJSONObject(0).getString("name"));
+    assertEquals("AccX", missing.getJSONObject(0).getString("column"));
+    org.mockito.ArgumentCaptor<java.util.function.Predicate<McpFieldView>> accepted =
+        org.mockito.ArgumentCaptor.forClass(java.util.function.Predicate.class);
+    queryStatic.verify(() -> McpQuerySupport.propertyNames(
+        org.mockito.ArgumentMatchers.eq(sfEntity), org.mockito.ArgumentMatchers.eq(adTab),
+        accepted.capture()));
+    McpFieldView view = mock(McpFieldView.class);
+    when(view.isCallerRequired()).thenReturn(true);
+    assertTrue(accepted.getValue().test(view), "the set must be the caller-required fields");
+
+    assertEquals(0, validate(new JSONObject().put("accX", "ACC-1"), sfEntity).length());
+  }
+
+  @Test
+  @DisplayName("create reads no configuration without an entity row or without a nullable gap")
+  void createReadsTheConfigurationOnlyWhenNeeded() throws Exception {
+    column("AccX", "accX", false, true, "Acc X");
+    callerRequired.add("accX");
+
+    assertEquals(0, validate(new JSONObject(), null).length());
+    assertEquals(0, validate(new JSONObject().put("accX", "ACC-1"), sfEntity).length());
+
+    queryStatic.verifyNoInteractions();
+  }
+
+  @Test
+  @DisplayName("update refuses clearing a caller-required field, not omitting it")
+  void updateRefusesClearingACallerRequiredField() throws Exception {
+    column("AccX", "accX", false, true, "Acc X");
+    callerRequired.add("accX");
+
+    JSONObject error = reject(new JSONObject().put("accX", JSONObject.NULL));
+
+    assertNotNull(error);
+    assertEquals(422, error.getInt("status"));
+    assertEquals("accX",
+        error.getJSONArray("missingFields").getJSONObject(0).getString("name"));
+    assertNull(reject(new JSONObject().put("other", "v")));
+  }
+
+  @Test
+  @DisplayName("a mandatory text field sent blank is refused")
+  void blankStringOnMandatoryIsRefused() throws Exception {
+    column("NameX", "nameX", true, true, "Name X");
+    JSONObject error = reject(new JSONObject().put("nameX", "   "));
+    assertNotNull(error);
+    assertEquals(422, error.getInt("status"));
+  }
+
+  private JSONObject rejectMissing(JSONObject body) throws Exception {
+    return McpWriteRequestSupport.rejectMissingCallerRequired(body, adTab, entity,
+        new HashSet<>(), sfEntity);
+  }
+
+  @Test
+  @DisplayName("a batch operation omitting a caller-required field gets the 422 naming it")
+  void batchOperationMissingACallerRequiredFieldIsRefused() throws Exception {
+    column("AccX", "accX", false, true, "Acc X");
+    callerRequired.add("accX");
+    labels.put("ACCX", new String[] { "Cuenta X", "desc" });
+
+    JSONObject error = rejectMissing(new JSONObject());
+
+    assertNotNull(error);
+    assertEquals(McpConstants.STATUS_UNPROCESSABLE, error.getInt(McpConstants.KEY_STATUS));
+    assertEquals(McpConstants.ERROR_VALIDATION, error.getString(McpConstants.KEY_ERROR));
+    JSONObject item = error.getJSONArray(McpConstants.KEY_MISSING_FIELDS).getJSONObject(0);
+    assertEquals("accX", item.getString("name"));
+    assertEquals("Cuenta X", item.getString("label"));
+    assertNull(rejectMissing(new JSONObject().put("accX", "ACC-1")));
+  }
+
+  @Test
+  @DisplayName("etendo_batch runs the caller-required check after the write gates")
+  void batchRunsTheCallerRequiredCheck() {
+    String body = McpSourceScanner.stripComments(
+        McpSourceScanner.methodBody(McpSourceScanner.read(ROUTER), "preprocessBatchOperation"));
+    int gates = body.indexOf("applyWriteGatesToDalBody(");
+    int check = body.indexOf("rejectMissingCallerRequired(");
+    assertTrue(gates >= 0 && check > gates,
+        "expected applyWriteGatesToDalBody < rejectMissingCallerRequired");
+    assertTrue(body.substring(check).contains("toMcpBatchPreflightFailure(requiredError"),
+        "the refusal must fail the batch");
   }
 
   // ── wiring: MCP update only ──────────────────────────────────────────────

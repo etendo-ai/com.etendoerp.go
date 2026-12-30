@@ -1330,6 +1330,13 @@ class McpToolRouterSupportTest {
     }
 
     @Test
+    void blankStringReturnsTrue() throws Exception {
+      JSONObject body = new JSONObject();
+      body.put("name", "   ");
+      assertTrue(McpToolRouterSupport.isMandatoryValueMissing(body, "name"));
+    }
+
+    @Test
     void nonEmptyStringReturnsFalse() throws Exception {
       JSONObject body = new JSONObject();
       body.put("name", "Test");

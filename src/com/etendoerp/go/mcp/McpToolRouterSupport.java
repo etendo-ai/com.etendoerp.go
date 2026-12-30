@@ -20,6 +20,7 @@ package com.etendoerp.go.mcp;
 import java.util.Iterator;
 import java.util.List;
 
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
@@ -576,7 +577,7 @@ final class McpToolRouterSupport {
       return true;
     }
     Object value = body.opt(propName);
-    return value instanceof String && ((String) value).isEmpty();
+    return value instanceof String && StringUtils.isBlank((String) value);
   }
 
   static JSONObject buildMissingFieldInfo(Column col, String propName,

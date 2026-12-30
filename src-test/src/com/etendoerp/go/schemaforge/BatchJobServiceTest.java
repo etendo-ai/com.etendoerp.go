@@ -43,6 +43,9 @@ import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.openbravo.base.exception.OBException;
+import org.openbravo.base.secureApp.VariablesSecureApp;
+import org.openbravo.client.kernel.RequestContext;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.dal.service.OBDal;
@@ -76,7 +79,9 @@ public class BatchJobServiceTest {
   @Test
   public void realBinderRunsTheWorkerInAdminModeAndRestoresItOnUnbind() {
     BatchJobService.OBContextBinder real = new BatchJobService.OBContextBinder();
-    try (MockedStatic<OBContext> context = Mockito.mockStatic(OBContext.class)) {
+    try (MockedStatic<OBContext> context = Mockito.mockStatic(OBContext.class);
+        MockedStatic<NeoDefaultsService> defaults =
+            Mockito.mockStatic(NeoDefaultsService.class)) {
       real.bind(ALICE);
       context.verify(OBContext::setAdminMode, Mockito.times(1));
       context.verify(OBContext::restorePreviousMode, Mockito.never());
@@ -87,6 +92,33 @@ public class BatchJobServiceTest {
       // A second unbind on the same thread has nothing of its own to pop.
       real.unbind();
       context.verify(OBContext::restorePreviousMode, Mockito.times(1));
+    }
+  }
+
+  /** ETP-6987: core numbers a document with these variables and the worker has no request. */
+  @Test
+  public void realBinderPublishesTheSessionVariablesUntilUnbind() {
+    BatchJobService.OBContextBinder real = new BatchJobService.OBContextBinder();
+    VariablesSecureApp vars = new VariablesSecureApp("U1", "C1", "O1", "R1", "en_US");
+    RequestContext.clear();
+    try (MockedStatic<OBContext> context = Mockito.mockStatic(OBContext.class);
+        MockedStatic<NeoDefaultsService> defaults =
+            Mockito.mockStatic(NeoDefaultsService.class)) {
+      defaults.when(() -> NeoDefaultsService.buildVariablesSecureApp(Mockito.any()))
+          .thenReturn(vars);
+
+      real.bind(ALICE);
+      assertSame(vars, RequestContext.get().getVariablesSecureApp());
+
+      real.unbind();
+      try {
+        RequestContext.get().getVariablesSecureApp();
+        fail("the variables must not outlive the job on a pooled thread");
+      } catch (OBException expected) {
+        assertEquals("No request object set", expected.getMessage());
+      }
+    } finally {
+      RequestContext.clear();
     }
   }
 

@@ -56,6 +56,7 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.selector.policy.NeoSelectorPolicy;
 import com.etendoerp.go.schemaforge.util.NeoErrorSanitizer;
 import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
+import com.etendoerp.go.schemaforge.util.NeoLanguage;
 import com.etendoerp.go.schemaforge.util.NeoListReferenceError;
 import com.etendoerp.go.schemaforge.util.NeoValidationErrorResponseBuilder;
 
@@ -540,7 +541,77 @@ final class McpWriteRequestSupport {
         }
       }
     }
+    addCallerRequiredGaps(missing, body, adTab, dalEntity, selectorRefs, sfEntity, false);
     return missing;
+  }
+
+  /**
+   * Appends the fields AD leaves optional that {@code MCP_CONFIG.fields.userRequired:true} states
+   * the caller must send ({@link McpFieldView#isCallerRequired}) and that have no value in the body
+   * (ETP-6988). It covers a rule AD cannot express, such as a database check on a nullable column,
+   * which would otherwise fail without naming the field. AD-mandatory columns are the caller's walk.
+   *
+   * @param target       receives one item per field, shaped like the AD-mandatory ones
+   * @param onlySentKeys {@code true} on an update: a field the caller did not send keeps its value
+   */
+  private static void addCallerRequiredGaps(JSONArray target, JSONObject body, Tab adTab,
+      Entity dalEntity, Set<String> selectorRefs, SFEntity sfEntity, boolean onlySentKeys) {
+    if (sfEntity == null) {
+      return;
+    }
+    // Read only when a candidate exists, so a complete write costs no extra query.
+    Set<String> callerRequired = null;
+    for (Column col : adTab.getTable().getADColumnList()) {
+      if (!Boolean.TRUE.equals(col.isActive()) || Boolean.TRUE.equals(col.isMandatory())) {
+        continue;
+      }
+      Property prop = dalEntity.getPropertyByColumnName(col.getDBColumnName(), false);
+      if (prop == null || (onlySentKeys && !body.has(prop.getName()))
+          || !McpToolRouterSupport.isMandatoryValueMissing(body, prop.getName())) {
+        continue;
+      }
+      if (callerRequired == null) {
+        callerRequired = McpQuerySupport.propertyNames(sfEntity, adTab,
+            McpFieldView::isCallerRequired);
+      }
+      if (callerRequired.contains(prop.getName())) {
+        try {
+          target.put(McpToolRouterSupport.buildMissingFieldInfo(col, prop.getName(),
+              selectorRefs));
+        } catch (JSONException e) {
+          LOG.warn("Error building missing field info for column {}: {}", col.getDBColumnName(),
+              e.getMessage());
+        }
+      }
+    }
+  }
+
+  /**
+   * The caller-required fields one {@code etendo_batch} operation omits (ETP-6988). A batch reaches
+   * the REST create, whose own check reports the AD-mandatory ones.
+   *
+   * @return the same 422 {@code etendo_create} answers, or {@code null} when none is missing
+   */
+  static JSONObject rejectMissingCallerRequired(JSONObject body, Tab adTab, Entity dalEntity,
+      Set<String> selectorRefs, SFEntity sfEntity) throws JSONException {
+    JSONArray missing = new JSONArray();
+    addCallerRequiredGaps(missing, body, adTab, dalEntity, selectorRefs, sfEntity, false);
+    return missing.length() == 0 ? null : buildMissingFieldsError(missing, adTab);
+  }
+
+  /** IMP-5: the 422 of a create that lacks required fields, with their labels localized. */
+  static JSONObject buildMissingFieldsError(JSONArray missingFields, Tab adTab)
+      throws JSONException {
+    McpSchemaResponseHints.localizeLabels(missingFields, adTab, NeoLanguage.currentCode());
+    JSONObject error = new JSONObject();
+    error.put(McpConstants.KEY_STATUS, McpConstants.STATUS_UNPROCESSABLE);
+    error.put(McpConstants.KEY_ERROR, McpConstants.ERROR_VALIDATION);
+    error.put(McpConstants.KEY_DETAIL, "Missing required fields that could not be auto-resolved");
+    error.put(McpConstants.KEY_MISSING_FIELDS, missingFields);
+    error.put(McpConstants.KEY_HINT, "Provide these fields in the request, or use "
+        + "etendo_selectors to find valid values for foreignKey fields");
+    error.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);
+    return error;
   }
 
   /**
@@ -577,7 +648,6 @@ final class McpWriteRequestSupport {
       return null;
     }
     Set<String> serverResolved = NeoSelectorPolicy.serverResolvedFieldNames(sfEntity);
-    Map<String, String[]> labels = null;
     JSONArray cleared = new JSONArray();
     for (Column col : adTab.getTable().getADColumnList()) {
       Property prop = McpToolRouterSupport.resolveMandatoryProperty(adTab, dalEntity, col,
@@ -586,23 +656,20 @@ final class McpWriteRequestSupport {
           || !McpToolRouterSupport.isMandatoryValueMissing(body, prop.getName())) {
         continue;
       }
-      if (labels == null) {
-        labels = McpSchemaFieldBuilder.loadFieldLabels(adTab, langCode);
-      }
       try {
-        JSONObject info = McpToolRouterSupport.buildMissingFieldInfo(col, prop.getName(),
-            selectorRefs);
-        String[] label = labels.get(col.getDBColumnName().toUpperCase());
-        if (label != null && StringUtils.isNotBlank(label[0])) {
-          info.put("label", label[0]);
-        }
-        cleared.put(info);
+        cleared.put(McpToolRouterSupport.buildMissingFieldInfo(col, prop.getName(),
+            selectorRefs));
       } catch (Exception e) {
         LOG.warn("Error building cleared field info for column {}: {}", col.getDBColumnName(),
             e.getMessage());
       }
     }
-    return cleared.length() == 0 ? null : buildClearedMandatoryError(cleared, langCode);
+    addCallerRequiredGaps(cleared, body, adTab, dalEntity, selectorRefs, sfEntity, true);
+    if (cleared.length() == 0) {
+      return null;
+    }
+    McpSchemaResponseHints.localizeLabels(cleared, adTab, langCode);
+    return buildClearedMandatoryError(cleared, langCode);
   }
 
   /** {@code AD_MESSAGE} values of the cleared-required-field refusal (ETP-5726, OBS-1). */
