@@ -86,6 +86,8 @@ class NeoPrintAfterCompleteTest {
   @BeforeEach
   void setUp() {
     System.setProperty(NeoJsreportClient.URL_PROPERTY, "http://localhost:5488");
+    System.setProperty(NeoJsreportClient.USER_PROPERTY, "renderer");
+    System.setProperty(NeoJsreportClient.PASSWORD_PROPERTY, "fixture");
     System.setProperty(NeoPrintableTemplates.URL_PROPERTY, "http://localhost:3100/printables");
     SFSpec spec = mock(SFSpec.class);
     when(spec.getName()).thenReturn("sales-invoice");
@@ -119,6 +121,8 @@ class NeoPrintAfterCompleteTest {
   @AfterEach
   void tearDown() {
     System.clearProperty(NeoJsreportClient.URL_PROPERTY);
+    System.clearProperty(NeoJsreportClient.USER_PROPERTY);
+    System.clearProperty(NeoJsreportClient.PASSWORD_PROPERTY);
     System.clearProperty(NeoPrintableTemplates.URL_PROPERTY);
     NeoPrintAfterComplete.IN_FLIGHT.clear();
   }
@@ -426,6 +430,8 @@ class NeoPrintAfterCompleteTest {
 
       assertEquals(NeoPrintableRenderer.Outcome.ALREADY_CURRENT, NeoPrintAfterComplete.run(job));
 
+      targetMock.verify(() -> NeoAttachmentTarget.resolve(entity.getETGOSFSpec(), entity, RECORD, false));
+      targetMock.verifyNoMoreInteractions();
       verify(cleaner, times(1)).cleanWithRollback();
     }
   }
@@ -474,7 +480,7 @@ class NeoPrintAfterCompleteTest {
           order[0].verify(dal).commitAndClose();
           order[0].verify(renderer).renderPdf(any(), any());
           order[0].verify(session).createNativeQuery(NeoPrintAfterComplete.LOCK_DOCUMENT_SQL);
-          order[0].verify(renderer).store(any(), any());
+          order[0].verify(renderer).store(any(), any(), any());
           order[0].verify(dal).commitAndClose();
         });
   }
@@ -505,7 +511,7 @@ class NeoPrintAfterCompleteTest {
     runTheWorker(job, NeoDocumentPdf.Status.MISSING, NeoDocumentPdf.Status.FOUND,
         NeoPrintableRenderer.Outcome.ALREADY_CURRENT, NeoPrintableRenderer.Outcome.STORED,
         MockedStatic::verifyNoInteractions, (dal, session, renderer) -> verify(renderer, never())
-            .store(any(), any()));
+            .store(any(), any(), any()));
   }
 
   /** What the stubbed {@code prepare} says (null: ready to render) and {@code renderPdf} returns. */
@@ -526,7 +532,7 @@ class NeoPrintAfterCompleteTest {
         MockedStatic::verifyNoInteractions, (dal, session, renderer) -> {
           verify(dal, times(1)).commitAndClose();
           verify(session, never()).createNativeQuery(NeoPrintAfterComplete.LOCK_DOCUMENT_SQL);
-          verify(renderer, never()).store(any(), any());
+          verify(renderer, never()).store(any(), any(), any());
         });
   }
 
@@ -542,7 +548,7 @@ class NeoPrintAfterCompleteTest {
         MockedStatic::verifyNoInteractions, (dal, session, renderer) -> {
           verify(dal, never()).commitAndClose();
           verify(renderer, never()).renderPdf(any(), any());
-          verify(renderer, never()).store(any(), any());
+          verify(renderer, never()).store(any(), any(), any());
         });
   }
 
@@ -580,9 +586,9 @@ class NeoPrintAfterCompleteTest {
         MockedStatic<DocumentPdfUsage> usageMock = mockStatic(DocumentPdfUsage.class);
         MockedConstruction<NeoPrintableRenderer> renderers = mockConstruction(
             NeoPrintableRenderer.class, (renderer, construction) -> {
-              when(renderer.prepare(any(), any(), any(), any())).thenReturn(prepared);
+              when(renderer.prepare(any(), any(), any(), any(), any())).thenReturn(prepared);
               when(renderer.renderPdf(any(), any())).thenReturn(renderedPdf);
-              when(renderer.store(any(), any())).thenReturn(storeOutcome);
+              when(renderer.store(any(), any(), any())).thenReturn(storeOutcome);
             })) {
       dalMock.when(OBDal::getInstance).thenReturn(dal);
       dalMock.when(OBDal::getReadOnlyInstance).thenReturn(readOnlyDal);
@@ -590,6 +596,9 @@ class NeoPrintAfterCompleteTest {
       pdfMock.when(() -> NeoDocumentPdf.resolveStored(any(), any())).thenReturn(first, second);
 
       assertEquals(expected, NeoPrintAfterComplete.run(job));
+      boolean rendered = preparedOutcome == null && renderedPdf.length > 0;
+      contextMock.verify(() -> OBContext.setOBContext(job.userId, job.roleId, job.clientId,
+          job.orgId, job.language), times(rendered ? 2 : 1));
 
       assertEquals(1, renderers.constructed().size(), "the document was rendered");
       if (extra != null) {

@@ -279,8 +279,9 @@ final class McpToolRouterSupport {
    * {@code ETGO_SF_ENTITY} flag says.
    *
    * <p>Split from {@link #requireMethodEnabled} for {@code etendo_schema view:"create"}, which must
-   * refuse a hidden create without starting to refuse entities whose {@code ISPOST} is merely off
-   * (its long-standing behaviour).</p>
+   * refuse a hidden create but not an entity whose {@code ISPOST} is merely off: that one is
+   * answered {@code creatable:false}, not refused (ETP-6922,
+   * {@link McpSchemaCreateView#buildNotCreatableResponse}).</p>
    *
    * @param spec   the resolved spec (used for the message only)
    * @param entity the resolved included entity
@@ -585,7 +586,7 @@ final class McpToolRouterSupport {
     boolean isFK = selectorRefs.contains(refId);
     fieldInfo.put("name", propName);
     fieldInfo.put("column", col.getDBColumnName());
-    fieldInfo.put("type", isFK ? "foreignKey" : "other");
+    fieldInfo.put("type", isFK ? "foreignKey" : McpSchemaFieldBuilder.mapColumnType(refId));
     if (isFK) {
       fieldInfo.put("hasSelector", true);
     }

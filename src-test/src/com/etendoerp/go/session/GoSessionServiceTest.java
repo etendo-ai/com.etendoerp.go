@@ -52,6 +52,36 @@ public class GoSessionServiceTest {
   }
 
   @Test
+  public void revokeAllForAccountExceptKeepsTheNamedSession() {
+    IssuedGoSession kept = service.create(ACCOUNT_ID, "password", null, null);
+    IssuedGoSession other = service.create(ACCOUNT_ID, "password", null, null);
+
+    assertEquals(1, service.revokeAllForAccountExcept(ACCOUNT_ID, kept.getRecord().getId()));
+
+    assertNotNull(service.resolve(kept.getSessionToken()));
+    assertNull(service.resolve(other.getSessionToken()));
+  }
+
+  @Test
+  public void revokeAllForAccountExceptWithoutAKeptIdRevokesEverySession() {
+    IssuedGoSession issued = service.create(ACCOUNT_ID, "password", null, null);
+
+    assertEquals(1, service.revokeAllForAccountExcept(ACCOUNT_ID, null));
+
+    assertNull(service.resolve(issued.getSessionToken()));
+  }
+
+  @Test
+  public void revokeAllForAccountExceptWithABlankAccountRevokesNothing() {
+    IssuedGoSession issued = service.create(ACCOUNT_ID, "password", null, null);
+
+    assertEquals(0, service.revokeAllForAccountExcept(null, "x"));
+    assertEquals(0, service.revokeAllForAccountExcept(" ", "x"));
+
+    assertNotNull(service.resolve(issued.getSessionToken()));
+  }
+
+  @Test
   public void createStoresHashNotPlaintextAndReturnsRawToken() {
     IssuedGoSession issued = service.create(ACCOUNT_ID, "password", "UA", "iphash");
 

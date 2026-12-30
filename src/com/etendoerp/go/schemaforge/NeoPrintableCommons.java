@@ -35,7 +35,6 @@ import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
-import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.utility.Image;
 
 import com.google.zxing.BarcodeFormat;
@@ -190,6 +189,47 @@ public final class NeoPrintableCommons {
     return truthy(value(line, "productCode"), value(line, "product$_value"), "—");
   }
 
+  /**
+   * Mirrors useDocumentCurrency and the order/quotation previews. Only the flag is user-supplied.
+   * Rates and totals are derived from the authorized document and the session organization.
+   */
+  static void applyExchangeRate(JSONObject data, JSONObject header, JSONObject session)
+      throws JSONException {
+    String orgCode = text(value(session, "currencyCode"));
+    String docCode = text(value(header, "currency$_identifier"));
+    String date = text(value(header, "orderDate"));
+    if (StringUtils.isAnyBlank(orgCode, docCode, date) || orgCode.equals(docCode)) {
+      return;
+    }
+    double rate = number(value(header, "eTGOCurrencyRate"));
+    if (!Double.isFinite(rate) || rate <= 0) {
+      rate = lookupRate(header, session, date);
+    }
+    if (Double.isFinite(rate) && rate > 0) {
+      data.put("exchangeRate", rate);
+      data.put("orgCurrencyCode", orgCode);
+      if (rate != 1) {
+        data.put("orgGrandTotal", json(number(value(data, "grandTotal")) / rate));
+      }
+    }
+  }
+
+  private static double lookupRate(JSONObject header, JSONObject session, String date) {
+    String from = text(value(header, "currency"));
+    String to = text(value(session, "currencyId"));
+    if (StringUtils.isAnyBlank(from, to) || date.length() < 10) {
+      return 0;
+    }
+    try {
+      Double rate = NeoExchangeRateService.rate(from, to, java.time.LocalDate.parse(date.substring(0, 10)));
+      return rate == null ? 0 : rate;
+    } catch (java.sql.SQLException | java.time.DateTimeException e) {
+      // The optional conversion service is also best effort in useDocumentCurrency.
+      log.warn("Printable exchange rate unavailable: {}", e.getClass().getSimpleName());
+      return 0;
+    }
+  }
+
   /** {@code resolveDocumentCurrencyCode}: the header's currency identifier, or null (D13/D14). */
   static Object resolveDocumentCurrencyCode(JSONObject header) {
     return orNull(value(header, "currency$_identifier"));
@@ -320,7 +360,7 @@ public final class NeoPrintableCommons {
   static String imageDataUrl(String imageId) {
     OBContext.setAdminMode(true);
     try {
-      Image image = OBDal.getInstance().get(Image.class, imageId);
+      Image image = TenantOwnership.loadOwned(Image.class, imageId);
       byte[] bytes = image == null ? null : image.getBindaryData();
       if (bytes == null || bytes.length == 0) {
         return null;

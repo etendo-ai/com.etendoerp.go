@@ -33,6 +33,19 @@ Rejected provider passthrough shape:
 }
 ```
 
+### Server-only contracts
+
+This endpoint accepts only the document-send contracts (the subclasses of
+`DefaultDocumentSendEmailContract`). Every other registered contract, `login-alert` and
+`organization-joined` included, answers 403 `UNAUTHORIZED` here (ETP-6784) and can only be sent by
+server code through `TransactionalEmailService.send`. A new contract is server-only unless it
+extends that class.
+
+In addition, `company-invitation`, `reset-password`, `set-password`, `new-account`,
+`verify-email` and `new-account-invitee` take their link from the command, so
+`TransactionalEmailService.send` also refuses them outside `ServerEmailScope`, which
+`TransactionalAuthEmailSender` sets after building the link server side.
+
 ## Runtime Components
 
 | Component | Responsibility |
@@ -124,6 +137,15 @@ Each contract must implement these steps in order:
 
 Feature implementations should provide contracts through `EmailContractProvider`. Document contracts should inject an `EmailDocumentRecordResolver` owned by the document implementation. Do not add document-specific resolver methods to the framework package.
 
+Edge cases of `account-exists` (ETP-6782), triggered by an anonymous request:
+
+- The support account's address: nothing is sent and the account is not looked up.
+- The throttle is exceeded (2 per recipient per 15 minutes, one per account per 15-minute window): the send is dropped silently and the HTTP answer is unchanged.
+- No public app base URL is configured: no link to give, so no mail.
+- The provider fails: the failure is swallowed and the HTTP answer is unchanged.
+- The caller's name or language never reaches the mail: the greeting and language are the account's own.
+- It carries no token, so a request that triggers it cannot obtain a credential.
+
 Edge cases every contract family must cover:
 
 - The caller references a record they cannot access.
@@ -192,8 +214,9 @@ the hour — indistinguishable, from the operator's side, from the email system 
 | `etendo.go.email.throttle.maxPerUser` | `ETGO_EMAIL_THROTTLE_MAX_PER_USER` | 50 | sending operator |
 | `etendo.go.email.throttle.maxPerTenant` | `ETGO_EMAIL_THROTTLE_MAX_PER_TENANT` | 100 | client |
 | `etendo.go.email.throttle.maxPerDomain` | `ETGO_EMAIL_THROTTLE_MAX_PER_DOMAIN` | 200 | recipient domain |
+| `etendo.go.email.throttle.maxPerTenantFreeDaily` | `ETGO_EMAIL_THROTTLE_MAX_PER_TENANT_FREE_DAILY` | 30 | client, **trial tenants only**, per 24 h (ETP-6784) |
 
-All windows are one rolling hour. Set them in the Etendo root `gradle.properties`; the defaults are
+All windows are one rolling hour, except the trial daily ceiling, which is 24 hours. Set them in the Etendo root `gradle.properties`; the defaults are
 the production values, so an environment that configures nothing behaves exactly as before this
 existed.
 
@@ -209,6 +232,37 @@ Two behaviours worth knowing:
 - **A malformed override is ignored**, with a warning logged. This is deliberate: `EmailThrottleRule`
   clamps with `Math.max(1, maxAttempts)`, so a typo parsing as `0` would silently mean *one* email
   per hour — a far worse failure than the limit staying where it was.
+
+### Trial tenants: recipients restricted to the document's contacts (ETP-6784)
+
+A trial tenant is one whose `TenantPlanService.resolvePlan` is `free`. Its document emails leave
+Etendo's sender, so the document-send family limits where they can go and how many can go:
+
+- **Recipients.** An address added in `recipientEdits` (`to.add` or `cc.add`) must be one of: the
+  business partner's own email (`C_BPartner.EM_ETGO_EMAIL`), the email of one of its active contact
+  persons, the address the document would go to anyway, or the operator's own login address
+  (`AD_User.USERNAME` when it is an email, not `AD_User.EMAIL`, which the user can edit). Stored
+  fields holding several addresses count each one, trimmed and case-insensitive
+  (`BusinessPartnerContactEmails`, shared with the portal link renewal rule of ETP-6209).
+- **Refusal.** One address outside the set refuses the whole send: HTTP 400, `VALIDATION_FAILED`,
+  `reasonCode: RECIPIENT_NOT_CONTACT`. Nothing is sent, and the response and the WARN log name no
+  address, so they cannot be used to find out which addresses are contacts. Removing recipients is
+  never refused. The rule runs in `DefaultDocumentSendEmailContract.resolveRecipient`, so the SPA,
+  the MCP tool `etendo_send_document_email` and direct API calls all meet it.
+- **Daily ceiling.** On top of the hourly rules, a trial tenant has 30 sends per 24 hours
+  (`etendo.go.email.throttle.maxPerTenantFreeDaily`). Over it the usual `THROTTLED` (429) answer
+  applies.
+- **Fail closed.** `resolvePlan` degrades to `free` when the plan cannot be read, and unreadable
+  contacts leave only the base and operator addresses. Paying tenants are unchanged.
+
+Not covered here, marked in code and tracked in `follow-ups.md`:
+
+- follow-up: Verify non-contact recipient addresses for trial tenants. A trial user can still create
+  a business partner or contact with any address and send to it, within the daily ceiling.
+- follow-up: Alert on document email abuse signals. Each refusal logs one WARN line and each
+  over-limit send leaves a `THROTTLED` audit row, but no monitor alerts on them yet.
+- follow-up: Rate-limit invalid document download tokens. The `document-download` links are signed
+  and work without a session by design; failed attempts are not counted.
 
 `EmailSafetyStore` is the persistence boundary for:
 
@@ -227,12 +281,12 @@ Auth transactional emails are created server-side by the `/sws/go/*` endpoints. 
 
 | Endpoint | Transactional email behavior |
 |----------|------------------------------|
-| `POST /sws/go/register` | Creates the local account, commits it, issues a hashed 24h email-verification token, then sends `new-account` best-effort with the confirmation link as its call to action and the selected UI language when provided (ETP-4798) |
+| `POST /sws/go/register` and `POST /sws/go/session/register` | Answers a neutral `202 {"status":"check_email"}` for every well-formed request, with no session, so the response does not tell whether the address already has an account (ETP-6782). A new address: creates the local account, commits it, issues a hashed 7-day one-time login-link token (ETP-6081), then sends `new-account` best-effort with that link as its call to action and the selected UI language when provided. An address that owes its confirmation: sends `verify-email` with a fresh link, unless the link already mailed is under 15 minutes old. A confirmed account: sends `account-exists` (sign-in link, no token). The support address: nothing. Every send is best-effort; a refused, throttled or failed one never changes the answer |
 | `POST /sws/go/password-reset/request` | Returns neutral success for known, unknown, disabled, throttled, or provider-failed cases; known active accounts receive a hashed expiring reset token only when the best-effort `reset-password` email is accepted for delivery |
-| `POST /sws/go/password-reset/confirm` | Accepts one valid unexpired token once, changes the password, clears/consumes reset token fields, and clears the platform session token |
-| `POST /sws/go/change-password` | Requires a valid platform bearer token and current password, changes the password, rotates the platform token, and sends `password-changed` best-effort |
+| `POST /sws/go/password-reset/confirm` | Accepts one valid unexpired token once, changes the password, clears/consumes reset token fields, clears the platform session token, and revokes every cookie session of the account (ETP-6789) |
+| `POST /sws/go/change-password` | Requires a valid platform bearer token and current password, changes the password, rotates the platform token, revokes the account's other cookie sessions (the caller's is rotated, ETP-6789), and sends `password-changed` best-effort |
 | `POST /sws/go/verify-email` | Unauthenticated — the mailed token is the credential. Accepts one valid unexpired token, stamps `ETGO_Account.Email_Verified`, and is idempotent: the token hash is intentionally left in place so a re-clicked link answers 200 instead of "invalid" (ETP-4798) |
-| `POST /sws/go/verify-email/resend` | Requires a platform bearer token. Re-issues the token and sends `verify-email` best-effort, but only when a confirmation is genuinely pending. Answers a neutral 200 in every one of those cases so the response carries no account state; a genuine server failure is still a 500, since the endpoint is authenticated (ETP-4798) |
+| `POST /sws/go/verify-email/resend` | Requires a platform bearer token. Re-issues the token and sends `verify-email` best-effort, but only when a confirmation is genuinely pending. Answers a neutral 200 in every one of those cases so the response carries no account state; a genuine server failure is still a 500, since the endpoint is authenticated (ETP-4798). Over 3 resends per account or 10 per IP in 15 minutes it answers `429 RATE_LIMITED` with `Retry-After` before anything is re-issued or sent (ETP-6780); this endpoint limit sits in front of the per-recipient email throttle |
 | `POST /sws/go/onboarding` | Refused with `403 EMAIL_NOT_VERIFIED` before the NDJSON stream opens when the account still owes an email confirmation (ETP-4798), then paywalled (ETP-4686). Otherwise commits onboarding first, then sends `environment-ready` best-effort |
 
 When a company administrator creates an `AD_User` (ETP-4830, superseding an earlier ETP-4829
@@ -293,9 +347,12 @@ Email delivery failure is audited and must not roll back registration, onboardin
 
 ### Email ownership confirmation and its fail-open rule (ETP-4798)
 
-`/sws/go/register` still returns a usable session token — the account exists and can call `/me`,
-`/verify-email/resend` and `/logout`. That session, the legacy token and any password set before the
-confirmation live only until the address is first proven: confirming (`/session/link`,
+Since ETP-6782 `/sws/go/register` returns no session at all (`202 check_email`): the session comes
+from the link in the welcome mail (`POST /sws/go/session/link`), which also confirms the address. Until
+then the account exists but nobody holds a session for it. For a session that does exist while the
+address is unconfirmed (an SSO sign-in, an older account), the account can call `/me`,
+`/verify-email/resend` and `/logout`. Any such session, the legacy token and any password set before
+the confirmation live only until the address is first proven: confirming (`/session/link`,
 `/verify-email` or an SSO sign-in) revokes every session of the account and drops those credentials
 (ETP-6778), so whoever registered somebody else's address does not keep access when its owner
 confirms. What an unconfirmed address blocks is entering onboarding at
@@ -357,6 +414,7 @@ what it guards hands out credentials rather than starting a costly step.
 |----------|-------------------|------------------|-------------------------|
 | `reset-password` | `reset-password` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link` |
 | `new-account` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link`; optional `language` |
+| `account-exists` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link` (the sign-in screen, never a token); the account's stored name and language are used, and the `recordId` is built by the server as `accountId:<epochSecond/900>` (the account and a 15-minute window), never taken from the caller |
 | `verify-email` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `link`, `recordId` (the verification token hash); optional `language` |
 | `environment-ready` | `custom` | `ETGO_Account.email` resolved by `accountId` | `version`, `accountId`, `recordId` |
 | `company-invitation` | `custom` | `ETGO_Invitation.email` resolved by `recordId` | `version`, `recordId`, `link`; optional `language` |

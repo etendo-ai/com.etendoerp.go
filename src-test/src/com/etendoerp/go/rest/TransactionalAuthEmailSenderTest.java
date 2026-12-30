@@ -29,6 +29,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.Optional;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
 import org.junit.Test;
@@ -36,10 +37,18 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.system.Client;
 
 import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.data.Account;
+import com.etendoerp.go.payment.DemoTrialNoticeSource;
+import com.etendoerp.go.schemaforge.email.contracts.CoreEmailContractProvider;
+import com.etendoerp.go.schemaforge.email.EmailProviderResponse;
+import com.etendoerp.go.schemaforge.email.EmailProviderAdapter;
+import com.etendoerp.go.schemaforge.email.EmailContractDataResolver;
+import com.etendoerp.go.schemaforge.email.EmailContactRecord;
+import com.etendoerp.go.schemaforge.data.Invitation;
 import com.etendoerp.go.schemaforge.email.EmailContractCommandSupport;
 import com.etendoerp.go.schemaforge.email.TransactionalEmailService;
 
@@ -268,6 +277,44 @@ public class TransactionalAuthEmailSenderTest {
   }
 
   @Test
+  public void theServersAccountAndInvitationMailsStillGoOut() throws Exception {
+    EmailContractDataResolver resolver = mock(EmailContractDataResolver.class);
+    when(resolver.findAccountContact("account-1")).thenReturn(
+        Optional.of(new EmailContactRecord("Lucas", "account@example.com")));
+    EmailProviderAdapter adapter = mock(EmailProviderAdapter.class);
+    when(adapter.isConfigured()).thenReturn(true);
+    when(adapter.send(any())).thenReturn(new EmailProviderResponse(202, "{}"));
+    CoreEmailContractProvider contracts = new CoreEmailContractProvider(resolver,
+        mock(DemoTrialNoticeSource.class));
+    TransactionalAuthEmailSender sender = new TransactionalAuthEmailSender(
+        new TransactionalEmailService(name -> contracts.getContracts().stream()
+            .filter(contract -> contract.getName().equals(name))
+            .findFirst(), adapter));
+    Invitation invitation = mock(Invitation.class);
+    when(invitation.getId()).thenReturn("invitation-1");
+    when(invitation.getEmail()).thenReturn("invited@example.com");
+    Client system = mock(Client.class);
+    when(system.getId()).thenReturn("0");
+    OBContext context = mock(OBContext.class);
+    when(context.getCurrentClient()).thenReturn(system);
+    OBDal dal = mock(OBDal.class);
+    when(dal.get(Invitation.class, "invitation-1")).thenReturn(invitation);
+
+    try (MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      contextMock.when(OBContext::getOBContext).thenReturn(context);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      assertTrue(sender.sendCompanyInvitation(invitation,
+          "https://app.example.test/invite/abc"));
+      assertTrue(sender.sendPasswordReset(account("account-1"), "hash",
+          "https://app.example.test/reset?token=abc"));
+      assertTrue(sender.sendOrganizationJoined(account("account-1"), "Acme", null, "en_US"));
+    }
+    assertFalse("the scope must not outlive the send", ServerEmailScope.isActive());
+  }
+
+  @Test
   public void sendBestEffortRollsBackAndRestoresContextWhenProviderFails() throws Exception {
     System.setProperty(PublicUrlResolver.APP_BASE_URL_PROPERTY, "https://app.example.test");
     TransactionalEmailService emailService = mock(TransactionalEmailService.class);
@@ -341,6 +388,58 @@ public class TransactionalAuthEmailSenderTest {
     // The token hash doubles as the idempotency key, exactly as reset-password does.
     assertEquals("verify-hash", command.getString(EmailContractCommandSupport.FIELD_RECORD_ID));
     assertEquals("es_ES", command.getString(EmailContractCommandSupport.FIELD_LANGUAGE));
+  }
+
+  @Test
+  public void sendAccountExistsUsesTheSignInLinkWithNoTokenLanguageOrRecordId() throws Exception {
+    // ETP-6782: triggered by an anonymous request, so it carries no credential and lets the
+    // requester choose nothing about somebody else's mail.
+    System.setProperty(PublicUrlResolver.APP_BASE_URL_PROPERTY, TEST_APP_BASE_URL);
+    TransactionalEmailService emailService = mock(TransactionalEmailService.class);
+    TransactionalAuthEmailSender sender = new TransactionalAuthEmailSender(emailService);
+    Account account = account("account-1");
+
+    JSONObject command = sendAndCaptureCommand(emailService,
+        () -> sender.sendAccountExists(account),
+        "account-exists");
+
+    assertBaseCommand(command);
+    assertEquals("https://app.example.test/onboarding",
+        command.getString(EmailContractCommandSupport.FIELD_LINK));
+    assertFalse(command.has(EmailContractCommandSupport.FIELD_LANGUAGE));
+    assertFalse(command.has("expiresAt"));
+    assertFalse(command.toString().contains("Token"));
+    // The idempotency record is the account and the 15-minute window: "sent once, ever" per
+    // account would mean the owner is told the first time and never again.
+    assertTrue(command.getString(EmailContractCommandSupport.FIELD_RECORD_ID)
+        .startsWith("account-1:"));
+  }
+
+  @Test
+  public void theAccountExistsNoticeIsAskedAgainInTheNextWindowButNotInTheSame() {
+    Account account = account("account-1");
+    java.time.Instant start = java.time.Instant.parse("2026-12-21T12:00:00Z");
+
+    String first = TransactionalAuthEmailSender.accountExistsRecordId(account, start);
+
+    assertEquals(first, TransactionalAuthEmailSender.accountExistsRecordId(account,
+        start.plusSeconds(899)));
+    assertNotEquals(first, TransactionalAuthEmailSender.accountExistsRecordId(account,
+        start.plusSeconds(900)));
+    assertNotEquals(first, TransactionalAuthEmailSender.accountExistsRecordId(
+        account("account-2"), start));
+  }
+
+  @Test
+  public void sendAccountExistsRefusesANullAccountAndSendsNothingWithoutABaseUrl() {
+    TransactionalEmailService emailService = mock(TransactionalEmailService.class);
+    TransactionalAuthEmailSender sender = new TransactionalAuthEmailSender(emailService);
+
+    assertFalse(sender.sendAccountExists(null));
+    // no etendo.go.app.baseUrl: no link to give, so no mail
+    assertFalse(sender.sendAccountExists(account("account-1")));
+
+    verify(emailService, never()).send(any(), any());
   }
 
   @Test

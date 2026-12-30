@@ -39,6 +39,8 @@ import static org.mockito.Mockito.when;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -63,6 +65,7 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
+import org.openbravo.financial.FinancialUtils;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.invoice.Invoice;
@@ -70,7 +73,10 @@ import org.openbravo.model.common.invoice.InvoiceLine;
 import org.openbravo.model.common.invoice.ReversedInvoice;
 import org.openbravo.model.common.order.Order;
 import org.openbravo.model.common.order.OrderLine;
+import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
+import org.openbravo.model.pricing.pricelist.PriceList;
+import org.openbravo.model.pricing.pricelist.ProductPrice;
 
 import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
 
@@ -99,6 +105,7 @@ import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
  * @covers com.etendoerp.go.schemaforge.PurchaseOrderHeaderHandler
  * @covers com.etendoerp.go.schemaforge.PurchaseOrderLineHandler
  * @covers com.etendoerp.go.schemaforge.InactiveDimensionFence
+ * @covers com.etendoerp.go.schemaforge.OrderLineDiscountContradiction
  * @covers com.etendoerp.go.schemaforge.SalesRectificativeLineLinkSupport
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceShipmentLineResolver
  */
@@ -905,5 +912,134 @@ class SalesLineCustomizationHandlersTest {
     } finally {
       RectificativeSupport.setColumnPresentForTests(null);
     }
+  }
+
+  /**
+   * ETP-6940: rows are label, method, the values the agent sent, refused. On a create they are also
+   * the body; on an update the line stores product OLD and the tariff of product NEW is 23.
+   */
+  static Stream<Arguments> discountAgainstPrices() {
+    return Stream.of(
+        Arguments.of("both prices and a discount that contradicts them", "POST",
+            "{\"listPrice\":100,\"unitPrice\":90,\"discount\":50}", true),
+        Arguments.of("both prices and discount 0", "PATCH",
+            "{\"listPrice\":100,\"unitPrice\":80,\"discount\":0}", true),
+        Arguments.of("product change keeping discount 0 off the tariff", "PATCH",
+            "{\"product\":\"NEW\",\"unitPrice\":15,\"discount\":0}", true),
+        Arguments.of("product change at the tariff with a discount", "PATCH",
+            "{\"product\":\"NEW\",\"unitPrice\":23,\"discount\":10}", true),
+        Arguments.of("coherent prices", "POST",
+            "{\"listPrice\":100,\"unitPrice\":90,\"discount\":10}", false),
+        Arguments.of("values read back, rounded discount", "POST",
+            "{\"listPrice\":23,\"unitPrice\":15,\"discount\":34.78}", false),
+        Arguments.of("values read back on a large price", "POST",
+            "{\"listPrice\":10000,\"unitPrice\":6666.67,\"discount\":33.33}", false),
+        Arguments.of("price not discounted yet, applied as in the form", "POST",
+            "{\"listPrice\":100,\"unitPrice\":100,\"discount\":10}", false),
+        Arguments.of("product change with the price not discounted yet: never applied", "PATCH",
+            "{\"product\":\"NEW\",\"listPrice\":100,\"unitPrice\":100,\"discount\":10}", true),
+        Arguments.of("the stored product sent again, price not discounted yet", "PATCH",
+            "{\"product\":\"OLD\",\"listPrice\":100,\"unitPrice\":100,\"discount\":10}", false),
+        Arguments.of("numeric strings are read as numbers", "POST",
+            "{\"listPrice\":\"100\",\"unitPrice\":\"90\",\"discount\":\"50\"}", true),
+        Arguments.of("product change whose tariff cannot be read", "PATCH",
+            "{\"product\":\"UNKNOWN\",\"unitPrice\":15,\"discount\":0}", false),
+        Arguments.of("coherent product change", "PATCH",
+            "{\"product\":\"NEW\",\"unitPrice\":15,\"discount\":34.78}", false),
+        Arguments.of("the stored product sent again is no change", "PATCH",
+            "{\"product\":\"OLD\",\"unitPrice\":15,\"discount\":0}", false),
+        Arguments.of("price and discount without list price or product", "PATCH",
+            "{\"unitPrice\":15,\"discount\":0}", false),
+        Arguments.of("price 0 on a create is no price", "POST",
+            "{\"listPrice\":100,\"unitPrice\":0,\"discount\":50}", false),
+        Arguments.of("an explicit gross price", "POST",
+            "{\"listPrice\":100,\"unitPrice\":90,\"discount\":50,\"grossUnitPrice\":121}", false),
+        Arguments.of("no list price to judge by", "POST",
+            "{\"listPrice\":0,\"unitPrice\":90,\"discount\":50}", false),
+        Arguments.of("a null value", "POST",
+            "{\"listPrice\":100,\"unitPrice\":90,\"discount\":null}", false));
+  }
+
+  @ParameterizedTest(name = "{1} {0}")
+  @MethodSource("discountAgainstPrices")
+  void aDiscountContradictingThePricesIsRefused(String label, String method, String sent,
+      boolean refused) throws Exception {
+    NeoContext context = agentWrite(method, new JSONObject(sent));
+    OBDal dal = mock(OBDal.class);
+    OrderLine line = mock(OrderLine.class);
+    Order order = mock(Order.class);
+    PriceList priceList = mock(PriceList.class);
+    Product stored = mock(Product.class);
+    Product changed = mock(Product.class);
+    ProductPrice tariff = mock(ProductPrice.class);
+    when(stored.getId()).thenReturn("OLD");
+    when(line.getProduct()).thenReturn(stored);
+    when(line.getSalesOrder()).thenReturn(order);
+    when(order.getOrderDate()).thenReturn(new Date());
+    when(order.getPriceList()).thenReturn(priceList);
+    when(tariff.getStandardPrice()).thenReturn(new BigDecimal("23"));
+    when(tariff.getListPrice()).thenReturn(new BigDecimal("23"));
+    when(dal.get(OrderLine.class, "L1")).thenReturn(line);
+    when(dal.get(Product.class, "NEW")).thenReturn(changed);
+
+    NeoResponse response;
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<FinancialUtils> financial = mockStatic(FinancialUtils.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      financial.when(() -> FinancialUtils.getProductPrice(any(), any(), eq(false), any(),
+          eq(false))).thenReturn(tariff);
+      response = OrderLineDiscountContradiction.refuse(context);
+    }
+
+    if (refused) {
+      assertNotNull(response, label);
+      assertEquals(422, response.getHttpStatus(), label);
+      JSONObject error = response.getBody().getJSONObject("error");
+      assertEquals("contradictoryLineDiscount", error.getString("code"), label);
+      // A product change offers neither remedy that sends listPrice.
+      boolean productChange = "NEW".equals(new JSONObject(sent).optString("product"));
+      String message = error.getString("message");
+      assertEquals(productChange, message.contains("without listPrice"), message);
+      assertEquals(!productChange, message.contains("Send listPrice and discount"), message);
+    } else {
+      assertNull(response, label);
+    }
+  }
+
+  /**
+   * The batch context (the sent keys, not MCP origin) is refused by both sales entities through
+   * {@code handle}, and not by purchase lines. REST carries no attribute and is never judged.
+   */
+  @Test
+  void onlyTheSalesLinesRefuseAndOnlyWhenTheSentKeysAreKnown() throws Exception {
+    String body = "{\"listPrice\":100,\"unitPrice\":90,\"discount\":50}";
+
+    for (NeoHandler sales : List.of(new SalesOrderLineHandler(),
+        new SalesQuotationLineHandler())) {
+      NeoResponse response = sales.handle(agentWrite("POST", new JSONObject(body)));
+      assertNotNull(response, sales.getClass().getSimpleName());
+      assertEquals(422, response.getHttpStatus());
+    }
+    assertNull(new PurchaseOrderLineHandler().handle(agentWrite("POST", new JSONObject(body))));
+    assertNull(OrderLineDiscountContradiction.refuse(
+        createContext("sales-order", "lines", new JSONObject(body))));
+  }
+
+  /** A write carrying what the MCP verbs record about the caller's own values. */
+  private static NeoContext agentWrite(String method, JSONObject sent) throws Exception {
+    boolean create = "POST".equals(method);
+    NeoContext context = NeoContext.builder().specName("sales-order").entityName("lines")
+        .httpMethod(method).endpointType(NeoEndpointType.CRUD).recordId(create ? null : "L1")
+        .requestBody(new JSONObject(sent.toString())).build();
+    if (create) {
+      Set<String> keys = new LinkedHashSet<>();
+      for (Iterator<?> it = sent.keys(); it.hasNext();) {
+        keys.add(String.valueOf(it.next()));
+      }
+      context.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS, keys);
+    } else {
+      context.setAttribute(NeoContext.ATTR_CLIENT_SENT_VALUES, sent);
+    }
+    return context;
   }
 }

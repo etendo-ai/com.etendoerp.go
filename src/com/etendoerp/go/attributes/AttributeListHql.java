@@ -104,6 +104,22 @@ public final class AttributeListHql {
     return new AttributeListHql(join, predicate, order, binds, countBinds);
   }
 
+  /**
+   * The predicate of one attribute condition of the list's {@code criteria} tree (ETP-6828): the same {@code exists}
+   * as an {@code attrFilters} entry, with alias and bind names no {@code attrFilters} entry of the request uses.
+   *
+   * @param filter the parsed condition
+   * @param index  zero-based position among the request's criteria conditions
+   * @param orgs   the readable organization ids of the session
+   * @return the predicate and its binds
+   */
+  static AttributeListHql ofCriteria(AttributeListRequest.Filter filter, int index, Collection<String> orgs) {
+    Map<String, Object> binds = new HashMap<>();
+    binds.put(ORGS, orgs);
+    String predicate = filter(filter, AttributeListRequest.MAX_FILTERS + index, binds);
+    return new AttributeListHql(null, predicate, null, binds, binds);
+  }
+
   /** The rows of {@code alias} that count: active, of the record's client and a readable organization. */
   private static String scope(String alias) {
     return alias + ".client.id = e.client.id and " + alias + ".organization.id in (:" + ORGS + ") and " + alias

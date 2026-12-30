@@ -31,6 +31,7 @@ import org.codehaus.jettison.json.JSONObject;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoErrorResponses;
+import com.etendoerp.go.schemaforge.NeoListContributors;
 import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoRefusalException;
 import com.etendoerp.go.schemaforge.NeoResponse;
@@ -49,7 +50,9 @@ public final class AttributeListRequest {
   static final String FILTER_EQ = "attrFilterEq";
   static final String SORT_DEF = "attrSortDef";
   static final String SORT_DIR = "attrSortDir";
-  private static final int MAX_FILTERS = 20;
+  /** ETP-6828: the key of an attribute condition inside the list's {@code criteria} tree. */
+  static final String CRITERIA_FILTER = "attrFilter";
+  static final int MAX_FILTERS = 20;
   private static final String OPERAND_MIN = "min";
   private static final String OPERAND_MAX = "max";
   private static final String OPERAND_PREFIX = "prefix";
@@ -197,7 +200,17 @@ public final class AttributeListRequest {
    */
   public static boolean applies(Map<String, String> params) {
     return params != null && (params.containsKey(FILTERS) || params.containsKey(FILTER_DEF)
-        || params.containsKey(SORT_DEF));
+        || params.containsKey(SORT_DEF) || carriesCriteriaFilter(params));
+  }
+
+  /**
+   * Whether the list's {@code criteria} holds an attribute condition ({@value #CRITERIA_FILTER}, ETP-6828).
+   *
+   * @param params the request query parameters
+   * @return true when one of its clauses has a member named {@value #CRITERIA_FILTER}
+   */
+  static boolean carriesCriteriaFilter(Map<String, String> params) {
+    return NeoListContributors.criteriaNames(params.get("criteria"), CRITERIA_FILTER);
   }
 
   /**
@@ -239,7 +252,12 @@ public final class AttributeListRequest {
    */
   public static NeoResponse refusalWithRecordId(NeoContext context) {
     boolean withId = context != null && applies(context.getQueryParams()) && context.isReadById();
-    return withId ? error(CODE_WITH_RECORD_ID, MSG_WITH_RECORD_ID) : null;
+    return withId ? recordIdRefusal() : null;
+  }
+
+  /** The 400 {@code custom_fields_with_record_id} itself, for a caller that knows the request narrows a read by id. */
+  static NeoResponse recordIdRefusal() {
+    return error(CODE_WITH_RECORD_ID, MSG_WITH_RECORD_ID);
   }
 
   private static NeoResponse error(String code, String key, Object... args) {
@@ -304,19 +322,32 @@ public final class AttributeListRequest {
       if (!(item instanceof JSONObject)) {
         throw invalid(MSG_FILTER_NOT_OBJECT, FILTERS);
       }
-      JSONObject json = (JSONObject) item;
-      String id = checkedId(json.optString("definitionId", null), FILTERS + "[" + index + "].definitionId");
-      Definition definition = definitions.apply(id);
-      FilterOperands legacy = FilterOperands.read(json::has, key -> optional(json, key),
-          OPERAND_MIN, OPERAND_MAX, OPERAND_PREFIX, OPERAND_EQUALS);
-      if (!json.has(KEY_OPERATOR)) {
-        parsedFilters.add(parseFilter(definition, legacy));
-      } else if (legacy.hasMin || legacy.hasMax || legacy.hasPrefix || legacy.hasEquals) {
-        throw invalid(MSG_MIXED_FILTER_FORMS, FILTERS + "[" + index + "]");
-      } else {
-        parsedFilters.add(parseOperatorFilter(definition, json));
-      }
+      parsedFilters.add(parseFilterObject((JSONObject) item, FILTERS + "[" + index + "]", definitions));
     }
+  }
+
+  /**
+   * Parses one filter object: an {@code attrFilters} entry, or the value of an {@value #CRITERIA_FILTER} condition of
+   * the list's {@code criteria} (ETP-6828).
+   *
+   * @param json        the filter object
+   * @param label       how a refusal names it
+   * @param definitions resolves a definition id to its checked definition; throws when it is not usable
+   * @return the filter
+   * @throws NeoRefusalException (400 {@value #CODE_INVALID_PARAMETER}) when it is malformed or does not fit the type
+   */
+  static Filter parseFilterObject(JSONObject json, String label, Function<String, Definition> definitions) {
+    Definition definition = definitions.apply(
+        checkedId(json.optString("definitionId", null), label + ".definitionId"));
+    FilterOperands legacy = FilterOperands.read(json::has, key -> optional(json, key),
+        OPERAND_MIN, OPERAND_MAX, OPERAND_PREFIX, OPERAND_EQUALS);
+    if (!json.has(KEY_OPERATOR)) {
+      return parseFilter(definition, legacy);
+    }
+    if (legacy.hasMin || legacy.hasMax || legacy.hasPrefix || legacy.hasEquals) {
+      throw invalid(MSG_MIXED_FILTER_FORMS, label);
+    }
+    return parseOperatorFilter(definition, json);
   }
 
   private static String optional(JSONObject json, String key) {

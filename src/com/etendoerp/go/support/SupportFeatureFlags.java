@@ -58,6 +58,11 @@ public final class SupportFeatureFlags {
   public static final String CAPABILITY_TENANT = "tenant";
   /** JSON key of the ticket follow-up capability (Epic ETP-3504). */
   public static final String CAPABILITY_SUPPORT_TICKET_FOLLOWUP = "supportTicketFollowup";
+  /**
+   * JSON key of the human-turns capability (Epic ETP-3504): the assistant stays quiet while the user talks to a
+   * support person. On whenever native support is.
+   */
+  public static final String CAPABILITY_SUPPORT_HUMAN_TURNS = "supportHumanTurns";
 
   private SupportFeatureFlags() {
   }

@@ -75,6 +75,7 @@ final class DalInvoiceEmailDocumentResolver implements EmailDocumentRecordResolv
                 DalEmailContractDataResolver.formatDisplayAmount(invoice.getGrandTotalAmount(),
                     invoice.getCurrency()))))
         .withDocumentStatus(invoice.getDocumentStatus())
+        .withBusinessPartnerId(businessPartner == null ? null : businessPartner.getId())
         // A credit note reads "Factura rectificativa" in its email, not the contract's "Factura de
         // Venta" (ETP-6209 QA): the portal's own credit-note rule, by the document type.
         .withDocumentTypeVariant(PortalDocumentKind.isCreditNote(invoice) ? CREDIT_NOTE : null));

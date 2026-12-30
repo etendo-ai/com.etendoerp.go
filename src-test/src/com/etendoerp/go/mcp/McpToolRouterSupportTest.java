@@ -45,6 +45,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -1808,12 +1810,14 @@ class McpToolRouterSupportTest {
       assertEquals("Business Partner", result.getString("label"));
     }
 
-    @Test
-    void nonForeignKeyFieldHasOtherType() throws Exception {
+    /** ETP-6110: the 422 names the type the schema names, not "other". */
+    @ParameterizedTest(name = "reference {0} is {1}")
+    @CsvSource({ "10, string", "22, number", "12, number", "20, boolean" })
+    void nonForeignKeyFieldHasTheSchemaType(String referenceId, String type) throws Exception {
       org.openbravo.model.ad.datamodel.Column col = mock(org.openbravo.model.ad.datamodel.Column.class);
       org.openbravo.model.ad.domain.Reference ref = mock(org.openbravo.model.ad.domain.Reference.class);
       when(col.getReference()).thenReturn(ref);
-      when(ref.getId()).thenReturn("10"); // String
+      when(ref.getId()).thenReturn(referenceId);
       when(col.getDBColumnName()).thenReturn("Name");
       when(col.getName()).thenReturn("Name");
 
@@ -1821,7 +1825,7 @@ class McpToolRouterSupportTest {
 
       JSONObject result = McpToolRouterSupport.buildMissingFieldInfo(col, "name", selectorRefs);
 
-      assertEquals("other", result.getString("type"));
+      assertEquals(type, result.getString("type"));
       assertFalse(result.has("hasSelector"));
     }
   }
@@ -2338,6 +2342,28 @@ class McpToolRouterSupportTest {
       assertEquals(3, out.getInt("requested"));
       assertEquals(2, out.getInt("pending"));
       assertEquals("il-1", out.getString("sourceLineId"));
+    }
+
+    @Test
+    @DisplayName("keeps the fields, params and own hint of a keyed refusal")
+    void keyedRefusalKeepsItsFieldsParamsAndHint() throws Exception {
+      JSONObject keyed = new JSONObject().put("status", 409).put("code", "duplicate_key")
+          .put("message", "A contact category with this search key already exists.")
+          .put("fields", new JSONArray().put("searchKey"))
+          .put("messageKeys", new JSONArray().put("ETGO_BPGroupSearchKeyDuplicate"))
+          .put("messageParams", new JSONObject().put("categoryId", "CAT"))
+          .put("hint", "Use the existing contact category 'CAT'.");
+      JSONObject error = new JSONObject().put("status", 409)
+          .put("message", "Operation 'c' rejected by server")
+          .put("detail", new JSONObject().put("error", keyed));
+      JSONObject body = new JSONObject().put("committed", false)
+          .put("failedAt", new JSONObject().put("index", 0).put("id", "c")).put("error", error);
+
+      JSONObject out = McpBatchEnvelope.toMcpBatchFailure(body).getJSONObject("error");
+
+      assertEquals("searchKey", out.getJSONArray("fields").getString(0));
+      assertEquals("CAT", out.getJSONObject("messageParams").getString("categoryId"));
+      assertEquals("Use the existing contact category 'CAT'.", out.getString("hint"));
     }
 
     @Test

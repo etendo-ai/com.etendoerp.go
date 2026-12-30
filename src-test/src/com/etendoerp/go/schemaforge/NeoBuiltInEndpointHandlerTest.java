@@ -336,15 +336,15 @@ public class NeoBuiltInEndpointHandlerTest {
     NeoDiscoveryHandler discoveryHandler = mock(NeoDiscoveryHandler.class);
     handler = new NeoBuiltInEndpointHandler(servlet, discoveryHandler, emailService);
 
-    when(request.getPathInfo()).thenReturn("/email-contracts/reset-password/send");
+    when(request.getPathInfo()).thenReturn("/email-contracts/sales-invoice-send/send");
     when(request.getInputStream()).thenReturn(toServletInputStream("{\"recordId\":\"1\"}"));
-    when(emailService.send(eq("reset-password"), any(JSONObject.class))).thenReturn(serviceResponse);
+    when(emailService.sendFromEndpoint(eq("sales-invoice-send"), any(JSONObject.class))).thenReturn(serviceResponse);
 
-    boolean handled = handler.handle(new NeoServlet.NeoPathInfo("email-contracts", "reset-password",
+    boolean handled = handler.handle(new NeoServlet.NeoPathInfo("email-contracts", "sales-invoice-send",
         "send"), "POST", request, response);
 
     assertTrue(handled);
-    verify(emailService).send(eq("reset-password"), any(JSONObject.class));
+    verify(emailService).sendFromEndpoint(eq("sales-invoice-send"), any(JSONObject.class));
     verify(servlet).writeResponse(response, serviceResponse);
   }
 
@@ -392,16 +392,16 @@ public class NeoBuiltInEndpointHandlerTest {
     OBDal dal = mock(OBDal.class);
     handler = new NeoBuiltInEndpointHandler(servlet, discoveryHandler, emailService);
 
-    when(request.getPathInfo()).thenReturn("/email-contracts/reset-password/send");
+    when(request.getPathInfo()).thenReturn("/email-contracts/sales-invoice-send/send");
     when(request.getInputStream()).thenReturn(toServletInputStream("{\"recordId\":\"1\"}"));
-    when(emailService.send(eq("reset-password"), any(JSONObject.class)))
+    when(emailService.sendFromEndpoint(eq("sales-invoice-send"), any(JSONObject.class)))
         .thenThrow(new RuntimeException("boom"));
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
 
       boolean handled = handler.handle(new NeoServlet.NeoPathInfo("email-contracts",
-          "reset-password", "send"), "POST", request, response);
+          "sales-invoice-send", "send"), "POST", request, response);
 
       assertTrue(handled);
       verify(dal).rollbackAndClose();

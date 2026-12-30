@@ -29,7 +29,6 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -786,6 +785,38 @@ class NeoCrudHandlerTest {
       verify(servlet).writeResponse(eq(response), eq(hookResponse));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "PATCH", "PUT", "POST" })
+    @DisplayName("The fields an update sent empty are remembered before the customization runs")
+    void remembersWhatAnUpdateSentEmptyBeforeTheHook(String method) throws Exception {
+      SFSpec spec = mock(SFSpec.class);
+      when(spec.getId()).thenReturn("SPEC-1");
+      SFEntity entity = createMockEntity(false, false, true, true, true, false);
+      Tab adTab = mock(Tab.class);
+      when(entity.getADTab()).thenReturn(adTab);
+      when(entity.getJavaQualifier()).thenReturn("myHook");
+      when(servlet.findEntity("SPEC-1", "orders")).thenReturn(entity);
+      when(servlet.extractQueryParams(any())).thenReturn(new HashMap<>());
+      List<Object> remembered = new ArrayList<>();
+      when(servlet.handleWithHooks(eq("myHook"), any(), any(), any())).thenAnswer(inv -> {
+        NeoContext context = inv.getArgument(1);
+        remembered.add(context.getAttribute(NeoMandatoryFieldValidator.ATTR_FIELDS_SENT_EMPTY));
+        return NeoResponse.ok(new JSONObject());
+      });
+      HttpServletRequest request = mock(HttpServletRequest.class);
+      when(request.getInputStream()).thenReturn(toServletInputStream(
+          "{\"data\":{\"limit\":null,\"note\":\" \",\"zero\":0,\"off\":false,\"name\":\"x\"}}"));
+
+      try (MockedStatic<NeoActionRecordGuard> guard = allowWriteTarget()) {
+        handler.handleWindowEntityCrud(spec, new NeoServlet.NeoPathInfo("testSpec", "orders",
+            "POST".equals(method) ? null : "REC-1"), method, request,
+            mock(HttpServletResponse.class));
+      }
+
+      assertEquals(1, remembered.size());
+      assertEquals("POST".equals(method) ? null : Set.of("limit", "note"), remembered.get(0));
+    }
+
     @Test
     @DisplayName("Returns null and sends 400 when body is malformed JSON on POST")
     void malformedBodySends400() throws Exception {
@@ -1413,8 +1444,56 @@ class NeoCrudHandlerTest {
             new Class<?>[] { Tab.class, Map.class, NeoContext.class }, adTab, params, context);
 
         assertRefusedWith400(response, JsonConstants.SORTBY_PARAMETER);
-        agg.verify(() -> NeoListAggregateQuery.forParams(any()), never());
+        agg.verify(() -> NeoListAggregateQuery.forParams(any(), any()), never());
       }
+    }
+
+    /** {@code buildDalParams} of a request whose criteria is one leaf a contributor serves (ETP-6828). */
+    private Object buildWithALeaf(String method, NeoContext[] seen) throws Exception {
+      Tab adTab = tab(null);
+      Map<String, String> query = new HashMap<>();
+      query.put("criteria", "{\"attrFilter\":{\"definitionId\":\"d\"}}");
+      NeoContext context = buildContext(method, null, adTab, mock(SFEntity.class), null, query);
+      seen[0] = context;
+      NeoListContributor contributor = mock(NeoListContributor.class);
+      when(contributor.criteriaKey()).thenReturn("attrFilter");
+      when(contributor.criteriaPredicate(any(), any(), anyInt()))
+          .thenReturn(NeoListNarrowing.of("exists (x)", Map.of()));
+      try (MockedStatic<NeoContributorDiscovery> discovery = mockStatic(NeoContributorDiscovery.class);
+           MockedStatic<NeoTabDefaultSort> sort = mockStatic(NeoTabDefaultSort.class);
+           MockedStatic<ModelProvider> models = mockStatic(ModelProvider.class)) {
+        discovery.when(() -> NeoContributorDiscovery.instances(NeoListContributor.class))
+            .thenReturn(List.of(contributor));
+        models.when(ModelProvider::getInstance).thenReturn(mock(ModelProvider.class));
+        return invokePrivate(handler, "buildDalParams",
+            new Class<?>[] { NeoContext.class, Tab.class, String.class }, context, adTab, "FIN_Payment");
+      }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "POST", "PUT", "PATCH", "DELETE" })
+    @DisplayName("ETP-6828: a contributed criteria leaf on a write is refused, not rewritten")
+    void aContributedLeafOnAWriteIsRefused(String method) {
+      java.lang.reflect.InvocationTargetException thrown = org.junit.jupiter.api.Assertions.assertThrows(
+          java.lang.reflect.InvocationTargetException.class, () -> buildWithALeaf(method, new NeoContext[1]));
+
+      NeoRefusalException refusal = (NeoRefusalException) thrown.getCause();
+      assertEquals(400, refusal.getResponse().getHttpStatus());
+      assertEquals(NeoQueryParamGuard.MSG_REFUSED, refusal.getMessageKey());
+    }
+
+    @Test
+    @DisplayName("ETP-6828: on a GET the leaf is rewritten to a marker core can read")
+    void aContributedLeafOnAGetIsRewritten() throws Exception {
+      NeoContext[] context = new NeoContext[1];
+
+      @SuppressWarnings("unchecked")
+      Map<String, String> params = (Map<String, String>) buildWithALeaf("GET", context);
+
+      JSONObject marker = new JSONObject(params.get("criteria"));
+      assertEquals("id", marker.getString("fieldName"));
+      assertFalse(params.get("criteria").contains("attrFilter"));
+      assertTrue(NeoContributedCriteria.of(context[0]) != null);
     }
 
     @Test
@@ -3516,7 +3595,7 @@ class NeoCrudHandlerTest {
     private NeoListAggregateQuery stubQuery(MockedStatic<NeoListAggregateQuery> agg,
         ArgumentCaptor<Map<String, String>> paramsCaptor, List<Object> rows) {
       NeoListAggregateQuery query = mock(NeoListAggregateQuery.class);
-      agg.when(() -> NeoListAggregateQuery.forParams(paramsCaptor.capture())).thenReturn(query);
+      agg.when(() -> NeoListAggregateQuery.forParams(paramsCaptor.capture(), any())).thenReturn(query);
       when(query.distinctValues(anyString(), any(), any(), anyInt(), anyInt())).thenReturn(rows);
       return query;
     }
@@ -3585,7 +3664,7 @@ class NeoCrudHandlerTest {
 
         assertSame(refusal, result);
         assertEquals(403, result.getHttpStatus());
-        agg.verify(() -> NeoListAggregateQuery.forParams(any()), never());
+        agg.verify(() -> NeoListAggregateQuery.forParams(any(), any()), never());
       }
     }
 
@@ -4072,7 +4151,7 @@ class NeoCrudHandlerTest {
         mpMock.when(ModelProvider::getInstance).thenReturn(mp);
         stubProperty(mp, "C_Order", "status", true);
         NeoListAggregateQuery query = mock(NeoListAggregateQuery.class);
-        agg.when(() -> NeoListAggregateQuery.forParams(any())).thenReturn(query);
+        agg.when(() -> NeoListAggregateQuery.forParams(any(), any())).thenReturn(query);
         when(query.distinctValues(anyString(), any(), any(), anyInt(), anyInt()))
             .thenThrow(new RuntimeException("DB error"));
 
@@ -4180,7 +4259,7 @@ class NeoCrudHandlerTest {
         NeoResponse result = invokeDistinctFetch(adTab, params, context);
 
         assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, result.getHttpStatus());
-        agg.verify(() -> NeoListAggregateQuery.forParams(any()), never());
+        agg.verify(() -> NeoListAggregateQuery.forParams(any(), any()), never());
       }
     }
 

@@ -23,14 +23,11 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
-import java.util.Objects;
 import java.util.Set;
-import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.StringUtils;
 
+import com.etendoerp.go.schemaforge.email.BusinessPartnerContactEmails;
 import com.etendoerp.go.schemaforge.email.EmailContractCommandSupport;
 
 /**
@@ -67,9 +64,6 @@ import com.etendoerp.go.schemaforge.email.EmailContractCommandSupport;
  */
 public final class PortalRenewalRecipients {
 
-  /** What may separate several addresses stored in one email field: commas, semicolons, blanks. */
-  private static final Pattern STORED_SEPARATORS = Pattern.compile("[,;\\s]+");
-
   private final List<String> to;
   private final List<String> cc;
   private final boolean partial;
@@ -89,11 +83,7 @@ public final class PortalRenewalRecipients {
    * @return the recipients a renewal may go to
    */
   public static PortalRenewalRecipients of(PortalLink link, Collection<String> customerEmails) {
-    Set<String> allowed = customerEmails == null ? Collections.emptySet()
-        : customerEmails.stream().filter(Objects::nonNull)
-            .flatMap(STORED_SEPARATORS::splitAsStream)
-            .map(PortalRenewalRecipients::normalize)
-            .filter(StringUtils::isNotEmpty).collect(Collectors.toSet());
+    Set<String> allowed = BusinessPartnerContactEmails.comparableKeys(customerEmails);
     List<String> originalTo = link == null ? Collections.emptyList() : link.getRecipientsTo();
     List<String> originalCc = link == null ? Collections.emptyList() : link.getRecipientsCc();
     // One set across To then CC: an address is kept once, To wins over CC.
@@ -115,7 +105,7 @@ public final class PortalRenewalRecipients {
    * @return the key, {@code ""} for a blank address
    */
   static String normalize(String email) {
-    return StringUtils.trimToEmpty(email).toLowerCase(Locale.ROOT);
+    return BusinessPartnerContactEmails.key(email);
   }
 
   private static Set<String> distinctKeys(List<String> first, List<String> second) {

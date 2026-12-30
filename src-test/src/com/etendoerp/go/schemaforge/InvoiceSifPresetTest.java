@@ -326,6 +326,24 @@ public class InvoiceSifPresetTest {
     }
   }
 
+  /** A purchase step offers F6 and F1, F1 by default: never an import with DUA (F5 / LC). */
+  @Test
+  public void aPurchaseNeverOffersNorAcceptsAnImportType() throws Exception {
+    String field = Invoice.PROPERTY_AEATSIICLAVETIPOFC;
+    for (boolean rectificative : new boolean[] { false, true }) {
+      InvoiceSifPreset.Facts facts = purchaseFacts(rectificative);
+      assertEquals(List.of("F6", "F1"), InvoiceSifPreset.fields(facts).stream()
+          .filter(spec -> field.equals(spec.name())).findFirst().get().options());
+      assertEquals("F1", InvoiceSifPreset.defaults(facts).get(field));
+      for (String type : List.of("F5", "LC")) {
+        assertRefusedAs(InvoiceSifPreset.MSG_FIELD_INVALID, field, refusal(type,
+            () -> InvoiceSifPreset.merge(facts, new JSONObject().put(field, type))));
+      }
+    }
+    String contract = CreatePurchaseInvoiceHandler.ORDER_CONTRACT.toJson().toString();
+    assertTrue(contract, contract.contains(field + " (F6, F1)"));
+  }
+
   /** A VERI*FACTU or TicketBAI field sent for a purchase is refused, not silently dropped. */
   @Test
   public void aPurchaseRefusesVerifactuAndTicketBaiFields() throws Exception {

@@ -157,9 +157,69 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
 
   private static final String STATUS_SCHEDULED = org.openbravo.scheduling.Process.SCHEDULED;
   private static final String STATUS_PROCESSING = org.openbravo.scheduling.Process.PROCESSING;
+  private static final String STATUS_SUCCESS = org.openbravo.scheduling.Process.SUCCESS;
+  private static final String STATUS_ERROR = org.openbravo.scheduling.Process.ERROR;
 
-  /** ISO-8601 without a zone: these are wall-clock server timestamps, formatted by the browser. */
-  private static final String TIMESTAMP_FORMAT = "yyyy-MM-dd'T'HH:mm:ss";
+  private static final String SQL_CLIENT_IDS = "clientIds";
+  private static final String SQL_PROCESS_ID = "processId";
+  private static final String SQL_CUTOFF = "cutoff";
+
+  /**
+   * Ids of the newest visible runs of a process. {@code LATERAL} makes PostgreSQL go request by
+   * request through the runs' foreign-key index; with a plain join it scans the whole run table,
+   * which holds every scheduled process of the instance (ETP-6484).
+   */
+  static final String RECENT_RUN_IDS_SQL = "SELECT x.ad_process_run_id"
+      + " FROM ad_process_request r"
+      + " CROSS JOIN LATERAL ("
+      + "SELECT pr.ad_process_run_id, pr.start_time"
+      + " FROM ad_process_run pr"
+      + " WHERE pr.ad_process_request_id = r.ad_process_request_id"
+      + " AND pr.ad_client_id IN (:clientIds)"
+      + " ORDER BY pr.start_time DESC LIMIT :maxRows) x"
+      + " WHERE r.ad_process_id = :processId"
+      + " ORDER BY x.start_time DESC LIMIT :maxRows";
+
+  /**
+   * One row when a visible run of a process is in {@code :status} and started after
+   * {@code :cutoff}. {@code status} must stay OUTSIDE the {@code OFFSET 0} fence: every run is born
+   * {@code PRC}, so the status index is full of dead entries, and PostgreSQL always picks it when
+   * the filter is reachable (ETP-6484).
+   */
+  static final String RUN_IN_PROGRESS_SQL = "SELECT 1"
+      + " FROM ad_process_request r"
+      + " CROSS JOIN LATERAL ("
+      + "SELECT pr.status"
+      + " FROM ad_process_run pr"
+      + " WHERE pr.ad_process_request_id = r.ad_process_request_id"
+      + " AND pr.ad_client_id IN (:clientIds)"
+      + " AND pr.start_time > :cutoff"
+      + " OFFSET 0) x"
+      + " WHERE r.ad_process_id = :processId"
+      + " AND x.status = :status LIMIT 1";
+
+  /**
+   * Start of the newest automatic (System) run after {@code :cutoff} that ran to its end. An
+   * {@code ERR} counts too: the sweep ends that way when any tenant has a document it cannot post.
+   * The zero runtime leaves out vetoed attempts, which never ran. The interactive form's runs are
+   * left out too, since they may cover a single table. Same fence as above.
+   */
+  static final String LAST_SWEEP_SQL = "SELECT MAX(x.start_time)"
+      + " FROM ad_process_request r"
+      + " CROSS JOIN LATERAL ("
+      + "SELECT pr.status, pr.runtime, pr.start_time"
+      + " FROM ad_process_run pr"
+      + " WHERE pr.ad_process_request_id = r.ad_process_request_id"
+      + " AND pr.ad_client_id = '" + SYSTEM_CLIENT + "'"
+      + " AND pr.start_time > :cutoff"
+      + " OFFSET 0) x"
+      + " WHERE r.ad_process_id = :processId"
+      + " AND r.channel <> '" + CHANNEL_INTERACTIVE + "'"
+      + " AND x.status IN ('" + STATUS_SUCCESS + "', '" + STATUS_ERROR + "')"
+      + " AND x.runtime <> '00:00:00.000'";
+
+  /** ISO-8601 with the server's UTC offset, so the browser can show the user's local time. */
+  private static final String TIMESTAMP_FORMAT = "yyyy-MM-dd'T'HH:mm:ssXXX";
 
   @Override
   public void get(Map<String, String> parameter, Map<String, String> responseVars) {
@@ -236,7 +296,7 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
     JSONArray history = buildHistory(process, limit);
     result.put(FIELD_HISTORY, history);
     result.put("lastRun", history.length() == 0 ? JSONObject.NULL : history.get(0));
-    result.put("running", hasRunInProgress(process));
+    result.put("running", hasRunInProgress(process, inProgressCutoff(process)));
     return result;
   }
 
@@ -292,18 +352,22 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
   }
 
   private List<ProcessRun> findRuns(Process process, int limit) {
-    OBCriteria<ProcessRun> criteria = OBDal.getInstance().createCriteria(ProcessRun.class);
-    criteria.createAlias(ProcessRun.PROPERTY_PROCESSREQUEST, "request");
-    criteria.add(Restrictions.eq("request." + ProcessRequest.PROPERTY_PROCESS + ".id",
-        process.getId()));
     // Client filtering is explicit, not DAL's: admin mode is on (needed to read the System
     // recurring request at all), which disables the readable-clients filter this would otherwise
     // rely on. Stating the restriction here means the scope does not depend on ambient context.
-    criteria.add(Restrictions.in(ProcessRun.PROPERTY_CLIENT + ".id", visibleClientIds()));
+    List<?> ids = OBDal.getInstance().getSession().createNativeQuery(RECENT_RUN_IDS_SQL)
+        .setParameterList(SQL_CLIENT_IDS, visibleClientIds())
+        .setParameter(SQL_PROCESS_ID, process.getId())
+        .setParameter("maxRows", limit)
+        .list();
+    if (ids.isEmpty()) {
+      return List.of();
+    }
+    OBCriteria<ProcessRun> criteria = OBDal.getInstance().createCriteria(ProcessRun.class);
+    criteria.add(Restrictions.in(ProcessRun.PROPERTY_ID, ids));
     criteria.addOrder(Order.desc(ProcessRun.PROPERTY_STARTTIME));
     criteria.setFilterOnReadableClients(false);
     criteria.setFilterOnReadableOrganization(false);
-    criteria.setMaxResults(limit);
     return criteria.list();
   }
 
@@ -317,23 +381,38 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
    * life. The accounting process completes in well under a second on the reference instance, so an
    * hour is several orders of magnitude of head-room — long enough that a genuinely slow run is
    * never mistaken for an orphan, short enough that an orphan does not outlive the working day.</p>
+   *
+   * <p>In practice an orphan is released sooner; see {@link #inProgressCutoff}.</p>
    */
-  private boolean hasRunInProgress(Process process) {
-    OBCriteria<ProcessRun> criteria = OBDal.getInstance().createCriteria(ProcessRun.class);
-    criteria.createAlias(ProcessRun.PROPERTY_PROCESSREQUEST, "request");
-    criteria.add(Restrictions.eq("request." + ProcessRequest.PROPERTY_PROCESS + ".id",
-        process.getId()));
-    criteria.add(Restrictions.eq(ProcessRun.PROPERTY_STATUS, STATUS_PROCESSING));
-    criteria.add(Restrictions.gt(ProcessRun.PROPERTY_STARTTIME,
-        new Date(System.currentTimeMillis() - STALE_RUN_MS)));
+  private boolean hasRunInProgress(Process process, Date cutoff) {
     // Same scope as the history. Including System is the conservative half: while the instance-wide
     // automatic run is mid-flight it is posting THIS client's documents too, so starting a manual
     // run on top of it would have two jobs contending for the same unposted rows.
-    criteria.add(Restrictions.in(ProcessRun.PROPERTY_CLIENT + ".id", visibleClientIds()));
-    criteria.setFilterOnReadableClients(false);
-    criteria.setFilterOnReadableOrganization(false);
-    criteria.setMaxResults(1);
-    return !criteria.list().isEmpty();
+    return !OBDal.getInstance().getSession().createNativeQuery(RUN_IN_PROGRESS_SQL)
+        .setParameterList(SQL_CLIENT_IDS, visibleClientIds())
+        .setParameter(SQL_PROCESS_ID, process.getId())
+        .setParameter(SQL_CUTOFF, cutoff)
+        .setParameter(FIELD_STATUS, STATUS_PROCESSING)
+        .list().isEmpty();
+  }
+
+  /**
+   * Runs and one-shots started before this moment no longer block the button: the start of the last
+   * completed automatic run, or {@link #STALE_RUN_MS} ago when there is none.
+   *
+   * <p>The automatic run also posts the caller's documents, so whatever an older run was doing has
+   * been covered. If that older run is in fact still alive, a new manual run cannot post twice:
+   * {@code AcctServer} locks each document ({@code Processing}) before posting it, on any node. On
+   * the same node core also vetoes the second run, which the user sees as a failed row. A killed
+   * JVM leaves no better signal: every node writes the same {@code scheduler_instance}.</p>
+   */
+  private Date inProgressCutoff(Process process) {
+    Date oldest = new Date(System.currentTimeMillis() - STALE_RUN_MS);
+    Date lastSweep = (Date) OBDal.getInstance().getSession().createNativeQuery(LAST_SWEEP_SQL)
+        .setParameter(SQL_PROCESS_ID, process.getId())
+        .setParameter(SQL_CUTOFF, oldest)
+        .uniqueResult();
+    return lastSweep != null ? lastSweep : oldest;
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -392,7 +471,8 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
     if (recurring == null) {
       return triggerResult(false, "notScheduled");
     }
-    if (hasRunInProgress(process) || hasPendingManualRequest(process)) {
+    Date cutoff = inProgressCutoff(process);
+    if (hasRunInProgress(process, cutoff) || hasPendingManualRequest(process, cutoff)) {
       return triggerResult(false, "alreadyRunning");
     }
 
@@ -438,13 +518,13 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
   /**
    * A one-shot we already created that has not been picked up yet — avoids stacking duplicates.
    *
-   * <p>Bounded by {@link #STALE_RUN_MS} for the same reason as {@link #hasRunInProgress}: a
+   * <p>Bounded by {@link #inProgressCutoff} for the same reason as {@link #hasRunInProgress}: a
    * one-shot left at {@code SCH} because Tomcat died between the INSERT and the fire would
    * otherwise block every future manual run. ({@code OBScheduler.initialize()} does move such a
    * row to {@code SYR} on the next startup, so this bound only matters for the window before that
    * restart — but that window is exactly when an admin would be reaching for this button.)</p>
    */
-  private boolean hasPendingManualRequest(Process process) {
+  private boolean hasPendingManualRequest(Process process, Date cutoff) {
     OBCriteria<ProcessRequest> criteria = OBDal.getInstance().createCriteria(ProcessRequest.class);
     criteria.add(Restrictions.eq(ProcessRequest.PROPERTY_PROCESS + ".id", process.getId()));
     criteria.add(Restrictions.eq(ProcessRequest.PROPERTY_CHANNEL, CHANNEL_MANUAL));
@@ -453,8 +533,7 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
     // none of this caller's business and must not disable their button.
     criteria.add(Restrictions.eq(ProcessRequest.PROPERTY_CLIENT + ".id",
         OBContext.getOBContext().getCurrentClient().getId()));
-    criteria.add(Restrictions.gt(ProcessRequest.PROPERTY_CREATIONDATE,
-        new Date(System.currentTimeMillis() - STALE_RUN_MS)));
+    criteria.add(Restrictions.gt(ProcessRequest.PROPERTY_CREATIONDATE, cutoff));
     criteria.setFilterOnReadableClients(false);
     criteria.setFilterOnReadableOrganization(false);
     criteria.setMaxResults(1);
@@ -506,7 +585,8 @@ public class SFAcctProcessMonitor extends BaseWebhookService {
    * log: {@code getDuration(jec.getJobRunTime())} renders the identical duration string for any
    * real failure that dies inside a millisecond, and neither path ever writes {@code RESULT} or
    * {@code REPORT} (they are not even parameters of {@code ProcessRunData.insert}). Do not build
-   * behaviour that branches on "zero-duration ERR means it was skipped".</p>
+   * behaviour that branches on "zero-duration ERR means it was skipped". The one exception is
+   * {@link #LAST_SWEEP_SQL}, where a wrong guess only delays the release of an orphan.</p>
    */
   private JSONObject triggerResult(boolean started, String reason) throws JSONException {
     JSONObject result = new JSONObject();

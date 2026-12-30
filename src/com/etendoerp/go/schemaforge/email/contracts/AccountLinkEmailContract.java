@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge.email.contracts;
 
 import com.etendoerp.go.common.PublicUrlResolver;
+import com.etendoerp.go.rest.ServerEmailScope;
 import com.etendoerp.go.schemaforge.email.EmailAuthorizationResult;
 import com.etendoerp.go.schemaforge.email.EmailContactRecord;
 import com.etendoerp.go.schemaforge.email.EmailContract;
@@ -102,6 +103,11 @@ final class AccountLinkEmailContract implements EmailContract {
         EmailContractCommandSupport.rejectMessageEditsIfPresent(command);
     if (!messageRejection.isAllowed()) {
       return messageRejection;
+    }
+    // ETP-6784: with no configured path the link comes from the command, so only the server's own
+    // sender may state it.
+    if (configuredLinkPath == null && !ServerEmailScope.isActive()) {
+      return EmailAuthorizationResult.rejected(403, "This email is sent by the server only");
     }
     EmailAuthorizationResult validation = configuredLinkPath == null
         ? EmailContractCommandSupport.validateCommand(command,

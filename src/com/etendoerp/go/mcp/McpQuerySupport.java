@@ -496,6 +496,10 @@ final class McpQuerySupport {
     if (sfEntity == null) {
       return new WriteGate(excluded, readOnly, readOnlyDefaults);
     }
+    // ETP-6105: the audit columns have no ETGO_SF_FIELD row, so no curated row bars them, and core
+    // stores a creation date sent on a create. `updated` stays: it is the concurrency token.
+    dalEntity.getProperties().stream().filter(Property::isAuditInfo).map(Property::getName)
+        .filter(name -> !McpConstants.PARAM_UPDATED.equals(name)).forEach(readOnly::add);
     for (SFField sfField : activeFields(sfEntity)) {
       Column col = sfField.getADColumn();
       // A row with no column, and a column the DAL does not map, are the same non-answer here:
@@ -813,11 +817,12 @@ final class McpQuerySupport {
   }
 
   /**
-   * Collect the DAL property names the agent may write for an entity — the {@code editable} SFFields
-   * (IMP-7). Feeds {@link McpDefaultsView#apply} so the grouped {@code etendo_defaults} view can split
-   * writable defaults from server-managed compliance flags. Returns an empty set (never null) when
-   * the entity or its DAL model cannot be resolved, which makes the grouped view degrade to
-   * "everything is systemManaged" rather than fail.
+   * The DAL property names of the entity's active fields that {@code accepted} takes. Feeds the
+   * grouped {@code etendo_defaults} view: {@link McpFieldView#isEditable} splits writable defaults
+   * from server-managed compliance flags (IMP-7, {@link McpDefaultsView#apply}), and
+   * {@link McpFieldView#isCallerRequired} names the ones the agent must send (ETP-6110). Returns an
+   * empty set (never null) when the DAL model cannot be resolved, which makes the grouped view
+   * degrade to "everything is systemManaged" rather than fail.
    *
    * <p>{@code push-to-neo} maps the Schema Forge {@code visibility} decision
    * (editable/readOnly/system/discarded) to the {@code isIncluded}/{@code isReadOnly} booleans
@@ -826,7 +831,8 @@ final class McpQuerySupport {
    * therefore resolved through {@link McpFieldView}, which falls back to those two booleans when no
    * visibility is curated and honours the {@code MCP_CONFIG} {@code fields} override when one is.
    */
-  static java.util.Set<String> editablePropertyNames(SFEntity sfEntity, Tab adTab) {
+  static java.util.Set<String> propertyNames(SFEntity sfEntity, Tab adTab,
+      java.util.function.Predicate<McpFieldView> accepted) {
     java.util.Set<String> result = new java.util.HashSet<>();
     Entity dalEntity = org.openbravo.base.model.ModelProvider.getInstance()
         .getEntityByTableName(adTab.getTable().getDBTableName());
@@ -843,7 +849,7 @@ final class McpQuerySupport {
       // the only visibility yielding isIncluded='Y', isReadOnly='N' - and prefers the curated
       // visibility string wherever one exists, including one the MCP_CONFIG "fields" section
       // supplies. etendo_schema and etendo_selectors can no longer disagree about the same field.
-      if (col == null || !McpFieldView.of(sfField).isEditable()) {
+      if (col == null || !accepted.test(McpFieldView.of(sfField))) {
         continue;
       }
       Property prop = dalEntity.getPropertyByColumnName(col.getDBColumnName(), false);

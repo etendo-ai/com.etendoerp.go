@@ -18,8 +18,9 @@
 package com.etendoerp.go.schemaforge;
 
 /**
- * Customization of sales-quotation/quotationLine (ETP-5528): the behaviour lives in
- * {@link OrderLineCustomization}; this class only binds it to the entity.
+ * Customization of sales-quotation/quotationLine (ETP-5528): binds
+ * {@link OrderLineCustomization} to the entity, adding only the refusal of a discount that
+ * contradicts the prices (ETP-6940).
  *
  * <p><b>Binding.</b> Resolved by {@link NeoExtension} on every channel, ahead of the row's
  * {@code Java_Qualifier}. The row still carries {@code orderLineHandler}, on purpose: several
@@ -37,4 +38,17 @@ package com.etendoerp.go.schemaforge;
  */
 @NeoExtension(spec = "sales-quotation", entity = "quotationLine")
 public class SalesQuotationLineHandler extends OrderLineCustomization {
+
+  /**
+   * Refuses a discount that contradicts the prices sent (ETP-6940,
+   * {@link OrderLineDiscountContradiction}) before the parent's pre-hook.
+   *
+   * @param context the request context
+   * @return the 422 for a contradicting discount, otherwise the parent's answer
+   */
+  @Override
+  public NeoResponse handle(NeoContext context) {
+    NeoResponse contradiction = OrderLineDiscountContradiction.refuse(context);
+    return contradiction != null ? contradiction : super.handle(context);
+  }
 }

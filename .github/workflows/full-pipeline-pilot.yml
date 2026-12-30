@@ -56,7 +56,7 @@ name: Full Pipeline Pilot
 # Both log artifacts are public (public repo): the secrets the job and the suite held are redacted
 # from them before the upload (scripts/redact-ci-logs.py, scripts/public-api-e2e-ci.mjs).
 #
-# Secrets: ETENDOBOT_TOKEN reads etendo_core, schema_forge, etendo-localenv, the GitHub modules,
+# Secrets: ETENDO_AI_BOT_TOKEN reads etendo_core, schema_forge, etendo-localenv, the GitHub modules,
 # com.etendoerp.jenkins.pipelines and the npm packages; NEXUS_USER/NEXUS_PASSWORD resolve
 # dependencies; BITBUCKET_SSH_KEY clones the Bitbucket modules listed in jenkinsExtraModules.txt;
 # DD_API_KEY (optional, EU site) sends the metrics; SONAR_TOKEN/SONAR_HOST_URL publish the analysis
@@ -214,7 +214,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: etendo-ai/etendo_core
-          token: ${{ secrets.ETENDOBOT_TOKEN }}
+          token: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           ref: ${{ env.CORE_BRANCH }}
           path: etendo_core
 
@@ -226,7 +226,7 @@ jobs:
       - name: Fill the Gradle cache
         uses: ./etendo_core/modules/com.etendoerp.go/.github/actions/etendo-env
         with:
-          etendobot_token: ${{ secrets.ETENDOBOT_TOKEN }}
+          etendobot_token: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           nexus_user: ${{ secrets.NEXUS_USER }}
           nexus_password: ${{ secrets.NEXUS_PASSWORD }}
           bitbucket_ssh_key: ${{ secrets.BITBUCKET_SSH_KEY }}
@@ -250,7 +250,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: etendo-ai/etendo_core
-          token: ${{ secrets.ETENDOBOT_TOKEN }}
+          token: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           ref: ${{ env.CORE_BRANCH }}
           path: etendo_core
 
@@ -266,7 +266,7 @@ jobs:
         id: build-env
         uses: ./etendo_core/modules/com.etendoerp.go/.github/actions/etendo-env
         with:
-          etendobot_token: ${{ secrets.ETENDOBOT_TOKEN }}
+          etendobot_token: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           nexus_user: ${{ secrets.NEXUS_USER }}
           nexus_password: ${{ secrets.NEXUS_PASSWORD }}
           bitbucket_ssh_key: ${{ secrets.BITBUCKET_SSH_KEY }}
@@ -412,13 +412,6 @@ jobs:
     timeout-minutes: 120
     outputs:
       schema_forge_branch: ${{ steps.build-env.outputs.schema_forge_branch }}
-    # schema_forge's run-e2e-full.sh reuses a jsreport already listening on 5488, as with the
-    # Jenkins sidecar: the printable specs render through it.
-    services:
-      jsreport:
-        image: etendo/jsreport:develop
-        ports:
-          - 5488:5488
     steps:
       # The first run started with 85 GB free and used about 7 (no SDK cleanup needed).
       - name: Disk before the build
@@ -434,7 +427,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: etendo-ai/etendo_core
-          token: ${{ secrets.ETENDOBOT_TOKEN }}
+          token: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           ref: ${{ env.CORE_BRANCH }}
           path: etendo_core
 
@@ -480,7 +473,7 @@ jobs:
         id: build-env
         uses: ./etendo_core/modules/com.etendoerp.go/.github/actions/etendo-env
         with:
-          etendobot_token: ${{ secrets.ETENDOBOT_TOKEN }}
+          etendobot_token: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           nexus_user: ${{ secrets.NEXUS_USER }}
           nexus_password: ${{ secrets.NEXUS_PASSWORD }}
           bitbucket_ssh_key: ${{ secrets.BITBUCKET_SSH_KEY }}
@@ -489,6 +482,23 @@ jobs:
           base_ref: ${{ github.base_ref }}
           localenv_s3_key: ${{ secrets.LOCALENV_CACHE_RO_KEY }}
           localenv_s3_secret: ${{ secrets.LOCALENV_CACHE_RO_SECRET }}
+
+      - name: Start the checkout's private renderer for host-side tests
+        working-directory: etendo_core/modules/com.etendoerp.go
+        run: |
+          JSREPORT_USERNAME="renderer-$(openssl rand -hex 8)"
+          echo "::add-mask::$JSREPORT_USERNAME"
+          export JSREPORT_USERNAME
+          JSREPORT_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$JSREPORT_PASSWORD"
+          export JSREPORT_PASSWORD
+          docker build -t etendo-jsreport:latest compose/
+          docker compose -f compose/com.etendoerp.go.yml -f compose/jsreport-local.yaml up --wait --wait-timeout 90
+          {
+            echo 'JSREPORT_URL=http://127.0.0.1:5488'
+            echo "JSREPORT_USERNAME=$JSREPORT_USERNAME"
+            echo "JSREPORT_PASSWORD=$JSREPORT_PASSWORD"
+          } >> "$GITHUB_ENV"
 
       - name: Start Tomcat
         working-directory: etendo_core
@@ -516,7 +526,7 @@ jobs:
       - name: Install schema_forge
         working-directory: etendo_core/schema_forge
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.ETENDOBOT_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
         run: |
           cp .env.example .env
           make install
@@ -545,9 +555,9 @@ jobs:
       - name: Clone the cell report scripts
         id: cell-scripts
         env:
-          ETENDOBOT_TOKEN: ${{ secrets.ETENDOBOT_TOKEN }}
+          ETENDO_AI_BOT_TOKEN: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
         run: |
-          AUTH="$(printf 'x-access-token:%s' "$ETENDOBOT_TOKEN" | base64 -w0)"
+          AUTH="$(printf 'x-access-token:%s' "$ETENDO_AI_BOT_TOKEN" | base64 -w0)"
           echo "::add-mask::$AUTH"
           if git -c http.extraHeader="Authorization: Basic $AUTH" \
               clone -q --depth 1 --branch develop "$PIPELINES_REPO" "$RUNNER_TEMP/pipelines"; then
@@ -693,7 +703,7 @@ jobs:
         id: redact-logs
         if: always()
         env:
-          REDACT_ETENDOBOT_TOKEN: ${{ secrets.ETENDOBOT_TOKEN }}
+          REDACT_ETENDO_AI_BOT_TOKEN: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           REDACT_NEXUS_USER: ${{ secrets.NEXUS_USER }}
           REDACT_NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
           REDACT_LOCALENV_CACHE_RO_KEY: ${{ secrets.LOCALENV_CACHE_RO_KEY }}
@@ -732,7 +742,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: etendo-ai/etendo_core
-          token: ${{ secrets.ETENDOBOT_TOKEN }}
+          token: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           ref: ${{ env.CORE_BRANCH }}
           path: etendo_core
 
@@ -785,7 +795,7 @@ jobs:
         if: steps.changes.outputs.run == 'true'
         uses: ./etendo_core/modules/com.etendoerp.go/.github/actions/etendo-env
         with:
-          etendobot_token: ${{ secrets.ETENDOBOT_TOKEN }}
+          etendobot_token: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           nexus_user: ${{ secrets.NEXUS_USER }}
           nexus_password: ${{ secrets.NEXUS_PASSWORD }}
           bitbucket_ssh_key: ${{ secrets.BITBUCKET_SSH_KEY }}
@@ -842,7 +852,7 @@ jobs:
         if: steps.changes.outputs.run == 'true'
         working-directory: etendo_core/schema_forge
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.ETENDOBOT_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
         run: |
           cp .env.example .env
           make install
@@ -868,7 +878,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: etendo-ai/schema_forge_core
-          token: ${{ secrets.ETENDOBOT_TOKEN }}
+          token: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           ref: refs/tags/${{ steps.core.outputs.version }}
           path: schema_forge_core
           persist-credentials: false
@@ -879,7 +889,7 @@ jobs:
         working-directory: etendo_core/schema_forge
         env:
           PUBLIC_API_CORE_DIR: ${{ github.workspace }}/schema_forge_core
-          NODE_AUTH_TOKEN: ${{ secrets.ETENDOBOT_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
         run: make public-api-e2e-ci-install
 
       # Signs in, creates two API keys, starts the gateway on a free port, runs the suite and always
@@ -1029,7 +1039,7 @@ jobs:
         if: always() && steps.changes.outputs.run == 'true'
         env:
           REDACT_PUBLIC_API_E2E_PASSWORD: ${{ secrets.PUBLIC_API_E2E_PASSWORD }}
-          REDACT_ETENDOBOT_TOKEN: ${{ secrets.ETENDOBOT_TOKEN }}
+          REDACT_ETENDO_AI_BOT_TOKEN: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           REDACT_NEXUS_USER: ${{ secrets.NEXUS_USER }}
           REDACT_NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
           REDACT_LOCALENV_CACHE_RO_KEY: ${{ secrets.LOCALENV_CACHE_RO_KEY }}
@@ -1080,7 +1090,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: etendo-ai/etendo_schema_forge
-          token: ${{ secrets.ETENDOBOT_TOKEN }}
+          token: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           ref: ${{ needs.go-tests.outputs.schema_forge_branch || needs.integration.outputs.schema_forge_branch || 'develop' }}
           path: sf
           sparse-checkout: e2e/support
@@ -1107,9 +1117,9 @@ jobs:
         id: cell-scripts
         continue-on-error: true
         env:
-          ETENDOBOT_TOKEN: ${{ secrets.ETENDOBOT_TOKEN }}
+          ETENDO_AI_BOT_TOKEN: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
         run: |
-          AUTH="$(printf 'x-access-token:%s' "$ETENDOBOT_TOKEN" | base64 -w0)"
+          AUTH="$(printf 'x-access-token:%s' "$ETENDO_AI_BOT_TOKEN" | base64 -w0)"
           echo "::add-mask::$AUTH"
           git -c http.extraHeader="Authorization: Basic $AUTH" \
             clone -q --depth 1 --branch develop "$PIPELINES_REPO" "$RUNNER_TEMP/pipelines"

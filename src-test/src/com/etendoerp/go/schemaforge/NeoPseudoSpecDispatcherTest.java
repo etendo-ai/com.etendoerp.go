@@ -118,6 +118,15 @@ public class NeoPseudoSpecDispatcherTest {
   // -------------------------------------------------------------------------
 
   @Test
+  public void printableDataRouteIsReadOnly() throws Exception {
+    assertTrue(dispatcher.handle(pathInfo("printable-data"), "POST", request, response));
+    ArgumentCaptor<NeoResponse> result = ArgumentCaptor.forClass(NeoResponse.class);
+    verify(servlet).writeResponse(eq(response), result.capture());
+    org.junit.Assert.assertEquals(405, result.getValue().getHttpStatus());
+    verifyNoInteractions(goWebhookBridge);
+  }
+
+  @Test
   public void batchPostDelegatesToBatchService() throws Exception {
     boolean handled = dispatcher.handle(pathInfo("batch"), "POST", request, response);
 

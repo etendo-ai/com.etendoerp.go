@@ -18,45 +18,35 @@
 package com.etendoerp.go.schemaforge;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Base64;
+import java.util.Locale;
 
 import org.codehaus.jettison.json.JSONObject;
 
-import com.etendoerp.go.common.PublicUrlResolver;
+import com.etendoerp.go.common.ConfigPropertyReader;
 
 /**
- * The backend's client of the jsreport service the browser renders printables with (ETP-6013).
- *
- * <p><b>Where jsreport is.</b> The browser POSTs to {@code /jsreport/api/report} on the app's own
- * origin; the deployment routes that path to the jsreport container. The backend reaches the very
- * same service through the public app URL it already knows per environment
- * ({@link PublicUrlResolver#resolveConfiguredAppBaseUrl()} + {@code /jsreport}). A local setup, where
- * the app URL is the Vite dev server, overrides it with {@value #URL_PROPERTY} (Openbravo.properties
- * or a system property) or the {@value #URL_ENV} environment variable — e.g.
- * {@code http://localhost:5488}.</p>
- *
- * <p><b>Bounded.</b> A render is a network call to another container. It must never hold a request
- * (or a document completion) for long, so both the connection and the whole exchange have a hard
- * timeout, and any failure surfaces as {@link RenderException} for the caller to log and skip.</p>
- *
- * <p>Jasper is not an option here (ETP-4255: no Jasper at runtime in NEO/MCP), and the Node report
- * server only accepts the SPA session cookie, not an MCP token. jsreport is what the browser uses, so
- * it is the only renderer that yields the same PDF.</p>
+ * Renders a trusted server manifest with an explicitly configured private service.
+ * The public application URL is never a renderer. Redirects are disabled so neither
+ * the service credential nor a document can be forwarded to another destination.
  */
 public class NeoJsreportClient {
 
-  /** Openbravo/system property overriding the jsreport base URL (no trailing {@code /api}). */
+  /** Openbravo/system property for the private renderer origin. */
   public static final String URL_PROPERTY = "etgo.jsreport.url";
-  /** Environment variable overriding the jsreport base URL. */
+  /** Environment variable for the private renderer origin. */
   public static final String URL_ENV = "JSREPORT_URL";
-  /** Path of jsreport under the public app URL, as the browser reaches it. */
-  static final String APP_PATH = "jsreport";
-  static final String REPORT_PATH = "api/report";
+  static final String USER_PROPERTY = "etgo.jsreport.username";
+  static final String PASSWORD_PROPERTY = "etgo.jsreport.password";
+  static final String REPORT_PATH = "/api/report";
 
   static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);
   static final Duration RENDER_TIMEOUT = Duration.ofSeconds(30);
@@ -106,21 +96,79 @@ public class NeoJsreportClient {
     }
   }
 
-  /**
-   * The jsreport base URL: the explicit override, otherwise the public app URL + {@code /jsreport}.
-   *
-   * @return the base URL without a trailing slash, or {@code null} when neither is configured
-   */
+  /** @return the explicitly configured private origin, or null when unavailable or invalid. */
   public static String baseUrl() {
-    String override = NeoPrintableTemplates.configured(URL_PROPERTY, URL_ENV);
-    if (override != null) {
-      return override;
-    }
-    return PublicUrlResolver.appendPath(PublicUrlResolver.resolveConfiguredAppBaseUrl(), APP_PATH);
+    return privateOrigin(ConfigPropertyReader.readConfigValue(URL_PROPERTY, URL_ENV, null));
+  }
+
+  static boolean isConfigured() {
+    return baseUrl() != null && authorization() != null;
   }
 
   /**
-   * Renders one payload — the exact shape the browser POSTs — into PDF bytes.
+   * Accept a service name, private DNS suffix, loopback or a private address.
+   * This allowlist matches the Node client. Network policy must additionally confine
+   * the renderer and its clients to the intended private service network.
+   */
+  static String privateOrigin(String value) {
+    if (value == null || value.contains("%")) {
+      return null;
+    }
+    try {
+      URI uri = URI.create(value);
+      String host = uri.getHost();
+      if (host == null || !isOrigin(uri) || !isPrivateHost(host.toLowerCase(Locale.ROOT))) {
+        return null;
+      }
+      return uri.getScheme() + "://" + uri.getRawAuthority();
+    } catch (IllegalArgumentException | UnknownHostException invalid) {
+      // Parsing exceptions may contain credentials embedded in an invalid URL.
+      return null;
+    }
+  }
+
+  private static boolean isOrigin(URI uri) {
+    return ("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
+        && uri.getUserInfo() == null && uri.getRawQuery() == null && uri.getRawFragment() == null
+        && (uri.getRawPath().isEmpty() || "/".equals(uri.getRawPath()))
+        && !uri.getRawAuthority().endsWith(":") && uri.getPort() != 0 && uri.getPort() <= 65535;
+  }
+
+  private static boolean isPrivateHost(String host) throws UnknownHostException {
+    if (host.startsWith("[")) {
+      // URI has already validated the bracketed literal, so this never performs a DNS lookup.
+      InetAddress address = InetAddress.getByName(host);
+      byte[] bytes = address.getAddress();
+      return bytes.length == 16 && (address.isLoopbackAddress() || (bytes[0] & 0xfe) == 0xfc);
+    }
+    if (host.matches("[0-9.]+")) {
+      if (host.chars().filter(c -> c == '.').count() != 3) {
+        return false;
+      }
+      InetAddress address = InetAddress.getByName(host);
+      return host.equals(address.getHostAddress())
+          && (address.isLoopbackAddress() || address.isSiteLocalAddress());
+    }
+    return (!host.contains(".") && !host.matches("0x[0-9a-f]+"))
+        || host.endsWith(".internal") || host.endsWith(".local");
+  }
+
+  private static String authorization() {
+    String user = ConfigPropertyReader.readConfigValue(USER_PROPERTY, "JSREPORT_USERNAME", null);
+    String password = ConfigPropertyReader.readConfigValue(PASSWORD_PROPERTY, "JSREPORT_PASSWORD", null);
+    if (invalidCredential(user) || user.contains(":") || invalidCredential(password)) {
+      return null;
+    }
+    return "Basic " + Base64.getEncoder().encodeToString(
+        (user + ":" + password).getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static boolean invalidCredential(String value) {
+    return value == null || value.isBlank() || value.chars().anyMatch(Character::isISOControl);
+  }
+
+  /**
+   * Renders a trusted payload into PDF bytes.
    *
    * @param payload {@code {template:{content, engine, recipe, helpers, chrome}, data:{css, ...}}}
    * @return the PDF bytes
@@ -128,12 +176,12 @@ public class NeoJsreportClient {
    */
   public byte[] render(JSONObject payload) throws RenderException {
     String base = baseUrl();
-    if (base == null) {
-      throw new RenderException("jsreport is not configured: set " + URL_ENV + " or the public "
-          + "app URL (" + PublicUrlResolver.APP_BASE_URL_ENV + ")");
+    String auth = authorization();
+    if (base == null || auth == null) {
+      throw new RenderException("Private jsreport service is not configured");
     }
-    HttpRequest request = HttpRequest.newBuilder(URI.create(PublicUrlResolver.appendPath(base,
-        REPORT_PATH)))
+    HttpRequest request = HttpRequest.newBuilder(URI.create(base + REPORT_PATH))
+        .header("Authorization", auth)
         .timeout(RENDER_TIMEOUT)
         .header("Content-Type", "application/json")
         .POST(HttpRequest.BodyPublishers.ofString(payload.toString(), StandardCharsets.UTF_8))
@@ -148,10 +196,10 @@ public class NeoJsreportClient {
       throw new RenderException("jsreport render interrupted", e);
     }
     byte[] body = response.body();
-    if (response.statusCode() / 100 != 2) {
+    int status = response.statusCode();
+    if (status != 200) {
       // The status only: jsreport's error body echoes the template and the document's data.
-      throw new RenderException("jsreport answered " + response.statusCode(),
-          response.statusCode());
+      throw new RenderException("jsreport answered " + status, status);
     }
     if (!isPdf(body)) {
       throw new RenderException("jsreport answered something that is not a PDF");

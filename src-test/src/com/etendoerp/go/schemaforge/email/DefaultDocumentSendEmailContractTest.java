@@ -41,10 +41,12 @@ import java.util.Optional;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.ad.access.User;
 
+import com.etendoerp.go.payment.TenantPlanService;
 import com.etendoerp.go.portal.PortalDocumentKind;
 import com.etendoerp.go.portal.PortalLinkService;
 import com.etendoerp.go.schemaforge.email.render.EmailContent;
@@ -61,6 +63,7 @@ import com.etendoerp.go.schemaforge.email.render.EmailFooter;
  * @covers com.etendoerp.go.schemaforge.email.DefaultDocumentSendEmailContract
  * @covers com.etendoerp.go.schemaforge.email.DocumentSendPortalLink
  * @covers com.etendoerp.go.schemaforge.email.DocumentSendCopy
+ * @covers com.etendoerp.go.schemaforge.email.TrialRecipientRestriction
  * @covers com.etendoerp.go.schemaforge.email.EmailDocumentRecord
  */
 public class DefaultDocumentSendEmailContractTest {
@@ -410,6 +413,54 @@ public class DefaultDocumentSendEmailContractTest {
     assertTrue(body, body.contains("Hola, <strong>Cliente</strong>:<br><br>Te enviamos tu "
         + "Documento <strong>doc-1</strong>."));
     assertTrue(body, body.contains(DOWNLOAD_LINK));
+  }
+
+  @Test
+  public void operatorEmailIsTheLoginAndIgnoresTheEditableProfileEmail() {
+    assertEquals("login@example.com", operatorEmailFor("login@example.com", "other@example.com"));
+    assertNull(operatorEmailFor("not-an-email", "profile@example.com"));
+  }
+
+  @Test
+  public void onlyAFreePlanTenantIsRestrictedToContacts() {
+    assertTrue(restrictedOn(TenantPlanService.PLAN_FREE));
+    assertFalse(restrictedOn("productive"));
+  }
+
+  @Test
+  public void unreadableContactsGiveAnEmptyListAndAdminModeIsRestored() {
+    EmailDocumentRecord document = new EmailDocumentRecord("Cliente", RECIPIENT_EMAIL, RECORD_ID,
+        DOCUMENT_NUMBER, null, DOWNLOAD_LINK, "client-1").withBusinessPartnerId("bp-1");
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<BusinessPartnerContactEmails> contacts = mockStatic(
+            BusinessPartnerContactEmails.class)) {
+      contacts.when(() -> BusinessPartnerContactEmails.find("client-1", "bp-1"))
+          .thenThrow(new IllegalStateException("db down"));
+
+      assertTrue(new TrialRecipientRestriction().contactEmails(document).isEmpty());
+
+      obContext.verify(() -> OBContext.setAdminMode(false));
+      obContext.verify(OBContext::restorePreviousMode);
+    }
+  }
+
+  private static String operatorEmailFor(String username, String profileEmail) {
+    User user = mock(User.class);
+    when(user.getUsername()).thenReturn(username);
+    when(user.getEmail()).thenReturn(profileEmail);
+    OBContext context = mock(OBContext.class);
+    when(context.getUser()).thenReturn(user);
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      obContext.when(OBContext::getOBContext).thenReturn(context);
+      return new TrialRecipientRestriction().operatorEmail();
+    }
+  }
+
+  private static boolean restrictedOn(String plan) {
+    try (MockedConstruction<TenantPlanService> ignored = org.mockito.Mockito.mockConstruction(
+        TenantPlanService.class, (mock, ctx) -> when(mock.resolvePlan("client-1")).thenReturn(plan))) {
+      return new TrialRecipientRestriction().isRestricted("client-1");
+    }
   }
 
   private static DefaultDocumentSendEmailContract contract(String contractName) {

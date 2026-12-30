@@ -292,22 +292,40 @@ public class GoSessionService {
   }
 
   /**
-   * Revoke every active session of an account (ETP-6778). Used when the address of the account is
-   * first proven, so a session opened before that proof (for example the sign-up session of whoever
-   * typed the address) cannot outlive it.
+   * Revoke every active session of an account, so a session opened before the change that triggered
+   * it cannot outlive it: the first proof of the account's address (ETP-6778) or a password reset
+   * (ETP-6789).
    *
    * <p>It runs in the caller's transaction and does not commit: the caller commits it together
-   * with the change that triggered it. Once revoked, {@link #resolve} treats the session as absent
-   * and {@link #refresh} answers null and revokes the rotation family.
+   * with that change. Once revoked, {@link #resolve} treats the session as absent and
+   * {@link #refresh} answers null and revokes the rotation family.
    *
    * @param accountId the {@code ETGO_ACCOUNT} id; blank revokes nothing
    * @return how many sessions were revoked
    */
   public int revokeAllForAccount(String accountId) {
-    if (accountId == null || accountId.isBlank()) {
+    if (StringUtils.isBlank(accountId)) {
       return 0;
     }
     return store.revokeAllActiveForAccount(accountId);
+  }
+
+  /**
+   * Like {@link #revokeAllForAccount} but leaves one session active (the caller's, on a password
+   * change). A blank {@code keepSessionId} revokes every session.
+   *
+   * @param accountId the {@code ETGO_ACCOUNT} id; blank revokes nothing
+   * @param keepSessionId the session id to keep
+   * @return how many sessions were revoked
+   */
+  public int revokeAllForAccountExcept(String accountId, String keepSessionId) {
+    if (StringUtils.isBlank(accountId)) {
+      return 0;
+    }
+    if (StringUtils.isBlank(keepSessionId)) {
+      return store.revokeAllActiveForAccount(accountId);
+    }
+    return store.revokeAllActiveForAccountExcept(accountId, keepSessionId);
   }
 
   private void revokeFamily(GoSessionRecord sessionRecord) {

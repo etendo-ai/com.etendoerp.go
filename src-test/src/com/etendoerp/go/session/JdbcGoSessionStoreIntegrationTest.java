@@ -198,6 +198,29 @@ public class JdbcGoSessionStoreIntegrationTest extends OBBaseTest {
     }
   }
 
+  @Test
+  public void revokeAllActiveForAccountExceptLeavesTheKeptSessionActive() {
+    // ETP-6789.
+    setTestUserContext();
+    OBContext.setAdminMode(true);
+    try {
+      String accountId = newAccountId("etp6789-a@example.test");
+      String otherId = newAccountId("etp6789-b@example.test");
+      IssuedGoSession kept = service.create(accountId, "password", null, null);
+      IssuedGoSession revoked = service.create(accountId, "password", null, null);
+      IssuedGoSession otherAccount = service.create(otherId, "password", null, null);
+
+      assertEquals(1,
+          store.revokeAllActiveForAccountExcept(accountId, kept.getRecord().getId()));
+
+      assertFalse(reload(kept).isRevoked());
+      assertTrue(reload(revoked).isRevoked());
+      assertFalse("another account's row is untouched", reload(otherAccount).isRevoked());
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
   /**
    * Inserts a minimal {@code ETGO_ACCOUNT} row with plain SQL in the test's own transaction (rolled
    * back by {@link #rollbackChanges}), so it needs neither client 0 write access through the DAL nor
@@ -213,7 +236,7 @@ public class JdbcGoSessionStoreIntegrationTest extends OBBaseTest {
               + "VALUES (?, '0', '0', 'Y', now(), '0', now(), '0', ?, ?, 'active', 'N', 'N', 'N')")) {
         ps.setString(1, id);
         ps.setString(2, email);
-        ps.setString(3, "ETP-6778 integration fixture");
+        ps.setString(3, "Session store integration fixture");
         ps.executeUpdate();
       }
     });

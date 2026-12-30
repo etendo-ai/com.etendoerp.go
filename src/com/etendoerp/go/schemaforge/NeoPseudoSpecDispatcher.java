@@ -106,6 +106,10 @@ class NeoPseudoSpecDispatcher {
       return false;
     }
     switch (pathInfo.specName) {
+      case "printable-data":
+        servlet.writeResponse(response, NeoPrintableDataEndpoint.handle(servlet, method, request));
+        return true;
+
       // Generic transactional batch endpoint: POST /sws/neo/batch
       //   Runs an ordered list of CRUD ops in one OBDal transaction with
       //   $ref:<opId> substitution between ops. Same primitive is consumed by

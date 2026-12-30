@@ -23,6 +23,8 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
 
 import org.junit.Test;
@@ -30,19 +32,25 @@ import org.openbravo.base.session.OBPropertiesProvider;
 import org.openbravo.test.base.OBBaseTest;
 
 /**
- * Evaluates {@link JournalEntriesReportHandler#FACT_DESCRIPTION_SQL} in PostgreSQL, because the
- * behavior is the regex semantics of the real expression, which a mock cannot observe. Shared with
- * {@code GeneralLedgerReportHandler}.
+ * Evaluates the report's SQL expressions in PostgreSQL, because the behavior is what the real
+ * expression yields, which a mock cannot observe:
+ * {@link JournalEntriesReportHandler#FACT_DESCRIPTION_SQL} (regex semantics, shared with
+ * {@code GeneralLedgerReportHandler}) and {@link JournalEntriesReportHandler#DC_PRIORITY_SQL}
+ * (order of the lines inside an entry).
  *
  * @covers com.etendoerp.go.schemaforge.JournalEntriesReportHandler
  */
 public class JournalEntriesReportHandlerDescriptionSqlIntegrationTest extends OBBaseTest {
 
-  private static String clean(String raw) throws Exception {
+  private static Connection connect() throws Exception {
     Properties props = OBPropertiesProvider.getInstance().getOpenbravoProperties();
-    try (Connection c = DriverManager.getConnection(
+    return DriverManager.getConnection(
         props.getProperty("bbdd.url") + "/" + props.getProperty("bbdd.sid"),
         props.getProperty("bbdd.user"), props.getProperty("bbdd.password"));
+  }
+
+  private static String clean(String raw) throws Exception {
+    try (Connection c = connect();
         PreparedStatement ps = c.prepareStatement("SELECT " + JournalEntriesReportHandler.FACT_DESCRIPTION_SQL
             + " FROM (VALUES (?::text)) AS fa(description)")) {
       ps.setString(1, raw);
@@ -83,5 +91,20 @@ public class JournalEntriesReportHandlerDescriptionSqlIntegrationTest extends OB
   public void plainAndBareParenthesesTextAreHandled() throws Exception {
     assertEquals("my note", clean(" (my note)"));
     assertEquals("Rent December", clean("Rent December"));
+  }
+
+  @Test
+  public void debitLinesSortBeforeCreditLinesAndNegativesAfterPositives() throws Exception {
+    List<String> ordered = new ArrayList<>();
+    try (Connection c = connect();
+        PreparedStatement ps = c.prepareStatement("SELECT fa.amtacctdr, fa.amtacctcr"
+            + " FROM (VALUES (0, -5), (0, 37.50), (-5, 0), (37.50, 0)) AS fa(amtacctdr, amtacctcr)"
+            + " ORDER BY " + JournalEntriesReportHandler.DC_PRIORITY_SQL);
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        ordered.add(rs.getBigDecimal(1).toPlainString() + "/" + rs.getBigDecimal(2).toPlainString());
+      }
+    }
+    assertEquals(List.of("37.50/0", "-5/0", "0/37.50", "0/-5"), ordered);
   }
 }

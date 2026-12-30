@@ -117,7 +117,11 @@ public class EtendoGoJwtServletTest {
   // issueEmailVerification swallows the resulting failure, so an unmocked call shows up as
   // "the welcome mail was never sent" rather than as an error.
 
-  private final EtendoGoJwtServlet servlet = new EtendoGoJwtServlet();
+  // ETP-6789: reset/change-password revoke sessions through this service; a mock keeps the tests
+  // off the database.
+  private final GoSessionService goSessionService = mock(GoSessionService.class);
+  private final EtendoGoJwtServlet servlet = new EtendoGoJwtServlet(
+      new TransactionalAuthEmailSender(), new EtendoGoSsoProviderRegistry(), goSessionService);
 
   @After
   public void clearProperties() {
@@ -384,14 +388,18 @@ public class EtendoGoJwtServletTest {
   }
 
   @Test
-  public void registerExistingEmailReturnsBadRequest() throws Exception {
+  public void registerTakenAddressOnLegacyPathAnswersCheckEmail() throws Exception {
+    // ETP-6782: the legacy /register answers a taken address exactly like a new one, so it cannot
+    // be used to find out who has an account. The owner is told by mail instead.
     ResponseCapture resp = mockResponse();
     HttpServletRequest req = mockRequest("/register");
+    TransactionalAuthEmailSender emailSender = mock(TransactionalAuthEmailSender.class);
+    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender);
     when(req.getContentType()).thenReturn("application/json");
     JSONObject body = new JSONObject();
-    body.put("email", "exists@test.com");
+    body.put("email", "Exists@Test.com");
     body.put("password", "Str0ng!Pass1");
-    body.put("name", "Test User");
+    body.put("name", "Attacker Chosen Name");
     when(req.getReader()).thenReturn(new BufferedReader(new StringReader(body.toString())));
 
     Account existingAccount = mock(Account.class);
@@ -401,13 +409,20 @@ public class EtendoGoJwtServletTest {
       dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("exists@test.com"))
           .thenReturn(existingAccount);
 
-      servlet.doPost(req, resp.response);
+      servletWithEmailSender.doPost(req, resp.response);
+
+      dalMock.verify(() -> EtendoGoJwtDalHelper.createAccount(
+          anyString(), any(), anyString(), anyString()), never());
     }
 
-    assertEquals(400, resp.status);
+    assertEquals(202, resp.status);
     JSONObject respBody = new JSONObject(resp.body());
-    assertTrue(respBody.toString().contains("already registered"));
-    assertEquals("EMAIL_ALREADY_REGISTERED", respBody.getJSONObject("error").getString("code"));
+    assertEquals("check_email", respBody.getString("status"));
+    assertFalse(respBody.has("token"));
+    assertFalse(respBody.has("account"));
+    assertFalse(resp.body().contains("EMAIL_ALREADY_REGISTERED"));
+    verify(emailSender).sendAccountExists(existingAccount);
+    verify(emailSender, never()).sendNewAccount(any(Account.class), any());
   }
 
   @Test
@@ -428,7 +443,7 @@ public class EtendoGoJwtServletTest {
       dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("dberror@test.com"))
           .thenReturn(null);
       dalMock.when(() -> EtendoGoJwtDalHelper.createAccount(
-          anyString(), anyString(), anyString(), anyString()))
+          anyString(), isNull(), anyString(), anyString()))
           .thenThrow(new RuntimeException("db connection lost"));
 
       servlet.doPost(req, resp.response);
@@ -474,7 +489,7 @@ public class EtendoGoJwtServletTest {
       dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("new@test.com"))
           .thenReturn(null);
       dalMock.when(() -> EtendoGoJwtDalHelper.createAccount(
-          anyString(), anyString(), anyString(), anyString()))
+          anyString(), isNull(), anyString(), anyString()))
           .thenReturn(account);
       hubSpot.when(() -> HubSpotOutbox.countryCode("ar")).thenReturn("AR");
       hubSpot.when(() -> HubSpotOutbox.signupContext(any(JSONObject.class)))
@@ -495,12 +510,13 @@ public class EtendoGoJwtServletTest {
       hubSpot.verify(() -> HubSpotOutbox.accountCreated(account), never());
     }
 
-    assertEquals(201, resp.status);
+    assertEquals(202, resp.status);
     JSONObject respBody = new JSONObject(resp.body());
-    assertEquals("success", respBody.getString("status"));
-    // Registration still hands back a session token: the unconfirmed address gates creating the
-    // environment, not filling in the form.
-    assertNotNull(respBody.getString("token"));
+    assertEquals("check_email", respBody.getString("status"));
+    // ETP-6782: registering opens no session and returns no account, so the answer is the same as
+    // for an address that was already taken. The session comes from the mailed link.
+    assertFalse(respBody.has("token"));
+    assertFalse(respBody.has("account"));
     // The servlet calls the overload that also carries the link's expiry, which is what lets the
     // copy state a real validity window; verifying the three-argument one passed nothing.
     verify(emailSender).sendNewAccount(eq(account), isNull(), eq(VERIFY_LINK), any(Date.class));
@@ -546,7 +562,7 @@ public class EtendoGoJwtServletTest {
           eq(account), anyString(), any(Date.class)));
     }
 
-    assertEquals(201, resp.status);
+    assertEquals(202, resp.status);
     verify(emailSender).sendNewAccount(eq(account), isNull(), eq(VERIFY_LINK), any(Date.class));
     // ETP-6081: a body without the consent to promotional mail gave none.
     verify(account).set("marketingConsent", false);
@@ -644,7 +660,7 @@ public class EtendoGoJwtServletTest {
       dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("nolink@test.com"))
           .thenReturn(null);
       dalMock.when(() -> EtendoGoJwtDalHelper.createAccount(
-          anyString(), anyString(), anyString(), anyString()))
+          anyString(), isNull(), anyString(), anyString()))
           .thenReturn(account);
 
       servletWithEmailSender.doPost(req, resp.response);
@@ -653,7 +669,7 @@ public class EtendoGoJwtServletTest {
           any(Account.class), anyString(), any(Date.class)), never());
     }
 
-    assertEquals(201, resp.status);
+    assertEquals(202, resp.status);
     verify(emailSender).sendNewAccount(account, null);
   }
 
@@ -686,13 +702,13 @@ public class EtendoGoJwtServletTest {
       dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("localized@test.com"))
           .thenReturn(null);
       dalMock.when(() -> EtendoGoJwtDalHelper.createAccount(
-          anyString(), anyString(), anyString(), anyString()))
+          anyString(), isNull(), anyString(), anyString()))
           .thenReturn(account);
 
       servletWithEmailSender.doPost(req, resp.response);
     }
 
-    assertEquals(201, resp.status);
+    assertEquals(202, resp.status);
     verify(emailSender).sendNewAccount(eq(account), eq("es_ES"), eq(VERIFY_LINK),
         any(Date.class));
   }
@@ -732,7 +748,7 @@ public class EtendoGoJwtServletTest {
       dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("new@test.com"))
           .thenReturn(null);
       dalMock.when(() -> EtendoGoJwtDalHelper.createAccount(
-          anyString(), anyString(), anyString(), anyString()))
+          anyString(), isNull(), anyString(), anyString()))
           .thenReturn(account);
 
       servletWithEmailSender.doPost(req, resp.response);
@@ -744,9 +760,9 @@ public class EtendoGoJwtServletTest {
       verifyMock.verify(() -> EmailVerificationDalHelper.restoreEmailVerifyToken(account, null));
     }
 
-    assertEquals(201, resp.status);
+    assertEquals(202, resp.status);
     JSONObject respBody = new JSONObject(resp.body());
-    assertEquals("success", respBody.getString("status"));
+    assertEquals("check_email", respBody.getString("status"));
   }
 
   @Test
@@ -1356,6 +1372,7 @@ public class EtendoGoJwtServletTest {
       dalMock.verify(() -> EtendoGoJwtDalHelper.consumePasswordReset(
           eq(account), anyString(), any(Date.class)));
     }
+    verify(goSessionService).revokeAllForAccount(account.getId());
 
     assertEquals(200, resp.status);
     JSONObject respBody = new JSONObject(resp.body());
@@ -1519,6 +1536,86 @@ public class EtendoGoJwtServletTest {
   }
 
   @Test
+  public void authenticatedResendReissuesEvenWhenTheMailedLinkIsOneMinuteOld() throws Exception {
+    // ETP-6782: the 15-minute cooldown applies to the anonymous register path only. The signed-in
+    // owner pressing resend must still get a fresh link, whatever age the pending one has.
+    ResponseCapture resp = mockResponse();
+    HttpServletRequest req = authenticatedRequest("/verify-email/resend", "valid-token");
+    TransactionalAuthEmailSender emailSender = mock(TransactionalAuthEmailSender.class);
+    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender);
+
+    Account account = mock(Account.class);
+    Instant issuedOneMinuteAgo = Instant.now().minusSeconds(60);
+    when(account.get(EtendoGoJwtDalHelper.PROPERTY_VERIFY_TOKEN_EXPIRES)).thenReturn(Date.from(
+        issuedOneMinuteAgo.plusSeconds(AccountRegistrationService.EMAIL_VERIFICATION_TTL_SECONDS)));
+    EmailVerificationDalHelper.EmailVerifyTokenState pendingToken =
+        mock(EmailVerificationDalHelper.EmailVerifyTokenState.class);
+    when(pendingToken.hasToken()).thenReturn(true);
+    when(emailSender.sendVerifyEmail(any(Account.class), anyString(), anyString(), any(), any(Date.class)))
+        .thenReturn(true);
+
+    try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+         MockedStatic<EtendoGoAuthLinkBuilder> linkMock = mockStatic(EtendoGoAuthLinkBuilder.class);
+         MockedStatic<EtendoGoJwtDalHelper> dalMock = mockStatic(EtendoGoJwtDalHelper.class);
+         MockedStatic<EmailVerificationDalHelper> verifyMock = mockStatic(EmailVerificationDalHelper.class)) {
+      linkMock.when(() -> EtendoGoAuthLinkBuilder.loginLink(anyString()))
+          .thenReturn(VERIFY_LINK);
+      dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByBearerToken("valid-token"))
+          .thenReturn(account);
+      verifyMock.when(() -> EmailVerificationDalHelper.isEmailVerificationPending(account))
+          .thenReturn(true);
+      verifyMock.when(() -> EmailVerificationDalHelper.captureEmailVerifyToken(account))
+          .thenReturn(pendingToken);
+
+      servletWithEmailSender.doPost(req, resp.response);
+
+      verifyMock.verify(() -> EmailVerificationDalHelper.storeEmailVerifyToken(
+          eq(account), anyString(), any(Date.class)));
+    }
+
+    assertEquals(200, resp.status);
+    verify(emailSender).sendVerifyEmail(any(Account.class), anyString(), anyString(), any(), any(Date.class));
+  }
+
+  @Test
+  public void resendBeyondTheAccountBudgetIsRefusedWith429AndSendsNoMail() throws Exception {
+    // ETP-6780 (pentest PR291026.1 M2): 6 resends from one session were all 200 and all mailed.
+    TransactionalAuthEmailSender emailSender = mock(TransactionalAuthEmailSender.class);
+    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender);
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn("acct-1");
+    when(emailSender.sendVerifyEmail(any(Account.class), anyString(), anyString(), any(), any(Date.class)))
+        .thenReturn(true);
+    int calls = SignupRateLimits.RESEND_PER_ACCOUNT_LIMIT + 1;
+    ResponseCapture last = null;
+
+    try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+         MockedStatic<EtendoGoAuthLinkBuilder> linkMock = mockStatic(EtendoGoAuthLinkBuilder.class);
+         MockedStatic<EtendoGoJwtDalHelper> dalMock = mockStatic(EtendoGoJwtDalHelper.class);
+         MockedStatic<EmailVerificationDalHelper> verifyMock = mockStatic(EmailVerificationDalHelper.class)) {
+      linkMock.when(() -> EtendoGoAuthLinkBuilder.loginLink(anyString())).thenReturn(VERIFY_LINK);
+      dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByBearerToken("valid-token"))
+          .thenReturn(account);
+      verifyMock.when(() -> EmailVerificationDalHelper.isEmailVerificationPending(account))
+          .thenReturn(true);
+      for (int i = 1; i <= calls; i++) {
+        last = mockResponse();
+        HttpServletRequest req = authenticatedRequest("/verify-email/resend", "valid-token");
+        when(req.getRemoteAddr()).thenReturn("10.0.0." + i);
+        servletWithEmailSender.doPost(req, last.response);
+        if (i < calls) {
+          assertEquals("resend " + i, 200, last.status);
+        }
+      }
+    }
+
+    assertEquals(429, last.status);
+    assertTrue(last.body().contains("RATE_LIMITED"));
+    verify(emailSender, times(SignupRateLimits.RESEND_PER_ACCOUNT_LIMIT))
+        .sendVerifyEmail(any(Account.class), anyString(), anyString(), any(), any(Date.class));
+  }
+
+  @Test
   public void registerWhoseWelcomeMailFailsLeavesTheAccountUngated() throws Exception {
     // The other half of the same rule: on a FIRST issue there is no earlier token to fall back on,
     // so a failed send must restore to "no token" and leave the account ungated. Gating it would
@@ -1549,7 +1646,7 @@ public class EtendoGoJwtServletTest {
       dalMock.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("undeliverable@test.com"))
           .thenReturn(null);
       dalMock.when(() -> EtendoGoJwtDalHelper.createAccount(
-          anyString(), anyString(), anyString(), anyString()))
+          anyString(), isNull(), anyString(), anyString()))
           .thenReturn(account);
       // Nothing was pending before this first issue.
       verifyMock.when(() -> EmailVerificationDalHelper.captureEmailVerifyToken(account))
@@ -1560,7 +1657,7 @@ public class EtendoGoJwtServletTest {
       verifyMock.verify(() -> EmailVerificationDalHelper.restoreEmailVerifyToken(account, null));
     }
 
-    assertEquals(201, resp.status);
+    assertEquals(202, resp.status);
   }
 
   @Test
@@ -1671,7 +1768,8 @@ public class EtendoGoJwtServletTest {
     ResponseCapture resp = mockResponse();
     HttpServletRequest req = mockRequest("/change-password");
     TransactionalAuthEmailSender emailSender = mock(TransactionalAuthEmailSender.class);
-    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender);
+    EtendoGoJwtServlet servletWithEmailSender = new EtendoGoJwtServlet(emailSender,
+        new EtendoGoSsoProviderRegistry(), goSessionService);
     when(req.getHeader("Authorization")).thenReturn("Bearer valid-token");
     when(req.getContentType()).thenReturn("application/json");
     when(req.getReader()).thenReturn(new BufferedReader(new StringReader(
@@ -1693,6 +1791,8 @@ public class EtendoGoJwtServletTest {
 
       dalMock.verify(() -> EtendoGoJwtDalHelper.changePassword(
           eq(account), anyString(), anyString(), any(Date.class)));
+      // ETP-6789: a legacy bearer has no session row to keep, so every cookie session ends.
+      verify(goSessionService).revokeAllForAccountExcept("acct-1", null);
     }
 
     assertEquals(200, resp.status);

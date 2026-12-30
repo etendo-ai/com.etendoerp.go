@@ -23,12 +23,16 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.Date;
 import java.util.Map;
 
@@ -38,8 +42,12 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.openbravo.base.model.Entity;
+import org.openbravo.base.model.Property;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.datamodel.Table;
+import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.module.sii.data.AEATSIIConfig;
@@ -51,7 +59,8 @@ import org.openbravo.module.sii.utils.SIIUtils;
  * for the invoice (independent of the SII invoice type) — and the flag gate on turning the check
  * on. By default the organization files SII (adopted before the invoice's accounting date).
  * Also the SII invoice type F5 an import with the check on gets on the MCP / API paths (QA
- * CP-21b): on a header write, before completion, and its governed-field declaration.
+ * CP-21b): on a header write, before completion, and its governed-field declaration; and the
+ * refusal to complete an import that has no import tax line.
  *
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceImportDua
  */
@@ -700,5 +709,215 @@ public class PurchaseInvoiceImportDuaTest {
         .contains(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
     assertTrue(PurchaseInvoiceImportDua.governedCreateFields(crud("POST", null,
         new JSONObject().put(PurchaseInvoiceImportDua.FIELD_SII_TYPE, "F5"))).isEmpty());
+  }
+
+  // ── completing an import needs at least one import tax line ──────────────────────────────
+
+  /** Runs the completion rule with {@code taxLines} telling whether a manual tax row exists. */
+  private NeoResponse completionOf(NeoContext context, boolean taxLines) throws Exception {
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    ResultSet rs = mock(ResultSet.class);
+    when(dal.getConnection()).thenReturn(conn);
+    when(conn.prepareStatement(anyString())).thenReturn(ps);
+    when(ps.executeQuery()).thenReturn(rs);
+    when(rs.next()).thenReturn(taxLines);
+    return PurchaseInvoiceImportDua.checkCompletion(context);
+  }
+
+  private static void assertNoImportTax(NeoResponse response) throws Exception {
+    assertRefused(response, 422);
+    JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals(PurchaseInvoiceImportDua.MSG_NO_IMPORT_TAX,
+        error.getJSONArray(NeoProcessService.MESSAGE_KEYS).getString(0));
+    // the catalog text, not the bare key, plus the hint an agent acts on
+    assertTrue(error.getString("message").contains("DUA"));
+    assertTrue(error.getString("hint").contains("taxableAmount"));
+  }
+
+  @Test
+  public void completingAnImportWithoutTaxLinesIsRefusedWithOrWithoutSii() throws Exception {
+    storedImportDraft("F1");
+    assertNoImportTax(completionOf(complete(INVOICE_ID), false));
+
+    when(siiConfig.isAcogidaAlSII()).thenReturn(false);
+    assertNoImportTax(completionOf(complete(INVOICE_ID), false));
+  }
+
+  @Test
+  public void completingAMultipleDuaImportWithoutTaxLinesIsRefused() throws Exception {
+    storedImportDraft("F5");
+    when(stored.isAeatsiiMultiDua()).thenReturn(true);
+
+    assertNoImportTax(completionOf(complete(INVOICE_ID), false));
+  }
+
+  @Test
+  public void completingAnF5OrLcWithoutTheCheckNorTaxLinesIsRefused() throws Exception {
+    for (String type : new String[] { "F5", "LC" }) {
+      when(stored.getAeatsiiClaveTipoFc()).thenReturn(type);
+      assertNoImportTax(completionOf(complete(INVOICE_ID), false));
+    }
+  }
+
+  @Test
+  public void completingAnImportWithATaxLineContinues() throws Exception {
+    storedImportDraft("F5");
+
+    assertNull(completionOf(complete(INVOICE_ID), true));
+  }
+
+  @Test
+  public void savingOrReactivatingAnImportWithoutTaxLinesContinues() throws Exception {
+    storedImportDraft("F5");
+
+    assertNull(completionOf(
+        crud("PATCH", INVOICE_ID, new JSONObject().put("description", "x")), false));
+    assertNull(completionOf(crud("PATCH", INVOICE_ID,
+        new JSONObject().put("documentAction", "RE")), false));
+  }
+
+  @Test
+  public void completingAnInvoiceThatIsNotAnImportContinues() throws Exception {
+    when(stored.getAeatsiiClaveTipoFc()).thenReturn("F1");
+
+    assertNull(completionOf(complete(INVOICE_ID), false));
+  }
+
+  @Test
+  public void withTheFlagOffCompletingWithoutTaxLinesIsNotRefused() throws Exception {
+    flag.when(SiiImportDuaFlag::isEnabled).thenReturn(false);
+    storedImportDraft("F5");
+
+    assertNull(completionOf(complete(INVOICE_ID), false));
+  }
+
+  @Test
+  public void anAlreadyCompletedImportIsLeftToTheCore() throws Exception {
+    storedImportDraft("F5");
+    when(stored.isProcessed()).thenReturn(true);
+
+    assertNull(completionOf(complete(INVOICE_ID), false));
+  }
+
+  /** The completion never saves the fields sent next to documentAction: the stored state decides. */
+  @Test
+  public void uncheckingInTheCompletionRequestItselfIsStillRefused() throws Exception {
+    storedImportDraft("F5");
+    JSONObject body = new JSONObject().put("documentAction", "CO")
+        .put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, false)
+        .put(PurchaseInvoiceImportDua.FIELD_SII_TYPE, "F1");
+
+    assertNoImportTax(completionOf(crud("PATCH", INVOICE_ID, body), false));
+  }
+
+  @Test
+  public void aFailedTaxLineReadDoesNotRefuseTheCompletion() throws Exception {
+    storedImportDraft("F5");
+    when(dal.getConnection()).thenThrow(new IllegalStateException("no connection"));
+
+    assertNull(PurchaseInvoiceImportDua.checkCompletion(complete(INVOICE_ID)));
+  }
+
+  /** A DocAction button call whose record stores {@code storedAction}, as the process reads it. */
+  private NeoContext button(String name, JSONObject body, String storedAction) {
+    Tab tab = mock(Tab.class);
+    Table table = mock(Table.class);
+    when(tab.getId()).thenReturn("tab-pinv");
+    when(tab.getTable()).thenReturn(table);
+    when(table.getName()).thenReturn(Invoice.ENTITY_NAME);
+    when(dal.get(Tab.class, "tab-pinv")).thenReturn(tab);
+    when(dal.get(Invoice.ENTITY_NAME, INVOICE_ID)).thenReturn(stored);
+    Entity entity = mock(Entity.class);
+    when(stored.getEntity()).thenReturn(entity);
+    when(entity.hasProperty(DocActionResolution.PROPERTY_DOCUMENT_ACTION)).thenReturn(true);
+    when(entity.getProperty(DocActionResolution.PROPERTY_DOCUMENT_ACTION))
+        .thenReturn(mock(Property.class));
+    when(stored.get(DocActionResolution.PROPERTY_DOCUMENT_ACTION)).thenReturn(storedAction);
+    return NeoContext.builder().specName("purchase-invoice").entityName("header")
+        .httpMethod("POST").endpointType(NeoEndpointType.ACTION).fieldName(name)
+        .recordId(INVOICE_ID).adTab(tab).requestBody(body).build();
+  }
+
+  @Test
+  public void aButtonCallWithoutDocActionRunsTheStoredCompletionAndIsRefused() throws Exception {
+    storedImportDraft("F5");
+
+    assertNoImportTax(completionOf(button("documentAction", new JSONObject(), "CO"), false));
+    assertNoImportTax(completionOf(button("documentAction", null, "CO"), false));
+    assertNull(completionOf(button("documentAction", new JSONObject(), "CO"), true));
+  }
+
+  @Test
+  public void theButtonNamedByItsColumnIsRefusedToo() throws Exception {
+    storedImportDraft("F5");
+
+    assertNoImportTax(completionOf(
+        button("DocAction", new JSONObject().put("docAction", "CO"), "RE"), false));
+    assertNoImportTax(completionOf(button("DocAction", new JSONObject(), "CO"), false));
+  }
+
+  /** C_Invoice_Post completes a draft with AP (Approve) exactly as with CO. */
+  @Test
+  public void approvingAnImportWithoutTaxLinesIsRefused() throws Exception {
+    storedImportDraft("F5");
+    JSONObject approve = new JSONObject().put("docAction", "AP");
+
+    assertNoImportTax(completionOf(button("documentAction", approve, "CO"), false));
+    assertNoImportTax(completionOf(button("DocAction", approve, "CO"), false));
+    assertNoImportTax(completionOf(button("documentAction", new JSONObject(), "AP"), false));
+  }
+
+  @Test
+  public void approvingAnImportWithATaxLineContinues() throws Exception {
+    storedImportDraft("F5");
+
+    assertNull(completionOf(
+        button("DocAction", new JSONObject().put("docAction", "AP"), "CO"), true));
+  }
+
+  /** A PUT/PATCH with AP saves the value and runs no process. */
+  @Test
+  public void savingApproveAsAFieldIsNotACompletion() throws Exception {
+    storedImportDraft("F5");
+
+    assertNull(completionOf(crud("PATCH", INVOICE_ID,
+        new JSONObject().put("documentAction", "AP")), false));
+  }
+
+  @Test
+  public void anotherRequestedActionWinsOverAStoredCompletion() throws Exception {
+    storedImportDraft("F5");
+
+    assertNull(completionOf(
+        button("documentAction", new JSONObject().put("docAction", "XL"), "CO"), false));
+  }
+
+  @Test
+  public void aButtonCallThatReactivatesIsNotRefused() throws Exception {
+    storedImportDraft("F5");
+
+    assertNull(completionOf(button("documentAction", new JSONObject(), "RE"), false));
+    assertNull(completionOf(
+        button("DocAction", new JSONObject().put("docAction", "RE"), "CO"), false));
+  }
+
+  @Test
+  public void theDetailConfirmFormIsRefused() throws Exception {
+    storedImportDraft("F5");
+    JSONObject body = new JSONObject().put("fieldValues",
+        new JSONObject().put("documentAction", "CO"));
+
+    assertNoImportTax(completionOf(button("documentAction", body, "CO"), false));
+  }
+
+  /** Same as the exchange-rate guard: an action that cannot be resolved is not a completion. */
+  @Test
+  public void aButtonCallWhoseActionCannotBeResolvedIsNotRefused() throws Exception {
+    storedImportDraft("F5");
+    NeoContext context = button("documentAction", new JSONObject(), "CO");
+    when(dal.get(Tab.class, "tab-pinv")).thenReturn(null);
+
+    assertNull(completionOf(context, false));
   }
 }

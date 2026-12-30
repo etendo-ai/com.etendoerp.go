@@ -64,6 +64,9 @@ public class JdbcGoSessionStore implements GoSessionStore {
       "UPDATE etgo_go_session SET is_revoked = 'Y', updated = now(), updatedby = '0' "
       + "WHERE etgo_account_id = ? AND is_revoked = 'N'";
 
+  private static final String REVOKE_ALL_FOR_ACCOUNT_EXCEPT_SQL =
+      REVOKE_ALL_FOR_ACCOUNT_SQL + " AND etgo_go_session_id <> ?";
+
   private static final String TOUCH_EXPIRES_AT_SQL =
       "UPDATE etgo_go_session SET expires_at = ?, updated = now(), updatedby = '0' "
       + "WHERE etgo_go_session_id = ? AND is_revoked = 'N' AND expires_at = ? "
@@ -108,6 +111,17 @@ public class JdbcGoSessionStore implements GoSessionStore {
     return OBDal.getInstance().getSession().doReturningWork(connection -> {
       try (PreparedStatement ps = connection.prepareStatement(REVOKE_ALL_FOR_ACCOUNT_SQL)) {
         ps.setString(1, accountId);
+        return ps.executeUpdate();
+      }
+    });
+  }
+
+  @Override
+  public int revokeAllActiveForAccountExcept(String accountId, String keepSessionId) {
+    return OBDal.getInstance().getSession().doReturningWork(connection -> {
+      try (PreparedStatement ps = connection.prepareStatement(REVOKE_ALL_FOR_ACCOUNT_EXCEPT_SQL)) {
+        ps.setString(1, accountId);
+        ps.setString(2, keepSessionId);
         return ps.executeUpdate();
       }
     });

@@ -25,7 +25,7 @@ import java.util.Map;
 /**
  * Pure post-processing for {@link JournalEntriesReportHandler} (ETP-5483 slice 3): folds the
  * flat, line-grain rows {@code JournalEntriesReportHandler}'s SQL returns — already ordered by
- * {@code dateacct, fact_acct_group_id, min_seqno} — into one {@link Entry} per journal entry
+ * {@code dateacct, fact_acct_group_id, dc_priority, min_seqno} — into one {@link Entry} per journal entry
  * ({@code fact_acct_group_id}), each carrying its header fields once and its account lines as a
  * nested list.
  *
@@ -41,7 +41,7 @@ import java.util.Map;
  * instruction, not a port of existing JS.</p>
  *
  * <p><b>Grouping key.</b> Rows are grouped by {@code fact_acct_group_id} alone, relying on the
- * SQL's own {@code ORDER BY dateacct, fact_acct_group_id, min_seqno} to keep every row of the
+ * SQL's own {@code ORDER BY dateacct, fact_acct_group_id, dc_priority, min_seqno} to keep every row of the
  * same entry contiguous — exactly like {@code TrialBalanceFolding}'s fold key relies on its
  * caller's SQL ordering. A change to that ORDER BY breaks this grouping silently; see
  * {@link JournalEntriesReportHandler}'s own SQL javadoc.</p>
@@ -252,7 +252,7 @@ final class JournalEntriesGrouping {
   /**
    * Nests {@code rows} into one {@link Entry} per {@code fact_acct_group_id}, in the order rows
    * first appear (which is the SQL's own {@code ORDER BY dateacct, fact_acct_group_id,
-   * min_seqno}) — a {@link LinkedHashMap} keeps entry order stable without re-sorting, since the
+   * dc_priority, min_seqno}) — a {@link LinkedHashMap} keeps entry order stable without re-sorting, since the
    * rows arrive already correctly ordered.
    *
    * @param rows the flat, line-grain rows, already ordered by the caller's SQL

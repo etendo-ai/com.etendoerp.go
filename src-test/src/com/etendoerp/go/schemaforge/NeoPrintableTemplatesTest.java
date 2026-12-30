@@ -18,10 +18,21 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -34,8 +45,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 
+import com.etendoerp.go.common.ConfigPropertyReader;
 import com.etendoerp.go.common.NeoCurrencyFormatConfig;
+import com.etendoerp.go.common.PublicUrlResolver;
 
 /**
  * ETP-6013 — the published printable as the backend reads it: validation, cache, labels per locale,
@@ -185,6 +200,80 @@ class NeoPrintableTemplatesTest {
     }, clock);
     assertThrows(NeoPrintableTemplates.ManifestException.class,
         () -> failing.get("sales-invoice"));
+  }
+
+  @Test
+  void serviceRequiresExplicitPrivateOriginAndBothCredentials() {
+    HttpClient http = mock(HttpClient.class);
+    NeoJsreportClient renderer = new NeoJsreportClient(http);
+    try (MockedStatic<ConfigPropertyReader> values = mockStatic(ConfigPropertyReader.class)) {
+      values.when(() -> ConfigPropertyReader.readConfigValue(
+          PublicUrlResolver.APP_BASE_URL_PROPERTY, PublicUrlResolver.APP_BASE_URL_ENV, null))
+          .thenReturn("https://app.example");
+      assertNull(NeoJsreportClient.baseUrl());
+      assertThrows(NeoJsreportClient.RenderException.class, () -> renderer.render(new JSONObject()));
+      values.when(() -> ConfigPropertyReader.readConfigValue(
+          NeoJsreportClient.URL_PROPERTY, NeoJsreportClient.URL_ENV, null))
+          .thenReturn("http://jsreport:5488");
+      assertThrows(NeoJsreportClient.RenderException.class, () -> renderer.render(new JSONObject()));
+      values.when(() -> ConfigPropertyReader.readConfigValue(
+          "etgo.jsreport.username", "JSREPORT_USERNAME", null)).thenReturn("renderer");
+      assertThrows(NeoJsreportClient.RenderException.class, () -> renderer.render(new JSONObject()));
+      values.when(() -> ConfigPropertyReader.readConfigValue(
+          "etgo.jsreport.password", "JSREPORT_PASSWORD", null)).thenReturn("invalid\r\nvalue");
+      assertThrows(NeoJsreportClient.RenderException.class, () -> renderer.render(new JSONObject()));
+      verifyNoInteractions(http);
+    }
+  }
+
+  @Test
+  void onlyLocalServiceOriginsAreAllowed() {
+    for (String safe : new String[] {"http://jsreport:5488", "https://print.etendo.internal",
+        "http://print.local", "http://127.0.0.1:5488", "http://10.1.2.3", "http://172.31.0.1",
+        "https://192.168.1.4", "http://[::1]:5488", "https://[fd00::1]"}) {
+      assertEquals(safe, NeoJsreportClient.privateOrigin(safe + "/"));
+    }
+    for (String invalid : new String[] {null, "", "http://example.com", "https://app.example/jsreport",
+        "http://user:password@jsreport:5488", "http://renderer:0", "http://renderer:99999",
+        "http://jsreport?address=test", "http://jsreport#part", "ftp://service", "http://renderer/api",
+        "http://127.1", "http://0177.0.0.1", "http://0x7f000001", "http://2130706433",
+        "http://172.32.0.1", "http://[2001:db8::1]", "http://[::ffff:127.0.0.1]", "http://bad host"}) {
+      assertNull(NeoJsreportClient.privateOrigin(invalid), invalid);
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void authenticatedRenderRejectsRedirectsAndKeepsErrorBodiesPrivate() throws Exception {
+    HttpClient http = mock(HttpClient.class);
+    NeoJsreportClient renderer = new NeoJsreportClient(http);
+    HttpResponse<byte[]> response = mock(HttpResponse.class);
+    when(http.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenReturn(response);
+    when(response.statusCode()).thenReturn(200, 302, 503, 200);
+    when(response.body()).thenReturn("%PDF-example".getBytes(StandardCharsets.UTF_8),
+        "synthetic document".getBytes(StandardCharsets.UTF_8));
+    try (MockedStatic<ConfigPropertyReader> values = mockStatic(ConfigPropertyReader.class)) {
+      values.when(() -> ConfigPropertyReader.readConfigValue(
+          NeoJsreportClient.URL_PROPERTY, NeoJsreportClient.URL_ENV, null))
+          .thenReturn("http://jsreport:5488/");
+      values.when(() -> ConfigPropertyReader.readConfigValue(
+          "etgo.jsreport.username", "JSREPORT_USERNAME", null)).thenReturn("renderer");
+      values.when(() -> ConfigPropertyReader.readConfigValue(
+          "etgo.jsreport.password", "JSREPORT_PASSWORD", null)).thenReturn("fixture");
+      assertTrue(NeoJsreportClient.isPdf(renderer.render(new JSONObject())));
+      ArgumentCaptor<HttpRequest> request = ArgumentCaptor.forClass(HttpRequest.class);
+      verify(http).send(request.capture(), any(HttpResponse.BodyHandler.class));
+      assertEquals("http://jsreport:5488/api/report", request.getValue().uri().toString());
+      assertEquals("Basic cmVuZGVyZXI6Zml4dHVyZQ==",
+          request.getValue().headers().firstValue("Authorization").orElseThrow());
+      for (int status : new int[] {302, 503}) {
+        NeoJsreportClient.RenderException error = assertThrows(NeoJsreportClient.RenderException.class,
+            () -> renderer.render(new JSONObject()));
+        assertEquals(status, error.getHttpStatus());
+        assertEquals("jsreport answered " + status, error.getMessage());
+      }
+      assertThrows(NeoJsreportClient.RenderException.class, () -> renderer.render(new JSONObject()));
+    }
   }
 
   @Test

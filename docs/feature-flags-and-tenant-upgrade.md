@@ -193,7 +193,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `psd2-statement-import-settings` | `etendo.go.flags.psd2-statement-import-settings` | `ETGO_FLAG_PSD2_STATEMENT_IMPORT_SETTINGS` | absent ⇒ **`false`** (PSD2 import settings, `maxFetchInterval` on `accounts` and deleting statements of connected accounts all as before ETP-6151; per account on a hosted arm only; placeholder TTL 2026-12-31). Registered before any code reads it — see its section below |
 | `psd2-sync-refresh` | `etendo.go.flags.psd2-sync-refresh` | `ETGO_FLAG_PSD2_SYNC_REFRESH` | absent ⇒ **`false`** (manual bank sync reads what Salt Edge already holds, as before ETP-6500; on: it asks Salt Edge to refresh first; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `currency-conversion-v2` | `etendo.go.flags.currency-conversion-v2` | `ETGO_FLAG_CURRENCY_CONVERSION_V2` | absent ⇒ **`false`** (Currency Conversion as before ETP-6365: read-only; the manual rate writes, their preview and delete refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
-| `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled` — a write carrying a reference gets the preflight's 422 `REFERENCE_NOT_ALLOWED` first, see its section —, `capabilities.customFields` false; per account on a hosted arm only, per tenant owner on the public API; TTL 2027-03-31, placeholder) — see its section below |
+| `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled` — a write carrying a reference gets the preflight's 422 `REFERENCE_NOT_ALLOWED` first, see its section —, `capabilities.customFields` false; per tenant on a hosted arm only: the tenant owner's account, on every channel; TTL 2027-03-31, placeholder) — see its section below |
 | `dynamic-tax-report` | `etendo.go.flags.dynamic-tax-report` | `ETGO_FLAG_DYNAMIC_TAX_REPORT` | absent ⇒ **`false`** (Tax Report as before ETP-6618: no `data.view`, no view parameters, `bpNameType` declared; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `company-actions` | `etendo.go.flags.company-actions` | `ETGO_FLAG_COMPANY_ACTIONS` | absent ⇒ **`false`** (invitations accepted from the email link only; no in-app accept/decline, rename, leave or revoke: each answers 403 `feature_disabled`; per account on a hosted arm; TTL 2027-03-31, placeholder) — see its section below |
 | `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
@@ -202,6 +202,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `support-ticket-on-escalation-only` | `etendo.go.flags.support-ticket-on-escalation-only` | `ETGO_FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY` | absent ⇒ **`false`** (ValerIA opens a ticket on the first answered turn, as before). Placeholder TTL 2027-03-31 |
 | `support-direct-escalation` | `etendo.go.flags.support-direct-escalation` | `ETGO_FLAG_SUPPORT_DIRECT_ESCALATION` | absent ⇒ **`false`** (ValerIA offers to escalate, as before). Placeholder TTL 2027-03-31 |
 | `purchase-invoice-auto-matching` | `etendo.go.flags.purchase-invoice-auto-matching` | `ETGO_FLAG_PURCHASE_INVOICE_AUTO_MATCHING` | absent ⇒ **`false`** (completing a purchase invoice links nothing and the Invoice Inbox confirm answers `matching: []`: the completion as before ETP-6520; per account on a hosted arm only; TTL in the schema_forge registry) — see its section below |
+| `stripe-tax-checkout` | `etendo.go.flags.stripe-tax-checkout` | `ETGO_FLAG_STRIPE_TAX_CHECKOUT` | absent ⇒ **`false`** (the checkout charges no VAT and needs no Stripe Tax, as before ETP-6322; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | *(pattern for a new flag)* | `etendo.go.flags.<key>` | `ETGO_FLAG_<KEY>` | absent ⇒ **`false`** |
 
 `bp-portal-link` (ETP-5267, extended in ETP-6209) decides whether a sales document email —
@@ -844,7 +845,7 @@ the flag gate from `InvoiceInboxHeaderHandler` (the handler stays: it serves `di
 section and the configuration-table row, and delete the hosted setting. Keep the registry feature
 entry in `etendo_schema_forge`.
 
-### `custom-fields` (ETP-6587) — backend-only, per account (per tenant on the public API), off by default
+### `custom-fields` (ETP-6587) — backend-only, per tenant (the owner's account), off by default
 
 Gates the **behaviour** of custom fields (etendo-ai/etendo-ai#12, built on the ETP-5977
 configurable-attributes PoC), never its schema. Positive polarity: `true` = custom fields are
@@ -858,10 +859,10 @@ catalog-only key in `neo_hints_{en,es}.properties`):
   `?attributeTargets=true` and `?attrSpec=`), `attributeValue` and `enumOption`;
 - any NEO CRUD request of **any** spec that carries one of the attribute list parameters `attrGrid`,
   `attrFilters`, `attrFilterDef`, `attrFilterMin`, `attrFilterMax`, `attrFilterPrefix`,
-  `attrFilterEq`, `attrSortDef` or `attrSortDir`. Presence is enough, whatever the value: the
+  `attrFilterEq`, `attrSortDef` or `attrSortDir`, or an `attrFilter` condition inside `criteria` (ETP-6828). Presence is enough, whatever the value: the
   parameters are refused, never silently ignored. A request without them is untouched and does not
   even evaluate the flag;
-- `SFWindowAccessMap`, which publishes `capabilities.customFields` (per account, outside the admin
+- `SFWindowAccessMap`, which publishes `capabilities.customFields` (per tenant, outside the admin
   branch, `false` on any error) for the Settings entry (ETP-6589), the tab (ETP-6590) and the grid
   columns (ETP-6591). The SPA never evaluates the flag and has no key for it.
 - the mandatory completion check (ETP-6693): off, `CustomFieldsCompletionGuard` declines before the record
@@ -885,7 +886,10 @@ catalog-only key in `neo_hints_{en,es}.properties`):
   `NeoRecordProcessGuards` runner before it loads the record (`neo-headless.md` §5.3.8). The shared
   call sites (`NeoProcessService`, the invoice header handlers, `NeoButtonActionHelper`) never read
   the flag.
-- `SFWindowAccessMap`: `CustomFieldsFlag.isEnabledFor(accountEmail)`.
+- `SFWindowAccessMap`: `CustomFieldsFlag.isEnabled()`.
+- `SupportUserFeatures` (`/sws/support/features` and the roadmap items of `/sws/support/roadmap`): the support
+  agent's state of `custom-fields` is `CustomFieldsFlag.isEnabled()` too, so it never contradicts the app. The
+  other product flags of that list stay per account.
 
 **Known ordering on REST writes (off).** `NeoWritePreflight` runs before any customization
 (ETP-5785), so with the flag off a write on the spec is refused by the preflight first when it fails
@@ -903,26 +907,26 @@ status. A client must therefore treat `403 feature_disabled` **and** these prefl
 from the status of a write.
 
 **The one gate.** `CustomFieldsFlag` (`com.etendoerp.go.attributes`) is the only reader of
-`GoFeatureFlags.FLAG_CUSTOM_FIELDS`, with the same shape as `InvoiceInboxFlag`: `isEnabled()` (request
-account via `GoAccountResolver.currentAccountEmail()` plus the `OBContext` tenant; the tenant owner's
-account on a public API request, see *Public API* below), `isEnabled(email,
-clientId)` for callers that do not run as the account owner, and `isEnabledFor(email)` for
-`SFWindowAccessMap`. It caches nothing. Evaluate it at request entry only.
+`GoFeatureFlags.FLAG_CUSTOM_FIELDS`, through `isEnabled()` (the `OBContext` tenant and its
+owner's account, see *Targeting* below) and `isEnabled(email, clientId)` (package-private) for an explicit
+account and tenant. It caches nothing. Evaluate it at request entry only.
 
-**Targeting.** Per account on the hosted arms: `FeatureFlagContext.forAccount(<ETGO_ACCOUNT email>)`
-plus `clientId`. Write Datadog rules on the lowercase `email` attribute only, against lowercase
-values. With no resolvable account the context carries `clientId` only and the default stays off.
-
-**Public API: per tenant, not per key (ETP-6831).** When the request carries a public API caller
-(`PublicApiKeyAttribution`, read from the request the kernel filter binds to `RequestContext`),
-`isEnabled()` targets the email of the key's tenant **owner** (`GoAccountResolver.tenantOwnerAccountEmail`:
-the `AD_User` flagged `EM_ETGO_IS_OWNER`, then its active `ETGO_ACCOUNT`) plus the key's tenant, never
-the key's own user. Every key of a tenant therefore gets the same `custom_fields` contract. No owner,
-an inactive owner user or an owner without an active account evaluates with no account, which no
-ring matches (off); it never falls back to the key's user. To open custom fields to a tenant's
-integrations, the ring must hold the owner's account email (the `ETGO_ACCOUNT` email, without the
-`+suffix` a later environment's username carries), not the email of the key's user. The app and MCP stay per person. A request with no bound HTTP request (a
-background thread) is evaluated as before, for the `OBContext` user.
+**Targeting: per tenant, on every channel (ETP-6831, ETP-6882).** REST single, `/sws/neo/batch`, MCP
+and the public API all evaluate the flag for the **owner** of the `OBContext` tenant (for a public API
+key, the key's tenant), never for the request user:
+`FeatureFlagContext.forAccount(GoAccountResolver.tenantOwnerAccountEmail(clientId))` plus `clientId`.
+The owner is the `AD_User` flagged `EM_ETGO_IS_OWNER`, then its active `ETGO_ACCOUNT`; with more than one
+flagged, the active one wins, then the oldest, then the lowest id (`OwnerSupport.findOwnerUserId`). Every user and API key of
+a tenant therefore gets the same answer, mandatory fields included.
+- Write Datadog rules on the lowercase `email` attribute only. The ring must hold the **owner's** account
+  email (the `ETGO_ACCOUNT` email, without the `+suffix` a later environment's username carries); it
+  turns the feature on for the whole tenant. A ring member who does not own a tenant does not get it there.
+- No owner, an inactive owner user or an owner without an active account evaluates with no account, which
+  no email rule matches: off for the whole tenant. It never falls back to the request user. A `clientId`
+  rule or the local setting would still turn it on. Stored values are kept.
+- `grid-column-views`, which the grid columns also need, stays per person: a user of an enabled tenant
+  outside that flag's ring sees the custom fields tab and is bound by mandatory fields, but gets no
+  custom-field columns, filters or sort.
 
 **Turning it on locally:** `etendo.go.flags.custom-fields=true` in `Openbravo.properties` (or
 `-Detendo.go.flags.custom-fields=true`, or `ETGO_FLAG_CUSTOM_FIELDS=true` in Tomcat's environment),
@@ -935,7 +939,8 @@ rules on the lowercase `email` attribute (ETP-6592). An undefined key resolves t
 **Retirement (TTL 2027-03-31, placeholder until ETP-6592 plans the alpha):** custom fields then ship
 to everyone. Unwrap the toggle points (the `refusalIfDisabled` call of the three handlers, deleting
 `AttributeValueHandler` and `AttributeEnumOptionHandler` if they do nothing else, the
-`refusalForListParameters` call in `NeoServletSupport`, the `SFWindowAccessMap` capability), delete
+`refusalForListParameters` call in `NeoServletSupport`, the `SFWindowAccessMap` capability, the
+`SupportUserFeatures` branch and its `product-features.json` entry), delete
 `CustomFieldsFlag.java`, its test and the `ETGO_CustomFieldsDisabled` catalog key, delete
 `FLAG_CUSTOM_FIELDS` from `GoFeatureFlags`, remove this section and the configuration-table row, and
 delete the hosted setting. Keep the registry feature entry in `etendo_schema_forge`.
@@ -1055,9 +1060,14 @@ MCP):
   and its import block — DUA data and import tax lines —, the deferred-VAT check, the SIF tab's F5 auto-switch, Confirm
   of an import invoice without lines). The SPA never evaluates the flag and has no key for it.
 
+It also gates, the other way round, the rule that completing an import needs an import tax line (422
+`purchaseInvoiceImportWithoutTaxes`, `PurchaseInvoiceImportDua.checkCompletion`): off, nothing is
+refused, because the user could not add the line.
+
 **Not gated:** the reads of the tax entity, the header DUA fields (Classic columns), the DUA rule
 of an invoice whose check is already on, `hasManualTaxLines` and `aeatsiiFacturaIds` (the SII attachments of every record, for every
-invoice).
+invoice), and the refusal of F5 / LC when a purchase invoice is created and completed in one step (422
+`purchaseInvoiceImportNotInOneStep`).
 
 ### `currency-conversion-v2` (ETP-6365) — backend-only, per account, off by default
 
@@ -1181,6 +1191,33 @@ Datadog rules on the lowercase `email` attribute. Locally `etendo.go.flags.compa
 company until the invitation is `ACCEPTED` (`EtendoGoJwtDalHelper.HQL_USER_IS_MEMBER`), the
 `userCount` of "Mis empresas" follows the seat rule (`TenantSeatCounter.SEAT_CONDITION`), and an
 invitee without a company of its own is not reported to HubSpot as a lead.
+
+### `stripe-tax-checkout` (ETP-6322) — backend-only, per account, off by default
+
+> Registry entry `stripe-tax-checkout` in `etendo_schema_forge` `flags-registry.json`. The only
+> evaluator is `StripeTaxCheckoutFlag` (`GoFeatureFlags.FLAG_STRIPE_TAX_CHECKOUT`), evaluated once
+> per Checkout Session created, for the buyer's `ETGO_ACCOUNT` email.
+
+On, a new Checkout Session charges the VAT with Stripe Tax and asks for a billing address and a tax
+id (`automatic_tax`, `billing_address_collection`, `tax_id_collection`). Off, and on every failure
+of the flag layer, it is the session of before: no VAT, and Stripe Tax need not be configured.
+
+**Before turning it on**, Stripe Tax must be configured in that Stripe account (test and live are
+separate): the checklist is in `payments-api.md`, "Decisions". Without it Stripe refuses every
+session of the targeted accounts; without the VAT registration it charges 0 % and says nothing.
+Target one internal account first, buy, and check in `GET /payments` that `taxes[0].rate` is
+`21.00` and `fiscalData` has the tax id typed at the checkout.
+
+**It decides new sessions only.** A checkout already open keeps the terms it was opened with, and a
+subscription sold without Stripe Tax renews without it. Its retries use an idempotency key of their
+own (`…:tax`), so a change of the flag between two attempts does not make Stripe refuse the second.
+
+**Not gated:** how a payment is recorded. Each Stripe invoice says whether Stripe Tax computed it
+(`automatic_tax.enabled`): with it, `fiscalData` is what the buyer typed at the checkout; without
+it, the tenant's company.
+
+**Turning it on locally:** `etendo.go.flags.stripe-tax-checkout=true` in `Openbravo.properties` (or
+`ETGO_FLAG_STRIPE_TAX_CHECKOUT=true`) and restart Tomcat.
 
 ### `mcp-routines` — retired (ETP-6794)
 
@@ -1460,6 +1497,29 @@ Jira problem answers `503`. Only comments with `jsdPublic` true, written by neit
 account nor the reporter, are returned, without authors, links or internal numbers. **So the
 integration must not run on the personal account of someone who answers tickets**: their replies would
 not be shown. TTL 2027-03-31, placeholder.
+
+### `support-human-turns` — retired (epic ETP-3504)
+
+The flag is gone and the behaviour is permanent for every account with native support
+(`copilot-native-support`, which only counts with `unified-support-copilot`); without it nothing
+changes. A leftover `etendo.go.flags.support-human-turns` / `ETGO_FLAG_SUPPORT_HUMAN_TURNS` setting,
+or a Datadog / ConfigCat key of that name, is no longer read and can be deleted.
+
+The assistant stays quiet while the user talks to a support person:
+
+- `capabilities.supportHumanTurns` of `GET /sws/support/capabilities` is on with native support. The
+  AI BFF then decides, message by message, whether it is for the person
+  (`POST /sws/support/conversations/{id}/messages`) or for the assistant.
+- A support person's comment arriving through the Jira webhook puts the **open** conversation under
+  human takeover (`assigneeKind: "human"`). Not the reporter's own reply, the integration's account,
+  an internal comment or a retry. The webhook has no logged-in user, so native support is evaluated
+  for the account that owns the conversation; if that fails, the comment is stored without takeover.
+- The assignee check on send does not end the takeover of a ticket still on the bot once a person has
+  replied on the current ticket. The assignee-reset webhook, `/internal/reset-human-takeover`, closing
+  and reopening work as before.
+- A `suggestion` or `bug` escalation from a chat under takeover gets its own ticket (not linked to
+  the chat) instead of `alreadyEscalated`; `person` and `system_failure` still answer
+  `alreadyEscalated`.
 
 ### `support-ticket-on-escalation-only` and `support-direct-escalation` (ETP-6521, epic ETP-3504) — ValerIA's behaviour, per account, off by default
 

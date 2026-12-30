@@ -204,6 +204,10 @@ class NeoCrudHandler {
         return;
       }
       warnOnClientReadOnlyFields(neoContext);
+      if (!"POST".equals(method)) {
+        // ETP-6929: before any customization edits the body; read back by executeUpdate.
+        NeoMandatoryFieldValidator.rememberFieldsSentEmpty(neoContext);
+      }
     }
     NeoResponse neoResponse;
     try {
@@ -546,6 +550,10 @@ class NeoCrudHandler {
     }
 
     normalizeBooleanCriteria(params, dalEntityName);
+    if ("GET".equals(context.getHttpMethod())) {
+      // ETP-6828: before the guard below, which refuses a contributed leaf that is still there.
+      NeoContributedCriteria.rewrite(context, params);
+    }
     // ETP-6712: NeoServlet already refused these for every REST request; checked again here, on
     // the map core reads, for the callers that reach this without one. Before the server's own
     // where clause and default sort are added: those are not the client's. Writes are checked too:
@@ -1199,6 +1207,15 @@ class NeoCrudHandler {
     if (handler != null) {
       handler.completeFilteredWrite(context, filteredBody);
     }
+    // ETP-6929: a mandatory field that holds a value cannot be cleared, whether or not the table
+    // allows NULL. Last, so a value the customization or a callout filled in is accepted.
+    List<String> cleared = NeoMandatoryFieldValidator.findClearedMandatoryFields(context,
+        filteredBody, fieldFilter);
+    if (!cleared.isEmpty()) {
+      // Nothing the pre-hook changed may outlive a refused update.
+      NeoErrorResponses.rollbackUnlessBatchOwned();
+      throw new MissingRequiredFieldsException(cleared);
+    }
     // ETP-4531: re-apply accountingDate now that filtering (which stripped it, correctly, as a
     // read-only field the CLIENT should never write directly) has run. Each header handler's
     // handle() pre-hook (e.g. AbstractInvoiceHeaderHandler#mirrorAccountingDate) mirrors the
@@ -1360,7 +1377,7 @@ class NeoCrudHandler {
       NeoListNarrowing narrowing = NeoListNarrowing.of(searchPredicate, searchParams)
           .and(NeoListContributors.listNarrowing(context));
       // fetch one extra row to detect hasMore
-      List<Object> results = NeoListAggregateQuery.forParams(params)
+      List<Object> results = NeoListAggregateQuery.forParams(params, context)
           .distinctValues(projection, narrowing.getPredicate(),
               narrowing.getPredicate() == null ? null : narrowing.getParams(), startRow, pageSize + 1);
       boolean hasMore = results.size() > pageSize;

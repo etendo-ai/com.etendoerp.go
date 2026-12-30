@@ -146,9 +146,11 @@ import com.etendoerp.webhookevents.services.BaseWebhookService;
  * Currency Conversion page and the read-only generated window, and never evaluates the flag.</p>
  *
  * <p>{@code capabilities.customFields} (ETP-6587) mirrors the backend-only {@code custom-fields}
- * flag. Same shape as {@code invoiceInbox}: per account, outside the admin branch. {@link
- * CustomFieldsFlag} stays the one evaluator of the key; the custom fields Settings entry, the
- * custom fields tab and the grid columns read this capability and never evaluate the flag.</p>
+ * flag. Outside the admin branch like {@code invoiceInbox}, but per tenant (ETP-6882): it is
+ * evaluated for the tenant owner's account, not the requesting user's, so every user of a tenant
+ * gets the same value. {@link CustomFieldsFlag} stays the one evaluator of the key; the custom
+ * fields Settings entry, the custom fields tab and the grid columns read this capability and never
+ * evaluate the flag.</p>
  *
  * <p>{@code capabilities.dynamicTaxReport} (ETP-6618) mirrors the backend-only
  * {@code dynamic-tax-report} flag. Same shape as {@code currencyConversionV2}: per account, outside
@@ -226,8 +228,7 @@ public class SFWindowAccessMap extends BaseWebhookService {
 
   /**
    * JSON key used for the {@code custom-fields} backend-only flag's capability signal (ETP-6587).
-   * Per account, same value in both branches of {@link #buildAccessMap}, like {@link
-   * #INVOICE_INBOX}.
+   * Per tenant (ETP-6882), same value in both branches of {@link #buildAccessMap}.
    */
   private static final String CUSTOM_FIELDS = "customFields";
 
@@ -374,10 +375,9 @@ public class SFWindowAccessMap extends BaseWebhookService {
     // ETP-6365 — same account, same reasoning; never throws (false on any error).
     capabilities.put(CURRENCY_CONVERSION_V2, CurrencyConversionV2Flag.isEnabledFor(accountEmail));
 
-    // ETP-6587 — same account, same reasoning; CustomFieldsFlag never throws (false on any error).
-    // ETP-6831 — stays per user even when the request carries a PublicApiCaller: the public API
-    // resolves the flag for the tenant owner, so never rely on this capability for API keys.
-    capabilities.put(CUSTOM_FIELDS, CustomFieldsFlag.isEnabledFor(accountEmail));
+    // ETP-6587, ETP-6882 — per tenant, not accountEmail: the flag targets the tenant owner's account on
+    // every channel. Admin mode keeps the request's client. Never throws (false on any error).
+    capabilities.put(CUSTOM_FIELDS, CustomFieldsFlag.isEnabled());
 
     // ETP-6618 — same account, same reasoning; TaxReportFlag never throws (false on any error).
     capabilities.put(DYNAMIC_TAX_REPORT, TaxReportFlag.isEnabledFor(accountEmail));

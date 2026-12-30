@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -33,6 +34,7 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -51,6 +53,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicLong;
 
 import javax.servlet.http.Cookie;
@@ -97,6 +100,7 @@ public class GoSessionEndpointsTest {
   private static final String EMAIL = "user@example.test";
   private static final String PASSWORD = "Str0ng!Passw0rd";
   private static final String CSRF = "csrf-token-value-123456";
+  private static final String LOGIN_LINK = "https://app.example.test/onboarding?loginToken=tok";
 
   private final GoSessionService goSessionService = mock(GoSessionService.class);
   private final EtendoGoSsoProviderRegistry ssoRegistry = mock(EtendoGoSsoProviderRegistry.class);
@@ -760,21 +764,92 @@ public class GoSessionEndpointsTest {
     assertEquals(400, resp.status);
   }
 
+  /** Posts one {@code /session/register} for {@code email} from {@code remoteAddr}. */
+  private CapturedResponse registerFrom(String remoteAddr, String email) throws Exception {
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn("ACC-" + email);
+    when(account.getEmail()).thenReturn(email);
+    when(account.getName()).thenReturn("User");
+    CapturedResponse resp = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail(anyString())).thenReturn(null);
+      dal.when(() -> EtendoGoJwtDalHelper.createAccount(anyString(), any(), anyString(),
+          anyString())).thenReturn(account);
+      HttpServletRequest req = jsonPost("/session/register", new JSONObject()
+          .put("email", email)
+          .put("name", "User"));
+      when(req.getRemoteAddr()).thenReturn(remoteAddr);
+      servlet.doPost(req, resp.response);
+    }
+    return resp;
+  }
+
   @Test
-  public void sessionRegisterCreatesCookieWithoutLeakingLegacyToken() throws Exception {
+  public void registrationsBeyondTheIpBudgetAreRefusedWith429() throws Exception {
+    // ETP-6780 (pentest PR291026.1 M2): 8 registrations in a row were all accepted.
+    for (int i = 1; i <= SignupRateLimits.REGISTER_PER_IP_LIMIT; i++) {
+      assertEquals(202, registerFrom("10.0.0.1", "user" + i + "@example.com").status);
+    }
+    CapturedResponse refused = registerFrom("10.0.0.1", "user6@example.com");
+
+    assertEquals(429, refused.status);
+    assertEquals("RATE_LIMITED",
+        new JSONObject(refused.body.toString()).getJSONObject("error").getString("code"));
+    assertEquals("900", refused.headers.get("Retry-After"));
+    verify(goSessionService, never()).create(any(), any(), any(), any());
+  }
+
+  @Test
+  public void plusAliasesOfOneMailboxShareOneBudget() throws Exception {
+    assertEquals(202, registerFrom("10.0.0.1", "victim+1@example.com").status);
+    assertEquals(202, registerFrom("10.0.0.2", "Victim+2@example.com").status);
+    assertEquals(202, registerFrom("10.0.0.3", "victim+3@example.com").status);
+
+    assertEquals(429, registerFrom("10.0.0.4", "victim+4@example.com").status);
+    assertEquals(202, registerFrom("10.0.0.5", "other@example.com").status);
+  }
+
+  @Test
+  public void aRefusedRegistrationAnswersTheSameWhetherOrNotTheAddressExists() throws Exception {
+    for (int i = 1; i <= SignupRateLimits.REGISTER_PER_IP_LIMIT; i++) {
+      registerFrom("10.0.0.1", "user" + i + "@example.com");
+    }
+    CapturedResponse resp = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail(anyString()))
+          .thenReturn(mock(Account.class));
+      HttpServletRequest req = jsonPost("/session/register", new JSONObject()
+          .put("email", "taken@example.com").put("name", "User"));
+      when(req.getRemoteAddr()).thenReturn("10.0.0.1");
+      servlet.doPost(req, resp.response);
+      dal.verify(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail(anyString()), never());
+    }
+
+    assertEquals(429, resp.status);
+    assertEquals("RATE_LIMITED",
+        new JSONObject(resp.body.toString()).getJSONObject("error").getString("code"));
+  }
+
+  @Test
+  public void sessionRegisterOpensNoSessionAndSetsNoCookie() throws Exception {
+    // ETP-6782: registering opens no session. The session comes from the link in the welcome mail
+    // (POST /session/link), so the answer carries no cookie, no csrfToken and no account.
     Account account = mock(Account.class);
     when(account.getId()).thenReturn("ACC1");
     when(account.getEmail()).thenReturn(EMAIL);
     when(account.getName()).thenReturn("User");
-    IssuedGoSession issued = new IssuedGoSession(
-        "session-register", "refresh-register", "csrf-register", new GoSessionRecord());
-    when(goSessionService.create(eq("ACC1"), eq("password"), any(), any())).thenReturn(issued);
 
     CapturedResponse resp = new CapturedResponse();
     try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoAuthLinkBuilder> links = mockStatic(EtendoGoAuthLinkBuilder.class);
+        MockedStatic<EmailVerificationDalHelper> verify =
+            mockStatic(EmailVerificationDalHelper.class);
         MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      links.when(() -> EtendoGoAuthLinkBuilder.loginLink(anyString())).thenReturn(LOGIN_LINK);
       dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail(EMAIL)).thenReturn(null);
-      dal.when(() -> EtendoGoJwtDalHelper.createAccount(eq(EMAIL), anyString(), eq("User"),
+      dal.when(() -> EtendoGoJwtDalHelper.createAccount(eq(EMAIL), isNull(), eq("User"),
           anyString())).thenReturn(account);
 
       servlet.doPost(jsonPost("/session/register", new JSONObject()
@@ -783,11 +858,145 @@ public class GoSessionEndpointsTest {
           .put("name", "User")), resp.response);
     }
 
-    assertEquals(201, resp.status);
-    assertNotNull(resp.cookie(GoSessionSecurity.COOKIE_NAME));
+    assertEquals(202, resp.status);
+    assertNull(resp.cookie(GoSessionSecurity.COOKIE_NAME));
+    assertNull(resp.cookie(GoSessionSecurity.REFRESH_COOKIE_NAME));
     JSONObject body = new JSONObject(resp.body.toString());
+    assertEquals("check_email", body.getString("status"));
     assertFalse(body.has("token"));
-    assertEquals("csrf-register", body.getString("csrfToken"));
+    assertFalse(body.has("csrfToken"));
+    assertFalse(body.has("account"));
+    verify(goSessionService, never()).create(anyString(), anyString(), any(), any());
+  }
+
+  /**
+   * ETP-6782 (pentest PR291026.1 M4): registering an address that already has an account must be
+   * indistinguishable from registering a new one. The upper-case variant of the report is part of
+   * it. It compares status, body and the whole header set, so a stray {@code Set-Cookie} or
+   * {@code Location} cannot bring the leak back. On origin/develop this answered
+   * {@code 400 EMAIL_ALREADY_REGISTERED}.
+   */
+  @Test
+  public void registeringATakenAddressAnswersLikeANewOne() throws Exception {
+    Account existing = mock(Account.class);
+    when(existing.getId()).thenReturn("ACC-EXISTING");
+    when(existing.getEmail()).thenReturn("taken@example.test");
+    Account created = mock(Account.class);
+    when(created.getId()).thenReturn("ACC-NEW");
+    when(created.getEmail()).thenReturn("fresh@example.test");
+
+    CapturedResponse takenResp = new CapturedResponse();
+    CapturedResponse takenUpperResp = new CapturedResponse();
+    CapturedResponse newResp = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoAuthLinkBuilder> links = mockStatic(EtendoGoAuthLinkBuilder.class);
+        MockedStatic<EmailVerificationDalHelper> verify =
+            mockStatic(EmailVerificationDalHelper.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      links.when(() -> EtendoGoAuthLinkBuilder.loginLink(anyString())).thenReturn(LOGIN_LINK);
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("taken@example.test"))
+          .thenReturn(existing);
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("fresh@example.test"))
+          .thenReturn(null);
+      dal.when(() -> EtendoGoJwtDalHelper.createAccount(eq("fresh@example.test"), any(),
+          anyString(), anyString())).thenReturn(created);
+
+      servlet.doPost(jsonPost("/session/register", new JSONObject()
+          .put("email", "taken@example.test").put("name", "M4 check")), takenResp.response);
+      servlet.doPost(jsonPost("/session/register", new JSONObject()
+          .put("email", "TAKEN@EXAMPLE.TEST").put("name", "M4 check")), takenUpperResp.response);
+      servlet.doPost(jsonPost("/session/register", new JSONObject()
+          .put("email", "fresh@example.test").put("name", "M4 check")), newResp.response);
+
+      dal.verify(() -> EtendoGoJwtDalHelper.createAccount(eq("taken@example.test"), any(),
+          anyString(), anyString()), never());
+    }
+
+    assertEquals(202, newResp.status);
+    assertEquals(newResp.status, takenResp.status);
+    assertEquals(newResp.status, takenUpperResp.status);
+    assertEquals(newResp.body.toString(), takenResp.body.toString());
+    assertEquals(newResp.body.toString(), takenUpperResp.body.toString());
+    assertFalse(takenResp.body.toString().contains("EMAIL_ALREADY_REGISTERED"));
+    assertEquals(newResp.headers, takenResp.headers);
+    assertEquals(newResp.headers, takenUpperResp.headers);
+    assertEquals(newResp.setCookies, takenResp.setCookies);
+    assertTrue("no cookie of any kind: " + takenResp.setCookies, takenResp.setCookies.isEmpty());
+    verify(goSessionService, never()).create(anyString(), anyString(), any(), any());
+  }
+
+  /**
+   * ETP-6782 (pentest PR291026.1 M4): registering with a password and then signing in with it must
+   * answer the same for a new address and for a taken one. The new account keeps whatever hash
+   * {@code createAccount} received, so a stored password would make its sign-in succeed.
+   */
+  @Test
+  public void signingInAfterRegisteringAnswersTheSameForANewAndATakenAddress() throws Exception {
+    Account existing = mock(Account.class);
+    when(existing.getId()).thenReturn("ACC-EXISTING");
+    when(existing.getEmail()).thenReturn("taken@example.test");
+    when(existing.getPasswordHash()).thenReturn(PasswordHasher.hash("Another-Passw0rd!"));
+    AtomicReference<String> newHash = new AtomicReference<>();
+    AtomicReference<Account> stored = new AtomicReference<>();
+    Account created = mock(Account.class);
+    when(created.getId()).thenReturn("ACC-NEW");
+    when(created.getEmail()).thenReturn("fresh@example.test");
+    when(created.getPasswordHash()).thenAnswer(call -> newHash.get());
+
+    CapturedResponse takenRegister = new CapturedResponse();
+    CapturedResponse newRegister = new CapturedResponse();
+    CapturedResponse takenLogin = new CapturedResponse();
+    CapturedResponse newLogin = new CapturedResponse();
+    CapturedResponse takenSession = new CapturedResponse();
+    CapturedResponse newSession = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoAuthLinkBuilder> links = mockStatic(EtendoGoAuthLinkBuilder.class);
+        MockedStatic<EmailVerificationDalHelper> verify =
+            mockStatic(EmailVerificationDalHelper.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      links.when(() -> EtendoGoAuthLinkBuilder.loginLink(anyString())).thenReturn(LOGIN_LINK);
+      dal.when(() -> EtendoGoJwtDalHelper.hasLocalPassword(any())).thenAnswer(
+          call -> ((Account) call.getArgument(0)).getPasswordHash() != null);
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("taken@example.test"))
+          .thenReturn(existing);
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail("fresh@example.test"))
+          .thenAnswer(call -> stored.get());
+      dal.when(() -> EtendoGoJwtDalHelper.createAccount(eq("fresh@example.test"), any(),
+          anyString(), anyString())).thenAnswer(call -> {
+            newHash.set(call.getArgument(1));
+            stored.set(created);
+            return created;
+          });
+
+      servlet.doPost(jsonPost("/session/register", new JSONObject()
+          .put("email", "taken@example.test").put("name", "M4 check")
+          .put("password", PASSWORD)), takenRegister.response);
+      servlet.doPost(jsonPost("/session/register", new JSONObject()
+          .put("email", "fresh@example.test").put("name", "M4 check")
+          .put("password", PASSWORD)), newRegister.response);
+      servlet.doPost(jsonPost("/login", new JSONObject()
+          .put("email", "taken@example.test").put("password", PASSWORD)), takenLogin.response);
+      servlet.doPost(jsonPost("/login", new JSONObject()
+          .put("email", "fresh@example.test").put("password", PASSWORD)), newLogin.response);
+      servlet.doPost(jsonPost("/session", new JSONObject()
+          .put("email", "taken@example.test").put("password", PASSWORD)), takenSession.response);
+      servlet.doPost(jsonPost("/session", new JSONObject()
+          .put("email", "fresh@example.test").put("password", PASSWORD)), newSession.response);
+    }
+
+    assertEquals(202, newRegister.status);
+    assertEquals(newRegister.status, takenRegister.status);
+    assertEquals(newRegister.body.toString(), takenRegister.body.toString());
+    assertEquals(401, newLogin.status);
+    assertEquals(newLogin.status, takenLogin.status);
+    assertEquals(newLogin.body.toString(), takenLogin.body.toString());
+    assertEquals(newLogin.headers, takenLogin.headers);
+    assertEquals(401, newSession.status);
+    assertEquals(newSession.status, takenSession.status);
+    assertEquals(newSession.body.toString(), takenSession.body.toString());
+    assertEquals(newSession.headers, takenSession.headers);
+    assertTrue(newSession.setCookies.isEmpty());
+    verify(goSessionService, never()).create(anyString(), anyString(), any(), any());
   }
 
   @Test
@@ -1350,6 +1559,139 @@ public class GoSessionEndpointsTest {
     order.verify(resp.response).getWriter();
   }
 
+  /**
+   * ETP-6789 (pentest M11): a reset ends every session opened before it, and the revoke goes in
+   * and is committed with the password write. (Here, not in EtendoGoJwtServletTest, because this
+   * class holds the {@code goSessionService} mock wiring.)
+   */
+  @Test
+  public void passwordResetConfirmRevokesEverySessionOfTheAccount()
+      throws Exception {
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn("ACC1");
+
+    // A shared call log: the static DAL helper cannot join a Mockito InOrder with the service mock.
+    List<String> calls = new ArrayList<>();
+    doAnswer(inv -> {
+      calls.add("revoke");
+      return 1;
+    }).when(goSessionService).revokeAllForAccount("ACC1");
+
+    CapturedResponse resp = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByResetTokenHash(anyString(), any()))
+          .thenReturn(account);
+      dal.when(() -> EtendoGoJwtDalHelper.consumePasswordReset(eq(account), anyString(), any()))
+          .thenAnswer(inv -> {
+            calls.add("consume");
+            return null;
+          });
+
+      servlet.doPost(jsonPost("/password-reset/confirm",
+          new JSONObject().put("token", "reset-token").put("password", "Str0ng!Pass1")),
+          resp.response);
+    }
+
+    assertEquals(200, resp.status);
+    // The revoke is uncommitted until consumePasswordReset commits it: it must come first.
+    assertEquals(List.of("revoke", "consume"), calls);
+  }
+
+  @Test
+  public void passwordResetConfirmWithAnInvalidTokenRevokesNothing() throws Exception {
+    CapturedResponse resp = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByResetTokenHash(anyString(), any()))
+          .thenReturn(null);
+
+      servlet.doPost(jsonPost("/password-reset/confirm",
+          new JSONObject().put("token", "bad").put("password", "Str0ng!Pass1")), resp.response);
+    }
+
+    assertEquals(400, resp.status);
+    verify(goSessionService, never()).revokeAllForAccount(anyString());
+  }
+
+  /** ETP-6789: change-password ends the other sessions, keeps and rotates the caller's. */
+  @Test
+  public void changePasswordRevokesTheOtherSessionsAndKeepsTheCaller() throws Exception {
+    GoSessionRecord sessionRecord = new GoSessionRecord();
+    sessionRecord.setId("SESS-CALLER");
+    sessionRecord.setAccountId("ACC1");
+    sessionRecord.setCsrfToken(CSRF);
+    when(goSessionService.resolve("tok")).thenReturn(sessionRecord);
+    when(goSessionService.rotate(sessionRecord)).thenReturn(
+        new IssuedGoSession("newtok", "newref", "newcsrf", new GoSessionRecord()));
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn("ACC1");
+    when(account.getEmail()).thenReturn(EMAIL);
+    when(account.getName()).thenReturn("User");
+    OBDal obDal = mock(OBDal.class);
+    // Order is behaviour: a revoke after rotate would kill the caller's fresh successor.
+    List<String> calls = new ArrayList<>();
+    doAnswer(inv -> {
+      calls.add("revokeOthers");
+      return 1;
+    }).when(goSessionService)
+        .revokeAllForAccountExcept("ACC1", "SESS-CALLER");
+    doAnswer(inv -> {
+      calls.add("rotate");
+      return new IssuedGoSession("newtok", "newref", "newcsrf", new GoSessionRecord());
+    }).when(goSessionService).rotate(sessionRecord);
+
+    CapturedResponse resp = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class);
+        MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountById("ACC1")).thenReturn(account);
+      dal.when(() -> EtendoGoJwtDalHelper.hasLocalPassword(account)).thenReturn(false);
+      dal.when(() -> EtendoGoJwtDalHelper.changePassword(eq(account), anyString(), anyString(),
+          any())).thenAnswer(inv -> {
+        calls.add("changePassword");
+        return null;
+      });
+      obDalStatic.when(OBDal::getInstance).thenReturn(obDal);
+
+      servlet.doPost(cookiePost("/change-password",
+          new JSONObject().put("newPassword", "Str0ng!Pass1")), resp.response);
+    }
+
+    assertEquals(200, resp.status);
+    assertEquals(List.of("revokeOthers", "changePassword", "rotate"), calls);
+  }
+
+  @Test
+  public void changePasswordWithAWrongCurrentPasswordRevokesNothing() throws Exception {
+    GoSessionRecord sessionRecord = new GoSessionRecord();
+    sessionRecord.setId("SESS-CALLER");
+    sessionRecord.setAccountId("ACC1");
+    sessionRecord.setCsrfToken(CSRF);
+    when(goSessionService.resolve("tok")).thenReturn(sessionRecord);
+    Account account = mock(Account.class);
+    when(account.getId()).thenReturn("ACC1");
+    when(account.getEmail()).thenReturn(EMAIL);
+    when(account.getPasswordHash()).thenReturn(storedHash(PASSWORD));
+    OBDal obDal = mock(OBDal.class);
+
+    CapturedResponse resp = new CapturedResponse();
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class);
+        MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class)) {
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountById("ACC1")).thenReturn(account);
+      dal.when(() -> EtendoGoJwtDalHelper.hasLocalPassword(account)).thenReturn(true);
+      obDalStatic.when(OBDal::getInstance).thenReturn(obDal);
+
+      servlet.doPost(cookiePost("/change-password", new JSONObject()
+          .put("currentPassword", "Wrong!Pass123").put("newPassword", "Str0ng!Pass1")),
+          resp.response);
+    }
+
+    assertTrue(resp.status >= 400 && resp.status < 500);
+    verify(goSessionService, never()).revokeAllForAccountExcept(anyString(), any());
+  }
+
   private CapturedResponse postRefreshWith(OBDal obDal, String refreshCookie) {
     CapturedResponse resp = new CapturedResponse();
     try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
@@ -1622,37 +1964,39 @@ public class GoSessionEndpointsTest {
     assertTrue(body.getJSONObject("capabilities").getBoolean("structuredAddressForSepa"));
   }
 
-  /** {@code POST /sws/go/session/register}: capabilities is evaluated for the just-created account. */
+  /**
+   * {@code POST /sws/go/session/link}: capabilities is evaluated for the account the link opens.
+   * ETP-6782: this is how a new sign-up gets its first session now, since registering opens none.
+   */
   @Test
-  public void registerSessionIncludesCapabilitiesForTheNewAccount() throws Exception {
+  public void linkSessionIncludesCapabilitiesForTheNewAccount() throws Exception {
     Account account = mock(Account.class);
     when(account.getId()).thenReturn("ACC1");
     when(account.getEmail()).thenReturn(EMAIL);
     when(account.getName()).thenReturn("User");
-    when(goSessionService.create(eq("ACC1"), eq("password"), any(), any())).thenReturn(
-        new IssuedGoSession("session-register", "refresh-register", "csrf-register",
-            new GoSessionRecord()));
+    when(goSessionService.create(eq("ACC1"), eq("link"), any(), any())).thenReturn(
+        new IssuedGoSession("session-link", "refresh-link", "csrf-link", new GoSessionRecord()));
 
     CapturedResponse resp = new CapturedResponse();
     try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
         MockedStatic<EtendoGoJwtDalHelper> dal = mockStatic(EtendoGoJwtDalHelper.class);
+        MockedStatic<SignupAccountDalHelper> signup = mockStatic(SignupAccountDalHelper.class);
         MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlagTargetedAt(EMAIL)) {
-      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountByEmail(EMAIL)).thenReturn(null);
-      dal.when(() -> EtendoGoJwtDalHelper.createAccount(eq(EMAIL), anyString(), eq("User"),
-          anyString())).thenReturn(account);
+      signup.when(() -> SignupAccountDalHelper.findAccountByLoginLinkHash(
+          eq(AccountRegistrationService.hashAuthToken("link-token")), any())).thenReturn(account);
+      dal.when(() -> EtendoGoJwtDalHelper.findActiveAccountById("ACC1")).thenReturn(account);
+      signup.when(() -> SignupAccountDalHelper.environmentUserId(account)).thenReturn("USER1");
 
-      servlet.doPost(jsonPost("/session/register", new JSONObject()
-          .put("email", EMAIL)
-          .put("password", PASSWORD)
-          .put("name", "User")), resp.response);
+      servlet.doPost(jsonPost("/session/link", new JSONObject().put("token", "link-token")),
+          resp.response);
 
       flags.verify(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_STRUCTURED_ADDRESS_FOR_SEPA),
           argThat(c -> EMAIL.equals(c.getTargetingKey()))));
     }
 
-    assertEquals(201, resp.status);
+    assertEquals(200, resp.status);
     JSONObject body = new JSONObject(resp.body.toString());
-    assertTrue("register response must carry the per-account capability", body.has("capabilities"));
+    assertTrue("link response must carry the per-account capability", body.has("capabilities"));
     assertTrue(body.getJSONObject("capabilities").getBoolean("structuredAddressForSepa"));
   }
 

@@ -57,7 +57,10 @@ ETGO_SIGNUP_API_KEYS=web:<sha256 hex>,crm:<sha256 hex>,agent:<sha256 hex>
 There is no CORS: the API is server to server.
 
 Out of this version, decided 2026-10-21: captcha, rate limiting, and hiding whether an address is
-already registered (the caller is told, `EMAIL_ALREADY_REGISTERED`).
+already registered (the caller is told, `EMAIL_ALREADY_REGISTERED`). That is acceptable here because
+this API sits behind an API key and is server to server. The public app registration
+(`POST /sws/go/session/register` and `/register`) does not tell: it answers the same `202` for every
+address (ETP-6782).
 
 ## Base URL
 
@@ -417,6 +420,17 @@ are the contract: never rename one.
 | 503 | `LOGIN_LINK_UNAVAILABLE` | — | the server has no `etendo.go.app.baseUrl` |
 | 500 | `SIGNUP_SERVER_ERROR` | — | anything else; retry later |
 
+**Diagnosing a `SIGNUP_SERVER_ERROR`.** The answer never carries the cause; the server log does, in
+one `ERROR` line of `SignupApiServlet` that is enough without its stack trace (ETP-6959):
+
+```
+Signup request failed: method=POST route=/accounts/{id}/retry channel=web exception=<class> rootCause=<class> at=SignupAccountService.retry:214
+```
+
+`at` is the innermost Etendo module call of the root cause. The line has no ids, body, query string
+or exception message, because they can carry personal data; the message is only in the stack trace
+that follows it.
+
 ## The login link
 
 - **Where it lands.** `<etendo.go.app.baseUrl>/onboarding?loginToken=<token>`, the same route the
@@ -455,7 +469,8 @@ Groups (ETP-6223): `ETGO_GROUP` (`VALUE` = the key, unique; `NAME`; `DESCRIPTION
 (one row per account and group, unique per pair, deleted with either side).
 
 The company data travels as the account's `ONBOARDING_DRAFT` until the environment exists, so a
-retry finds it. The onboarding clears the draft on success.
+retry finds it. The onboarding clears the draft on success, except for a signup account of an
+internal domain: `demo/replace` builds each new environment from it, so it must survive.
 
 ## Operations
 

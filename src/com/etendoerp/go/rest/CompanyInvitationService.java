@@ -132,8 +132,8 @@ public class CompanyInvitationService {
       return errorResponse(400, "INVALID_EMAIL_FORMAT", "Invalid email format");
     }
 
-    return createInvitationForInviter(resolveInviter(inviterAccount), normalizedEmail, appBaseUrl,
-        language);
+    return CompanyInvitationReissue.rejectingConcurrent(() -> createInvitationForInviter(
+        resolveInviter(inviterAccount), normalizedEmail, appBaseUrl, language));
   }
 
   /**
@@ -255,7 +255,8 @@ public class CompanyInvitationService {
    * unconditionally, with no dedup/"already pending" check of its own. Extracted (ETP-4830 item
    * #2) out of {@link #createInvitationForInviter} so {@link #resendInvitation} can reuse the
    * exact same mint+send mechanics without going through that method's dedup-then-mint wrapper,
-   * which is deliberately bypassed for an explicit admin-triggered resend.
+   * which is deliberately bypassed for an explicit admin-triggered resend. An expired invitation
+   * for the same email is closed first (ETP-6973).
    */
   private JSONObject issueFreshInvitation(InviterContext inviter, Organization organization,
       User invitedUser, String email, String appBaseUrl, String language) throws JSONException {
@@ -264,6 +265,7 @@ public class CompanyInvitationService {
       // technical support account's address.
       return errorResponse(400, "INVITATION_EMAIL_RESERVED", "This email address is reserved");
     }
+    CompanyInvitationReissue.closeExpired(inviter.client.getId(), email);
     String rawToken = generateToken();
     Date expiresAt = Date.from(Instant.now().plus(INVITATION_TTL_DAYS, ChronoUnit.DAYS));
     Invitation invitation = persistInvitation(inviter, organization, invitedUser, email,
@@ -366,8 +368,8 @@ public class CompanyInvitationService {
 
     Organization invitationOrganization = inviter.org != null ? inviter.org
         : OBDal.getInstance().get(Organization.class, "0");
-    return issueFreshInvitation(inviter, invitationOrganization, invitedUser, email, appBaseUrl,
-        language);
+    return CompanyInvitationReissue.rejectingConcurrent(() -> issueFreshInvitation(inviter,
+        invitationOrganization, invitedUser, email, appBaseUrl, language));
   }
 
   /**

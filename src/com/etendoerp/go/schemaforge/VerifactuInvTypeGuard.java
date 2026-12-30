@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.Collection;
 import java.util.List;
 
 import org.apache.commons.lang3.StringUtils;
@@ -49,11 +50,21 @@ import com.etendoerp.go.schemaforge.util.NeoAdminMode;
  *
  * <p><b>Rule.</b> On a CRUD {@code POST}/{@code PUT}/{@code PATCH} whose body carries a non-blank
  * {@code etvfacInvType} outside the set offered for the invoice's document type, answer 422 — but
- * only when the value actually changes: on a create always, on an update only when it differs
+ * only when the value is the caller's own and actually changes: on a create whenever the caller
+ * sent it, on an update only when it differs
  * from the stored one, or when the body also moves the invoice to another document type. A draft
  * already holding {@code F3} (created in Classic) stays editable on its other fields, and a client
  * that echoes the record back unchanged is not refused. A
  * blank/null value is not this guard's concern (clearing the field is allowed).
+ *
+ * <p><b>Sent by the caller or defaulted (QA CP-12).</b> MCP {@code etendo_create} fills the
+ * column defaults before the pre-hook, so its body carries the AD default {@code F1} even when the
+ * caller sent no type; refusing it blocked every rectificative created without one, which REST
+ * accepts. On a create, a channel that lists the keys the caller sent
+ * ({@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS}) therefore decides by that list; without it the
+ * body is what the caller sent. A defaulted {@code F1} then follows the REST path:
+ * {@link SalesRectificativeFiscalDefaults} clears it after the save when VERI*FACTU is active. An
+ * update runs no defaults pass, so the list is not consulted there.
  *
  * <p><b>Which document type.</b> The {@code transactionDocument} the body sends when it sends one
  * (a create, or an update that changes it); otherwise, or when the sent id does not resolve, on
@@ -105,6 +116,9 @@ final class VerifactuInvTypeGuard {
     }
     String recordId = context.getRecordId();
     boolean update = StringUtils.isNotBlank(recordId) && !"POST".equals(context.getHttpMethod());
+    if (!update && !isSentByCaller(context)) {
+      return null;
+    }
     String sentDocTypeId = sentValue(body.opt(FIELD_DOC_TYPE));
     NeoAdminMode.enter();
     try {
@@ -122,6 +136,16 @@ final class VerifactuInvTypeGuard {
     } finally {
       OBContext.restorePreviousMode();
     }
+  }
+
+  /**
+   * Whether the {@code etvfacInvType} a create body carries is the caller's own: the channel's
+   * list of sent keys decides when it provides one, otherwise presence in the body does.
+   */
+  private static boolean isSentByCaller(NeoContext context) {
+    Object provided = context.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS);
+    return !(provided instanceof Collection)
+        || ((Collection<?>) provided).contains(FIELD_INV_TYPE);
   }
 
   /**

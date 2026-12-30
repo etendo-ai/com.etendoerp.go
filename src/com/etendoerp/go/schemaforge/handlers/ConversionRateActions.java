@@ -154,7 +154,8 @@ final class ConversionRateActions {
             + " currency already has rates); newRate: preview createManualRate (refused when it"
             + " has none). Absent: no check on the existing rates.",
             ConversionRateWriteActions.PREVIEW_MODES))
-        .withIdDescription(ID_NOT_USED));
+        .withIdDescription(ID_NOT_USED)
+        .asCreateRoute());
     contracts.put(CURRENT_RATES, NeoActionContract.read(CURRENT_RATES,
         "Lists the rates in force now, one per currency: [{currencyId, isoCode, name, symbol,"
             + " origin: AUTO|MANUAL, rate (1 organization currency = rate units), validFrom,"

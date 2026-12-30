@@ -81,7 +81,8 @@ final class DalPurchaseOrderEmailDocumentResolver implements EmailDocumentRecord
             order.getCurrency()),
         order.getClient().getId(),
         buildDetails(order))
-        .withDocumentStatus(order.getDocumentStatus()));
+        .withDocumentStatus(order.getDocumentStatus())
+        .withBusinessPartnerId(businessPartner == null ? null : businessPartner.getId()));
   }
 
   /**

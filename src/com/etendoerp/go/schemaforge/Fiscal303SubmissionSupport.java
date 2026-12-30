@@ -41,6 +41,7 @@ import org.openbravo.module.aeat303.es.presentation.AEAT303DeclarationDataExtrac
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionRequestBuilder;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionResult;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionService;
+import org.openbravo.module.taxreportlauncher.Exception.OBTL_Exception;
 import org.openbravo.module.taxreportlauncher.TaxReport;
 import org.openbravo.module.taxreportlauncher.erpCommon.ad_reports.OBTL_TaxReport_I;
 
@@ -197,8 +198,7 @@ class Fiscal303SubmissionSupport {
     List<Period> periods  = owner.resolvePeriods(orgId, year, period);
 
     if (periods.isEmpty()) {
-      throw new OBException(
-          "No fiscal periods found for org=" + orgId + " year=" + year + " period=" + period);
+      throw FiscalDispatchErrors.noPeriods(orgId, year, period);
     }
 
     String yearId    = periods.get(0).getYear().getId();
@@ -511,11 +511,7 @@ class Fiscal303SubmissionSupport {
           owner.buildFailureJson(testMode, invalidInputErrorCode(e), e.getMessage()));
       return;
     } catch (Exception e) {
-      AbstractFiscalHandler.log.error("Could not generate the 303 electronic file for submission (decl=" + declId
-          + ")", e);
-      writeJson(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
-          owner.buildFailureJson(testMode, ERR_SUBMISSION_FAILED,
-              NeoMessageTranslator.safeParseTranslation(e.getMessage())));
+      answerFileGenerationFailure(e, declId, testMode, response);
       return;
     }
 
@@ -615,6 +611,28 @@ class Fiscal303SubmissionSupport {
 
     writeJson(response, HttpServletResponse.SC_OK, FiscalAeatSubmissionSupport.withPreValidation(
         owner.buildSubmissionResultJson(result, data), validation));
+  }
+
+  /**
+   * Answers a failed file generation: a 422 for a validation of the report, a 500 otherwise. Both
+   * {@code SUBMISSION_FAILED}. Kept apart from {@link #handleSubmit} for its cognitive complexity.
+   */
+  private void answerFileGenerationFailure(Exception e, String declId, boolean testMode,
+      HttpServletResponse response) throws Exception {
+    OBTL_Exception validation = FiscalDispatchErrors.findValidation(e);
+    if (validation != null) {
+      AbstractFiscalHandler.log.warn("303 submission (decl=" + declId + ") rejected: "
+          + FiscalDispatchErrors.describe(validation), e);
+      writeJson(response, FiscalDispatchErrors.SC_VALIDATION,
+          owner.buildFailureJson(testMode, ERR_SUBMISSION_FAILED,
+              NeoMessageTranslator.safeParseTranslation(validation.getMessage())));
+      return;
+    }
+    AbstractFiscalHandler.log.error("Could not generate the 303 electronic file for submission (decl=" + declId
+        + "): " + FiscalDispatchErrors.describe(e), e);
+    writeJson(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+        owner.buildFailureJson(testMode, ERR_SUBMISSION_FAILED,
+            NeoMessageTranslator.safeParseTranslation(e.getMessage())));
   }
 
   /** The content of a generated 303 file; fails when the report returned none. */

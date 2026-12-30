@@ -448,6 +448,11 @@ public class ReturnToVendorShipmentHeaderHandler extends AbstractReturnDocumentH
     if (returnId == null || returnId.isBlank()) {
       return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, ERR_RECORD_ID_REQUIRED);
     }
+    NeoResponse importRefusal =
+        PurchaseInvoiceImportDua.checkOneStepCreation(context.getRequestBody());
+    if (importRefusal != null) {
+      return importRefusal;
+    }
     try {
       OBContext.setAdminMode(true);
       try {

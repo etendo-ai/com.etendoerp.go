@@ -281,6 +281,7 @@ com.etendoerp.go.payment.TenantPlanPreferenceFallbackAdminModeTest
 com.etendoerp.go.payment.TenantPlanServiceTest
 com.etendoerp.go.payment.WebhookPayloadSummaryTest
 com.etendoerp.go.payment.classic.SubscriptionPlanChangeActionHandlerTest
+com.etendoerp.go.payment.invoicing.FiscalSnapshotTest
 com.etendoerp.go.payment.invoicing.PaymentLedgerTest
 com.etendoerp.go.payment.invoicing.PaymentMethodReaderTest
 com.etendoerp.go.payment.invoicing.PaymentStatusTest
@@ -351,6 +352,7 @@ com.etendoerp.go.rest.ProvisioningClientNameTest
 com.etendoerp.go.rest.SignupAccountDalHelperTest
 com.etendoerp.go.rest.SignupAccountServiceTest
 com.etendoerp.go.rest.SignupPhoneTest
+com.etendoerp.go.rest.SignupRateLimitsTest
 com.etendoerp.go.rest.SupportSessionEndpointsTest
 com.etendoerp.go.rest.SupportUserNeverPairedTest
 com.etendoerp.go.rest.TenantPoolFillProcessTest
@@ -424,6 +426,7 @@ com.etendoerp.go.schemaforge.NeoCertificateHelperTest
 com.etendoerp.go.schemaforge.NeoCommercialDocumentFactoryTest
 com.etendoerp.go.schemaforge.NeoCommercialLinePolicyTest
 com.etendoerp.go.schemaforge.NeoContextTest
+com.etendoerp.go.schemaforge.NeoContributedCriteriaTest
 com.etendoerp.go.schemaforge.NeoContributorDiscoveryTest
 com.etendoerp.go.schemaforge.NeoConversionHelperTest
 com.etendoerp.go.schemaforge.NeoCrudHandlerBatchQualifierTest
@@ -666,6 +669,7 @@ com.etendoerp.go.schemaforge.webhooks.SFWindowAccessMapTest
 com.etendoerp.go.security.CspPolicyTest
 com.etendoerp.go.security.CspReportCollectorTest
 com.etendoerp.go.security.CspReportSanitizerTest
+com.etendoerp.go.security.FixedWindowRateLimiterTest
 com.etendoerp.go.session.CopilotSessionBridgeFilterTest
 com.etendoerp.go.session.DalRoleDirectoryTest
 com.etendoerp.go.session.GoLegacyBearerTest
@@ -677,6 +681,7 @@ com.etendoerp.go.session.GoSessionServiceSupportTest
 com.etendoerp.go.session.GoSessionServiceTest
 com.etendoerp.go.signup.SignupApiKeysTest
 com.etendoerp.go.signup.SignupApiServletTest
+com.etendoerp.go.signup.SignupFailureLogTest
 com.etendoerp.go.signup.SignupRequestTest
 com.etendoerp.go.startup.BillingReconciliationScheduleStartupTest
 com.etendoerp.go.startup.CostingCadenceStartupTest
@@ -756,7 +761,7 @@ com.etendoerp.go.usageevents.UsageEventTypesTest
 com.etendoerp.go.usageevents.UsageEventWriterJdbcTest
 com.etendoerp.go.usageevents.UsageEventWriterTest
 
-# --- integración (BD) (66)
+# --- integración (BD) (67)
 com.etendoerp.go.accounts.AccessGrantIntegrationTest
 com.etendoerp.go.accounts.AccountGroupServiceIntegrationTest
 com.etendoerp.go.accounts.DemoExpiryIntegrationTest
@@ -804,6 +809,7 @@ com.etendoerp.go.schemaforge.DocTemplateConfigStoreIntegrationTest
 com.etendoerp.go.schemaforge.NativeWriteIsolationIntegrationTest
 com.etendoerp.go.schemaforge.NeoAttachmentAuthorizationIntegrationTest
 com.etendoerp.go.schemaforge.NeoBatchScopeSessionIntegrationTest
+com.etendoerp.go.schemaforge.NeoClearedMandatoryFieldsIntegrationTest
 com.etendoerp.go.schemaforge.NeoDeclarativeValidationIntegrationTest
 com.etendoerp.go.schemaforge.NeoPropertyPathsQueryIntegrationTest
 com.etendoerp.go.schemaforge.NeoQuotaWriteGateIntegrationTest
@@ -817,6 +823,7 @@ com.etendoerp.go.schemaforge.email.DocShareLinkServiceIntegrationTest
 com.etendoerp.go.schemaforge.handlers.NeoListAggregateQueryIntegrationTest
 com.etendoerp.go.schemaforge.util.AccountingDimensionActivationTest
 com.etendoerp.go.schemaforge.util.NeoAccessHelperReportOrgIntegrationTest
+com.etendoerp.go.schemaforge.util.OwnerSupportOwnerOrderIntegrationTest
 com.etendoerp.go.schemaforge.webhooks.McpFeedbackTriageWebhooksIntegrationTest
 com.etendoerp.go.session.JdbcGoSessionStoreIntegrationTest
 com.etendoerp.go.startup.TemplateRoleSyncStoreIntegrationTest

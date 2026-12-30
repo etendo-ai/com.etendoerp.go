@@ -25,6 +25,7 @@ import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.system.Client;
 
+import com.etendoerp.go.accounts.AccessGrantService;
 import com.etendoerp.go.schemaforge.data.Account;
 import com.etendoerp.go.supportaccess.SupportAccessGuard;
 
@@ -157,6 +158,15 @@ final class SignupAccountDalHelper {
     account.set(PROPERTY_SIGNUP_ERROR, StringUtils.abbreviate(
         StringUtils.defaultIfBlank(reason, "Environment creation failed"), ERROR_MAX_LENGTH));
     saveAndCommit(account);
+  }
+
+  /**
+   * Whether the account's demo may be replaced: a signup account (its channel is set at creation
+   * and never cleared) of an internal domain. A customer's never is.
+   */
+  static boolean isDemoReplaceable(Account account) {
+    return account.get(PROPERTY_SIGNUP_CHANNEL) != null
+        && AccessGrantService.isAllowedEmail(account.getEmail());
   }
 
   static String status(Account account) {

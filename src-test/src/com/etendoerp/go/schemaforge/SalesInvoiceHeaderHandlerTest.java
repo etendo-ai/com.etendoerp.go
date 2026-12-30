@@ -1610,6 +1610,47 @@ public class SalesInvoiceHeaderHandlerTest {
         invTypeWithDocTypeCtx("POST", null, "F1", RECT_DOC_TYPE), null, null), RECT_TYPES);
   }
 
+  /**
+   * ETP-6419 CP-12: MCP {@code etendo_create} fills the AD default {@code F1} before the pre-hook,
+   * so on a rectificative the caller sent no type for, the body's {@code F1} is not the caller's
+   * and must not be refused. When the channel lists the field as sent, the same value is refused.
+   */
+  @Test
+  public void handle_createRectificativeWithF1_isRefusedOnlyWhenTheCallerSentIt()
+      throws Exception {
+    NeoContext defaulted = invTypeWithDocTypeCtx("POST", null, "F1", RECT_DOC_TYPE);
+    defaulted.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,
+        java.util.Set.of("transactionDocument", "businessPartner"));
+    assertInvTypeNotRefused("a defaulted F1 is not the caller's choice",
+        handleInvTypeWriteWithDocTypes(defaulted, null, null));
+
+    NeoContext sent = invTypeWithDocTypeCtx("POST", null, "F1", RECT_DOC_TYPE);
+    sent.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,
+        java.util.Set.of("transactionDocument", VF_INV_TYPE));
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(sent, null, null), RECT_TYPES);
+  }
+
+  /** ETP-6419 CP-12: an {@code F3} the caller sent is refused on a channel that lists sent keys. */
+  @Test
+  public void handle_createWithF3ListedAsSent_isRefused() throws Exception {
+    for (String docTypeId : List.of(NORMAL_DOC_TYPE, RECT_DOC_TYPE)) {
+      NeoContext ctx = invTypeWithDocTypeCtx("POST", null, "F3", docTypeId);
+      ctx.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,
+          java.util.Set.of("transactionDocument", VF_INV_TYPE));
+      assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(ctx, null, null),
+          NORMAL_DOC_TYPE.equals(docTypeId) ? NORMAL_TYPES : RECT_TYPES);
+    }
+  }
+
+  /** ETP-6419 CP-12: the sent-keys attribute only exempts creates; an update never consults it. */
+  @Test
+  public void handle_updateIgnoresTheSentKeysAttribute() throws Exception {
+    NeoContext ctx = invTypeWriteCtx("PUT", "inv-rect", "F1");
+    ctx.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,
+        java.util.Set.of("transactionDocument"));
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(ctx, null, true), RECT_TYPES);
+  }
+
   /** ETP-6419: F3 on an ordinary Factura is refused with the ordinary set, not the full one. */
   @Test
   public void handle_updateOrdinaryInvoiceToF3_isRefusedWithOrdinarySet() throws Exception {

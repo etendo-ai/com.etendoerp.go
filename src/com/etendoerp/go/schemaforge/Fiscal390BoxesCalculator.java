@@ -21,13 +21,17 @@ import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.StringUtils;
+import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.model.financialmgmt.tax.TaxRate;
 import org.openbravo.module.taxreportlauncher.TaxReportParameter;
 
@@ -52,8 +56,10 @@ import org.openbravo.module.taxreportlauncher.TaxReportParameter;
  *
  * <p>Instead of failing like classic on an unsupported tax rate, the preview reports it in
  * {@link Result#warnings} ({@code UNSUPPORTED_RATE}, figure left out), and a supported rate the
- * 390 form does not print for that element as {@code NO_BOX} (figure kept in the totals, which
- * classic would also do, but not placed in any box).
+ * 390 form does not print for that element as {@code NO_BOX} (figure kept in the totals but not
+ * placed in any box). A {@code NO_BOX} with a {@code rate} comes from an element split by rate:
+ * the classic bean of that element has no setter for that rate either, so the file cannot be
+ * generated ({@link #taxesWithoutBox}). One without a rate only leaves its figure out of the file.
  */
 final class Fiscal390BoxesCalculator {
 
@@ -64,6 +70,9 @@ final class Fiscal390BoxesCalculator {
 
   static final String WARNING_UNSUPPORTED_RATE = "UNSUPPORTED_RATE";
   static final String WARNING_NO_BOX = "NO_BOX";
+  /** Warning key: the names of the taxes of a rate without box. Only on {@code NO_BOX}. */
+  static final String WARNING_TAXES = "taxes";
+  private static final String WARNING_RATE = "rate";
 
   // Classic bean elements the [47] formula reads (AEAT390Utility.calculateTotalCuotasIVA).
   private static final String ELEMENT_TOTAL_BASES_CUOTAS = "TotalBasesyCuotasIVA";
@@ -120,6 +129,18 @@ final class Fiscal390BoxesCalculator {
     default void placed(TaxReportParameter parameter, List<TaxRate> taxes, Integer baseBox,
         Integer cuotaBox) {
       // no-op
+    }
+
+    /**
+     * Whether {@code tax} has amounts of its own, asked only to name the taxes of a rate without
+     * box when several share it. Not a call to {@link #amounts}: an engine may add up its calls.
+     *
+     * @param parameter the tax-report parameter
+     * @param tax       one of its taxes
+     * @return {@code true} by default
+     */
+    default boolean hasAmounts(TaxReportParameter parameter, TaxRate tax) {
+      return true;
     }
   }
 
@@ -293,7 +314,11 @@ final class Fiscal390BoxesCalculator {
     Integer baseBox = Fiscal390BoxLayout.box(element, tipo, Fiscal390BoxLayout.BI);
     Integer cuotaBox = Fiscal390BoxLayout.box(element, tipo, Fiscal390BoxLayout.CUOTA);
     if (baseBox == null && cuotaBox == null) {
-      r.warnings.add(warning(WARNING_NO_BOX, p, rate));
+      Map<String, String> warning = warning(WARNING_NO_BOX, p, rate);
+      if (rate != null) {
+        warning.put(WARNING_TAXES, taxNames(engine, p, taxes));
+      }
+      r.warnings.add(warning);
       return;
     }
     if (baseBox != null) {
@@ -322,6 +347,33 @@ final class Fiscal390BoxesCalculator {
     return rate == null ? null : RATE_TO_TIPO.get(rate.abs().setScale(2, RoundingMode.DOWN));
   }
 
+  private static String taxNames(Engine engine, TaxReportParameter p, List<TaxRate> taxes) {
+    List<TaxRate> used = taxes.size() == 1 ? taxes
+        : taxes.stream().filter(t -> engine.hasAmounts(p, t)).collect(Collectors.toList());
+    return (used.isEmpty() ? taxes : used).stream().map(TaxRate::getName)
+        .filter(StringUtils::isNotBlank).distinct().collect(Collectors.joining(", "));
+  }
+
+  /**
+   * The taxes with amounts at a rate the 390 has no box for, which make the classic report abort.
+   *
+   * @param warnings the {@code warnings} of the boxes payload
+   * @return the tax names (the parameter and rate when a tax has none); empty when the file can be
+   *     generated
+   */
+  static Set<String> taxesWithoutBox(JSONArray warnings) {
+    Set<String> out = new LinkedHashSet<>();
+    for (int i = 0; warnings != null && i < warnings.length(); i++) {
+      JSONObject w = warnings.optJSONObject(i);
+      if (w != null && WARNING_NO_BOX.equals(w.optString("code"))
+          && StringUtils.isNotBlank(w.optString(WARNING_RATE))) {
+        out.add(StringUtils.defaultIfBlank(w.optString(WARNING_TAXES),
+            w.optString("parameter") + " " + w.optString(WARNING_RATE) + " %"));
+      }
+    }
+    return out;
+  }
+
   private static boolean isZero(BigDecimal[] amounts) {
     return amounts[0].signum() == 0 && amounts[1].signum() == 0;
   }
@@ -331,7 +383,7 @@ final class Fiscal390BoxesCalculator {
     w.put("code", code);
     w.put("parameter", p.getSearchKey());
     if (rate != null) {
-      w.put("rate", rate.toPlainString());
+      w.put(WARNING_RATE, rate.toPlainString());
     }
     return w;
   }

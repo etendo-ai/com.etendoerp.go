@@ -28,7 +28,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: etendo-ai/etendo_core
-          token: ${{ secrets.ETENDOBOT_TOKEN }}
+          token: ${{ secrets.ETENDO_AI_BOT_TOKEN }}
           ref: develop
           path: etendo_core
 
@@ -62,8 +62,8 @@ jobs:
       - name: Create gradle.properties
         run: |
           {
-          echo "githubUser=etendobot"
-          echo "githubToken=${{ secrets.ETENDOBOT_TOKEN }}"
+          echo "githubUser=EtendoAI-bot"
+          echo "githubToken=${{ secrets.ETENDO_AI_BOT_TOKEN }}"
           echo "repositoryUser=${{ secrets.NEXUS_USER }}"
           echo "repositoryPassword=${{ secrets.NEXUS_PASSWORD }}"
           echo "nexusUser=${{ secrets.NEXUS_USER }}"

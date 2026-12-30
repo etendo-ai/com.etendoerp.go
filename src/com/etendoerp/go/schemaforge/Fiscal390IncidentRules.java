@@ -211,7 +211,7 @@ final class Fiscal390IncidentRules {
     boolean substituteFlag;
     /** {@code manualData.identification.formerStatement}. */
     String formerStatement;
-    /** {@code warnings} of the boxes payload ({@code code, parameter, rate}). */
+    /** {@code warnings} of the boxes payload ({@code code, parameter, rate} and any {@code taxes}). */
     List<Map<String, String>> calculatorWarnings = Collections.emptyList();
     /** Set when the boxes could not be computed. */
     String computeError;
@@ -308,6 +308,10 @@ final class Fiscal390IncidentRules {
             .param(PARAM_PARAMETER, StringUtils.defaultString(w.get(PARAM_PARAMETER)))
             .param("rate", StringUtils.defaultString(w.get("rate"))));
       }
+      if (isNoBoxWithRate(w)) {
+        out.add(noBox(block(NO_BOX, "The file cannot be generated: rate " + w.get("rate")
+            + " % of " + w.get(PARAM_PARAMETER) + " has no box in the form"), w));
+      }
     }
     substitute(f, out);
     territory(f, out);
@@ -337,13 +341,27 @@ final class Fiscal390IncidentRules {
           .withAction(ACTION_BOX, PARAM_BOX, 98));
     }
     for (Map<String, String> w : f.calculatorWarnings) {
-      if (NO_BOX.equals(w.get("code"))) {
-        out.add(warn(NO_BOX, "A figure of " + w.get(PARAM_PARAMETER) + " has no box in the form")
-            .param(PARAM_PARAMETER, StringUtils.defaultString(w.get(PARAM_PARAMETER)))
-            .param("rate", StringUtils.defaultString(w.get("rate"))));
+      if (NO_BOX.equals(w.get("code")) && !isNoBoxWithRate(w)) {
+        out.add(noBox(warn(NO_BOX,
+            "A figure of " + w.get(PARAM_PARAMETER) + " has no box in the form"), w));
       }
     }
     return out;
+  }
+
+  /** A {@code NO_BOX} with a rate: the file cannot be generated (ETP-6933). */
+  private static boolean isNoBoxWithRate(Map<String, String> warning) {
+    return NO_BOX.equals(warning.get("code")) && StringUtils.isNotBlank(warning.get("rate"));
+  }
+
+  private static Incident noBox(Incident incident, Map<String, String> warning) {
+    incident.param(PARAM_PARAMETER, StringUtils.defaultString(warning.get(PARAM_PARAMETER)))
+        .param("rate", StringUtils.defaultString(warning.get("rate")));
+    String taxes = warning.get(Fiscal390BoxesCalculator.WARNING_TAXES);
+    if (StringUtils.isNotBlank(taxes)) {
+      incident.param(Fiscal390BoxesCalculator.WARNING_TAXES, taxes);
+    }
+    return incident;
   }
 
   // ── Blocking rules ───────────────────────────────────────────────────────

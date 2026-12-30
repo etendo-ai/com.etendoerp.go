@@ -23,6 +23,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import java.lang.reflect.Field;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -60,6 +61,8 @@ import com.etendoerp.go.schemaforge.data.com.etendoerp.go.schemaforge.data.OAuth
  *
  * @covers com.etendoerp.go.oauth2.PublicApiKeyStore
  * @covers com.etendoerp.go.oauth2.OAuth2Filter
+ * @covers com.etendoerp.go.oauth2.OAuth2Servlet
+ * @covers com.etendoerp.go.oauth2.OAuth2ActiveIdentity
  */
 public class PublicApiKeyStoreIntegrationTest extends OBBaseTest {
 
@@ -73,16 +76,26 @@ public class PublicApiKeyStoreIntegrationTest extends OBBaseTest {
       + "validity_seconds, is_revoked) "
       + "VALUES (get_uuid(), '0', ?, 'Y', now(), ?, now(), ?, ?, ?, ?, 'etendo:read', "
       + "now() + interval '1 hour', 3600, 'N')";
+  private static final String SET_USER_ACTIVE =
+      "UPDATE ad_user SET isactive = ? WHERE ad_user_id = ?";
+  private static final String SET_ROLE_ACTIVE =
+      "UPDATE ad_role SET isactive = ? WHERE ad_role_id = ?";
+  private static final String SET_ASSIGNMENT_ACTIVE =
+      "UPDATE ad_user_roles SET isactive = ? WHERE ad_user_id = ? AND ad_role_id = ?";
+  private static final String SET_ORG_ACTIVE =
+      "UPDATE ad_org SET isactive = ? WHERE ad_org_id = ?";
+  private static final String SET_TENANT_ACTIVE =
+      "UPDATE ad_client SET isactive = ? WHERE ad_client_id = ?";
 
   private final PublicApiKeyStore store = new PublicApiKeyStore();
   private String tenantOrgId;
+  private String tenantClientId;
   private PublicApiKeyContext context;
   private String keyId;
 
   @Before
   public void createUsedKey() throws Exception {
     setSystemAdministratorContext();
-    String tenantClientId;
     try (PreparedStatement ps = connection().prepareStatement(
         "SELECT ad_org_id, ad_client_id FROM ad_org WHERE ad_org_id <> '0' AND isactive = 'Y' "
             + "ORDER BY ad_org_id LIMIT 1");
@@ -172,6 +185,67 @@ public class PublicApiKeyStoreIntegrationTest extends OBBaseTest {
   }
 
   /**
+   * A token follows the state of the identity it runs as: it is refused while any part of it is
+   * inactive and resolves again once that part is reactivated, because deactivating it never
+   * revokes the tokens. Each part is switched off on its own.
+   */
+  @Test
+  public void anInactiveUserIsRefusedUntilReactivated() throws Exception {
+    assertRefusedOnlyWhileInactive(SET_USER_ACTIVE, OWNER_USER_ID);
+  }
+
+  @Test
+  public void anInactiveRoleIsRefusedUntilReactivated() throws Exception {
+    assertRefusedOnlyWhileInactive(SET_ROLE_ACTIVE, SYSTEM_ROLE_ID);
+  }
+
+  @Test
+  public void anInactiveRoleAssignmentIsRefusedUntilReactivated() throws Exception {
+    assertRefusedOnlyWhileInactive(SET_ASSIGNMENT_ACTIVE, OWNER_USER_ID, SYSTEM_ROLE_ID);
+  }
+
+  @Test
+  public void anInactiveOrganizationIsRefusedUntilReactivated() throws Exception {
+    assertRefusedOnlyWhileInactive(SET_ORG_ACTIVE, tenantOrgId);
+  }
+
+  @Test
+  public void anInactiveTenantIsRefusedUntilReactivated() throws Exception {
+    assertRefusedOnlyWhileInactive(SET_TENANT_ACTIVE, tenantClientId);
+  }
+
+  /** Organization {@code *} belongs to no tenant, so the tenant checked is the role's. */
+  @Test
+  public void forTheStarOrganizationTheTenantCheckedIsTheRolesTenant() throws Exception {
+    String roleId;
+    String roleClientId;
+    try (PreparedStatement ps = connection().prepareStatement(
+        "SELECT r.ad_role_id, r.ad_client_id FROM ad_user_roles ur "
+            + "JOIN ad_role r ON r.ad_role_id = ur.ad_role_id "
+            + "JOIN ad_client c ON c.ad_client_id = r.ad_client_id "
+            + "WHERE ur.ad_user_id = ? AND r.ad_client_id <> '0' AND ur.isactive = 'Y' "
+            + "AND r.isactive = 'Y' AND c.isactive = 'Y' ORDER BY r.ad_role_id LIMIT 1")) {
+      ps.setString(1, OWNER_USER_ID);
+      try (ResultSet rs = ps.executeQuery()) {
+        assertTrue("the owner user needs a tenant role", rs.next());
+        roleId = rs.getString(1);
+        roleClientId = rs.getString(2);
+      }
+    }
+    try (PreparedStatement ps = connection().prepareStatement(
+        "UPDATE etgo_oauth2_client SET ad_role_id = ?, scopes = ? "
+            + "WHERE etgo_oauth2_client_id = ?")) {
+      ps.setString(1, roleId);
+      ps.setString(2, "neo:public-api-key " + PublicApiKeyPolicy.OWNER_ORG_SCOPE_PREFIX + "0");
+      ps.setString(3, keyId);
+      assertEquals(1, ps.executeUpdate());
+    }
+    tenantOrgId = "0";
+
+    assertRefusedOnlyWhileInactive(SET_TENANT_ACTIVE, roleClientId);
+  }
+
+  /**
    * The rotate sequence on a key that has tokens: save() of the new secret flushes (the key is a
    * client-0 row, unlike its tokens), and when the request then fails the servlet's
    * rollbackAndClose() restores both the old secret and the still-valid tokens.
@@ -250,6 +324,70 @@ public class PublicApiKeyStoreIntegrationTest extends OBBaseTest {
       ps.setString(5, accessHash);
       ps.setString(6, refreshHash);
       ps.executeUpdate();
+    }
+  }
+
+  /**
+   * Switches one part of the key's identity off and on again, and checks the three places that
+   * evaluate it: the token lookup and the queries of both token grants. The change runs on the DAL
+   * connection those use and is discarded by {@link #rollBack()}.
+   */
+  private void assertRefusedOnlyWhileInactive(String setActiveSql, String... ids) throws Exception {
+    String plainToken = "plain-" + UUID.randomUUID();
+    String refreshHash = "refresh-" + UUID.randomUUID();
+    insertToken(keyId, OAuth2Utils.hashToken(plainToken), refreshHash);
+    assertIdentityActive(true, plainToken, refreshHash);
+
+    setActive(setActiveSql, false, ids);
+    assertIdentityActive(false, plainToken, refreshHash);
+    assertEquals("deactivating must not revoke the tokens", 0, countTokens("is_revoked = 'Y'"));
+
+    setActive(setActiveSql, true, ids);
+    assertIdentityActive(true, plainToken, refreshHash);
+  }
+
+  private void assertIdentityActive(boolean active, String plainToken, String refreshHash)
+      throws Exception {
+    assertEquals("token lookup", active, OAuth2Filter.validateToken(plainToken) != null);
+    String expected = active ? "Y" : "N";
+    // The client is still found when inactive: the grant answers it like a wrong secret.
+    assertEquals("client_credentials query", expected,
+        identityColumn("SQL_FIND_CLIENT", clientIdentifier(keyId)));
+    assertEquals("refresh query", expected,
+        identityColumn("SQL_FIND_BY_REFRESH_TOKEN", refreshHash));
+  }
+
+  /** Runs one of the servlet's own queries and returns its identity column. */
+  private static String identityColumn(String queryField, String parameter) throws Exception {
+    Field field = OAuth2Servlet.class.getDeclaredField(queryField);
+    field.setAccessible(true);
+    try (PreparedStatement ps = connection().prepareStatement((String) field.get(null))) {
+      ps.setString(1, parameter);
+      try (ResultSet rs = ps.executeQuery()) {
+        assertTrue(queryField + " must return the row", rs.next());
+        return rs.getString(OAuth2ActiveIdentity.COLUMN);
+      }
+    }
+  }
+
+  private static String clientIdentifier(String ofKeyId) throws Exception {
+    try (PreparedStatement ps = connection().prepareStatement(
+        "SELECT client_identifier FROM etgo_oauth2_client WHERE etgo_oauth2_client_id = ?")) {
+      ps.setString(1, ofKeyId);
+      try (ResultSet rs = ps.executeQuery()) {
+        assertTrue("the key must exist", rs.next());
+        return rs.getString(1);
+      }
+    }
+  }
+
+  private static void setActive(String sql, boolean active, String... ids) throws Exception {
+    try (PreparedStatement ps = connection().prepareStatement(sql)) {
+      ps.setString(1, active ? "Y" : "N");
+      for (int i = 0; i < ids.length; i++) {
+        ps.setString(i + 2, ids[i]);
+      }
+      assertEquals("exactly one row to switch: " + sql, 1, ps.executeUpdate());
     }
   }
 

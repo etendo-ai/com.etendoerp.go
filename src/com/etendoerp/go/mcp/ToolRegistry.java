@@ -1298,6 +1298,8 @@ public class ToolRegistry {
         "REQUIRED — which projection you want. \"create\": ONLY the fields you may send to "
             + "etendo_create/etendo_update, split into required/optional. This is the one you want "
             + "before a write, and it is by far the smallest (~5 kB on sales-order/header). "
+            + "An entity etendo_create cannot write answers creatable:false instead, with the "
+            + "actions that create its records, if any, and the fields etendo_update accepts. "
             + "\"actions\": an index of the actions you can run on this entity — per action its "
             + "name, a one-line summary and when it applies — and under notOffered the ones you "
             + "cannot, with the reason or what to use instead. Then pass action:\"<name>\" for that "

@@ -82,8 +82,13 @@ public class SalesInvoicePrintableData implements NeoPrintableDataBuilder {
   }
 
   @Override
+  public String headerEntity() {
+    return "header";
+  }
+
+  @Override
   public JSONObject build(String recordId) throws PrintableDataException {
-    JSONObject header = NeoPrintableReads.readRecord(DOCUMENT, "header", recordId,
+    JSONObject header = NeoPrintableReads.readRecord(DOCUMENT, headerEntity(), recordId,
         Map.of(JsonConstants.ADDITIONAL_PROPERTIES_PARAMETER, HEADER_EXTRA_PROPERTIES));
     if (header == null) {
       throw new PrintableDataException("The invoice could not be read");

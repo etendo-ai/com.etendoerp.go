@@ -53,6 +53,8 @@ Two constraints of the contract are not applied, by structure (generic AD metada
   create path checks the required fields after that resolution and before saving
   (`NeoMandatoryFieldValidator`, ETP-3894), answering `MISSING_REQUIRED_FIELDS` (REST) or the MCP's
   missing-mandatory refusal; judging omission before it would refuse writes the server completes.
+  A REST update that empties a mandatory field with no declared `required` is refused by the same class
+  when the record holds a value (ETP-6929, `neo-headless.md` §4.12.41).
   The audit columns (`Created`, `CreatedBy`, `Updated`, `UpdatedBy`) are never reported missing,
   matched by column name even when the DAL does not flag the property as audit: the authenticated
   DAL context supplies them, never the client.

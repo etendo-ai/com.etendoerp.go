@@ -42,7 +42,7 @@ public class ShipmentPrintableData extends MovementPrintableData {
   }
 
   @Override
-  String headerEntity() {
+  public String headerEntity() {
     return "goodsShipment";
   }
 

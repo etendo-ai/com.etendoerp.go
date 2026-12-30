@@ -115,6 +115,7 @@ class Fiscal390BoxesHandler extends AbstractFiscalHandler {
   Fiscal390BoxesHandler(NeoServlet servlet) {
     super(servlet);
     this.snapshotSupport = new Fiscal390SnapshotSupport();
+    this.periodCodes = FiscalPeriodCodes.ANNUAL;
     this.generateSupport = new Fiscal390GenerateSupport(this);
     this.submissionSupport = new Fiscal390SubmissionSupport(this);
     this.sourcesSupport = new Fiscal390SourcesSupport(this);
@@ -232,11 +233,6 @@ class Fiscal390BoxesHandler extends AbstractFiscalHandler {
   private void dispatchEntity(String entityName, String orgId, int year, String period,
       HttpServletRequest request, HttpServletResponse response) throws FiscalHandlerException {
     runDispatch(response, () -> {
-      if (!ANNUAL_PERIOD.equals(period)) {
-        servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
-            "Modelo 390 is an annual declaration: period must be " + ANNUAL_PERIOD);
-        return;
-      }
       try {
         routeEntity(entityName, orgId, year, period, request, response);
       } catch (IllegalArgumentException e) {
@@ -389,6 +385,12 @@ class Fiscal390BoxesHandler extends AbstractFiscalHandler {
         TipoBaseImponibleYCuota r =
             helper.calculateAmounts(org, acctSchema, parameter, taxes, periods, factory);
         return new BigDecimal[] { nonNull(r.getBI()), nonNull(r.getCuota()) };
+      }
+
+      @Override
+      public boolean hasAmounts(TaxReportParameter parameter, TaxRate tax) {
+        BigDecimal[] own = amounts(parameter, List.of(tax));
+        return own[0].signum() != 0 || own[1].signum() != 0;
       }
     };
   }
