@@ -235,9 +235,9 @@ class PrintableDataTest {
         + "\"lineTotal\":108.9}],\"netAmount\":100,\"taxAmount\":21,\"grandTotal\":121,"
         + "\"grossAmount\":100,\"discountPerProduct\":-10,\"etgoTotalDiscount\":5,"
         + "\"totalDiscountAmt\":-4.5,\"exchangeRate\":null,\"orgCurrencyCode\":null,"
-        + "\"orgGrandTotal\":null,\"rateDecimals\":2,\"customerTaxId\":null,\"taxRows\":[]}";
+        + "\"orgGrandTotal\":null,\"rateDecimals\":2}";
 
-    assertJsonEquals(new JSONObject(expected), OrderPrintableData.build(header, lines, session, NO_TAXES),
+    assertJsonEquals(new JSONObject(expected), OrderPrintableData.build(header, lines, session),
         "$");
   }
 
@@ -451,9 +451,12 @@ class PrintableDataTest {
       NeoPrintableDataBuilder.WithExchangeRate[] builders = {
           new SalesOrderPrintableData(), new PurchaseOrderPrintableData(), new QuotationPrintableData()};
       for (NeoPrintableDataBuilder.WithExchangeRate builder : builders) {
+        // The purchase order neither asks for the partner tax ID nor carries the sales-only keys.
+        boolean sales = !(builder instanceof PurchaseOrderPrintableData);
+        java.util.Map<String, String> params = sales
+            ? java.util.Map.of("_extraProperties", "businessPartner.taxID") : java.util.Map.of();
         reads.when(() -> NeoPrintableReads.readRecord(builder.document(), builder.headerEntity(), "R1",
-                java.util.Map.of("_extraProperties", "businessPartner.taxID")))
-            .thenReturn(header);
+            params)).thenReturn(header);
         reads.when(() -> NeoPrintableReads.children(org.mockito.ArgumentMatchers.anyString(),
             org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString()))
             .thenReturn(new JSONArray());
@@ -461,6 +464,8 @@ class PrintableDataTest {
         assertEquals(1.21, preview.getDouble("exchangeRate"));
         assertEquals(100.0, preview.getDouble("orgGrandTotal"), 0.000001);
         assertEquals("USD", preview.getString("orgCurrencyCode"));
+        assertEquals(sales, preview.has("customerTaxId"), builder.document());
+        assertEquals(sales, preview.has("taxRows"), builder.document());
         assertTrue(builder.build("R1").isNull("exchangeRate"));
       }
       rates.verifyNoInteractions();

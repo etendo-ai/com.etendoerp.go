@@ -17,7 +17,13 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.Map;
+
 import javax.enterprise.context.Dependent;
+
+import org.codehaus.jettison.json.JSONException;
+import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.model.common.order.OrderTax;
 
 /**
  * The sales order's printable data (ETP-6013): {@code buildOrderData('sales-order', ...)}, ported by
@@ -32,5 +38,17 @@ public class SalesOrderPrintableData extends OrderPrintableData {
   @Override
   public String document() {
     return DOCUMENT;
+  }
+
+  @Override
+  Map<String, String> headerParams() {
+    return NeoPrintableTaxes.HEADER_PARAMS;
+  }
+
+  /** The customer's tax ID and one row per tax ({@code customerTaxId}, {@code taxRows}). */
+  @Override
+  void addFiscalData(JSONObject data, JSONObject header, String recordId) throws JSONException {
+    NeoPrintableTaxes.putInto(data, header, NeoPrintableTaxes.read(OrderTax.class,
+        OrderTax.PROPERTY_SALESORDER, recordId, header));
   }
 }

@@ -25,11 +25,13 @@ import static com.etendoerp.go.schemaforge.NeoPrintableCommons.orNull;
 import static com.etendoerp.go.schemaforge.NeoPrintableCommons.truthy;
 import static com.etendoerp.go.schemaforge.NeoPrintableCommons.value;
 
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
-import org.openbravo.model.common.order.OrderTax;
 
 /**
  * An order's printable data — the Java port of {@code buildOrderData}
@@ -48,8 +50,8 @@ import org.openbravo.model.common.order.OrderTax;
  * renamed in or recomputed by {@code buildOrderData} — or by {@code computeDocumentTotals}, whose
  * discount arithmetic is inlined in {@link #discountTotals} — MUST be mirrored here by hand. The
  * parity fixture shared with {@code printableSources.vitest.js} pins it
- * ({@code PrintableDataTest}). {@code customerTaxId} (on a purchase order, the vendor's) and
- * {@code taxRows} are built only here ({@link NeoPrintableTaxes}).</p>
+ * ({@code PrintableDataTest}). A document can add server-only keys through
+ * {@link #addFiscalData}.</p>
  */
 public abstract class OrderPrintableData implements NeoPrintableDataBuilder.WithExchangeRate {
 
@@ -67,7 +69,7 @@ public abstract class OrderPrintableData implements NeoPrintableDataBuilder.With
   public JSONObject build(String recordId, boolean showExchangeRate) throws PrintableDataException {
     String spec = document();
     JSONObject header = NeoPrintableReads.readRecord(spec, headerEntity(), recordId,
-        NeoPrintableTaxes.HEADER_PARAMS);
+        headerParams());
     if (header == null) {
       throw new PrintableDataException("The order could not be read");
     }
@@ -75,8 +77,8 @@ public abstract class OrderPrintableData implements NeoPrintableDataBuilder.With
     NeoResponse sessionResponse = NeoSessionService.resolveSession();
     JSONObject session = sessionResponse.getHttpStatus() < 400 ? sessionResponse.getBody() : null;
     try {
-      JSONObject data = build(header, linesRaw, session, NeoPrintableTaxes.read(OrderTax.class,
-          OrderTax.PROPERTY_SALESORDER, recordId, header));
+      JSONObject data = build(header, linesRaw, session);
+      addFiscalData(data, header, recordId);
       if (showExchangeRate) {
         NeoPrintableCommons.applyExchangeRate(data, header, session);
       }
@@ -86,17 +88,33 @@ public abstract class OrderPrintableData implements NeoPrintableDataBuilder.With
     }
   }
 
+  /** The extra query parameters of the header read; none unless a document needs more. */
+  Map<String, String> headerParams() {
+    return Collections.emptyMap();
+  }
+
+  /**
+   * Adds the document's server-only keys to the built data; none unless a document prints them.
+   *
+   * @param data     what {@link #build(JSONObject, JSONArray, JSONObject)} returned
+   * @param header   the header read with {@link #headerParams()}
+   * @param recordId the order's id
+   * @throws JSONException when the data cannot be written
+   */
+  void addFiscalData(JSONObject data, JSONObject header, String recordId) throws JSONException {
+    // Nothing by default: the data stays what buildOrderData returns.
+  }
+
   /**
    * The pure half: {@code buildOrderData}'s result from its three reads.
    *
    * @param header   {@code <spec>/header/<id>}
    * @param linesRaw {@code <spec>/lines?parentId=<id>}
    * @param session  {@code /session}, or {@code null}
-   * @param taxes    the order's tax rows
    * @return the data
    */
-  static JSONObject build(JSONObject header, JSONArray linesRaw, JSONObject session,
-      NeoPrintableTaxes.Breakdown taxes) throws Exception {
+  static JSONObject build(JSONObject header, JSONArray linesRaw, JSONObject session)
+      throws Exception {
     JSONObject data = NeoPrintableCommons.companyFields(session, header, value(header, "bpAddress"));
 
     List<JSONObject> sorted = NeoPrintableCommons.sortDocumentLines(linesRaw);
@@ -152,7 +170,6 @@ public abstract class OrderPrintableData implements NeoPrintableDataBuilder.With
     data.put("orgCurrencyCode", JSONObject.NULL);
     data.put("orgGrandTotal", JSONObject.NULL);
     data.put("rateDecimals", coalesce(value(session, "currencyStandardPrecision"), 4));
-    NeoPrintableTaxes.putInto(data, header, taxes);
     return data;
   }
 

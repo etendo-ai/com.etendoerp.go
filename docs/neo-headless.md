@@ -19897,9 +19897,8 @@ design. The SPA's bundle-identity check (D16/D17) sees a fresh file and may keep
 `PrintableDataTest` and `printableSources.vitest.js` share fixtures with the original JavaScript builders.
 The keys below are built only in Java.
 
-**Customer tax ID and tax rows (issue #471, ETP-6991).** `NeoPrintableTaxes` adds two keys for the invoice, both orders and the
-quotation. `customerTaxId` is the header's `businessPartner.taxID`, requested with `_extraProperties` (JSON `null` when blank; on a
-purchase order it is the vendor's). `taxRows` holds one `{name, rate, hasRate, isWithholding, isSurcharge, amount}` per tax, read in
+**Customer tax ID and tax rows (issue #471, ETP-6991).** `NeoPrintableTaxes` adds two keys for the sales documents only: the invoice,
+the sales order and the quotation. The purchase order's data carries neither and it gets no pending-discount adjustment. `customerTaxId` is the header's `businessPartner.taxID`, requested with `_extraProperties` (JSON `null` when blank). `taxRows` holds one `{name, rate, hasRate, isWithholding, isSurcharge, amount}` per tax, read in
 admin mode from the builder's own tax entity (`InvoiceTax` or `OrderTax`, active rows by `lineNo`) after the document was authorized.
 `name` is the first word of the tax category when it is `IVA`, `IGIC` or `IPSI`, otherwise the stored tax name (with no rate).
 Withholdings (`IsWithholdingTax`) carry the absolute rate and surcharges (`EM_Obspti_Isequivalentcharge`) their rate; the template

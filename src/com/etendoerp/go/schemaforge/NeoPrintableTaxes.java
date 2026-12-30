@@ -45,8 +45,8 @@ import org.openbravo.model.financialmgmt.tax.TaxRate;
 import org.openbravo.service.json.JsonConstants;
 
 /**
- * The fiscal data every commercial printable shares: the business partner's tax ID and one totals
- * row per tax (issue #471, ETP-6991). Server-only keys: the browser builders produce neither.
+ * The fiscal data the sales printables share: the customer's tax ID and one totals row per tax
+ * (issue #471, ETP-6991). Server-only keys: the browser builders produce neither.
  *
  * <p>Each builder passes its own tax entity to {@link #read}; nothing here names a document. The
  * keys added to the data are {@code customerTaxId} (string or JSON null) and {@code taxRows}, an
@@ -64,7 +64,7 @@ final class NeoPrintableTaxes {
 
   private static final Logger log = LogManager.getLogger(NeoPrintableTaxes.class);
 
-  /** The header's partner tax ID, requested with {@code _extraProperties}. */
+  /** The header's customer tax ID, requested with {@code _extraProperties}. */
   static final String PARTNER_TAX_ID_PROPERTY = "businessPartner.taxID";
   /** The key NEO answers {@link #PARTNER_TAX_ID_PROPERTY} under. */
   static final String PARTNER_TAX_ID_FIELD = "businessPartner$taxID";
