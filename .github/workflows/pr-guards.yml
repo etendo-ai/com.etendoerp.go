@@ -2,7 +2,8 @@ name: PR Guards
 
 # ETP-6570: the short, offline PR checks of this module in one workflow, one job per check. They
 # were seven workflows (branch-merge-policy, extension-guardrails, test-hygiene,
-# unit-test-classification, test-cells, xml-order-check, hooks-verification), each with its own
+# unit-test-classification, test-cells, xml-order-check, hooks-verification; ETP-6994 added
+# check-ad-columns), each with its own
 # runner start and its own row in the PR. Every job keeps its former id and name, so the check
 # names, and the branch protection that requires `verify` on develop and main, do not change.
 #
@@ -38,6 +39,7 @@ jobs:
       unit-test-classification: ${{ steps.filter.outputs.unit-test-classification }}
       test-cells: ${{ steps.filter.outputs.test-cells }}
       xml: ${{ steps.filter.outputs.xml }}
+      ad-columns: ${{ steps.filter.outputs.ad-columns }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -66,6 +68,7 @@ jobs:
           match unit-test-classification '^src-test/.*\.java$|^build\.gradle$|^scripts/(check-unit-test-classification\.sh|check-diff-coverage\.py|test_check_diff_coverage\.py|test_git_conventions\.py|back-merge-main\.sh|test_back_merge_main\.py|sonar-base-branch\.sh|test_sonar_base_branch\.py|compare-sonar-coverage\.py|test_compare_sonar_coverage\.py|full-pipeline-pilot-report\.py|test_full_pipeline_pilot_report\.py|test_relevance\.py|test_post_rewrite\.py)$|^\.githooks/(lib/git-conventions\.sh|lib/relevance\.sh|lib/hooks-proof\.sh|post-rewrite)$'
           match test-cells '^src-test/|^scripts/(check-test-cells|test_check_test_cells)\.py$'
           match xml '^src-db/database/sourcedata/.*\.xml$'
+          match ad-columns '^src-db/database/(model|sourcedata)/.*\.xml$|^scripts/(check-ad-columns|test_check_ad_columns)\.py$'
 
   # Restricts which source branch a PR may come from, based on its target:
   #   -> main            only from hotfix/* or mergeblock/* (the daily cut)
@@ -259,6 +262,24 @@ jobs:
 
       - name: Check src-test/cells
         run: python3 scripts/check-test-cells.py
+
+  # Every column of the DB model (src-db/database/model) has its AD_COLUMN row. A column without it
+  # makes `./gradlew export.database` fail with NOT_EXIST_IN_AD (ETP-6989, ETP-6994). Reads the
+  # committed XML only; the logic lives in scripts/check-ad-columns.py so it can be unit-tested.
+  check-ad-columns:
+    name: Model columns registered in the AD
+    needs: changes
+    if: needs.changes.outputs.ad-columns == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Unit-test the AD column check
+        run: python3 -m unittest scripts/test_check_ad_columns.py
+
+      - name: Check the model columns against AD_COLUMN
+        run: python3 scripts/check-ad-columns.py
 
   # Sourcedata XML: records in ascending UUID order, the ETGO_SF_ENTITY and ETGO_SF_FIELD unique
   # constraints, and no orphan entity or field. check-etgo-xml.sh runs the same checks locally.

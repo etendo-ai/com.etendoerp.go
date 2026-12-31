@@ -112,6 +112,13 @@ else:
     print(f"  \033[32m✔\033[0m Sin huérfanos")
 PYEOF
 
+# ── 3. Model columns registered in the AD (ETP-6994) ────────────
+echo ""
+echo "── Columnas del modelo en AD_COLUMN ──"
+if ! python3 "$DIR/scripts/check-ad-columns.py"; then
+  GLOBAL_EXIT=1
+fi
+
 echo ""
 if [ $GLOBAL_EXIT -eq 0 ]; then
   echo -e "\033[32mTodo OK.\033[0m"

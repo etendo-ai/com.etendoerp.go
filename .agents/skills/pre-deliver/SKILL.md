@@ -30,6 +30,12 @@ You must run the local SonarQube script to catch code smells, bugs, and coverage
   *(Example: `./run-sonar.sh --base-ref origin/develop` or `./run-sonar.sh --base-ref origin/main` depending on your PR target)*
 - Resolve any blocker or critical issues identified by the Sonar analysis. Ensure the quality gate passes.
 
-### 4. Verify Local Git Cleanliness & Branch Context
+### 4. Export the Database When `src-db` Changed
+If the change touches `src-db/database/model` or `src-db/database/sourcedata`:
+- Every new table or column has its AD rows (`AD_TABLE`, `AD_COLUMN`, `AD_ELEMENT` if missing) in the same change, with ids from `make uuid`. `python3 scripts/check-ad-columns.py` lists any model column without its `AD_COLUMN` row.
+- Run `./gradlew export.database --info` from the Etendo root (module in development, Tomcat stopped) and confirm it passes the module validation ("Module validation failed" with `NOT_EXIST_IN_AD` means a missing AD row) and leaves no diff besides the intended XML.
+- If it cannot be run, say so in the PR description.
+
+### 5. Verify Local Git Cleanliness & Branch Context
 - Confirm you are on the correct branch (e.g., `feature/ETP-...`) and check that you haven't committed any unwanted files (such as local `.env` files, temporary logs, or large caches).
 - Run `git status` to verify there are no stray modifications.
