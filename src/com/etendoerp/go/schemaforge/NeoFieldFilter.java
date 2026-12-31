@@ -281,7 +281,8 @@ public class NeoFieldFilter {
 
       NeoPropertyPaths.Builder pathBuilder = NeoPropertyPaths.builder(dalEntity);
       processFieldMappings(allFields, dalEntity, included, writable, rejectableOnCreate,
-          apiKeyMap, propToApiMap, dalEntityName, entityHasHandler, pathBuilder);
+          apiKeyMap, propToApiMap, new NeoOrphanFieldReporter(sfEntity.getName(), dalEntityName),
+          entityHasHandler, pathBuilder);
       NeoPropertyPaths paths = pathBuilder.build(propToApiMap.values());
 
       // Always include "id" — it's needed for record identification
@@ -332,45 +333,50 @@ public class NeoFieldFilter {
   private static void processFieldMappings(List<SFField> fields, Entity dalEntity,
       Set<String> included, Set<String> writable, Set<String> rejectableOnCreate,
       Map<String, String> apiKeyMap, Map<String, String> propToApiMap,
-      String dalEntityName, boolean entityHasHandler, NeoPropertyPaths.Builder pathBuilder) {
-    for (SFField sfField : fields) {
-      // push-to-neo.js stores the frontend field name (e.g. "unitPrice") in
-      // javaQualifier. DefaultJsonDataService expects the DAL property name
-      // (e.g. "priceActual"). Build both maps:
-      //   POST: apiKeyMap  (qualifier → propName) for remapApiKeys()
-      //   GET:  propToApiMap (propName → qualifier) for renameToApiKeys()
-      // A property-path field (ETP-6148) has no column: its qualifier is its API key, and it is
-      // collected apart, never into the column maps or the writable set.
-      String qualifier = apiKeyOf(sfField);
-      String propertyPath = propertyPathOf(sfField);
-      Property prop = propertyPath == null
-          ? resolveProperty(sfField, dalEntity, dalEntityName)
-          : null;
-      if (propertyPath != null) {
-        collectPropertyPath(pathBuilder, sfField, qualifier, propertyPath);
-      }
-      if (prop == null) {
-        continue;
-      }
-      String propName = prop.getName();
-      mapApiKey(apiKeyMap, propToApiMap, qualifier, propName);
+      NeoOrphanFieldReporter orphans, boolean entityHasHandler,
+      NeoPropertyPaths.Builder pathBuilder) {
+    try {
+      for (SFField sfField : fields) {
+        // push-to-neo.js stores the frontend field name (e.g. "unitPrice") in
+        // javaQualifier. DefaultJsonDataService expects the DAL property name
+        // (e.g. "priceActual"). Build both maps:
+        //   POST: apiKeyMap  (qualifier → propName) for remapApiKeys()
+        //   GET:  propToApiMap (propName → qualifier) for renameToApiKeys()
+        // A property-path field (ETP-6148) has no column: its qualifier is its API key, and it is
+        // collected apart, never into the column maps or the writable set.
+        String qualifier = apiKeyOf(sfField);
+        String propertyPath = propertyPathOf(sfField);
+        Property prop = propertyPath == null
+            ? resolveProperty(sfField, dalEntity, orphans)
+            : null;
+        if (propertyPath != null) {
+          collectPropertyPath(pathBuilder, sfField, qualifier, propertyPath);
+        }
+        if (prop == null) {
+          continue;
+        }
+        String propName = prop.getName();
+        mapApiKey(apiKeyMap, propToApiMap, qualifier, propName);
 
-      if (Boolean.TRUE.equals(sfField.isIncluded())) {
-        included.add(propName);
-        // For FK properties, also include the "_identifier" variant
-        // that DefaultJsonDataService adds to the JSON
-        includeFkIdentifierVariant(included, apiKeyMap, propToApiMap, prop, propName, qualifier);
+        if (Boolean.TRUE.equals(sfField.isIncluded())) {
+          included.add(propName);
+          // For FK properties, also include the "_identifier" variant
+          // that DefaultJsonDataService adds to the JSON
+          includeFkIdentifierVariant(included, apiKeyMap, propToApiMap, prop, propName, qualifier);
 
-        if (!Boolean.TRUE.equals(sfField.isReadOnly())) {
-          writable.add(propName);
-        } else if (!entityHasHandler && !hasConfiguredDefault(sfField.getADColumn())) {
-          // IMP-28 clause 2: included + read-only + no AD default + no handler that could be
-          // supplying it -> a client-sent value here can only be a mistake (or leftover from a
-          // stale reading of a previous readOnly:false response). Reject on POST instead of
-          // silently dropping it.
-          rejectableOnCreate.add(propName);
+          if (!Boolean.TRUE.equals(sfField.isReadOnly())) {
+            writable.add(propName);
+          } else if (!entityHasHandler && !hasConfiguredDefault(sfField.getADColumn())) {
+            // IMP-28 clause 2: included + read-only + no AD default + no handler that could be
+            // supplying it -> a client-sent value here can only be a mistake (or leftover from a
+            // stale reading of a previous readOnly:false response). Reject on POST instead of
+            // silently dropping it.
+            rejectableOnCreate.add(propName);
+          }
         }
       }
+    } finally {
+      orphans.report(fields.size());
     }
   }
 
@@ -489,10 +495,11 @@ public class NeoFieldFilter {
   /**
    * Resolves the DAL {@link Property} for the given SF field, or returns {@code null}
    * if the field has no AD column or the column has no matching DAL property. A field whose
-   * {@code AD_COLUMN} row does not exist is skipped (WARN) so one orphan cannot disable the
-   * whole entity's filter.
+   * {@code AD_COLUMN} row does not exist is skipped (recorded and reported at ERROR by {@link NeoOrphanFieldReporter})
+   * so one orphan cannot disable the whole entity's filter.
    */
-  private static Property resolveProperty(SFField sfField, Entity dalEntity, String dalEntityName) {
+  private static Property resolveProperty(SFField sfField, Entity dalEntity,
+      NeoOrphanFieldReporter orphans) {
     String dbColumnName;
     try {
       Column adColumn = sfField.getADColumn();
@@ -503,15 +510,15 @@ public class NeoFieldFilter {
     } catch (ObjectNotFoundException e) {
       // The ETGO_SF_FIELD row points to an AD_COLUMN row that does not exist in this database
       // (e.g. a partial update.database). Skip this one field instead of letting forEntity fall
-      // back to an inactive filter for the whole entity.
+      // back to an inactive filter for the whole entity. The skip is reported at ERROR (ETP-6814)
+      // once the loop knows how many fields stay active: see NeoOrphanFieldReporter.
       // follow-up: Harden other ETGO_SF_FIELD AD_COLUMN readers against orphan rows
-      log.warn("Skipping ETGO_SF_FIELD {} of entity {}: its AD_COLUMN row does not exist ({})",
-          sfField.getId(), dalEntityName, e.getMessage());
+      orphans.add(sfField.getId(), String.valueOf(e.getIdentifier()));
       return null;
     }
     Property prop = dalEntity.getPropertyByColumnName(dbColumnName);
     if (prop == null) {
-      log.debug("No DAL property found for column {} in entity {}", dbColumnName, dalEntityName);
+      log.debug("No DAL property found for column {} in entity {}", dbColumnName, orphans.dalEntityName());
     }
     return prop;
   }
