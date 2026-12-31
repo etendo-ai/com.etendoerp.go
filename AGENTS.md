@@ -21,6 +21,14 @@ Follow the existing Java style: 2-space indentation, same-line braces, descripti
 
 For XML sourcedata, keep records sorted by ascending UUID. The XML jobs of `.github/workflows/pr-guards.yml` fail PRs when ordering or referential integrity is broken.
 
+## Database Model Changes Need Their Application Dictionary Rows
+A table or column added to `src-db/database/model` without its Application Dictionary (AD) row makes `./gradlew export.database` fail with `NOT_EXIST_IN_AD` for everyone (ETP-6989, ETP-6994). So:
+1. Every new table or column in `src-db/database/model` includes, in the same PR, its AD registration: `AD_TABLE`, `AD_COLUMN` and the `AD_ELEMENT` if it does not exist.
+2. Every new identifier comes from `make uuid` (in `etendo_schema_forge`); never invent, hand-type or copy one.
+3. Before delivering, run `./gradlew export.database --info` from the Etendo root (module in development) and confirm the module validation passes. If it cannot be run, the PR says so.
+
+Register through the database (Table window or SQL with `make uuid` ids), then export, and commit the exported XML; do not hand-write sourcedata. `scripts/check-ad-columns.py` (job `check-ad-columns` of `pr-guards.yml`, also run by `./check-etgo-xml.sh`) fails a PR when a model column has no `AD_COLUMN` row. Some ETGO tables are deliberately outside the AD; follow-up: Decide whether the ETGO tables outside the AD get registered.
+
 ## Testing Guidelines
 Tests are standard `*Test.java` classes, usually colocated by package path with the code they verify. The current suite uses JUnit 4-style assertions and `@Test`, with JUnit 5 runtime support and Mockito for isolated logic tests. Add or update tests for every behavior change; Sonar runs on PRs, so avoid leaving new branches untested.
 
